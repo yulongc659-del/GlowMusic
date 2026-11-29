@@ -59,6 +59,7 @@ interface LaidOutLine {
   height: number;
   syllables: LaidOutSyllable[];
   sweep: LyricSweep;
+  transFontSize: number;
   transChars: LaidOutTransChar[];
   longNoteGlyphs: Map<string, LongNoteGlyph[]>;
   unitList: LongNoteUnit[];
@@ -80,8 +81,35 @@ export interface RenderTelemetry {
   diagnostics: UnitDiagnostic[];
 }
 
+export interface LyricStageLayout {
+  /** Horizontal start X of the lyric column in CSS px (default: 0) */
+  contentLeftPx: number;
+  /** Width of the lyric column in CSS px (default: full canvas cssWidth) */
+  contentWidthPx: number;
+  /** Optional normalized vertical fade mask overrides [0..1] */
+  edgeTopStart?: number;
+  edgeTopSolid?: number;
+  edgeBotSolid?: number;
+  edgeBotEnd?: number;
+  /** Whether to render translation subtitles (default: true) */
+  showTranslation?: boolean;
+  /** Widescreen dual-pane typography: larger airy font sizes & generous line gaps */
+  widescreen?: boolean;
+}
+
 const FLOATS_PER_INSTANCE = 16; // aRect(4) + aUvRect(4) + aAnim(4) + aSweep(4)
 const MAX_INSTANCES = 4096;
+const DOF_PX_PER_LEVEL = 2.4;
+const EDGE_BLUR_MARGIN = 0.08;
+const MIN_EDGE_FADE_SPAN = 0.0001;
+
+function clamp01(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+function edgeMaskPosition(override: number | undefined, fallback: number): number {
+  return override === undefined || Number.isNaN(override) ? fallback : clamp01(override);
+}
 
 function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
   const compile = (type: number, src: string) => {
@@ -197,6 +225,13 @@ export class LyricEngineGL {
   private dpr = 2;
   private fbWidth = 804;
   private fbHeight = 1748;
+  private stageLayout: LyricStageLayout | null = null;
+  private contentLeftPx = 0;
+  private contentWidthPx = this.cssWidth;
+
+  private get paddingX(): number {
+    return Math.min(Math.max(22, this.contentWidthPx * 0.072), this.contentWidthPx * 0.25);
+  }
 
   private lines: LyricLine[] = [];
   private laidOut: LaidOutLine[] = [];
@@ -308,6 +343,30 @@ export class LyricEngineGL {
     return item.unitList.map(describeLongNoteUnit);
   }
 
+  public setStageLayout(layout: LyricStageLayout | null, config: EngineConfig): boolean {
+    const prevLeft = this.contentLeftPx;
+    const prevWidth = this.contentWidthPx;
+    const prevWidescreen = this.stageLayout?.widescreen ?? false;
+    const prevShowTranslation = this.stageLayout?.showTranslation ?? true;
+
+    this.stageLayout = layout ? { ...layout } : null;
+    this.updateContentBounds();
+    const changed =
+      prevLeft !== this.contentLeftPx || prevWidth !== this.contentWidthPx ||
+      prevWidescreen !== (layout?.widescreen ?? false) ||
+      prevShowTranslation !== (layout?.showTranslation ?? true);
+    if (changed) this.relayout(config);
+    return changed;
+  }
+
+  private updateContentBounds(): void {
+    const left = this.stageLayout?.contentLeftPx ?? 0;
+    const width = this.stageLayout?.contentWidthPx ?? this.cssWidth;
+    this.contentLeftPx = Math.max(0, Math.min(this.cssWidth, Number.isNaN(left) ? 0 : left));
+    const availableWidth = this.cssWidth - this.contentLeftPx;
+    this.contentWidthPx = Math.max(0, Math.min(availableWidth, Number.isNaN(width) ? availableWidth : width));
+  }
+
   public resize(cssWidth: number, cssHeight: number, config: EngineConfig): boolean {
     const gl = this.gl;
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
@@ -326,6 +385,7 @@ export class LyricEngineGL {
     this.dpr = dpr;
     this.fbWidth = fbW;
     this.fbHeight = fbH;
+    this.updateContentBounds();
 
     gl.canvas.width = fbW;
     gl.canvas.height = fbH;
@@ -414,12 +474,22 @@ export class LyricEngineGL {
    */
   public relayout(config: EngineConfig): void {
     const ctx = this.measureCtx;
-    const paddingX = Math.max(22, this.cssWidth * 0.072);
-    const maxLineWidth = Math.max(180, this.cssWidth - paddingX * 2);
+    const contentWidth = this.contentWidthPx;
+    const paddingX = this.paddingX;
+    const leadX = this.contentLeftPx + paddingX;
+    const backingX = this.contentLeftPx + contentWidth - paddingX;
+    const maxLineWidth = contentWidth - paddingX * 2;
+    const widescreen = this.stageLayout?.widescreen ?? false;
+    const showTranslation = this.stageLayout?.showTranslation ?? true;
 
-    const leadFontSize = this.cssWidth < 360 ? 28 : 33;
-    const backingFontSize = this.cssWidth < 360 ? 19 : 22;
-    const transFontSize = 16;
+    const leadFontSize = widescreen
+      ? Math.round(Math.min(44, Math.max(34, contentWidth * 0.058)))
+      : contentWidth < 360 ? 28 : 33;
+    const backingFontSize = widescreen
+      ? Math.round(leadFontSize * 0.68)
+      : contentWidth < 360 ? 19 : 22;
+    const transFontSize = widescreen ? Math.round(Math.min(20, Math.max(16, leadFontSize * 0.46))) : 16;
+    const transLineHeight = widescreen ? Math.ceil(transFontSize * 1.3) : 21;
 
     this.cachedLongNoteSig = `${config.zhTriggerMode}|${config.zhBaseDurationSec.toFixed(3)}|${config.zhStepDurationSec.toFixed(3)}|${config.enWordDurationSec.toFixed(3)}`;
 
@@ -502,7 +572,8 @@ export class LyricEngineGL {
       let readingX = 0;
       rows.forEach((row, rIdx) => {
         const baselineY = rIdx * lineHeight + fontSize * 0.88;
-        let x = isBacking ? this.cssWidth - paddingX - row.totalWidth : paddingX;
+        const rowInkWidth = row.totalWidth - (row.items.at(-1)?.trailSpace ?? 0);
+        let x = isBacking ? backingX - rowInkWidth : leadX;
         // Consecutive wrapped rows share one reading coordinate, regardless of their visual alignment.
         const sweepOffsetX = readingX - x;
         for (const item of row.items) {
@@ -535,16 +606,15 @@ export class LyricEngineGL {
 
       // Lay out translation subtitle character-by-character with exact prefix kerning
       const transChars: LaidOutTransChar[] = [];
-      if (line.translation) {
+      if (showTranslation && line.translation) {
         ctx.font = `600 ${transFontSize}px ${GLYPH_FONT_FAMILY}`;
         const wrappedTrans = this.wrapPlainText(ctx, line.translation, maxWidthForLine);
         const transStartY = lineTotalHeight + 6 + transFontSize * 0.85;
-        const transLH = 21;
 
         wrappedTrans.forEach((txt, tIdx) => {
           const rowW = ctx.measureText(txt).width;
-          const rowX = isBacking ? this.cssWidth - paddingX - rowW : paddingX;
-          const rowY = transStartY + tIdx * transLH;
+          const rowX = isBacking ? backingX - rowW : leadX;
+          const rowY = transStartY + tIdx * transLineHeight;
           const gs = Array.from(txt);
           for (let k = 0; k < gs.length; k++) {
             const ch = gs[k];
@@ -554,7 +624,7 @@ export class LyricEngineGL {
             transChars.push({ char: ch, x: rowX + px, y: rowY });
           }
         });
-        lineTotalHeight += 8 + wrappedTrans.length * transLH;
+        lineTotalHeight += 8 + wrappedTrans.length * transLineHeight;
       }
 
       const resolved = resolveLineLongNoteUnits(line, config);
@@ -568,13 +638,14 @@ export class LyricEngineGL {
         height: lineTotalHeight,
         syllables,
         sweep: buildLyricSweep(sweepSpans, fontSize),
+        transFontSize,
         transChars,
         longNoteGlyphs: resolved.map,
         unitList: resolved.list,
       });
       docYs.push(cursorY);
 
-      const gapAfter = isBacking ? 22 : 34;
+      const gapAfter = isBacking ? (widescreen ? 26 : 22) : (widescreen ? 42 : 34);
       cursorY += lineTotalHeight + gapAfter;
     }
 
@@ -594,25 +665,31 @@ export class LyricEngineGL {
     for (const part of parts) {
       if (ctx.measureText(cur + part).width <= maxWidth) {
         cur += part;
-      } else if (cur.trim().length > 0) {
-        out.push(cur.trim());
-        cur = part.trimStart();
-      } else {
-        for (const ch of Array.from(part)) {
-          if (ctx.measureText(cur + ch).width > maxWidth && cur.length > 0) {
-            out.push(cur);
-            cur = ch;
-          } else {
-            cur += ch;
-          }
+        continue;
+      }
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+      for (const ch of part.trimStart()) {
+        if (cur && ctx.measureText(cur + ch).width > maxWidth) {
+          out.push(cur);
+          cur = '';
         }
+        cur += ch;
       }
     }
     if (cur.trim().length > 0) out.push(cur.trim());
     return out;
   }
 
-  public hitTestLine(yInCanvasCss: number, springStates: readonly LineSpringState[]): number {
+  public hitTestLine(
+    yInCanvasCss: number,
+    springStates: readonly LineSpringState[],
+    xInCanvasCss?: number
+  ): number {
+    if (xInCanvasCss !== undefined &&
+      !(xInCanvasCss >= this.contentLeftPx && xInCanvasCss <= this.contentLeftPx + this.contentWidthPx)) {
+      return -1;
+    }
     for (let i = 0; i < this.laidOut.length; i++) {
       const st = springStates[i];
       if (!st) continue;
@@ -709,9 +786,8 @@ export class LyricEngineGL {
     flags: number,
     sweepOffsetX = 0
   ): number {
-    // Expand quad smoothly into guaranteed padded atlas cell as DOF blur grows (zero clipping, zero bleed!)
-    const expandCss =
-      dofLevel > 0.01 ? Math.min(g.padCss, 2.0 + dofLevel * 4.0) : 1.5;
+    // Each blend needs the complete footprint of its wider atlas, even at a small blend weight.
+    const expandCss = dofLevel <= 0.002 ? 1.5 : dofLevel <= 1 ? 10 : dofLevel <= 2 ? 18 : g.padCss;
 
     const rawX = penX - g.bearingLeft - expandCss;
     const rawY = baselineY - g.ascent - expandCss;
@@ -790,27 +866,36 @@ export class LyricEngineGL {
     const states = scrollEngine.getStates();
     const isBrowsing = scrollEngine.isBrowsing();
 
-    const edgeTopStart = Math.min(0.13, 92 / this.cssHeight);
-    const edgeTopSolid = Math.min(0.22, 158 / this.cssHeight);
-    const edgeBotSolid = Math.max(0.79, 1 - 146 / this.cssHeight);
-    const edgeBotEnd = Math.max(0.93, 1 - 50 / this.cssHeight);
+    // Keep smoothstep endpoints distinct, including when a layout disables an edge fade.
+    const edgeTopStart = Math.min(1 - MIN_EDGE_FADE_SPAN,
+      edgeMaskPosition(this.stageLayout?.edgeTopStart, Math.min(0.13, 92 / this.cssHeight)));
+    const edgeTopSolid = Math.max(edgeTopStart + MIN_EDGE_FADE_SPAN,
+      edgeMaskPosition(this.stageLayout?.edgeTopSolid, Math.min(0.22, 158 / this.cssHeight)));
+    const edgeBotEnd = Math.max(MIN_EDGE_FADE_SPAN,
+      edgeMaskPosition(this.stageLayout?.edgeBotEnd, Math.max(0.93, 1 - 50 / this.cssHeight)));
+    const edgeBotSolid = Math.min(edgeBotEnd - MIN_EDGE_FADE_SPAN,
+      edgeMaskPosition(this.stageLayout?.edgeBotSolid, Math.max(0.79, 1 - 146 / this.cssHeight)));
+    const topBlurStart = edgeTopSolid + EDGE_BLUR_MARGIN;
+    const botBlurStart = edgeBotSolid - EDGE_BLUR_MARGIN;
+    const maxEdgeBlurPx = Math.max(config.maxDofBlurPx * 1.15, 7.5);
+    const lineCount = this.contentWidthPx > 0 ? this.laidOut.length : 0;
+    const paddingX = this.paddingX;
+    const leadX = this.contentLeftPx + paddingX;
+    const backingX = this.contentLeftPx + this.contentWidthPx - paddingX;
+    const transOpacity = this.stageLayout?.widescreen ? 0.64 : 0.58;
 
     let mainCount = 0;
     let emissiveCount = 0;
 
     // 1. Build GPU instance buffers (pure floating-point math, zero DOM/Canvas text calls!)
     // Interlude 3-dot indicator
-    mainCount = this.appendInterludeDots(
-      mainCount,
-      nowSec,
-      elapsedPerfSec,
-      activeLineIndex,
-      states
-    );
+    if (lineCount > 0) {
+      mainCount = this.appendInterludeDots(mainCount, nowSec, elapsedPerfSec, states);
+    }
 
     const bloomEnabled = config.bloomIntensity > 0.005;
 
-    for (let i = 0; i < this.laidOut.length; i++) {
+    for (let i = 0; i < lineCount; i++) {
       const item = this.laidOut[i];
       const st = states[i];
       if (!st) continue;
@@ -818,16 +903,25 @@ export class LyricEngineGL {
       if (st.y + item.height < -90 || st.y > this.cssHeight + 100) continue;
 
       const line = item.line;
-      const linePivotX = item.isBacking ? this.cssWidth - 28 : 28;
-      const linePivotY = st.y + item.height * 0.5;
-      const dofLevel = Math.max(0, Math.min(3, st.blur / 2.4));
+      const linePivotX = item.isBacking ? backingX : leadX;
+      const lineCenterY = st.y + item.height * 0.5;
+      let edgeBlurPx = 0;
+      if (!isBrowsing && i !== activeLineIndex) {
+        const yNorm = lineCenterY / this.cssHeight;
+        const top = clamp01((topBlurStart - yNorm) / (topBlurStart - edgeTopStart));
+        const bottom = clamp01((yNorm - botBlurStart) / (edgeBotEnd - botBlurStart));
+        const edge = Math.max(top, bottom);
+        edgeBlurPx = edge * edge * (3 - 2 * edge) * maxEdgeBlurPx;
+      }
+      const effectiveBlur = Math.max(st.blur, edgeBlurPx);
+      const dofLevel = Math.max(0, Math.min(3, effectiveBlur / DOF_PX_PER_LEVEL));
 
       const releaseWindow = Math.max(1.8, config.releaseTailSec * 2.4);
       const isLineNearPlayback =
         i === activeLineIndex ||
         (nowSec >= line.startTime - 0.3 && nowSec <= line.endTime + releaseWindow);
       const lineAlpha = st.opacity;
-      const showLongNotes = isLineNearPlayback || isBrowsing || dofLevel < 0.25;
+      const showLongNotes = isLineNearPlayback || isBrowsing || st.blur < DOF_PX_PER_LEVEL * 0.25;
 
       // The dim part of a glyph follows the continuous focus animation across the
       // sweep handoff. Keep the previous endpoints for pending and fully focused text.
@@ -893,7 +987,7 @@ export class LyricEngineGL {
             charScale,
             liftY,
             linePivotX,
-            linePivotY,
+            lineCenterY,
             st.scale,
             sweepFrontX,
             baseAlpha,
@@ -919,7 +1013,7 @@ export class LyricEngineGL {
               charScale * 1.015,
               liftY,
               linePivotX,
-              linePivotY,
+              lineCenterY,
               st.scale,
               sweepFrontX,
               emBase,
@@ -935,9 +1029,9 @@ export class LyricEngineGL {
 
       // Translation subtitle glyphs (rendered with identical GPU DOF & float coords)
       if (item.transChars.length > 0) {
-        const transAlpha = 0.58 * lineAlpha;
+        const transAlpha = transOpacity * lineAlpha;
         for (const tc of item.transChars) {
-          const g = this.atlas.get(tc.char, 16, 600);
+          const g = this.atlas.get(tc.char, item.transFontSize, 600);
           if (!g) continue;
           const ty = st.y + tc.y;
           mainCount = this.emitGlyphQuad(
@@ -951,7 +1045,7 @@ export class LyricEngineGL {
             1.0,
             0,
             linePivotX,
-            linePivotY,
+            lineCenterY,
             st.scale,
             null,
             transAlpha,
@@ -965,7 +1059,7 @@ export class LyricEngineGL {
     }
 
     // Slim translucent right-edge browse scrollbar pill
-    if (isBrowsing && this.laidOut.length > 0 && states.length > 0) {
+    if (isBrowsing && lineCount > 0 && states.length > 0) {
       mainCount = this.appendBrowseScrollbar(mainCount, states);
     }
 
@@ -1134,7 +1228,6 @@ export class LyricEngineGL {
     count: number,
     nowSec: number,
     elapsedPerfSec: number,
-    _activeLineIndex: number,
     states: readonly LineSpringState[]
   ): number {
     const dot = this.atlas.getSpecial('__DOT__');
@@ -1179,10 +1272,8 @@ export class LyricEngineGL {
     const envelope = fadeIn * fadeOut;
     if (envelope <= 0.005) return count;
 
-    const nextItem = this.laidOut[nextLineIdx];
     const anchorY = (states[nextLineIdx]?.y ?? this.cssHeight * 0.25) - 24;
-    const padX = Math.max(22, this.cssWidth * 0.072) + 6;
-    const startX = nextItem.isBacking ? this.cssWidth - padX - 42 : padX;
+    const startX = this.contentLeftPx + this.paddingX;
 
     let c = count;
     for (let d = 0; d < 3; d++) {
@@ -1190,11 +1281,11 @@ export class LyricEngineGL {
       const pulse = 0.92 + 0.10 * Math.sin(elapsedPerfSec * 3.0 - d * 0.85);
       const size = 11.2 * pulse;
       const alpha = (0.26 + 0.68 * lit) * envelope;
-      const cx = startX + d * 21;
+      const x = startX + d * 21;
       c = this.pushInstance(
         this.mainInstances,
         c,
-        cx - size * 0.5,
+        x,
         anchorY - size * 0.5,
         size,
         size,
@@ -1217,7 +1308,7 @@ export class LyricEngineGL {
 
   private appendBrowseScrollbar(count: number, states: readonly LineSpringState[]): number {
     const pill = this.atlas.getSpecial('__PILL__');
-    if (!pill || this.totalContentHeight <= this.cssHeight) return count;
+    if (!pill || this.totalContentHeight <= this.cssHeight || this.contentWidthPx <= 8) return count;
 
     const firstY = states[0].y;
     const scrolled = Math.max(0, -firstY + this.cssHeight * 0.25);
@@ -1235,7 +1326,7 @@ export class LyricEngineGL {
     return this.pushInstance(
       this.mainInstances,
       count,
-      this.cssWidth - 7,
+      this.contentLeftPx + this.contentWidthPx - 8,
       thumbY,
       3.2,
       thumbHeight,

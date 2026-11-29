@@ -1,5 +1,22 @@
 import type { EngineConfig } from '../config';
 
+// Upcoming lines stay readable near the focus; sung lines soften into deeper bokeh sooner.
+// Fused from Codex Desktop App asymmetric focus curve + Codex CLI dual-pane anchor contract.
+const UPCOMING_LYRIC_FOCUS = [
+  { blurFraction: 0.18, opacity: 0.64 },
+  { blurFraction: 0.42, opacity: 0.48 },
+  { blurFraction: 0.68, opacity: 0.36 },
+  { blurFraction: 0.88, opacity: 0.28 },
+  { blurFraction: 1.0, opacity: 0.24 },
+];
+
+const SUNG_LYRIC_FOCUS = [
+  { blurFraction: 0.48, opacity: 0.38 },
+  { blurFraction: 0.76, opacity: 0.28 },
+  { blurFraction: 0.94, opacity: 0.21 },
+  { blurFraction: 1.0, opacity: 0.18 },
+];
+
 export interface LineSpringState {
   /** Pure floating-point animated vertical position (NEVER rounded to integer px) */
   y: number;
@@ -22,6 +39,7 @@ export class CascadeSpringScrollEngine {
   private states: LineSpringState[] = [];
   private activeLineIndex = 0;
   private lastAnchorLineIndex = -1;
+  private focusInitialized = false;
 
   private browsing = false;
   private browseOffsetY = 0;
@@ -29,31 +47,38 @@ export class CascadeSpringScrollEngine {
   private lastInteractionPerfSec = 0;
   private totalContentHeight = 0;
   private viewportHeight = 874;
+  private anchorYRatio = 0.25;
+
+  public setAnchorYRatio(ratio: number): void {
+    if (Number.isFinite(ratio)) {
+      this.anchorYRatio = Math.max(0.1, Math.min(0.6, ratio));
+    }
+  }
 
   public reset(lineLayoutYs: number[], viewportHeight: number, totalContentHeight: number): void {
     this.viewportHeight = viewportHeight;
     this.totalContentHeight = totalContentHeight;
     this.activeLineIndex = 0;
     this.lastAnchorLineIndex = 0;
+    this.focusInitialized = false;
     this.browsing = false;
     this.browseVelocityY = 0;
 
-    const anchorY = viewportHeight * 0.25;
+    const anchorY = viewportHeight * this.anchorYRatio;
     const baseScroll = lineLayoutYs.length > 0 ? lineLayoutYs[0] - anchorY : 0;
     this.browseOffsetY = baseScroll;
 
-    this.states = lineLayoutYs.map((ly, idx) => {
+    this.states = lineLayoutYs.map((ly) => {
       const y = ly - baseScroll;
-      const dist = Math.abs(idx);
       return {
         y,
         vy: 0,
         targetY: y,
         delayedTargetY: y,
         activateAtSec: 0,
-        blur: idx === 0 ? 0 : Math.min(5.5, dist * 1.45),
-        opacity: idx === 0 ? 1 : Math.max(0.2, 0.56 - dist * 0.085),
-        scale: idx === 0 ? 1.0 : 0.986,
+        blur: 0,
+        opacity: 1,
+        scale: 1,
       };
     });
   }
@@ -109,7 +134,7 @@ export class CascadeSpringScrollEngine {
     if (this.states.length === 0 || lineLayoutYs.length === 0) return;
 
     const clampedDt = Math.min(0.05, Math.max(0.0005, dtSec));
-    const anchorY = this.viewportHeight * 0.25;
+    const anchorY = this.viewportHeight * this.anchorYRatio;
 
     if (this.browsing && nowPerfSec - this.lastInteractionPerfSec > 4.2) {
       this.browsing = false;
@@ -136,7 +161,6 @@ export class CascadeSpringScrollEngine {
 
     const cascadeDelaySec = config.lineCascadeDelayMs * 0.001;
     const k = config.springStiffness;
-    // Enforce smooth near-critical damping floor while respecting user tuning
     const c = config.springDamping;
 
     for (let i = 0; i < this.states.length; i++) {
@@ -168,7 +192,6 @@ export class CascadeSpringScrollEngine {
     const subSteps = Math.max(1, Math.ceil(clampedDt / maxStep));
     const h = clampedDt / subSteps;
 
-    // Browse mode uses tight critical damping for direct finger/wheel tracking
     const browseK = Math.max(k * 1.6, 280);
     const browseC = 2 * Math.sqrt(browseK) * 1.02;
 
@@ -183,41 +206,42 @@ export class CascadeSpringScrollEngine {
         st.y += st.vy * h;
       }
 
-      // Snap tiny sub-0.001px drift velocity to zero only when practically motionless
       if (Math.abs(st.delayedTargetY - st.y) < 0.002 && Math.abs(st.vy) < 0.01) {
         st.y = st.delayedTargetY;
         st.vy = 0;
       }
 
       const lineDist = Math.abs(i - safeActive);
-      const isPast = i < safeActive;
 
       let targetBlur = 0;
       let targetOpacity = 1.0;
       let targetScale = 1.0;
 
       if (this.browsing) {
-        targetBlur = 0;
-        targetOpacity = i === safeActive ? 1.0 : 0.74;
-        targetScale = 1.0;
-      } else if (lineDist === 0) {
-        targetBlur = 0;
-        targetOpacity = 1.0;
-        targetScale = 1.0;
-      } else {
-        const normDist = Math.min(1, Math.pow(lineDist / 4.2, 0.88));
-        targetBlur = config.maxDofBlurPx * normDist;
-        targetOpacity = isPast
-          ? Math.max(0.16, 0.42 - lineDist * 0.08)
-          : Math.max(0.22, 0.56 - lineDist * 0.085);
+        targetOpacity = i === safeActive ? 1.0 : 0.78;
+      } else if (lineDist > 0) {
+        const profile = i < safeActive ? SUNG_LYRIC_FOCUS : UPCOMING_LYRIC_FOCUS;
+        const focus = profile[Math.min(lineDist, profile.length) - 1];
+        targetBlur = config.maxDofBlurPx * focus.blurFraction;
+        targetOpacity = focus.opacity;
         targetScale = Math.max(0.955, 1.0 - lineDist * 0.011);
       }
 
-      const blurLerp = 1 - Math.exp(-(this.browsing ? 14 : 7.5) * clampedDt);
-      const opLerp = 1 - Math.exp(-9.0 * clampedDt);
+      if (!this.focusInitialized) {
+        st.blur = targetBlur;
+        st.opacity = targetOpacity;
+        st.scale = targetScale;
+        continue;
+      }
+
+      // Resolve incoming focus briskly while letting sung lines melt smoothly into bokeh.
+      const blurRate = this.browsing ? 24 : targetBlur < st.blur ? 16 : 8.5;
+      const blurLerp = 1 - Math.exp(-blurRate * clampedDt);
+      const opLerp = 1 - Math.exp(-(this.browsing ? 14 : 9) * clampedDt);
       st.blur += (targetBlur - st.blur) * blurLerp;
       st.opacity += (targetOpacity - st.opacity) * opLerp;
       st.scale += (targetScale - st.scale) * opLerp;
     }
+    this.focusInitialized = true;
   }
 }

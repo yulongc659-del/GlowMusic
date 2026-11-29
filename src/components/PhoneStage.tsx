@@ -4,9 +4,10 @@ import type { EngineConfig } from '../core/config';
 import { PlaybackClock } from '../core/clock';
 import { extractPaletteFromImage } from '../core/colorExtractor';
 import { CascadeSpringScrollEngine } from '../core/engine/physics';
+import type { LiveSyncStatus } from '../core/liveSync';
 import type { LyricTrack } from '../core/lyrics/types';
-import { LyricEngineGL, type RenderTelemetry } from '../renderer/LyricEngineGL';
-import { GlassControls, type GlassControlsHandle } from './GlassControls';
+import { LyricEngineGL, type LyricStageLayout, type RenderTelemetry } from '../renderer/LyricEngineGL';
+import { GlassControls, type GlassControlsHandle, type StageMode } from './GlassControls';
 
 export interface PhoneStageHandle {
   syncExternalClock: (positionSec: number, isPlaying: boolean, durationSec: number) => void;
@@ -15,15 +16,51 @@ export interface PhoneStageHandle {
 interface PhoneStageProps {
   track: LyricTrack;
   config: EngineConfig;
-  borderless: boolean;
-  liveMode: boolean;
-  lyricOffsetSec: number;
+  stageMode: StageMode;
+  showTranslation: boolean;
+  liveStatus: LiveSyncStatus;
   onPrevTrack: () => void;
   onNextTrack: () => void;
   onToggleSynth: () => void;
+  onToggleTranslation: () => void;
+  onToggleLiveSync: () => void;
+  onChangeLyricOffset: (offsetSec: number) => void;
+  onRefetchLiveLyrics: () => void;
+  onSwitchStageMode: (mode: StageMode) => void;
   onExternalControl?: (action: 'toggle' | 'prev' | 'next' | 'seek', positionSec?: number) => void;
   onDropFiles: (files: FileList) => void;
   onTelemetry: (t: RenderTelemetry) => void;
+}
+
+function computeStageLayout(
+  stageMode: StageMode,
+  width: number,
+  showTranslation: boolean
+): LyricStageLayout {
+  if (stageMode === 'dual' && width >= 860) {
+    // Left 43% (capped cleanly at 560px) hosts album art + transport; right column hosts full-height lyrics
+    const leftColumnW = Math.min(560, Math.max(360, width * 0.435));
+    const rightMargin = Math.max(24, width * 0.03);
+    const contentLeftPx = Math.round(leftColumnW + Math.max(12, width * 0.015));
+    const contentWidthPx = Math.max(320, Math.round(width - contentLeftPx - rightMargin));
+    return {
+      contentLeftPx,
+      contentWidthPx,
+      edgeTopStart: 0.03,
+      edgeTopSolid: 0.14,
+      edgeBotSolid: 0.84,
+      edgeBotEnd: 0.96,
+      showTranslation,
+      widescreen: true,
+    };
+  }
+
+  return {
+    contentLeftPx: 0,
+    contentWidthPx: width,
+    showTranslation,
+    widescreen: false,
+  };
 }
 
 export const PhoneStage = React.memo(
@@ -32,12 +69,17 @@ export const PhoneStage = React.memo(
       {
         track,
         config,
-        borderless,
-        liveMode,
-        lyricOffsetSec,
+        stageMode,
+        showTranslation,
+        liveStatus,
         onPrevTrack,
         onNextTrack,
         onToggleSynth,
+        onToggleTranslation,
+        onToggleLiveSync,
+        onChangeLyricOffset,
+        onRefetchLiveLyrics,
+        onSwitchStageMode,
         onExternalControl,
         onDropFiles,
         onTelemetry,
@@ -54,8 +96,17 @@ export const PhoneStage = React.memo(
       const trackRef = useRef<LyricTrack>(track);
       trackRef.current = track;
 
-      const liveModeRef = useRef<boolean>(liveMode);
-      liveModeRef.current = liveMode;
+      const liveModeRef = useRef<boolean>(liveStatus.enabled);
+      liveModeRef.current = liveStatus.enabled;
+
+      const lyricOffsetRef = useRef<number>(liveStatus.lyricOffsetSec);
+      lyricOffsetRef.current = liveStatus.lyricOffsetSec;
+
+      const stageModeRef = useRef<StageMode>(stageMode);
+      stageModeRef.current = stageMode;
+
+      const showTranslationRef = useRef<boolean>(showTranslation);
+      showTranslationRef.current = showTranslation;
 
       const onExternalControlRef = useRef(onExternalControl);
       onExternalControlRef.current = onExternalControl;
@@ -78,7 +129,6 @@ export const PhoneStage = React.memo(
       const touchLastYRef = useRef<number | null>(null);
       const touchMovedRef = useRef<boolean>(false);
 
-      // Preserve external playback position when lyrics arrive asynchronously for the same live song
       const lastExternalTrackIdRef = useRef<string>('');
 
       useImperativeHandle(
@@ -105,7 +155,28 @@ export const PhoneStage = React.memo(
         }
         idleTimerRef.current = window.setTimeout(() => {
           setControlsDimmed(true);
-        }, 3000);
+        }, 3200);
+      }, []);
+
+      const syncEngineGeometry = useCallback(() => {
+        const el = frameRef.current;
+        const engine = glEngineRef.current;
+        if (!el || !engine) return;
+        const rect = el.getBoundingClientRect();
+        const w = Math.max(240, rect.width);
+        const h = Math.max(320, rect.height);
+        const layout = computeStageLayout(stageModeRef.current, w, showTranslationRef.current);
+        scrollEngineRef.current.setAnchorYRatio(layout.widescreen ? 0.34 : 0.25);
+
+        const resized = engine.resize(w, h, configRef.current);
+        const relaid = engine.setStageLayout(layout, configRef.current);
+        if (resized || relaid) {
+          scrollEngineRef.current.updateLayoutMetrics(
+            engine.getLineDocYs(),
+            h,
+            engine.getTotalContentHeight()
+          );
+        }
       }, []);
 
       // Initialize single unified WebGL2 engine + playback clock once
@@ -123,26 +194,9 @@ export const PhoneStage = React.memo(
           glEngineRef.current = new LyricEngineGL(glCanvasRef.current);
         }
 
-        const syncSizes = () => {
-          const el = frameRef.current;
-          const engine = glEngineRef.current;
-          if (!el || !engine) return;
-          const rect = el.getBoundingClientRect();
-          const w = Math.max(240, rect.width);
-          const h = Math.max(320, rect.height);
-          const changed = engine.resize(w, h, configRef.current);
-          if (changed) {
-            scrollEngineRef.current.updateLayoutMetrics(
-              engine.getLineDocYs(),
-              h,
-              engine.getTotalContentHeight()
-            );
-          }
-        };
-
-        const ro = new ResizeObserver(syncSizes);
+        const ro = new ResizeObserver(syncEngineGeometry);
         if (frameRef.current) ro.observe(frameRef.current);
-        syncSizes();
+        syncEngineGeometry();
 
         // Main 120Hz+ rAF render loop — ZERO React setState calls inside the hot path!
         let rafId = 0;
@@ -174,7 +228,6 @@ export const PhoneStage = React.memo(
           const engine = glEngineRef.current;
           const scrollEngine = scrollEngineRef.current;
 
-          // Direct DOM scaleX + whole-second time update (ZERO React re-render!)
           controlsRef.current?.syncClockDOM(rawSec, durationRef.current);
 
           let activeLineIndex = 0;
@@ -228,16 +281,21 @@ export const PhoneStage = React.memo(
           clock.destroy();
           glEngineRef.current?.destroy();
         };
-      }, [markUserActivity]);
+      }, [markUserActivity, syncEngineGeometry]);
 
-      // Sync synth mute toggle & lyric timing offset
+      // Re-sync layout when switching between lab / dual / phone or toggling translations
+      useEffect(() => {
+        const raf = window.requestAnimationFrame(syncEngineGeometry);
+        return () => window.cancelAnimationFrame(raf);
+      }, [stageMode, showTranslation, syncEngineGeometry]);
+
       useEffect(() => {
         clockRef.current?.setSynthEnabled(config.synthAudioEnabled);
       }, [config.synthAudioEnabled]);
 
       useEffect(() => {
-        clockRef.current?.setTimeOffset(liveMode ? lyricOffsetSec : 0);
-      }, [liveMode, lyricOffsetSec]);
+        clockRef.current?.setTimeOffset(liveStatus.enabled ? liveStatus.lyricOffsetSec : 0);
+      }, [liveStatus.enabled, liveStatus.lyricOffsetSec]);
 
       // Load track, extract palette, build static GPU Glyph Atlas ONCE, and start/sync playback
       useEffect(() => {
@@ -254,7 +312,10 @@ export const PhoneStage = React.memo(
           engine.setPalette(pal, false);
 
           const rect = el.getBoundingClientRect();
+          const layout = computeStageLayout(stageModeRef.current, rect.width, showTranslationRef.current);
+          scrollEngineRef.current.setAnchorYRatio(layout.widescreen ? 0.34 : 0.25);
           engine.resize(rect.width, rect.height, configRef.current);
+          engine.setStageLayout(layout, configRef.current);
           engine.setLines(track.lines, configRef.current);
           scrollEngineRef.current.reset(
             engine.getLineDocYs(),
@@ -262,12 +323,16 @@ export const PhoneStage = React.memo(
             engine.getTotalContentHeight()
           );
 
-          if (liveMode) {
+          if (liveStatus.enabled) {
             const isSameLiveSong =
               lastExternalTrackIdRef.current === track.id && clock.getMode() === 'external';
             lastExternalTrackIdRef.current = track.id;
             if (!isSameLiveSong) {
-              clock.loadExternal(track.duration, clock.getMode() === 'external' ? clock.getRawTime() : 0, clock.isPlaying());
+              clock.loadExternal(
+                track.duration,
+                clock.getMode() === 'external' ? clock.getRawTime() : 0,
+                clock.isPlaying()
+              );
             }
             durationRef.current = Math.max(1, track.duration);
             setUiDuration(durationRef.current);
@@ -318,7 +383,7 @@ export const PhoneStage = React.memo(
         return () => {
           cancelled = true;
         };
-      }, [track, liveMode, markUserActivity]);
+      }, [track, liveStatus.enabled, markUserActivity]);
 
       // Spacebar play/pause
       useEffect(() => {
@@ -327,12 +392,9 @@ export const PhoneStage = React.memo(
             e.preventDefault();
             if (liveModeRef.current) {
               onExternalControlRef.current?.('toggle');
-              const playing = clockRef.current?.toggle() ?? false;
-              setIsPlaying(playing);
-            } else {
-              const playing = clockRef.current?.toggle() ?? false;
-              setIsPlaying(playing);
             }
+            const playing = clockRef.current?.toggle() ?? false;
+            setIsPlaying(playing);
             markUserActivity();
           }
         };
@@ -378,13 +440,22 @@ export const PhoneStage = React.memo(
         if (!el || !engine || !clock) return;
 
         const rect = el.getBoundingClientRect();
+        const localX = e.clientX - rect.left;
         const localY = e.clientY - rect.top;
-        if (localY < 96 || localY > rect.height - 132) return;
 
-        const hitIdx = engine.hitTestLine(localY, scrollEngineRef.current.getStates());
+        if (stageModeRef.current === 'dual') {
+          if (localY < 28 || localY > rect.height - 68) return;
+        } else {
+          if (localY < 96 || localY > rect.height - 132) return;
+        }
+
+        const hitIdx = engine.hitTestLine(localY, scrollEngineRef.current.getStates(), localX);
         if (hitIdx >= 0 && hitIdx < trackRef.current.lines.length) {
           const targetLine = trackRef.current.lines[hitIdx];
-          const targetSec = Math.max(0, targetLine.startTime - (liveModeRef.current ? lyricOffsetSec : 0));
+          const targetSec = Math.max(
+            0,
+            targetLine.startTime - (liveModeRef.current ? lyricOffsetRef.current : 0)
+          );
           if (liveModeRef.current) {
             onExternalControlRef.current?.('seek', targetSec);
           }
@@ -431,11 +502,13 @@ export const PhoneStage = React.memo(
         }
       }, [onNextTrack]);
 
+      const isBorderless = stageMode !== 'lab';
+
       return (
-        <div className="phone-bezel-wrap">
+        <div className={`phone-bezel-wrap ${isBorderless ? 'fullscreen-wrap' : ''}`}>
           <div
             ref={frameRef}
-            className={`phone-frame ${borderless ? 'borderless' : ''}`}
+            className={`phone-frame ${isBorderless ? 'borderless' : ''} ${stageMode === 'dual' ? 'dual-pane' : ''}`}
             onWheel={handleWheel}
             onPointerDown={handleStagePointerDown}
             onPointerMove={handleStagePointerMove}
@@ -457,10 +530,10 @@ export const PhoneStage = React.memo(
               }
             }}
           >
-            {/* Single Unified WebGL2 Canvas: Fluid Mesh + Glyph Atlas + DOF Mips + Dual-Kawase Bloom */}
+            {/* Single Unified WebGL2 Canvas: Seamless Aurora Fluid + Right-Column Lyrics + GPU DOF + Bloom */}
             <canvas ref={glCanvasRef} className="stage-canvas-layer" />
 
-            {/* Apple Music Header & Zero-Rerender Liquid Glass Controls */}
+            {/* Dual-Pane Left Column / Portrait Liquid Glass Player UI */}
             <GlassControls
               ref={controlsRef}
               track={track}
@@ -468,11 +541,19 @@ export const PhoneStage = React.memo(
               isPlaying={isPlaying}
               controlsDimmed={controlsDimmed}
               synthEnabled={config.synthAudioEnabled}
+              stageMode={stageMode}
+              showTranslation={showTranslation}
+              liveStatus={liveStatus}
               onTogglePlay={handleTogglePlay}
               onSeek={handleSeek}
               onPrevTrack={handlePrev}
               onNextTrack={handleNext}
               onToggleSynth={onToggleSynth}
+              onToggleTranslation={onToggleTranslation}
+              onToggleLiveSync={onToggleLiveSync}
+              onChangeLyricOffset={onChangeLyricOffset}
+              onRefetchLiveLyrics={onRefetchLiveLyrics}
+              onSwitchStageMode={onSwitchStageMode}
               onUserActivity={markUserActivity}
             />
 

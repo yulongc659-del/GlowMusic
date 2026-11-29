@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Check, Download, Radio, RefreshCw, RotateCcw, Upload } from 'lucide-react';
+import { Check, Columns2, Download, Radio, RefreshCw, RotateCcw, Upload } from 'lucide-react';
 import {
   buildSwiftMigrationExport,
   MAX_LONG_NOTE_PHRASE_CHARACTERS,
@@ -22,6 +22,7 @@ interface ControlLabProps {
   onResetConfig: () => void;
   onSelectTrack: (trackId: string) => void;
   onDropFiles: (files: FileList) => void;
+  onEnterDualPane: () => void;
   dropHint: string | null;
   diagnosticSlot: React.ReactNode;
 }
@@ -117,6 +118,7 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
     onResetConfig,
     onSelectTrack,
     onDropFiles,
+    onEnterDualPane,
     dropHint,
     diagnosticSlot,
   }) => {
@@ -151,6 +153,15 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
             <div className="lab-brand-title">歌词引擎调参实验室</div>
             <div className="lab-brand-sub">WebGL2 GPU Glyph Atlas · SwiftUI / Metal 原型</div>
           </div>
+          <button
+            type="button"
+            className="live-mini-btn"
+            onClick={onEnterDualPane}
+            title="进入桌面横屏双栏沉浸播放器 (快捷键 F)"
+          >
+            <Columns2 size={12} />
+            <span>双栏</span>
+          </button>
         </div>
 
         <div className="lab-scroll-body">

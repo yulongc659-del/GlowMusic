@@ -74,16 +74,11 @@ function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string
 function createLinearTexture(
   gl: WebGL2RenderingContext,
   width: number,
-  height: number,
-  mipmap = false
+  height: number
 ): WebGLTexture {
   const tex = gl.createTexture()!;
   gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texParameteri(
-    gl.TEXTURE_2D,
-    gl.TEXTURE_MIN_FILTER,
-    mipmap ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR
-  );
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -93,7 +88,7 @@ function createLinearTexture(
 
 /**
  * High-DPI GPU Glyph Atlas built ONCE per track / font-size change:
- *  - Rasterizes all unique characters at 2x–3x oversampling with generous padding.
+ *  - Rasterizes all unique characters at up to 2.5x oversampling with generous padding.
  *  - Uploads once to WebGL2 with LINEAR_MIPMAP_LINEAR trilinear filtering.
  *  - Pre-bakes 3 GPU Dual-Kawase blur textures (light / medium / deep DOF) once on load
  *    so per-frame Depth-of-Field rendering costs ZERO extra GPU passes!
@@ -155,8 +150,6 @@ export class GlyphAtlasGL {
    */
   public build(requests: GlyphRequest[]): void {
     const gl = this.gl;
-    this.releaseTextures();
-    this.glyphs.clear();
 
     // Deduplicate requests
     const uniqueMap = new Map<string, GlyphRequest>();
@@ -166,11 +159,13 @@ export class GlyphAtlasGL {
       if (!uniqueMap.has(k)) uniqueMap.set(k, r);
     }
     const items = Array.from(uniqueMap.entries());
+    if (this.textures[0] && this.glyphs.size === items.length + 2 && items.every(([key]) => this.glyphs.has(key))) {
+      return;
+    }
 
     // Choose high-DPI oversampling scale & atlas texture size cleanly within GPU limits
     const maxTexSize = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048);
-    const padCss = 14; // 14px logical padding on every side => 28px spacing prevents any DOF neighbor bleed
-    let atlasScale = items.length > 360 ? 2.0 : 2.5;
+    const padCss = 24;
 
     const measureCanvas = document.createElement('canvas');
     measureCanvas.width = 64;
@@ -252,6 +247,7 @@ export class GlyphAtlasGL {
       for (const g of measured) {
         const cw = Math.ceil((g.inkWidth + padCss * 2) * scale);
         const ch = Math.ceil((g.inkHeight + padCss * 2) * scale);
+        if (cw + 4 > texW) return false;
         if (curX + cw + 2 > texW) {
           curX = 2;
           curY += shelfH + 2;
@@ -270,35 +266,21 @@ export class GlyphAtlasGL {
       return true;
     };
 
-    const candidates: [number, number, number][] = [
-      [2048, 1024, atlasScale],
-      [2048, 2048, atlasScale],
-      [4096, 2048, atlasScale],
-      [4096, 4096, atlasScale],
-      [maxTexSize, maxTexSize, 1.5],
-      [maxTexSize, maxTexSize, 1.0],
-    ];
-
-    let chosenW = 2048;
-    let chosenH = 2048;
-    let packed = false;
-    for (const [w, h, s] of candidates) {
-      if (w > maxTexSize || h > maxTexSize) continue;
-      if (tryPack(w, h, s)) {
-        chosenW = w;
-        chosenH = h;
-        atlasScale = s;
-        packed = true;
-        break;
-      }
+    const sizes = [[2048, 1024], [2048, 2048], [4096, 2048], [maxTexSize, maxTexSize]]
+      .filter(([w, h]) => w <= maxTexSize && h <= maxTexSize);
+    let atlasScale = 2.5;
+    let size: number[] | undefined;
+    for (const scale of [2.5, 2.25, 2, 1.75, 1.5, 1.25, 1, 0.75]) {
+      size = sizes.find(([w, h]) => tryPack(w, h, scale));
+      if (!size) continue;
+      atlasScale = scale;
+      break;
     }
-    if (!packed) {
-      tryPack(maxTexSize, maxTexSize, 1.0);
-      chosenW = maxTexSize;
-      chosenH = maxTexSize;
-      atlasScale = 1.0;
-    }
+    if (!size) throw new Error(`GlyphAtlasGL: ${items.length} distinct glyphs exceed the atlas capacity`);
+    const [chosenW, chosenH] = size;
 
+    this.releaseTextures();
+    this.glyphs.clear();
     this.atlasWidth = chosenW;
     this.atlasHeight = chosenH;
 
@@ -368,19 +350,24 @@ export class GlyphAtlasGL {
       });
     }
 
-    // Upload crisp atlas ONCE to WebGL2 with trilinear mipmaps + premultiplied alpha
-    const sharpTex = createLinearTexture(gl, chosenW, chosenH, true);
-    gl.bindTexture(gl.TEXTURE_2D, sharpTex);
+    // Bake from the base texture so implicit mip selection cannot widen the blur kernels.
+    gl.activeTexture(gl.TEXTURE0);
+    const sharpTex = createLinearTexture(gl, chosenW, chosenH);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    const offsetScale = atlasScale / 2.5;
+    // Roughly 3.5, 7 and 11.5 CSS px of visible spread (two standard deviations).
+    const blur1 = this.bakeKawaseBlur(sharpTex, chosenW, chosenH, [1.8], [3.5], offsetScale);
+    const blur2 = this.bakeKawaseBlur(sharpTex, chosenW, chosenH, [1.8, 2], [3.3, 2.5], offsetScale);
+    // At lower densities, use a shallower pyramid to keep the filter footprint inside the padding.
+    const blur3 = atlasScale >= 2
+      ? this.bakeKawaseBlur(sharpTex, chosenW, chosenH, [1.8, 2, 1.8], [2.6, 1.9, 1.7], offsetScale)
+      : this.bakeKawaseBlur(sharpTex, chosenW, chosenH, [1.8, 2], [5.5, 3.6], offsetScale);
+
+    gl.bindTexture(gl.TEXTURE_2D, sharpTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.generateMipmap(gl.TEXTURE_2D);
-
-    // Pre-bake 3 GPU DOF blur atlases ONCE (0.0ms per-frame DOF blur!)
-    const blur1 = this.bakeKawaseBlur(sharpTex, chosenW, chosenH, 1, 1.05);
-    const blur2 = this.bakeKawaseBlur(sharpTex, chosenW, chosenH, 2, 1.35);
-    const blur3 = this.bakeKawaseBlur(sharpTex, chosenW, chosenH, 3, 1.65);
-
     this.textures = [sharpTex, blur1, blur2, blur3];
   }
 
@@ -391,12 +378,13 @@ export class GlyphAtlasGL {
     srcTex: WebGLTexture,
     fullW: number,
     fullH: number,
-    levels: number,
+    downOffsets: readonly number[],
+    upOffsets: readonly number[],
     offsetScale: number
   ): WebGLTexture {
     const gl = this.gl;
     const makeTarget = (w: number, h: number): TempFbo => {
-      const tex = createLinearTexture(gl, w, h, false);
+      const tex = createLinearTexture(gl, w, h);
       const fbo = gl.createFramebuffer()!;
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
@@ -406,20 +394,19 @@ export class GlyphAtlasGL {
     const downChain: TempFbo[] = [];
     let w = fullW;
     let h = fullH;
-    for (let i = 0; i < levels; i++) {
+    for (let i = 0; i < downOffsets.length; i++) {
       w = Math.max(4, Math.floor(w * 0.5));
       h = Math.max(4, Math.floor(h * 0.5));
       downChain.push(makeTarget(w, h));
     }
 
     const upChain: TempFbo[] = [];
-    for (let i = levels - 2; i >= 0; i--) {
-      upChain.push(makeTarget(downChain[i].width, downChain[i].height));
+    // The last smoothing pass stays at half resolution, with the same UVs as the sharp atlas.
+    for (let i = 0; i < upOffsets.length; i++) {
+      const level = downChain[Math.max(0, downChain.length - 2 - i)];
+      upChain.push(makeTarget(level.width, level.height));
     }
-    // Final output texture is half-res (smooth, low VRAM, indistinguishable for blurred DOF text!)
-    const outW = Math.max(4, Math.floor(fullW * 0.5));
-    const outH = Math.max(4, Math.floor(fullH * 0.5));
-    const finalTarget = makeTarget(outW, outH);
+    const finalTarget = upChain[upChain.length - 1];
 
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.quadVao);
@@ -438,7 +425,7 @@ export class GlyphAtlasGL {
       gl.viewport(0, 0, dst.width, dst.height);
       gl.bindTexture(gl.TEXTURE_2D, prevTex);
       gl.uniform2f(this.uDownHalfPixel, 0.5 / prevW, 0.5 / prevH);
-      gl.uniform1f(this.uDownOffset, offsetScale);
+      gl.uniform1f(this.uDownOffset, downOffsets[i] * offsetScale);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       prevTex = dst.tex;
       prevW = dst.width;
@@ -454,29 +441,20 @@ export class GlyphAtlasGL {
       gl.viewport(0, 0, dst.width, dst.height);
       gl.bindTexture(gl.TEXTURE_2D, prevTex);
       gl.uniform2f(this.uUpHalfPixel, 0.5 / prevW, 0.5 / prevH);
-      gl.uniform1f(this.uUpOffset, offsetScale);
+      gl.uniform1f(this.uUpOffset, upOffsets[i] * offsetScale);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       prevTex = dst.tex;
       prevW = dst.width;
       prevH = dst.height;
     }
 
-    // Final upsample into half-res DOF atlas texture
-    gl.bindFramebuffer(gl.FRAMEBUFFER, finalTarget.fbo);
-    gl.viewport(0, 0, finalTarget.width, finalTarget.height);
-    gl.bindTexture(gl.TEXTURE_2D, prevTex);
-    gl.uniform2f(this.uUpHalfPixel, 0.5 / prevW, 0.5 / prevH);
-    gl.uniform1f(this.uUpOffset, offsetScale);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     // Cleanup temporary FBOs/textures (keep only finalTarget.tex)
     for (const t of [...downChain, ...upChain]) {
       gl.deleteFramebuffer(t.fbo);
-      gl.deleteTexture(t.tex);
+      if (t !== finalTarget) gl.deleteTexture(t.tex);
     }
-    gl.deleteFramebuffer(finalTarget.fbo);
 
     return finalTarget.tex;
   }

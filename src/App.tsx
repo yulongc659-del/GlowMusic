@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Maximize2, Minimize2, Radio } from 'lucide-react';
+import { Columns2, Minimize2, Radio, SlidersHorizontal, Smartphone } from 'lucide-react';
 import { ControlLab, DiagnosticReadout } from './components/ControlLab';
+import type { StageMode } from './components/GlassControls';
 import { PhoneStage, type PhoneStageHandle } from './components/PhoneStage';
 import { DEFAULT_ENGINE_CONFIG, type EngineConfig } from './core/config';
 import {
@@ -97,7 +98,14 @@ export const App: React.FC = () => {
   const [tracks, setTracks] = useState<LyricTrack[]>(initialTracks);
   const [activeTrackId, setActiveTrackId] = useState<string>(initialTracks[0].id);
   const [config, setConfig] = useState<EngineConfig>(DEFAULT_ENGINE_CONFIG);
-  const [immersive, setImmersive] = useState(false);
+  const [stageMode, setStageMode] = useState<StageMode>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const mode = params.get('mode');
+    if (mode === 'dual' || mode === 'phone' || mode === 'lab') return mode;
+    if (params.get('live') === '1' && window.innerWidth >= 960) return 'dual';
+    return 'lab';
+  });
+  const [showTranslation, setShowTranslation] = useState(true);
   const [dropHint, setDropHint] = useState<string | null>(null);
 
   // Live Windows Apple Music SMTC Sync state (auto-enabled when opening with ?live=1, e.g. iPhone second screen)
@@ -166,7 +174,7 @@ export const App: React.FC = () => {
       description: 'Windows SMTC 实时同步',
       duration: Math.max(10, durationSec),
       coverDataUrl: cover,
-      lines: makePlaceholderLines(title || '正在同步曲目…', '正在自动检索逐字歌词（AMLL-TTML-DB / YRC）…'),
+      lines: makePlaceholderLines(title || '正在同步曲目…', '正在自动检索逐字歌词（LunaBeat / am-lyrics / QQ / 酷狗 / 网易云）…'),
       isMock: false,
     });
 
@@ -211,7 +219,7 @@ export const App: React.FC = () => {
             ...prev,
             lines: makePlaceholderLines(
               title || '纯音乐 / 暂无匹配歌词',
-              '未在 AMLL-TTML-DB / YRC / LRCLIB 中找到歌词，可直接拖入 .ttml/.yrc 覆盖'
+              '未在多源词库中找到歌词，可直接拖入 .ttml / .yrc / .lrc 覆盖'
             ),
           }
         : prev
@@ -451,10 +459,19 @@ export const App: React.FC = () => {
     [activeMockOrLocalTrack.lines, liveStatus.enabled, liveTrack]
   );
 
+  const handleToggleTranslation = useCallback(() => {
+    setShowTranslation((v) => !v);
+  }, []);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key.toLowerCase() === 'f' && !(e.target instanceof HTMLInputElement)) {
-        setImmersive((v) => !v);
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key.toLowerCase() === 'f') {
+        setStageMode((prev) =>
+          prev === 'lab' ? (window.innerWidth >= 960 ? 'dual' : 'phone') : 'lab'
+        );
+      } else if (e.key === 'Escape') {
+        setStageMode((prev) => (prev !== 'lab' ? 'lab' : prev));
       }
     };
     window.addEventListener('keydown', onKey);
@@ -462,57 +479,99 @@ export const App: React.FC = () => {
   }, []);
 
   const diagnosticNode = useMemo(() => <DiagnosticSlotView bus={telemetryBus} />, [telemetryBus]);
+  const isImmersive = stageMode !== 'lab';
 
   return (
-    <div className={`studio-shell ${immersive ? 'immersive' : ''}`}>
+    <div className={`studio-shell ${isImmersive ? 'immersive' : ''} mode-${stageMode}`}>
       <main className="stage-column">
-        <div className="stage-top-bar">
-          <button
-            type="button"
-            className="studio-pill-btn"
-            onClick={() => setImmersive((v) => !v)}
-            title="快捷键 F 切换无边框沉浸模式"
-          >
-            {immersive ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-            <span>{immersive ? '退出沉浸' : '沉浸预览'}</span>
-          </button>
+        {stageMode !== 'dual' && (
+          <div className="stage-top-bar">
+            {stageMode === 'lab' ? (
+              <>
+                <button
+                  type="button"
+                  className="studio-pill-btn primary-mode-pill"
+                  onClick={() => setStageMode('dual')}
+                  title="切换为桌面横屏双栏沉浸播放器（快捷键 F）"
+                >
+                  <Columns2 size={13} />
+                  <span>双栏沉浸</span>
+                </button>
+                <button
+                  type="button"
+                  className="studio-pill-btn"
+                  onClick={() => setStageMode('phone')}
+                  title="切换为全屏竖屏预览"
+                >
+                  <Smartphone size={13} />
+                  <span>全屏竖屏</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="studio-pill-btn"
+                  onClick={() => setStageMode('lab')}
+                  title="返回实验室调参视图（快捷键 F / Esc）"
+                >
+                  <Minimize2 size={13} />
+                  <span>返回实验室</span>
+                </button>
+                <button
+                  type="button"
+                  className="studio-pill-btn"
+                  onClick={() => setStageMode('dual')}
+                  title="切换为桌面横屏双栏播放器"
+                >
+                  <Columns2 size={13} />
+                  <span>横屏双栏</span>
+                </button>
+              </>
+            )}
 
-          <button
-            type="button"
-            className={`studio-pill-btn ${liveStatus.enabled ? 'live-pill-active' : ''}`}
-            onClick={handleToggleLiveSync}
-            title="实时同步本机 Windows 官方 Apple Music 并自动匹配逐字歌词"
-          >
-            <Radio size={13} />
-            <span>
-              {liveStatus.enabled
-                ? liveStatus.hasSession
-                  ? `联动中 · ${liveStatus.appLabel}`
-                  : '联动中 · 等待播放'
-                : 'Apple Music 联动'}
-            </span>
-          </button>
+            <button
+              type="button"
+              className={`studio-pill-btn ${liveStatus.enabled ? 'live-pill-active' : ''}`}
+              onClick={handleToggleLiveSync}
+              title="实时同步本机 Windows 官方 Apple Music 并自动匹配逐字歌词"
+            >
+              <Radio size={13} />
+              <span>
+                {liveStatus.enabled
+                  ? liveStatus.hasSession
+                    ? `联动中 · ${liveStatus.appLabel}`
+                    : '联动中 · 等待播放'
+                  : 'Apple Music 联动'}
+              </span>
+            </button>
 
-          <TelemetryPillView bus={telemetryBus} />
-        </div>
+            <TelemetryPillView bus={telemetryBus} />
+          </div>
+        )}
 
         <PhoneStage
           ref={stageRef}
           track={displayedTrack}
           config={config}
-          borderless={immersive}
-          liveMode={liveStatus.enabled}
-          lyricOffsetSec={liveStatus.lyricOffsetSec}
+          stageMode={stageMode}
+          showTranslation={showTranslation}
+          liveStatus={liveStatus}
           onPrevTrack={handlePrevTrack}
           onNextTrack={handleNextTrack}
           onToggleSynth={handleToggleSynth}
+          onToggleTranslation={handleToggleTranslation}
+          onToggleLiveSync={handleToggleLiveSync}
+          onChangeLyricOffset={handleChangeLyricOffset}
+          onRefetchLiveLyrics={handleRefetchLiveLyrics}
+          onSwitchStageMode={setStageMode}
           onExternalControl={handleExternalControl}
           onDropFiles={handleDropFiles}
           onTelemetry={telemetryBus.publish}
         />
       </main>
 
-      {!immersive && (
+      {stageMode === 'lab' && (
         <ControlLab
           config={config}
           tracks={tracks}
@@ -525,6 +584,7 @@ export const App: React.FC = () => {
           onResetConfig={handleResetConfig}
           onSelectTrack={handleSelectTrack}
           onDropFiles={handleDropFiles}
+          onEnterDualPane={() => setStageMode('dual')}
           dropHint={dropHint}
           diagnosticSlot={diagnosticNode}
         />
