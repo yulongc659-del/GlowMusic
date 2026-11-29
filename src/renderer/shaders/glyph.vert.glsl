@@ -1,0 +1,36 @@
+#version 300 es
+precision highp float;
+
+// Unit quad vertices [0,0]..[1,1]
+layout(location = 0) in vec2 aQuadPos;
+
+// Per-instance attributes (divisor = 1)
+// aRect: (x, y, w, h) in CSS logical floating-point pixels (top-left origin)
+layout(location = 1) in vec4 aRect;
+// aUvRect: (u0, v0, u1, v1) in glyph atlas texture space
+layout(location = 2) in vec4 aUvRect;
+// aAnim: (sweepEnabled, baseAlpha, highlightAlpha, dofLevel [0..3])
+layout(location = 3) in vec4 aAnim;
+// aSweep: (distance at quad left, distance at quad right, feather radius, flags)
+layout(location = 4) in vec4 aSweep;
+
+uniform vec2 uViewport; // (cssWidth, cssHeight)
+
+out vec2 vUv;
+out vec2 vScreenNorm;
+out vec4 vAnim;
+out float vSweepDistance;
+flat out vec2 vSweepParams;
+
+void main() {
+  vec2 posCss = aRect.xy + aQuadPos * aRect.zw;
+  vec2 norm = posCss / max(uViewport, vec2(1.0));
+  vec2 ndc = vec2(norm.x * 2.0 - 1.0, 1.0 - norm.y * 2.0);
+
+  gl_Position = vec4(ndc, 0.0, 1.0);
+  vUv = mix(aUvRect.xy, aUvRect.zw, aQuadPos);
+  vScreenNorm = norm;
+  vAnim = aAnim;
+  vSweepDistance = mix(aSweep.x, aSweep.y, aQuadPos.x);
+  vSweepParams = aSweep.zw;
+}
