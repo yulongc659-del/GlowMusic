@@ -1,4 +1,8 @@
 node_modules/
 dist/
+.DS_Store
 server/.lyrics-cache/
 server/.smtc-cmd.txt
+server/.app-settings.json
+server/.library-state.json
+server/Interop.UIAutomationClient.dll

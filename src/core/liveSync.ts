@@ -1,3 +1,17 @@
+export type LyricSourcePref = 'auto' | 'ttml' | 'qq' | 'kugou' | 'netease' | 'soda' | 'lrclib';
+
+export const LYRIC_SOURCE_OPTIONS: { id: LyricSourcePref; label: string; shortLabel: string }[] = [
+  { id: 'auto', label: '自动最优', shortLabel: '自动' },
+  { id: 'ttml', label: 'TTML 精校逐字', shortLabel: 'TTML' },
+  { id: 'qq', label: 'QQ 音乐 QRC', shortLabel: 'QQ' },
+  { id: 'kugou', label: '酷狗 KRC', shortLabel: '酷狗' },
+  { id: 'netease', label: '网易云 YRC', shortLabel: '网易云' },
+  { id: 'soda', label: '汽水音乐', shortLabel: '汽水' },
+  { id: 'lrclib', label: 'LRCLIB', shortLabel: 'LRC' },
+];
+
+export type RepeatMode = 'off' | 'all' | 'one';
+
 export interface SmtcSnapshot {
   connected: boolean;
   hasSession: boolean;
@@ -14,19 +28,62 @@ export interface SmtcSnapshot {
   trackKey?: string;
   positionSec?: number;
   rawPositionSec?: number;
+  startSec?: number;
   durationSec?: number;
   lastUpdatedUtcMs?: number;
   serverTimeMs?: number;
+  timelineSeq?: number;
+  positionCalibrated?: boolean;
+  isWholeSecond?: boolean;
+  volume?: number | null;
+  muted?: boolean;
+  shuffleActive?: boolean | null;
+  repeatMode?: RepeatMode;
+  canSmtcSeek?: boolean;
   coverChanged?: boolean;
   coverDataUrl?: string | null;
+}
+
+export type SmtcControlAction =
+  | 'toggle'
+  | 'play'
+  | 'pause'
+  | 'next'
+  | 'prev'
+  | 'seek'
+  | 'volume'
+  | 'mute'
+  | 'shuffle'
+  | 'repeat'
+  | 'favorite';
+
+export interface SmtcControlPayload {
+  action: SmtcControlAction;
+  positionSec?: number;
+  volume?: number;
+  muted?: boolean;
+  shuffle?: boolean;
+  repeatMode?: RepeatMode;
+}
+
+export interface SmtcControlResult {
+  ok: boolean;
+  method?: string;
+  reason?: string;
+  volume?: number | null;
+  muted?: boolean;
 }
 
 export interface AutoLyricsResponse {
   found: boolean;
   fromCache?: boolean;
   source?: string;
+  sourceId?: string;
+  sourcePref?: LyricSourcePref;
   format?: 'ttml' | 'yrc' | 'lrc';
   syllableSynced?: boolean;
+  translationBackfilled?: boolean;
+  instrumental?: boolean;
   content?: string;
   translationLrc?: string;
   matchedTitle?: string;
@@ -40,9 +97,11 @@ export interface LiveSyncStatus {
   hasSession: boolean;
   isAppleMusic: boolean;
   appLabel: string;
-  lyricStatus: 'idle' | 'loading' | 'matched' | 'not_found';
+  lyricStatus: 'idle' | 'loading' | 'matched' | 'not_found' | 'instrumental';
   lyricSource: string;
+  lyricSourcePref: LyricSourcePref;
   syllableSynced: boolean;
+  translationBackfilled?: boolean;
   lyricOffsetSec: number;
 }
 
@@ -96,19 +155,29 @@ export function subscribeSmtc(
 }
 
 export async function sendSmtcControl(
-  action: 'toggle' | 'next' | 'prev' | 'seek',
+  actionOrPayload: SmtcControlAction | SmtcControlPayload,
   positionSec?: number
-): Promise<boolean> {
+): Promise<SmtcControlResult> {
+  const payload: SmtcControlPayload =
+    typeof actionOrPayload === 'string'
+      ? { action: actionOrPayload, positionSec }
+      : actionOrPayload;
   try {
     const res = await fetch('/api/smtc/control', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, positionSec }),
+      body: JSON.stringify(payload),
     });
-    const json = (await res.json()) as { ok?: boolean };
-    return Boolean(json.ok);
+    const json = (await res.json()) as SmtcControlResult;
+    return {
+      ok: Boolean(json.ok),
+      method: json.method || 'none',
+      reason: json.reason || '',
+      volume: json.volume ?? null,
+      muted: Boolean(json.muted),
+    };
   } catch {
-    return false;
+    return { ok: false, method: 'none', reason: 'NETWORK_ERROR' };
   }
 }
 
@@ -118,6 +187,11 @@ export async function fetchAutoLyrics(params: {
   album?: string;
   durationSec?: number;
   force?: boolean;
+  sourcePref?: LyricSourcePref;
+  storefront?: string;
+  trackId?: string;
+  qqSongId?: string;
+  autoBackfillTranslation?: boolean;
 }): Promise<AutoLyricsResponse> {
   const qs = new URLSearchParams({
     title: params.title,
@@ -126,6 +200,13 @@ export async function fetchAutoLyrics(params: {
     duration: String(Math.round(params.durationSec || 0)),
     force: params.force ? '1' : '0',
   });
+  if (params.sourcePref) qs.set('source', params.sourcePref);
+  if (params.storefront) qs.set('storefront', params.storefront);
+  if (params.trackId) qs.set('trackId', params.trackId);
+  if (params.qqSongId) qs.set('qqSongId', params.qqSongId);
+  if (typeof params.autoBackfillTranslation === 'boolean') {
+    qs.set('backfill', params.autoBackfillTranslation ? '1' : '0');
+  }
   try {
     const res = await fetch(`/api/lyrics?${qs.toString()}`);
     if (!res.ok) return { found: false, reason: 'HTTP_ERROR' };

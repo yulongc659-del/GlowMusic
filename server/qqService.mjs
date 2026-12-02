@@ -1,0 +1,1041 @@
+import crypto from 'node:crypto';
+
+const QQ_REFERER = 'https://y.qq.com/';
+const QQ_MUSICU_URL = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
+const QQ_PLACEHOLDER_ALBUM_MID = '000MkMni19ClKG';
+const DEFAULT_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const qqQrSessions = new Map();
+
+export function stripQqId(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^qq-song:|^qq:/i, '');
+}
+
+export function parseQqCookieFields(rawCookie) {
+  let uin = '';
+  let keyst = '';
+  let tmeLoginType = '';
+  let euin = '';
+  let openid = '';
+  let unionid = '';
+  for (const seg of String(rawCookie || '').split(';')) {
+    const eq = seg.indexOf('=');
+    if (eq <= 0) continue;
+    const key = seg.slice(0, eq).trim().toLowerCase();
+    const rawVal = seg.slice(eq + 1).trim();
+    if ((key === 'uin' || key === 'p_uin' || key === 'wxuin' || key === 'musicid') && !uin) {
+      const cleaned = rawVal.replace(/^o+/i, '').replace(/^0+/, '');
+      if (cleaned && /^\d+$/.test(cleaned)) uin = cleaned;
+    } else if ((key === 'qm_keyst' || key === 'qqmusic_key' || key === 'musickey') && rawVal) {
+      keyst = rawVal;
+    } else if (key === 'tmelogintype' && rawVal) {
+      tmeLoginType = rawVal;
+    } else if ((key === 'euin' || key === 'encrypt_uin') && rawVal) {
+      euin = rawVal;
+    } else if ((key === 'wxopenid' || key === 'openid') && rawVal) {
+      openid = rawVal;
+    } else if ((key === 'wxunionid' || key === 'unionid') && rawVal) {
+      unionid = rawVal;
+    }
+  }
+  return { uin, keyst, tmeLoginType, euin, openid, unionid };
+}
+
+function upgradeHttps(url) {
+  const u = String(url || '').trim();
+  if (!u || u.includes(QQ_PLACEHOLDER_ALBUM_MID)) return '';
+  if (u.startsWith('http://')) return `https://${u.slice(7)}`;
+  if (u.startsWith('//')) return `https:${u}`;
+  return u;
+}
+
+function qqAlbumCover(albumMid) {
+  const m = String(albumMid || '').trim();
+  if (!m || m === QQ_PLACEHOLDER_ALBUM_MID) return '';
+  return `https://y.gtimg.cn/music/photo_new/T002R500x500M000${m}.jpg`;
+}
+
+function decodeHtmlEntities(s) {
+  return String(s || '')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function parseQqSong(v, fallbackArt = '') {
+  const mid = String(v?.mid || v?.songmid || '').trim();
+  const title = decodeHtmlEntities(v?.name || v?.title || v?.songname || '').trim();
+  if (!mid || !title) return null;
+
+  const singers = Array.isArray(v?.singer) ? v.singer : [];
+  const artist = singers
+    .map((s) => decodeHtmlEntities(s?.name || s?.title || '').trim())
+    .filter(Boolean)
+    .join(' / ');
+
+  const album = decodeHtmlEntities(v?.album?.name || v?.album?.title || v?.albumname || '').trim();
+  const albumMid = v?.album?.mid || v?.album?.pmid || v?.albummid || v?.albumpmid || '';
+  const artworkUrl = qqAlbumCover(albumMid) || upgradeHttps(fallbackArt);
+  const mediaMid = String(v?.file?.media_mid || v?.strMediaMid || mid).trim() || mid;
+  const numericSongId = v?.id || v?.songid ? String(v.id || v.songid) : '';
+  const durationSec = Math.round(Number(v?.interval || 0));
+
+  const traits = [];
+  if (Number(v?.file?.size_hires || 0) > 0) traits.push('hi-res');
+  else if (Number(v?.file?.size_flac || v?.sizeflac || 0) > 0) traits.push('lossless');
+  if (Number(v?.pay?.pay_play || 0) === 1) traits.push('vip');
+
+  return {
+    id: `qq:${mid}`,
+    rawId: mid,
+    mediaMid,
+    qqSongId: numericSongId,
+    backend: 'qq',
+    title,
+    artist: artist || '未知艺人',
+    album,
+    durationSec,
+    artworkUrl,
+    traits,
+  };
+}
+
+async function qqMusicu(bodyObj, cookie = '', timeoutMs = 10000) {
+  const { uin, keyst, tmeLoginType } = parseQqCookieFields(cookie);
+  const comm = {
+    ct: 11,
+    cv: 1003006,
+    v: 1003006,
+    os_ver: '12',
+    phonetype: '0',
+    devicelevel: '31',
+    tmeAppID: 'qqmusiclight',
+    ...(uin ? { uin } : {}),
+    ...(keyst ? { authst: keyst } : {}),
+    ...(tmeLoginType ? { tmeLoginType } : {}),
+  };
+  const headers = {
+    'User-Agent': DEFAULT_UA,
+    Referer: QQ_REFERER,
+    Origin: 'https://y.qq.com',
+    'Content-Type': 'application/json',
+    ...(String(cookie || '').trim() ? { Cookie: String(cookie).trim() } : {}),
+  };
+  const resp = await fetch(QQ_MUSICU_URL, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ ...bodyObj, comm }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!resp.ok) throw new Error(`QQ 音乐接口 HTTP ${resp.status}`);
+  return resp.json();
+}
+
+/* ==================== QQ / WeChat QR Code Login ==================== */
+
+function cleanupQqQrSessions() {
+  const now = Date.now();
+  for (const [k, s] of qqQrSessions.entries()) {
+    if (now - s.createdAt > 5 * 60 * 1000) qqQrSessions.delete(k);
+  }
+}
+
+function calcPtQrToken(qrsig) {
+  let e = 0;
+  for (let i = 0; i < qrsig.length; i++) {
+    e += (e << 5) + qrsig.charCodeAt(i);
+  }
+  return 2147483647 & e;
+}
+
+function calcGtk(skey) {
+  let hash = 5381;
+  for (let i = 0; i < skey.length; i++) {
+    hash += (hash << 5) + skey.charCodeAt(i);
+  }
+  return hash & 0x7fffffff;
+}
+
+function extractSetCookies(headers) {
+  const list = typeof headers.getSetCookie === 'function'
+    ? headers.getSetCookie()
+    : [headers.get('set-cookie') || ''].filter(Boolean);
+  const map = new Map();
+  for (const raw of list) {
+    const first = String(raw || '').split(';')[0] || '';
+    const eq = first.indexOf('=');
+    if (eq <= 0) continue;
+    const k = first.slice(0, eq).trim();
+    const v = first.slice(eq + 1).trim();
+    if (k && v) map.set(k, v);
+  }
+  return map;
+}
+
+function buildCookieFromLoginData(data, loginType, fallbackUin = '') {
+  const musicid = String(data?.musicid || data?.str_musicid || data?.uin || fallbackUin || '').trim();
+  const musickey = String(data?.musickey || data?.qm_keyst || data?.qqmusic_key || '').trim();
+  if (!musicid || !musickey) return '';
+  const parts = [
+    `uin=${musicid}`,
+    `musicid=${musicid}`,
+    `qm_keyst=${musickey}`,
+    `qqmusic_key=${musickey}`,
+    `tmeLoginType=${loginType}`,
+  ];
+  if (data?.encryptUin) parts.push(`euin=${data.encryptUin}`);
+  if (data?.openid) parts.push(`wxopenid=${data.openid}`);
+  if (data?.unionid) parts.push(`wxunionid=${data.unionid}`);
+  if (data?.refresh_key) parts.push(`qqmusic_refresh_key=${data.refresh_key}`);
+  return parts.join('; ');
+}
+
+export async function startQqQrLogin(mode = 'qq') {
+  cleanupQqQrSessions();
+  const normalizedMode = mode === 'wx' ? 'wx' : 'qq';
+  const key = `qqqr-${normalizedMode}-${crypto.randomBytes(8).toString('hex')}`;
+
+  if (normalizedMode === 'wx') {
+    const wxPageUrl =
+      'https://open.weixin.qq.com/connect/qrconnect?appid=wx48db31d50e334801&redirect_uri=' +
+      encodeURIComponent('https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/') +
+      '&response_type=code&scope=snsapi_login&state=STATE&href=https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect';
+    const pageResp = await fetch(wxPageUrl, {
+      headers: { 'User-Agent': DEFAULT_UA },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!pageResp.ok) throw new Error(`微信二维码页面请求失败 HTTP ${pageResp.status}`);
+    const html = await pageResp.text();
+    const m = html.match(/\/connect\/qrcode\/([A-Za-z0-9_-]+)/);
+    if (!m?.[1]) throw new Error('未能解析微信登录二维码标识');
+    const uuid = m[1];
+    const imgResp = await fetch(`https://open.weixin.qq.com/connect/qrcode/${uuid}`, {
+      headers: { 'User-Agent': DEFAULT_UA, Referer: 'https://open.weixin.qq.com/' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!imgResp.ok) throw new Error(`拉取微信二维码图片失败 HTTP ${imgResp.status}`);
+    const buf = Buffer.from(await imgResp.arrayBuffer());
+    const qrDataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`;
+
+    qqQrSessions.set(key, { mode: 'wx', uuid, createdAt: Date.now() });
+    return {
+      key,
+      mode: 'wx',
+      qrDataUrl,
+      message: '请使用微信扫一扫登录 QQ 音乐',
+    };
+  }
+
+  // QQ App QR login via ptlogin2
+  const qqUrl = `https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=${Math.random()}&daid=383&pt_3rd_aid=100497308`;
+  const resp = await fetch(qqUrl, {
+    headers: { 'User-Agent': DEFAULT_UA, Referer: 'https://xui.ptlogin2.qq.com/' },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!resp.ok) throw new Error(`QQ 登录二维码请求失败 HTTP ${resp.status}`);
+  const cookies = extractSetCookies(resp.headers);
+  const qrsig = cookies.get('qrsig') || '';
+  if (!qrsig) throw new Error('未获取到 QQ 登录 qrsig 凭证');
+  const buf = Buffer.from(await resp.arrayBuffer());
+  const qrDataUrl = `data:image/png;base64,${buf.toString('base64')}`;
+
+  qqQrSessions.set(key, { mode: 'qq', qrsig, createdAt: Date.now() });
+  return {
+    key,
+    mode: 'qq',
+    qrDataUrl,
+    message: '请使用手机 QQ 扫一扫登录 QQ 音乐',
+  };
+}
+
+export async function pollQqQrLogin(key) {
+  cleanupQqQrSessions();
+  const sess = qqQrSessions.get(key);
+  if (!sess) {
+    return { code: 800, message: '二维码会话已失效，请重新生成', cookie: '' };
+  }
+
+  if (sess.mode === 'wx') {
+    const pollUrl = `https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid=${encodeURIComponent(sess.uuid)}&_=${Date.now()}`;
+    let text = '';
+    try {
+      const resp = await fetch(pollUrl, {
+        headers: { 'User-Agent': DEFAULT_UA, Referer: 'https://open.weixin.qq.com/' },
+        signal: AbortSignal.timeout(3500),
+      });
+      text = await resp.text();
+    } catch (err) {
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        return { code: 801, message: '等待微信扫码…', cookie: '' };
+      }
+      throw err;
+    }
+
+    const codeMatch = text.match(/wx_errcode\s*=\s*(\d+)/);
+    const wxCodeMatch = text.match(/wx_code\s*=\s*'([^']*)'/);
+    const errCode = Number(codeMatch?.[1] || 408);
+    const wxCode = String(wxCodeMatch?.[1] || '').trim();
+
+    if (errCode === 408) return { code: 801, message: '等待微信扫码…', cookie: '' };
+    if (errCode === 404) return { code: 802, message: '已扫码，请在微信点击确认登录', cookie: '' };
+    if (errCode === 402 || errCode === 403 || errCode === 500) {
+      qqQrSessions.delete(key);
+      return { code: 800, message: '微信二维码已过期或已取消，请重新获取', cookie: '' };
+    }
+    if (errCode === 405 && wxCode) {
+      qqQrSessions.delete(key);
+      const exchResp = await fetch(QQ_MUSICU_URL, {
+        method: 'POST',
+        headers: {
+          'User-Agent': DEFAULT_UA,
+          Referer: QQ_REFERER,
+          Origin: 'https://y.qq.com',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          comm: { ct: 11, cv: 13050008, tmeAppID: 'qqmusic', tmeLoginType: '1' },
+          req: {
+            module: 'music.login.LoginServer',
+            method: 'Login',
+            param: { code: wxCode, strAppid: 'wx48db31d50e334801' },
+          },
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const exchJson = await exchResp.json();
+      const loginData = exchJson?.req?.data || {};
+      const cookie = buildCookieFromLoginData(loginData, '1');
+      if (!cookie) {
+        return {
+          code: 800,
+          message: `微信授权成功，但换取 QQ 音乐凭证失败（code=${exchJson?.req?.code ?? 'unknown'}）`,
+          cookie: '',
+        };
+      }
+      return { code: 803, message: '微信扫码登录成功！', cookie };
+    }
+    return { code: 801, message: '等待微信扫码…', cookie: '' };
+  }
+
+  // QQ App QR poll
+  const ptqrtoken = calcPtQrToken(sess.qrsig);
+  const pollUrl =
+    'https://ssl.ptlogin2.qq.com/ptqrlogin?' +
+    new URLSearchParams({
+      u1: 'https://graph.qq.com/oauth2.0/login_jump',
+      ptqrtoken: String(ptqrtoken),
+      ptredirect: '0',
+      h: '1',
+      t: '1',
+      g: '1',
+      from_ui: '1',
+      ptlang: '2052',
+      action: `0-0-${Date.now()}`,
+      js_ver: '20102616',
+      js_type: '1',
+      login_sig: '',
+      pt_uistyle: '40',
+      aid: '716027609',
+      daid: '383',
+      pt_3rd_aid: '100497308',
+      has_onekey: '1',
+    }).toString();
+
+  const resp = await fetch(pollUrl, {
+    headers: {
+      'User-Agent': DEFAULT_UA,
+      Referer: 'https://xui.ptlogin2.qq.com/',
+      Cookie: `qrsig=${sess.qrsig}`,
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  const body = await resp.text();
+  const m = body.match(/ptuiCB\('([^']*)','([^']*)','([^']*)','([^']*)','([^']*)','([^']*)'\)/);
+  if (!m) {
+    return { code: 801, message: '等待手机 QQ 扫码…', cookie: '' };
+  }
+  const status = m[1];
+  const sigxUrl = m[3];
+  const msg = m[5] || '';
+
+  if (status === '66') return { code: 801, message: '请打开手机 QQ 扫一扫', cookie: '' };
+  if (status === '67') return { code: 802, message: '已扫码，请在手机 QQ 点击确认登录', cookie: '' };
+  if (status === '65' || status === '68') {
+    qqQrSessions.delete(key);
+    return { code: 800, message: msg || 'QQ 二维码已过期，请重新生成', cookie: '' };
+  }
+  if (status === '0' && sigxUrl) {
+    qqQrSessions.delete(key);
+    const cookieJar = new Map();
+    for (const [k, v] of extractSetCookies(resp.headers).entries()) cookieJar.set(k, v);
+
+    // Step 1: Follow check_sig without auto redirect to capture p_skey / skey / uin
+    const sigResp = await fetch(sigxUrl, {
+      redirect: 'manual',
+      headers: {
+        'User-Agent': DEFAULT_UA,
+        Referer: 'https://xui.ptlogin2.qq.com/',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    for (const [k, v] of extractSetCookies(sigResp.headers).entries()) cookieJar.set(k, v);
+
+    const pSkey = cookieJar.get('p_skey') || cookieJar.get('skey') || '';
+    const fallbackUin = String(cookieJar.get('uin') || cookieJar.get('p_uin') || '').replace(/^o+/i, '').replace(/^0+/, '');
+    if (!pSkey) {
+      return { code: 800, message: 'QQ 授权未返回 p_skey，请重试或改用微信扫码', cookie: '' };
+    }
+
+    // Step 2: Exchange p_skey for OAuth code via graph.qq.com/oauth2.0/authorize
+    const gTk = calcGtk(pSkey);
+    const jarHeader = [...cookieJar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+    const authForm = new URLSearchParams({
+      response_type: 'code',
+      client_id: '100497308',
+      redirect_uri: 'https://y.qq.com/portal/qq_redirect.html',
+      scope: 'get_user_info',
+      state: 'state',
+      switch: '',
+      from_ptlogin: '1',
+      src: '1',
+      update_auth: '1',
+      openapi: '1010_1030',
+      g_tk: String(gTk),
+      auth_time: String(Date.now()),
+      ui: crypto.randomUUID().toUpperCase(),
+    });
+    const authResp = await fetch('https://graph.qq.com/oauth2.0/authorize', {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'User-Agent': DEFAULT_UA,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: jarHeader,
+        Referer: 'https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fqq_redirect.html&state=state&scope=get_user_info',
+      },
+      body: authForm.toString(),
+      signal: AbortSignal.timeout(8000),
+    });
+    const loc = authResp.headers.get('location') || '';
+    let oauthCode = '';
+    try {
+      oauthCode = new URL(loc).searchParams.get('code') || '';
+    } catch {
+      const cm = loc.match(/[?&]code=([^&]+)/);
+      oauthCode = cm ? decodeURIComponent(cm[1]) : '';
+    }
+    if (!oauthCode) {
+      return { code: 800, message: '未能换取 QQ 互联授权码，请重试或使用微信扫码', cookie: '' };
+    }
+
+    // Step 3: Exchange OAuth code for QQ Music musicid + musickey
+    const exchResp = await fetch(QQ_MUSICU_URL, {
+      method: 'POST',
+      headers: {
+        'User-Agent': DEFAULT_UA,
+        Referer: QQ_REFERER,
+        Origin: 'https://y.qq.com',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        comm: { g_tk: 5381, platform: 'yqq', ct: 24, cv: 0, tmeAppID: 'qqmusic', tmeLoginType: '2' },
+        req: {
+          module: 'QQConnectLogin.LoginServer',
+          method: 'QQLogin',
+          param: { code: oauthCode },
+        },
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const exchJson = await exchResp.json();
+    const loginData = exchJson?.req?.data || {};
+    const cookie = buildCookieFromLoginData(loginData, '2', fallbackUin);
+    if (!cookie) {
+      return {
+        code: 800,
+        message: `QQ 授权成功，但换取 QQ 音乐凭证失败（code=${exchJson?.req?.code ?? 'unknown'}）`,
+        cookie: '',
+      };
+    }
+    return { code: 803, message: '手机 QQ 扫码登录成功！', cookie };
+  }
+
+  return { code: 801, message: msg || '等待扫码…', cookie: '' };
+}
+
+/* ==================== Account & Personal Playlists ==================== */
+
+export async function verifyQqAccount(rawCookie) {
+  const trimmed = String(rawCookie || '').trim();
+  if (!trimmed) {
+    return {
+      loggedIn: false,
+      uin: '',
+      nickname: '',
+      avatarUrl: '',
+      hasKey: false,
+      message: '未配置 QQ 音乐 Cookie（游客模式可浏览全站巅峰榜/歌单并试听免费曲目）',
+    };
+  }
+  const { uin, keyst } = parseQqCookieFields(trimmed);
+  if (!uin) {
+    return {
+      loggedIn: false,
+      uin: '',
+      nickname: '',
+      avatarUrl: '',
+      hasKey: false,
+      message: '未从 Cookie 中解析到 uin 字段，请从 y.qq.com 复制完整 Cookie',
+    };
+  }
+
+  const url = `https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=${encodeURIComponent(uin)}&reqfrom=1&format=json`;
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': DEFAULT_UA, Referer: QQ_REFERER, Cookie: trimmed },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!resp.ok) throw new Error(`QQ 主页接口 HTTP ${resp.status}`);
+  const json = await resp.json();
+  const creator = json?.data?.creator || {};
+  const nickname = String(creator.nick || uin);
+  const avatarUrl = upgradeHttps(creator.headpic || '');
+  const hasKey = Boolean(keyst);
+  const loggedIn = hasKey || Boolean(creator.nick);
+  const message = hasKey
+    ? `已连接：${nickname} (QQ ${uin} · 已携带鉴权 Key)`
+    : `已识别账号：${nickname} (QQ ${uin} · 未检测到 qm_keyst，仅限公开歌单)`;
+
+  return { loggedIn, uin, nickname, avatarUrl, hasKey, message };
+}
+
+export async function fetchQqUserPlaylists(rawCookie) {
+  const trimmed = String(rawCookie || '').trim();
+  const { uin } = parseQqCookieFields(trimmed);
+  if (!uin) return [];
+
+  const url = `https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=${encodeURIComponent(uin)}&reqfrom=1&format=json`;
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': DEFAULT_UA, Referer: QQ_REFERER, Cookie: trimmed },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!resp.ok) throw new Error(`获取 QQ 个人歌单失败 HTTP ${resp.status}`);
+  const json = await resp.json();
+
+  const out = [];
+  const fav = json?.data?.mymusic?.[0];
+  if (fav?.id) {
+    out.push({
+      id: String(fav.id),
+      kind: 'qq-playlist',
+      backend: 'qq',
+      title: '我喜欢 (QQ 音乐)',
+      subtitle: `${Number(fav.num0 || 0)} 首喜爱歌曲`,
+      artworkUrl: upgradeHttps(fav.laypic || ''),
+      badge: '我喜欢',
+      trackCount: Number(fav.num0 || 0),
+    });
+  }
+  for (const item of json?.data?.mydiss?.list || []) {
+    const id = String(item?.dissid || '').trim();
+    if (!id || id === '0') continue;
+    out.push({
+      id,
+      kind: 'qq-playlist',
+      backend: 'qq',
+      title: decodeHtmlEntities(item.title || 'QQ 歌单'),
+      subtitle: decodeHtmlEntities(item.subtitle || '自建歌单'),
+      artworkUrl: upgradeHttps(item.picurl || ''),
+      badge: 'QQ 歌单',
+    });
+  }
+  return out;
+}
+
+/* ==================== Home / Search / Detail ==================== */
+
+export async function fetchQqHome(cookie = '') {
+  const json = await qqMusicu(
+    {
+      rec_square: {
+        module: 'music.playlist.PlaylistSquare',
+        method: 'GetRecommendFeed',
+        param: { From: 0, Size: 12 },
+      },
+      toplist_all: {
+        module: 'musicToplist.ToplistInfoServer',
+        method: 'GetAll',
+        param: {},
+      },
+      hot_songs: {
+        module: 'musicToplist.ToplistInfoServer',
+        method: 'GetDetail',
+        param: { topId: 26, offset: 0, num: 12 },
+      },
+      new_albums: {
+        module: 'newalbum.NewAlbumServer',
+        method: 'get_new_album_info',
+        param: { area: 1, sin: 0, num: 12 },
+      },
+    },
+    cookie
+  );
+
+  const shelves = [];
+
+  const recItems = [];
+  for (const entry of (json?.rec_square?.data?.List || []).slice(0, 12)) {
+    const basic = entry?.Playlist?.basic;
+    const id = String(basic?.tid || '').trim();
+    if (!id) continue;
+    recItems.push({
+      id,
+      kind: 'qq-playlist',
+      backend: 'qq',
+      title: decodeHtmlEntities(basic.title || ''),
+      subtitle: `by ${decodeHtmlEntities(basic.creator?.nick || 'QQ 音乐达人')}`,
+      badge: '精选歌单',
+      artworkUrl: upgradeHttps(basic.cover?.default_url || basic.cover?.medium_url || ''),
+    });
+  }
+  if (recItems.length) {
+    shelves.push({
+      id: 'qq-rec-playlists',
+      title: 'QQ 音乐 · 为你推荐歌单',
+      subtitle: '广场高赞精选歌单',
+      layout: 'hero',
+      items: recItems,
+    });
+  }
+
+  const hotTracks = (json?.hot_songs?.data?.songInfoList || [])
+    .slice(0, 12)
+    .map((v) => parseQqSong(v))
+    .filter(Boolean);
+  if (hotTracks.length) {
+    shelves.push({
+      id: 'qq-hot-songs',
+      title: '巅峰热歌榜精选',
+      subtitle: '点击播放并直连 QRC 逐字歌词',
+      layout: 'tracks',
+      tracks: hotTracks,
+    });
+  }
+
+  const chartItems = [];
+  for (const group of json?.toplist_all?.data?.group || []) {
+    for (const item of group?.toplist || []) {
+      if (!item?.topId) continue;
+      chartItems.push({
+        id: String(item.topId),
+        kind: 'qq-toplist',
+        backend: 'qq',
+        title: decodeHtmlEntities(item.title || ''),
+        subtitle: decodeHtmlEntities(item.updateTips || item.period || '巅峰榜'),
+        badge: '巅峰榜',
+        artworkUrl: upgradeHttps(item.frontPicUrl || item.headPicUrl || ''),
+      });
+      if (chartItems.length >= 12) break;
+    }
+    if (chartItems.length >= 12) break;
+  }
+  if (chartItems.length) {
+    shelves.push({
+      id: 'qq-toplists',
+      title: 'QQ 音乐巅峰榜',
+      subtitle: '热歌榜 · 新歌榜 · 飙升榜 · 流行指数榜',
+      layout: 'cards',
+      items: chartItems,
+    });
+  }
+
+  const albItems = [];
+  for (const item of (json?.new_albums?.data?.albums || []).slice(0, 12)) {
+    const mid = String(item?.mid || '').trim();
+    if (!mid) continue;
+    const singers = (item.singers || []).map((s) => s?.name).filter(Boolean).join(' / ');
+    albItems.push({
+      id: mid,
+      kind: 'qq-album',
+      backend: 'qq',
+      title: decodeHtmlEntities(item.name || ''),
+      subtitle: decodeHtmlEntities(singers || 'QQ 音乐新碟'),
+      badge: '新碟',
+      artworkUrl: qqAlbumCover(mid),
+    });
+  }
+  if (albItems.length) {
+    shelves.push({
+      id: 'qq-new-albums',
+      title: '新碟首发',
+      subtitle: 'QQ 音乐最新发行专辑',
+      layout: 'cards',
+      items: albItems,
+    });
+  }
+
+  return { backend: 'qq', shelves };
+}
+
+export async function searchQqCatalog(query, cookie = '') {
+  const q = String(query || '').trim();
+  if (!q) return { songs: [], playlists: [], albums: [], artists: [] };
+
+  const json = await qqMusicu(
+    {
+      s_song: {
+        module: 'music.search.SearchCgiService',
+        method: 'DoSearchForQQMusicDesktop',
+        param: { query: q, search_type: 0, num_per_page: 20, page_num: 1, grp: 1 },
+      },
+      s_art: {
+        module: 'music.search.SearchCgiService',
+        method: 'DoSearchForQQMusicDesktop',
+        param: { query: q, search_type: 1, num_per_page: 8, page_num: 1 },
+      },
+      s_alb: {
+        module: 'music.search.SearchCgiService',
+        method: 'DoSearchForQQMusicDesktop',
+        param: { query: q, search_type: 2, num_per_page: 10, page_num: 1, grp: 1 },
+      },
+      s_pl: {
+        module: 'music.search.SearchCgiService',
+        method: 'DoSearchForQQMusicDesktop',
+        param: { query: q, search_type: 3, num_per_page: 10, page_num: 1 },
+      },
+    },
+    cookie
+  );
+
+  let songs = (json?.s_song?.data?.body?.song?.list || []).map((v) => parseQqSong(v)).filter(Boolean);
+
+  // Guest-mode fallback when DoSearchForQQMusicDesktop returns code 2001 without a QQ cookie
+  if (songs.length === 0) {
+    try {
+      const cpUrl = `https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?${new URLSearchParams({
+        format: 'json',
+        p: '1',
+        n: '20',
+        w: q,
+      })}`;
+      const cpResp = await fetch(cpUrl, {
+        headers: { 'User-Agent': DEFAULT_UA, Referer: QQ_REFERER },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (cpResp.ok) {
+        const cpJson = await cpResp.json();
+        songs = (cpJson?.data?.song?.list || []).map((v) => parseQqSong(v)).filter(Boolean);
+      }
+    } catch {
+      // ignore fallback search failure
+    }
+  }
+  const artists = (json?.s_art?.data?.body?.singer?.list || [])
+    .map((v) => {
+      const mid = String(v?.singerMID || v?.singerMid || v?.singer_mid || '').trim();
+      if (!mid) return null;
+      return {
+        id: mid,
+        kind: 'qq-artist',
+        backend: 'qq',
+        title: decodeHtmlEntities(v.singerName || v.singer_name || ''),
+        subtitle: 'QQ 音乐艺人',
+        badge: '艺人',
+        artworkUrl:
+          upgradeHttps(v.singerPic || v.singer_pic || '') ||
+          `https://y.gtimg.cn/music/photo_new/T001R300x300M000${mid}.jpg`,
+      };
+    })
+    .filter(Boolean);
+
+  const albums = (json?.s_alb?.data?.body?.album?.list || [])
+    .map((v) => {
+      const mid = String(v?.albumMID || '').trim();
+      if (!mid) return null;
+      return {
+        id: mid,
+        kind: 'qq-album',
+        backend: 'qq',
+        title: decodeHtmlEntities(v.albumName || ''),
+        subtitle: decodeHtmlEntities(v.singerName || 'QQ 音乐专辑'),
+        badge: '专辑',
+        artworkUrl: upgradeHttps(v.albumPic || '') || qqAlbumCover(mid),
+      };
+    })
+    .filter(Boolean);
+
+  const playlists = (json?.s_pl?.data?.body?.songlist?.list || [])
+    .map((v) => {
+      const id = String(v?.dissid || '').trim();
+      if (!id) return null;
+      return {
+        id,
+        kind: 'qq-playlist',
+        backend: 'qq',
+        title: decodeHtmlEntities(v.dissname || ''),
+        subtitle: decodeHtmlEntities(v.creator?.name || 'QQ 歌单'),
+        badge: '歌单',
+        artworkUrl: upgradeHttps(v.imgurl || ''),
+      };
+    })
+    .filter(Boolean);
+
+  return { songs, playlists, albums, artists };
+}
+
+export async function fetchQqDetail(kind, id, titleHint = '', cookie = '') {
+  if (kind === 'qq-toplist') {
+    const topId = Number(id) || 26;
+    const json = await qqMusicu(
+      {
+        top: {
+          module: 'musicToplist.ToplistInfoServer',
+          method: 'GetDetail',
+          param: { topId, offset: 0, num: 60 },
+        },
+      },
+      cookie
+    );
+    const meta = json?.top?.data?.data || {};
+    const tracks = (json?.top?.data?.songInfoList || []).map((v) => parseQqSong(v)).filter(Boolean);
+    return {
+      id: String(id),
+      kind: 'qq-toplist',
+      backend: 'qq',
+      title: decodeHtmlEntities(meta.title || titleHint || 'QQ 巅峰榜'),
+      subtitle: decodeHtmlEntities(meta.titleDetail || 'QQ 音乐巅峰榜'),
+      description: decodeHtmlEntities(meta.intro || ''),
+      artworkUrl: upgradeHttps(meta.frontPicUrl || meta.headPicUrl || ''),
+      tracks,
+    };
+  }
+
+  if (kind === 'qq-album') {
+    const json = await qqMusicu(
+      {
+        info: {
+          module: 'music.musichallAlbum.AlbumInfoServer',
+          method: 'GetAlbumDetail',
+          param: { albumMid: String(id) },
+        },
+        songs: {
+          module: 'music.musichallAlbum.AlbumSongList',
+          method: 'GetAlbumSongList',
+          param: { albumMid: String(id), begin: 0, num: 80 },
+        },
+      },
+      cookie
+    );
+    const basic = json?.info?.data?.basicInfo || {};
+    const artworkUrl = qqAlbumCover(id);
+    const singer = (json?.info?.data?.singer?.singerList || []).map((s) => s?.name).filter(Boolean).join(' / ');
+    const tracks = (json?.songs?.data?.songList || [])
+      .map((v) => parseQqSong(v?.songInfo || v, artworkUrl))
+      .filter(Boolean);
+    return {
+      id: String(id),
+      kind: 'qq-album',
+      backend: 'qq',
+      title: decodeHtmlEntities(basic.albumName || titleHint || 'QQ 音乐专辑'),
+      subtitle: decodeHtmlEntities(singer || 'QQ 音乐专辑'),
+      description: decodeHtmlEntities(basic.desc || ''),
+      artworkUrl,
+      tracks,
+    };
+  }
+
+  if (kind === 'qq-artist') {
+    const json = await qqMusicu(
+      {
+        songs: {
+          module: 'musichall.song_list_server',
+          method: 'GetSingerSongList',
+          param: { singerMid: String(id), begin: 0, num: 50, order: 1 },
+        },
+      },
+      cookie
+    );
+    const tracks = (json?.songs?.data?.songList || []).map((v) => parseQqSong(v?.songInfo || v)).filter(Boolean);
+    return {
+      id: String(id),
+      kind: 'qq-artist',
+      backend: 'qq',
+      title: titleHint || 'QQ 音乐艺人',
+      subtitle: `QQ 音乐艺人 · ${tracks.length} 首热门歌曲`,
+      description: '',
+      artworkUrl: `https://y.gtimg.cn/music/photo_new/T001R500x500M000${id}.jpg`,
+      tracks,
+    };
+  }
+
+  // Default: qq-playlist (`disstid`) paginated up to 400 songs
+  const disstid = Number(id) || 0;
+  const firstJson = await qqMusicu(
+    {
+      pl: {
+        module: 'music.srfDissInfo.aiDissInfo',
+        method: 'uniform_get_Dissinfo',
+        param: { disstid, userinfo: 1, tag: 1, song_begin: 0, song_num: 100 },
+      },
+    },
+    cookie
+  );
+  const plData = firstJson?.pl?.data || {};
+  const dir = plData.dirinfo || {};
+  const totalHint = Number(plData.total_song_num || dir.songnum || 0);
+  const seen = new Set();
+  const tracks = [];
+  const pushPage = (arr) => {
+    let added = 0;
+    for (const v of arr || []) {
+      const tr = parseQqSong(v);
+      if (tr && !seen.has(tr.id)) {
+        seen.add(tr.id);
+        tracks.push(tr);
+        added += 1;
+      }
+    }
+    return added;
+  };
+  pushPage(plData.songlist);
+
+  for (let begin = 100; begin < Math.min(totalHint || 400, 400); begin += 100) {
+    try {
+      const nextJson = await qqMusicu(
+        {
+          pl: {
+            module: 'music.srfDissInfo.aiDissInfo',
+            method: 'uniform_get_Dissinfo',
+            param: { disstid, userinfo: 0, tag: 0, song_begin: begin, song_num: 100 },
+          },
+        },
+        cookie
+      );
+      const list = nextJson?.pl?.data?.songlist || [];
+      if (!list.length || pushPage(list) === 0) break;
+    } catch {
+      break;
+    }
+  }
+
+  return {
+    id: String(id),
+    kind: 'qq-playlist',
+    backend: 'qq',
+    title: decodeHtmlEntities(dir.title || titleHint || 'QQ 歌单'),
+    subtitle: `${decodeHtmlEntities(dir.creator?.nick || 'QQ 音乐歌单')} · ${tracks.length} 首歌曲`,
+    description: decodeHtmlEntities(dir.desc || ''),
+    artworkUrl: upgradeHttps(dir.picurl || ''),
+    tracks,
+  };
+}
+
+/* ==================== Audio Stream Resolver ==================== */
+
+const QQ_QUALITY_CHAINS = {
+  flac: [
+    ['F000', 'flac', '无损 FLAC', 900],
+    ['M800', 'mp3', 'HQ 320k', 320],
+    ['M500', 'mp3', '标准 128k', 128],
+    ['C400', 'm4a', 'M4A 标准', 96],
+  ],
+  mp3_320: [
+    ['M800', 'mp3', 'HQ 320k', 320],
+    ['M500', 'mp3', '标准 128k', 128],
+    ['C400', 'm4a', 'M4A 标准', 96],
+  ],
+  mp3_128: [
+    ['M500', 'mp3', '标准 128k', 128],
+    ['C400', 'm4a', 'M4A 标准', 96],
+  ],
+  m4a: [['C400', 'm4a', 'M4A 标准', 96]],
+};
+
+export async function resolveQqStream(rawSongMid, mediaMidOpt = '', quality = 'mp3_320', cookie = '') {
+  const songMid = stripQqId(rawSongMid);
+  if (!songMid) throw new Error('无效的 QQ 音乐 songmid');
+  const mediaMid = String(mediaMidOpt || songMid).trim() || songMid;
+  const { uin } = parseQqCookieFields(cookie);
+  const uinParam = uin || '0';
+  const chain = QQ_QUALITY_CHAINS[quality] || QQ_QUALITY_CHAINS.mp3_320;
+
+  for (const [prefix, ext, qualityLabel, bitrateKbps] of chain) {
+    try {
+      const filename = `${prefix}${mediaMid}.${ext}`;
+      const vj = await qqMusicu(
+        {
+          req_0: {
+            module: 'vkey.GetVkeyServer',
+            method: 'CgiGetVkey',
+            param: {
+              guid: '542516244',
+              songmid: [songMid],
+              songtype: [0],
+              uin: uinParam,
+              loginflag: 1,
+              platform: '20',
+              filename: [filename],
+            },
+          },
+        },
+        cookie,
+        8000
+      );
+      const purl = String(vj?.req_0?.data?.midurlinfo?.[0]?.purl || '').trim();
+      if (purl) {
+        const sip = vj?.req_0?.data?.sip?.find((s) => String(s).startsWith('http')) || 'https://ws.stream.qqmusic.qq.com/';
+        const url = purl.startsWith('http') ? purl : `${sip}${purl}`;
+        return {
+          url: url.replace(/^http:\/\//i, 'https://'),
+          referer: QQ_REFERER,
+          cookie: String(cookie || '').trim(),
+          ext,
+          qualityLabel,
+          bitrateKbps,
+          isTrial: false,
+        };
+      }
+    } catch {
+      // try next quality
+    }
+  }
+
+  // Final fallback without explicit filename
+  const vj = await qqMusicu(
+    {
+      req_0: {
+        module: 'vkey.GetVkeyServer',
+        method: 'CgiGetVkey',
+        param: {
+          guid: '542516244',
+          songmid: [songMid],
+          songtype: [0],
+          uin: uinParam,
+          loginflag: 1,
+          platform: '20',
+        },
+      },
+    },
+    cookie,
+    8000
+  );
+  const purl = String(vj?.req_0?.data?.midurlinfo?.[0]?.purl || '').trim();
+  if (purl) {
+    const sip = vj?.req_0?.data?.sip?.find((s) => String(s).startsWith('http')) || 'https://ws.stream.qqmusic.qq.com/';
+    return {
+      url: (purl.startsWith('http') ? purl : `${sip}${purl}`).replace(/^http:\/\//i, 'https://'),
+      referer: QQ_REFERER,
+      cookie: String(cookie || '').trim(),
+      ext: 'm4a',
+      qualityLabel: 'M4A 试听/标准',
+      bitrateKbps: 96,
+      isTrial: false,
+    };
+  }
+
+  throw new Error('该曲目在 QQ 音乐需要绿钻 VIP 或受版权限制（可在设置粘贴 QQ 音乐 Cookie 解锁）');
+}

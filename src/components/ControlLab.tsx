@@ -1,17 +1,25 @@
-import React, { useRef, useState } from 'react';
-import { Check, Columns2, Download, Radio, RefreshCw, RotateCcw, Upload } from 'lucide-react';
+import React, { useId, useRef, useState } from 'react';
+import { Check, ChevronDown, Columns2, Download, Radio, RefreshCw, RotateCcw, Search, Upload } from 'lucide-react';
 import {
   buildSwiftMigrationExport,
-  MAX_LONG_NOTE_PHRASE_CHARACTERS,
+  FLUID_VELVET_PRESETS,
+  LONG_NOTE_CHARACTER_LIMITS,
+  LONG_NOTE_MOTION,
+  MIN_ENGLISH_LONG_NOTE_DURATION_SEC,
   type EngineConfig,
   type ZhTriggerMode,
 } from '../core/config';
 import type { UnitDiagnostic } from '../core/engine/longNote';
 import type { LiveSyncStatus } from '../core/liveSync';
+import { normalizeManualGlowText, type ManualGlowLine, type ManualGlowMark } from '../core/lyrics/manualGlow';
 import type { LyricTrack } from '../core/lyrics/types';
 
 interface ControlLabProps {
   config: EngineConfig;
+  manualGlowTrackKey: string;
+  manualGlowLines: ReadonlyMap<string, ManualGlowLine>;
+  manualGlowMarks: readonly ManualGlowMark[];
+  onManualGlowMark: (mark: ManualGlowMark, enabled: boolean) => void;
   tracks: LyricTrack[];
   activeTrackId: string;
   liveStatus: LiveSyncStatus;
@@ -53,6 +61,7 @@ const SliderControl: React.FC<SliderControlProps> = ({
     </div>
     <input
       type="range"
+      aria-label={label}
       className="studio-range"
       min={min}
       max={max}
@@ -91,7 +100,9 @@ export const DiagnosticReadout: React.FC<{ diagnostics: UnitDiagnostic[] }> = Re
               </span>
               <span
                 className={`diag-badge ${d.triggered ? 'on' : 'off'}`}
-                title={d.blockedByPhraseLength ? `这段歌词的该语言超过 ${MAX_LONG_NOTE_PHRASE_CHARACTERS} 字` : undefined}
+                title={d.blockedByPhraseLength
+                  ? `这段歌词超过 ${LONG_NOTE_CHARACTER_LIMITS[d.lang]} ${d.lang === 'en' ? '字母' : '字'}`
+                  : undefined}
               >
                 {d.blockedByPhraseLength ? '超长' : d.triggered ? '触发' : '静默'}
               </span>
@@ -105,9 +116,166 @@ export const DiagnosticReadout: React.FC<{ diagnostics: UnitDiagnostic[] }> = Re
 
 DiagnosticReadout.displayName = 'DiagnosticReadout';
 
+function ManualGlowControl({ lines, marks, onChange }: {
+  lines: ReadonlyMap<string, ManualGlowLine>;
+  marks: readonly ManualGlowMark[];
+  onChange: (mark: ManualGlowMark, enabled: boolean) => void;
+}) {
+  const [lineKey, setLineKey] = useState('');
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [phrase, setPhrase] = useState('');
+  const [error, setError] = useState('');
+  const pickerId = useId();
+  const pickerButtonRef = useRef<HTMLButtonElement>(null);
+  const resultsRef = useRef<HTMLUListElement>(null);
+  const selected = lines.get(lineKey);
+  const searchText = normalizeManualGlowText(query).toLowerCase();
+  const results = pickerOpen ? [...lines].filter(([, { text }]) =>
+    normalizeManualGlowText(text).toLowerCase().includes(searchText)) : [];
+
+  const closePicker = () => {
+    setPickerOpen(false);
+    pickerButtonRef.current?.focus();
+  };
+
+  const pickLine = (key: string) => {
+    setLineKey(key);
+    setPhrase('');
+    setError('');
+    closePicker();
+  };
+
+  return (
+    <section className="lab-section">
+      <div className="lab-section-title">手动长音特效</div>
+      <form className="manual-glow-form" onSubmit={(event) => {
+        event.preventDefault();
+        if (!selected) return;
+        const text = normalizeManualGlowText(phrase);
+        if (text && !normalizeManualGlowText(selected.text).includes(text)) {
+          setError('这一行没有这段文字，请按歌词原文输入。');
+          return;
+        }
+        onChange({ lineKey, phrase: text }, true);
+        setPhrase('');
+        setError('');
+      }}>
+        <div
+          className="manual-glow-picker"
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && pickerOpen) {
+              event.preventDefault();
+              event.stopPropagation();
+              closePicker();
+            }
+          }}
+        >
+          <button
+            type="button"
+            className="manual-glow-picker-trigger"
+            ref={pickerButtonRef}
+            aria-expanded={pickerOpen}
+            aria-controls={pickerOpen ? pickerId : undefined}
+            title={selected?.text}
+            disabled={lines.size === 0}
+            onClick={() => {
+              setQuery('');
+              setPickerOpen((open) => !open);
+            }}
+          >
+            <span>{selected?.text ?? (lines.size ? '选一行歌词' : '当前曲目暂无歌词')}</span>
+            {selected && selected.occurrences.length > 1 &&
+              <span className="manual-glow-repeat">{selected.occurrences.length} 次</span>}
+            <ChevronDown size={13} className="manual-glow-chevron" aria-hidden="true" />
+          </button>
+          {pickerOpen && (
+            <div id={pickerId} className="manual-glow-picker-panel">
+              <div className="manual-glow-search">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label="搜索歌词"
+                  placeholder="搜索歌词"
+                  autoFocus
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.nativeEvent.isComposing) return;
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      if (results[0]) pickLine(results[0][0]);
+                    } else if (event.key === 'ArrowDown') {
+                      event.preventDefault();
+                      resultsRef.current?.querySelector('button')?.focus();
+                    }
+                  }}
+                />
+              </div>
+              <ul ref={resultsRef} className="manual-glow-results" aria-label="歌词搜索结果">
+                {results.map(([key, { text, occurrences }]) => (
+                  <li key={key}>
+                    <button
+                      type="button"
+                      aria-pressed={key === lineKey}
+                      title={`第 ${occurrences.map(({ index }) => index + 1).join('、')} 行`}
+                      onClick={() => pickLine(key)}
+                    >
+                      <span>{text}</span>
+                      {occurrences.length > 1 && <span className="manual-glow-repeat">{occurrences.length} 次</span>}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              {results.length === 0 && <div className="manual-glow-empty" role="status">没有找到歌词</div>}
+            </div>
+          )}
+        </div>
+        <div className="manual-glow-entry">
+          <input
+            type="text"
+            aria-label="指定字词"
+            placeholder="输入字词，留空则标记整行"
+            value={phrase}
+            disabled={!selected}
+            onChange={(event) => {
+              setPhrase(event.target.value);
+              setError('');
+            }}
+          />
+          <button type="submit" className="live-mini-btn" disabled={!selected}>添加</button>
+        </div>
+        {error && <div className="manual-glow-error" role="status">{error}</div>}
+      </form>
+      {marks.length > 0 && (
+        <ul className="manual-glow-marks" aria-label="已标记歌词">
+          {marks.map((mark) => {
+            const line = lines.get(mark.lineKey);
+            const text = mark.phrase || line?.text || '当前歌词版本中未找到该行';
+            return (
+              <li key={JSON.stringify([mark.lineKey, mark.phrase])}>
+                <span title={line?.text}>{text}</span>
+                {line && line.occurrences.length > 1 &&
+                  <span className="manual-glow-repeat">{line.occurrences.length} 次</span>}
+                <button type="button" className="live-mini-btn" onClick={() => onChange(mark, false)}>
+                  移除
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export const ControlLab: React.FC<ControlLabProps> = React.memo(
   ({
     config,
+    manualGlowTrackKey,
+    manualGlowLines,
+    manualGlowMarks,
+    onManualGlowMark,
     tracks,
     activeTrackId,
     liveStatus,
@@ -229,10 +397,10 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
                   </div>
 
                   <SliderControl
-                    label="歌词时轴微调 (Offset)"
+                    label="歌词时轴微调 (+提前 / -延后)"
                     value={liveStatus.lyricOffsetSec}
-                    min={-2.0}
-                    max={2.0}
+                    min={-3.0}
+                    max={3.0}
                     step={0.05}
                     displayValue={`${liveStatus.lyricOffsetSec >= 0 ? '+' : ''}${liveStatus.lyricOffsetSec.toFixed(2)} s`}
                     onChange={onChangeLyricOffset}
@@ -274,7 +442,7 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
           <section className="lab-section">
             <div className="lab-section-title">
               <span>语言感知动态长音引擎</span>
-              <span>空格分段 · 中英文各最多 {MAX_LONG_NOTE_PHRASE_CHARACTERS} 字</span>
+              <span>空格分段 · 中文 {LONG_NOTE_CHARACTER_LIMITS.zh} 字 / 英文 {LONG_NOTE_CHARACTER_LIMITS.en} 字母上限</span>
             </div>
 
             <div className="segmented-control" role="tablist" aria-label="中文分词触发模式">
@@ -317,41 +485,41 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
             <SliderControl
               label="英文单词触发时长 (T_word)"
               value={config.enWordDurationSec}
-              min={0.5}
+              min={MIN_ENGLISH_LONG_NOTE_DURATION_SEC}
               max={2.0}
               step={0.05}
               displayValue={`${config.enWordDurationSec.toFixed(2)} s`}
               onChange={(v) => onChangeConfig({ enWordDurationSec: v })}
             />
             <SliderControl
-              label="弹性上浮高度"
-              value={config.liftHeightPx}
-              min={0}
-              max={8}
-              step={0.2}
-              displayValue={`-${config.liftHeightPx.toFixed(1)} px`}
-              onChange={(v) => onChangeConfig({ liftHeightPx: v })}
+              label="长音峰值膨胀"
+              value={config.longNoteScale}
+              min={1.10}
+              max={LONG_NOTE_MOTION.maxScale}
+              step={0.005}
+              displayValue={`${config.longNoteScale.toFixed(3)}×`}
+              onChange={(v) => onChangeConfig({ longNoteScale: v })}
             />
             <SliderControl
-              label="呼吸缩放倍率"
-              value={config.scaleBoost}
-              min={1.0}
-              max={1.12}
-              step={0.002}
-              displayValue={`${config.scaleBoost.toFixed(3)}×`}
-              onChange={(v) => onChangeConfig({ scaleBoost: v })}
+              label="长音基础膨胀时长"
+              value={config.longNoteRiseSec}
+              min={0.85}
+              max={LONG_NOTE_MOTION.maxRiseSec}
+              step={0.05}
+              displayValue={`${config.longNoteRiseSec.toFixed(2)} s`}
+              onChange={(v) => onChangeConfig({ longNoteRiseSec: v })}
             />
             <SliderControl
-              label="波浪耦合宽度 (Wave Spread)"
-              value={config.waveSpread}
-              min={1.0}
-              max={4.0}
-              step={0.1}
-              displayValue={`${config.waveSpread.toFixed(1)} 字`}
-              onChange={(v) => onChangeConfig({ waveSpread: v })}
+              label="长音基础收回时长"
+              value={config.longNoteRecoverySec}
+              min={1.2}
+              max={LONG_NOTE_MOTION.maxRecoverySec}
+              step={0.05}
+              displayValue={`${config.longNoteRecoverySec.toFixed(2)} s`}
+              onChange={(v) => onChangeConfig({ longNoteRecoverySec: v })}
             />
             <SliderControl
-              label="缓慢回落时长 (Release Tail)"
+              label="行末高亮淡出时长 (Release Tail)"
               value={config.releaseTailSec}
               min={0.3}
               max={2.0}
@@ -378,6 +546,24 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
               onChange={(v) => onChangeConfig({ bloomIntensity: v })}
             />
             <SliderControl
+              label="聚光宽度 (Glow Sigma)"
+              value={config.lensSigma}
+              min={0.8}
+              max={3}
+              step={0.05}
+              displayValue={`${config.lensSigma.toFixed(2)} 字`}
+              onChange={(v) => onChangeConfig({ lensSigma: v })}
+            />
+            <SliderControl
+              label="唱后发光余韵"
+              value={config.unitReleaseSec}
+              min={0.45}
+              max={0.70}
+              step={0.01}
+              displayValue={`${config.unitReleaseSec.toFixed(2)} s`}
+              onChange={(v) => onChangeConfig({ unitReleaseSec: v })}
+            />
+            <SliderControl
               label="扩散半径 (Radius)"
               value={config.bloomRadius}
               min={0.4}
@@ -396,6 +582,13 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
               onChange={(v) => onChangeConfig({ bloomTintMix: v })}
             />
           </section>
+
+          <ManualGlowControl
+            key={manualGlowTrackKey}
+            lines={manualGlowLines}
+            marks={manualGlowMarks}
+            onChange={onManualGlowMark}
+          />
 
           {/* Section 3: Cascade Spring Scroll & DOF */}
           <section className="lab-section">
@@ -440,14 +633,66 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
               displayValue={`${config.maxDofBlurPx.toFixed(1)} px`}
               onChange={(v) => onChangeConfig({ maxDofBlurPx: v })}
             />
+          </section>
+
+          {/* Section 4: Dark-Velvet Fluid Background Grading */}
+          <section className="lab-section">
+            <div className="lab-section-title">
+              <span>流光暗丝绒背景 · Fluid Velvet</span>
+              <span>实时调色</span>
+            </div>
+
+            <div className="segmented-control" role="group" aria-label="流光背景预设">
+              {FLUID_VELVET_PRESETS.map((preset) => {
+                const isActive =
+                  Math.abs(config.scrimStrength - preset.scrimStrength) < 0.025 &&
+                  Math.abs(config.bgSaturation - preset.bgSaturation) < 0.04 &&
+                  Math.abs(config.bgDepthContrast - preset.bgDepthContrast) < 0.04;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`seg-btn ${isActive ? 'active' : ''}`}
+                    onClick={() =>
+                      onChangeConfig({
+                        scrimStrength: preset.scrimStrength,
+                        bgSaturation: preset.bgSaturation,
+                        bgDepthContrast: preset.bgDepthContrast,
+                      })
+                    }
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+
             <SliderControl
-              label="流体背景亮度压制"
+              label="背景暗度压制 (Darkness)"
               value={config.scrimStrength}
-              min={0.1}
-              max={0.65}
+              min={0}
+              max={0.85}
               step={0.02}
               displayValue={`${Math.round(config.scrimStrength * 100)}%`}
               onChange={(v) => onChangeConfig({ scrimStrength: v })}
+            />
+            <SliderControl
+              label="背景色彩浓度 (Saturation)"
+              value={config.bgSaturation}
+              min={0.2}
+              max={1.4}
+              step={0.02}
+              displayValue={`${Math.round(config.bgSaturation * 100)}%`}
+              onChange={(v) => onChangeConfig({ bgSaturation: v })}
+            />
+            <SliderControl
+              label="流光明暗层次 (Velvet Depth)"
+              value={config.bgDepthContrast}
+              min={0.5}
+              max={1.5}
+              step={0.02}
+              displayValue={`${Math.round(config.bgDepthContrast * 100)}%`}
+              onChange={(v) => onChangeConfig({ bgDepthContrast: v })}
             />
           </section>
         </div>

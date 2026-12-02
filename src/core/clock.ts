@@ -1,20 +1,47 @@
+export interface ExternalSyncMeta {
+  timelineSeq?: number;
+  positionCalibrated?: boolean;
+  trackKey?: string;
+}
+
 /**
  * High-precision playback clock supporting:
- * 1) Real HTMLAudioElement with 120Hz+ drift-corrected monotonic interpolation.
- * 2) External Windows SMTC live sync (Apple Music) with smooth 144Hz phase-locked interpolation.
+ * 1) Real HTMLAudioElement with strictly monotonic 120Hz+ PLL rate-slewing + stall auto-recovery.
+ * 2) External Windows SMTC live sync (Apple Music) with timelineSeq dedup, seek guard, and strictly
+ *    monotonic PLL rate-slewing (ZERO backward jumps / ZERO syllable twitching during playback!).
  * 3) Virtual mock clock with optional gentle ambient Web Audio synthesizer pad.
  */
 export class PlaybackClock {
   private mode: 'mock' | 'audio' | 'external' = 'mock';
   private audioEl: HTMLAudioElement | null = null;
+  private audioSrc = '';
+  private audioBuffering = false;
+  private stallWatchdogTimer: number | null = null;
+  private stallRetryCount = 0;
+
   private duration = 30;
   private playing = false;
   private timeOffsetSec = 0;
+  private volume = 0.85;
+  private muted = false;
 
-  // Monotonic high-precision clock anchor
+  // Monotonic high-precision clock state
   private anchorMediaSec = 0;
   private anchorPerfMs = 0;
+  private lastTickPerfMs = 0;
   private currentSec = 0;
+
+  // External SMTC strictly monotonic PLL target & seek-guard state
+  private externalTargetAnchorSec = 0;
+  private externalTargetAnchorPerfMs = 0;
+  private hasExternalTarget = false;
+  private lastExternalSeq = -1;
+  private lastExternalTrackKey = '';
+  private externalCalibrated = false;
+  private seekGuardTargetSec = 0;
+  private seekGuardStartPerfMs = 0;
+  private seekGuardUntilPerfMs = 0;
+  private seekGuardPreSeq = -1;
 
   // Ambient Web Audio synth for mock tracks
   private audioCtx: AudioContext | null = null;
@@ -31,26 +58,65 @@ export class PlaybackClock {
   private lastBeatStep = -1;
 
   private onEndedCb?: () => void;
+  private onPlayingChangeCb?: (playing: boolean) => void;
 
-  constructor(onEnded?: () => void) {
+  constructor(onEnded?: () => void, onPlayingChange?: (playing: boolean) => void) {
     this.onEndedCb = onEnded;
+    this.onPlayingChangeCb = onPlayingChange;
+    this.lastTickPerfMs = performance.now();
   }
 
   public setTimeOffset(offsetSec: number): void {
-    this.timeOffsetSec = offsetSec;
+    this.timeOffsetSec = Number.isFinite(offsetSec) ? offsetSec : 0;
+  }
+
+  private applySynthGain(): void {
+    if (this.masterGain && this.audioCtx) {
+      const now = this.audioCtx.currentTime;
+      const target =
+        this.synthEnabled && !this.muted ? Math.max(0.0001, 0.16 * this.volume) : 0.0001;
+      this.masterGain.gain.cancelScheduledValues(now);
+      this.masterGain.gain.setTargetAtTime(target, now, 0.04);
+    }
+  }
+
+  public setVolume(vol: number): void {
+    const clamped = Number.isFinite(vol) ? Math.max(0, Math.min(1, vol)) : 0.85;
+    this.volume = clamped;
+    if (this.audioEl) {
+      this.audioEl.volume = clamped;
+    }
+    this.applySynthGain();
+  }
+
+  public setMuted(muted: boolean): void {
+    this.muted = Boolean(muted);
+    if (this.audioEl) {
+      this.audioEl.muted = this.muted;
+    }
+    this.applySynthGain();
+  }
+
+  public getVolume(): number {
+    return this.volume;
+  }
+
+  public isMuted(): boolean {
+    return this.muted;
+  }
+
+  public clearExternalSeekGuard(): void {
+    this.seekGuardUntilPerfMs = 0;
   }
 
   public setSynthEnabled(enabled: boolean): void {
     this.synthEnabled = enabled;
-    if (this.masterGain && this.audioCtx) {
-      const now = this.audioCtx.currentTime;
-      this.masterGain.gain.cancelScheduledValues(now);
-      this.masterGain.gain.setTargetAtTime(enabled ? 0.14 : 0.0001, now, 0.06);
-    }
+    this.applySynthGain();
   }
 
   public loadMock(duration: number, bpm = 76, chords?: number[][]): void {
     this.teardownAudio();
+    const nowMs = performance.now();
     this.mode = 'mock';
     this.duration = Math.max(1, duration);
     this.bpm = bpm;
@@ -58,28 +124,54 @@ export class PlaybackClock {
     this.playing = false;
     this.currentSec = 0;
     this.anchorMediaSec = 0;
-    this.anchorPerfMs = performance.now();
+    this.anchorPerfMs = nowMs;
+    this.lastTickPerfMs = nowMs;
     this.lastChordStep = -1;
     this.lastBeatStep = -1;
   }
 
   public loadExternal(durationSec: number, initialPositionSec = 0, isPlaying = false): void {
     this.teardownAudio();
+    const nowMs = performance.now();
     this.mode = 'external';
     this.duration = Math.max(1, durationSec || 180);
     this.playing = isPlaying;
     this.currentSec = Math.max(0, initialPositionSec);
     this.anchorMediaSec = this.currentSec;
-    this.anchorPerfMs = performance.now();
+    this.anchorPerfMs = nowMs;
+    this.lastTickPerfMs = nowMs;
+    this.externalTargetAnchorSec = this.currentSec;
+    this.externalTargetAnchorPerfMs = nowMs;
+    this.hasExternalTarget = false;
+    this.lastExternalSeq = -1;
+    this.externalCalibrated = false;
+    this.seekGuardUntilPerfMs = 0;
+  }
+
+  private hardSnapExternal(positionSec: number, nowMs: number, calibrated: boolean): void {
+    const pos = Math.max(0, Math.min(this.duration, positionSec));
+    this.currentSec = pos;
+    this.anchorMediaSec = pos;
+    this.anchorPerfMs = nowMs;
+    this.lastTickPerfMs = nowMs;
+    this.externalTargetAnchorSec = pos;
+    this.externalTargetAnchorPerfMs = nowMs;
+    this.hasExternalTarget = true;
+    this.externalCalibrated = calibrated;
   }
 
   /**
-   * Phase-locks the smooth 144Hz local clock to incoming Windows SMTC snapshots.
+   * Phase-locks the smooth 144Hz local clock to incoming Windows SMTC snapshots using
+   * strictly monotonic PLL rate-slewing (no backward teleports, no syllable twitching!).
    */
-  public syncExternal(positionSec: number, isPlaying: boolean, durationSec: number): void {
+  public syncExternal(
+    positionSec: number,
+    isPlaying: boolean,
+    durationSec: number,
+    meta?: ExternalSyncMeta
+  ): void {
     if (this.mode !== 'external') {
       this.loadExternal(durationSec, positionSec, isPlaying);
-      return;
     }
 
     const nowMs = performance.now();
@@ -87,61 +179,226 @@ export class PlaybackClock {
       this.duration = durationSec;
     }
 
-    const predicted = this.playing
-      ? this.anchorMediaSec + (nowMs - this.anchorPerfMs) * 0.001
-      : this.currentSec;
-    const drift = positionSec - predicted;
+    const seq = typeof meta?.timelineSeq === 'number' ? meta.timelineSeq : -1;
+    const calibrated = Boolean(meta?.positionCalibrated);
+    const trackKey = meta?.trackKey || '';
 
-    if (!isPlaying || !this.playing || Math.abs(drift) > 0.48) {
-      // Immediate snap on play/pause state switch or user seek
-      this.anchorMediaSec = Math.max(0, positionSec);
-      this.anchorPerfMs = nowMs;
-      this.currentSec = this.anchorMediaSec;
-    } else {
-      // Gentle phase lock to eliminate visible jitter while staying tight with Apple Music
-      const corrected = predicted + drift * 0.28;
-      this.anchorMediaSec = Math.max(0, corrected);
-      this.anchorPerfMs = nowMs;
-      this.currentSec = this.anchorMediaSec;
+    // Advance currentSec cleanly up to nowMs before evaluating drift
+    if (this.playing) {
+      this.getRawTime(nowMs);
     }
 
+    if (trackKey && trackKey !== this.lastExternalTrackKey) {
+      this.lastExternalTrackKey = trackKey;
+      this.lastExternalSeq = seq;
+      this.seekGuardUntilPerfMs = 0;
+      this.hardSnapExternal(positionSec, nowMs, calibrated);
+      this.playing = isPlaying;
+      return;
+    }
+
+    // 1. Optimistic seek guard: suppress stale pre-seek SMTC snapshots for up to 2.2s
+    if (this.seekGuardUntilPerfMs > nowMs) {
+      const seekElapsed = (nowMs - this.seekGuardStartPerfMs) * 0.001;
+      const expected = isPlaying ? this.seekGuardTargetSec + seekElapsed : this.seekGuardTargetSec;
+      const seqMoved = seq >= 0 && seq !== this.seekGuardPreSeq;
+      const tol = calibrated ? 0.65 : 1.25;
+      if (seqMoved && Math.abs(positionSec - expected) <= tol) {
+        this.seekGuardUntilPerfMs = 0;
+        this.externalTargetAnchorSec = Math.max(0, positionSec);
+        this.externalTargetAnchorPerfMs = nowMs;
+        this.hasExternalTarget = true;
+        this.externalCalibrated = calibrated;
+        this.lastExternalSeq = seq;
+      } else {
+        this.playing = isPlaying;
+        return;
+      }
+    }
+
+    // 2. Identical SMTC timelineSeq while continuously playing -> leave PLL target untouched!
+    if (isPlaying && this.playing && seq >= 0 && seq === this.lastExternalSeq && this.hasExternalTarget) {
+      return;
+    }
+
+    const drift = positionSec - this.currentSec;
+
+    if (!isPlaying || !this.playing) {
+      // Immediate snap on play/pause state transition (or initial start)
+      this.hardSnapExternal(positionSec, nowMs, calibrated);
+    } else if (Math.abs(drift) > 1.85) {
+      // Genuine user seek in Apple Music -> snap immediately
+      this.hardSnapExternal(positionSec, nowMs, calibrated);
+    } else if (calibrated) {
+      // Update PLL reference target ONLY — getRawTime() smoothly rate-slews with zero backward jump!
+      this.externalTargetAnchorSec = Math.max(0, positionSec);
+      this.externalTargetAnchorPerfMs = nowMs;
+      this.hasExternalTarget = true;
+      this.externalCalibrated = true;
+    } else if (!this.externalCalibrated) {
+      // Uncalibrated initial convergence: update PLL target smoothly (never hard-snap backwards!)
+      this.externalTargetAnchorSec = Math.max(0, positionSec);
+      this.externalTargetAnchorPerfMs = nowMs;
+      this.hasExternalTarget = true;
+    }
+    // If already calibrated and incoming update is uncalibrated within 1.85s: ignore coarse sample
+
+    if (seq >= 0) {
+      this.lastExternalSeq = seq;
+    }
     this.playing = isPlaying;
+  }
+
+  private clearStallWatchdog(): void {
+    if (this.stallWatchdogTimer !== null) {
+      window.clearTimeout(this.stallWatchdogTimer);
+      this.stallWatchdogTimer = null;
+    }
+  }
+
+  private scheduleStallRecovery(audio: HTMLAudioElement): void {
+    this.clearStallWatchdog();
+    if (!this.playing || this.mode !== 'audio' || this.audioEl !== audio) return;
+    if (this.stallRetryCount >= 3) return;
+
+    const stuckTime = audio.currentTime;
+    this.stallWatchdogTimer = window.setTimeout(() => {
+      this.stallWatchdogTimer = null;
+      if (!this.playing || this.mode !== 'audio' || this.audioEl !== audio) return;
+      if (Math.abs(audio.currentTime - stuckTime) > 0.08 && !audio.paused && audio.readyState >= 3) {
+        this.audioBuffering = false;
+        this.stallRetryCount = 0;
+        return;
+      }
+      this.stallRetryCount++;
+      const resumeAt = Math.max(0, Math.min(Math.max(0, this.duration - 0.5), audio.currentTime + 0.02));
+      try {
+        audio.currentTime = resumeAt;
+        void audio.play().catch(() => {});
+      } catch {
+        // ignore
+      }
+    }, 2800);
   }
 
   public loadAudio(objectUrl: string, fallbackDuration = 180): Promise<number> {
     this.teardownAudio();
+    const nowMs = performance.now();
     this.mode = 'audio';
+    this.audioSrc = objectUrl;
+    this.audioBuffering = false;
+    this.stallRetryCount = 0;
     this.playing = false;
     this.currentSec = 0;
     this.anchorMediaSec = 0;
-    this.anchorPerfMs = performance.now();
+    this.anchorPerfMs = nowMs;
+    this.lastTickPerfMs = nowMs;
 
     const audio = new Audio();
     audio.src = objectUrl;
     audio.preload = 'auto';
     audio.crossOrigin = 'anonymous';
+    audio.volume = this.volume;
+    audio.muted = this.muted;
+
+    audio.addEventListener('durationchange', () => {
+      if (this.audioEl !== audio) return;
+      if (Number.isFinite(audio.duration) && audio.duration > 1) {
+        this.duration = audio.duration;
+      }
+    });
+
+    audio.addEventListener('playing', () => {
+      if (this.audioEl !== audio) return;
+      this.audioBuffering = false;
+      this.stallRetryCount = 0;
+      this.clearStallWatchdog();
+      const t = audio.currentTime;
+      const now = performance.now();
+      this.anchorMediaSec = t;
+      this.anchorPerfMs = now;
+      this.lastTickPerfMs = now;
+      this.currentSec = t;
+      if (!this.playing) {
+        this.playing = true;
+        this.onPlayingChangeCb?.(true);
+      }
+    });
+
+    audio.addEventListener('waiting', () => {
+      if (this.audioEl !== audio) return;
+      this.audioBuffering = true;
+      const now = performance.now();
+      this.currentSec = audio.currentTime;
+      this.anchorMediaSec = audio.currentTime;
+      this.anchorPerfMs = now;
+      this.lastTickPerfMs = now;
+      this.scheduleStallRecovery(audio);
+    });
+
+    audio.addEventListener('stalled', () => {
+      if (this.audioEl !== audio) return;
+      if (this.playing && audio.readyState < 3) {
+        this.audioBuffering = true;
+        this.scheduleStallRecovery(audio);
+      }
+    });
+
+    audio.addEventListener('canplay', () => {
+      if (this.audioEl !== audio) return;
+      if (this.playing && audio.paused) {
+        void audio.play().catch(() => {});
+      }
+    });
+
+    audio.addEventListener('error', () => {
+      if (this.audioEl !== audio) return;
+      if (this.playing && this.stallRetryCount < 2 && this.audioSrc) {
+        this.stallRetryCount++;
+        const resumeAt = Math.max(0, this.currentSec);
+        window.setTimeout(() => {
+          if (this.audioEl !== audio || !this.playing) return;
+          try {
+            audio.load();
+            audio.currentTime = resumeAt;
+            void audio.play().catch(() => {});
+          } catch {}
+        }, 650);
+      }
+    });
+
     audio.addEventListener('ended', () => {
+      if (this.audioEl !== audio) return;
+      this.clearStallWatchdog();
+      this.audioBuffering = false;
       this.playing = false;
       this.currentSec = this.duration;
+      this.onPlayingChangeCb?.(false);
       this.onEndedCb?.();
     });
+
     this.audioEl = audio;
 
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (dur: number) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(metaTimer);
+        this.duration = dur;
+        resolve(dur);
+      };
       const done = () => {
         const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : fallbackDuration;
-        this.duration = d;
-        resolve(d);
+        finish(d);
       };
+      const metaTimer = window.setTimeout(() => finish(fallbackDuration), 4000);
+      if (audio.readyState >= 1) {
+        done();
+        return;
+      }
       audio.addEventListener('loadedmetadata', done, { once: true });
-      audio.addEventListener(
-        'error',
-        () => {
-          this.duration = fallbackDuration;
-          resolve(fallbackDuration);
-        },
-        { once: true }
-      );
+      audio.addEventListener('error', () => finish(fallbackDuration), { once: true });
     });
   }
 
@@ -158,7 +415,8 @@ export class PlaybackClock {
     if (!AudioCtx) return;
     this.audioCtx = new AudioCtx();
     this.masterGain = this.audioCtx.createGain();
-    this.masterGain.gain.value = this.synthEnabled ? 0.14 : 0.0001;
+    this.masterGain.gain.value =
+      this.synthEnabled && !this.muted ? Math.max(0.0001, 0.16 * this.volume) : 0.0001;
     this.masterGain.connect(this.audioCtx.destination);
   }
 
@@ -209,23 +467,36 @@ export class PlaybackClock {
   }
 
   public play(): void {
+    const nowMs = performance.now();
     if (this.mode === 'external') {
       this.playing = true;
-      this.anchorPerfMs = performance.now();
+      this.anchorPerfMs = nowMs;
+      this.lastTickPerfMs = nowMs;
       this.anchorMediaSec = this.currentSec;
+      this.externalTargetAnchorSec = this.currentSec;
+      this.externalTargetAnchorPerfMs = nowMs;
       return;
     }
     if (this.currentSec >= this.duration - 0.05) {
       this.seek(0);
     }
     this.playing = true;
-    this.anchorPerfMs = performance.now();
+    this.anchorPerfMs = nowMs;
+    this.lastTickPerfMs = nowMs;
     this.anchorMediaSec = this.currentSec;
 
     if (this.mode === 'audio' && this.audioEl) {
-      this.audioEl.currentTime = this.currentSec;
-      void this.audioEl.play().catch(() => {
-        this.playing = false;
+      const audio = this.audioEl;
+      if (Math.abs(audio.currentTime - this.currentSec) > 0.08) {
+        try {
+          audio.currentTime = this.currentSec;
+        } catch {}
+      }
+      void audio.play().catch(() => {
+        if (this.audioEl === audio) {
+          this.playing = false;
+          this.onPlayingChangeCb?.(false);
+        }
       });
     } else {
       this.ensureSynthContext();
@@ -236,6 +507,8 @@ export class PlaybackClock {
 
   public pause(): void {
     if (!this.playing) return;
+    this.clearStallWatchdog();
+    this.audioBuffering = false;
     this.currentSec = this.getRawTime();
     this.playing = false;
     if (this.mode === 'audio' && this.audioEl) {
@@ -254,13 +527,33 @@ export class PlaybackClock {
 
   public seek(sec: number): void {
     const clamped = Math.max(0, Math.min(this.duration, sec));
+    const nowMs = performance.now();
     this.currentSec = clamped;
     this.anchorMediaSec = clamped;
-    this.anchorPerfMs = performance.now();
+    this.anchorPerfMs = nowMs;
+    this.lastTickPerfMs = nowMs;
     this.lastChordStep = -1;
     this.lastBeatStep = -1;
+    if (this.mode === 'external') {
+      this.externalTargetAnchorSec = clamped;
+      this.externalTargetAnchorPerfMs = nowMs;
+      this.hasExternalTarget = true;
+      this.seekGuardTargetSec = clamped;
+      this.seekGuardStartPerfMs = nowMs;
+      this.seekGuardUntilPerfMs = nowMs + 2200;
+      this.seekGuardPreSeq = this.lastExternalSeq;
+      this.externalCalibrated = false;
+    }
     if (this.mode === 'audio' && this.audioEl) {
-      this.audioEl.currentTime = clamped;
+      this.stallRetryCount = 0;
+      this.audioBuffering = false;
+      this.clearStallWatchdog();
+      try {
+        this.audioEl.currentTime = clamped;
+      } catch {}
+      if (this.playing && this.audioEl.paused) {
+        void this.audioEl.play().catch(() => {});
+      }
     }
   }
 
@@ -276,33 +569,60 @@ export class PlaybackClock {
     return this.mode;
   }
 
+  public getAudioSrc(): string {
+    return this.mode === 'audio' ? this.audioSrc : '';
+  }
+
   /**
-   * Raw media playback time (used for progress bar display).
+   * Raw media playback time (strictly monotonic during continuous playback -> zero lyric twitching).
    */
   public getRawTime(nowPerfMs = performance.now()): number {
-    if (!this.playing) return this.currentSec;
+    if (!this.playing) {
+      this.lastTickPerfMs = nowPerfMs;
+      return this.currentSec;
+    }
+
+    const dtSec = Math.max(0, Math.min(0.12, (nowPerfMs - this.lastTickPerfMs) * 0.001));
+    this.lastTickPerfMs = nowPerfMs;
 
     if (this.mode === 'external') {
-      const elapsed = (nowPerfMs - this.anchorPerfMs) * 0.001;
-      const t = Math.max(0, Math.min(this.duration, this.anchorMediaSec + elapsed));
-      this.currentSec = t;
-      return t;
+      let rate = 1.0;
+      if (this.hasExternalTarget) {
+        const targetNow =
+          this.externalTargetAnchorSec + (nowPerfMs - this.externalTargetAnchorPerfMs) * 0.001;
+        const err = targetNow - this.currentSec;
+        if (Math.abs(err) > 0.025) {
+          // Smooth strictly-positive PLL rate slewing [0.84x .. 1.22x]:
+          // gently catches up or yields without EVER stepping backwards!
+          rate = Math.max(0.84, Math.min(1.22, 1.0 + err * 0.72));
+        }
+      }
+      const next = Math.max(this.currentSec, Math.min(this.duration, this.currentSec + dtSec * rate));
+      this.currentSec = next;
+      return next;
     }
 
     if (this.mode === 'audio' && this.audioEl) {
-      const predicted = this.anchorMediaSec + (nowPerfMs - this.anchorPerfMs) * 0.001;
       const reported = this.audioEl.currentTime;
-      const drift = reported - predicted;
-
-      if (Math.abs(drift) > 0.14) {
+      if (this.audioBuffering || this.audioEl.paused || this.audioEl.readyState < 2) {
         this.anchorMediaSec = reported;
         this.anchorPerfMs = nowPerfMs;
         this.currentSec = reported;
-      } else {
-        const corrected = predicted + drift * 0.08;
-        this.anchorMediaSec = corrected;
+        return reported;
+      }
+
+      const drift = reported - this.currentSec;
+      if (Math.abs(drift) > 0.22) {
+        this.currentSec = reported;
+        this.anchorMediaSec = reported;
         this.anchorPerfMs = nowPerfMs;
-        this.currentSec = Math.max(0, Math.min(this.duration, corrected));
+      } else {
+        // Strictly monotonic smooth rate lock to HTMLAudioElement (zero sub-frame micro-twitch)
+        const rate = Math.abs(drift) > 0.015 ? Math.max(0.9, Math.min(1.12, 1.0 + drift * 2.2)) : 1.0;
+        const next = Math.max(this.currentSec, Math.min(this.duration, this.currentSec + dtSec * rate));
+        this.currentSec = next;
+        this.anchorMediaSec = next;
+        this.anchorPerfMs = nowPerfMs;
       }
       return this.currentSec;
     }
@@ -312,6 +632,7 @@ export class PlaybackClock {
     if (t >= this.duration) {
       this.currentSec = this.duration;
       this.playing = false;
+      this.onPlayingChangeCb?.(false);
       this.onEndedCb?.();
       return this.duration;
     }
@@ -343,6 +664,10 @@ export class PlaybackClock {
   }
 
   private teardownAudio(): void {
+    this.clearStallWatchdog();
+    this.audioBuffering = false;
+    this.stallRetryCount = 0;
+    this.audioSrc = '';
     if (this.audioEl) {
       this.audioEl.pause();
       this.audioEl.src = '';

@@ -1,16 +1,68 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { normalizeTrackQuery, resolveAutoLyrics } from './lyricsFetcher.mjs';
+import { LYRIC_SOURCE_PREFS, normalizeTrackQuery, resolveAutoLyrics } from './lyricsFetcher.mjs';
+import {
+  exportLibraryBundle,
+  importLibraryBundle,
+  loadLibraryState,
+  recordRecentTrack,
+  setFavoriteTrack,
+} from './libraryStore.mjs';
+import { createMacOsMusicWorker } from './macosMusicWorker.mjs';
+import {
+  fetchNeteaseDetail,
+  fetchNeteaseHome,
+  fetchNeteaseLikedIds,
+  fetchNeteaseUserPlaylists,
+  normalizeNeteaseCookie,
+  pollNeteaseQrLogin,
+  resolveNeteaseStream,
+  searchNeteaseCatalog,
+  setNeteaseTrackLiked,
+  startNeteaseQrLogin,
+  verifyNeteaseAccount,
+} from './neteaseService.mjs';
+import {
+  hasMismatchedEditionTag,
+  normalize as normalizeMatchKey,
+  toSimplifiedChinese,
+} from './providers/tcrrryMatch.mjs';
+import {
+  fetchQqDetail,
+  fetchQqHome,
+  fetchQqUserPlaylists,
+  pollQqQrLogin,
+  resolveQqStream,
+  searchQqCatalog,
+  startQqQrLogin,
+  verifyQqAccount,
+} from './qqService.mjs';
+import { getPublicSettings, loadSettings, saveSettings, VALID_STOREFRONTS } from './settingsStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = path.join(__dirname, 'smtc-worker.ps1');
 const CMD_FILE = path.join(__dirname, '.smtc-cmd.txt');
 const PORT = Number(process.env.BRIDGE_PORT || 5174);
 
+const DEFAULT_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const ALLOWED_ARTWORK_HOSTS = [
+  '.music.126.net',
+  'music.126.net',
+  '.gtimg.cn',
+  '.qq.com',
+  '.qpic.cn',
+  '.mzstatic.com',
+  '.apple.com',
+];
+
 let workerProc = null;
+let macWorker = null;
 let latestState = {
   connected: false,
   hasSession: false,
@@ -18,8 +70,41 @@ let latestState = {
 };
 let latestCoverDataUrl = null;
 let lastTrackKey = '';
+let cmdSeq = 0;
+const pendingCmdAcks = new Map();
 
 const sseClients = new Set();
+
+// Short-lived cache for resolved audio stream URLs (key -> { stream, expiresAt })
+const streamUrlCache = new Map();
+// Short-lived verified account cache
+let accountStatusCache = {
+  netease: null,
+  qq: null,
+  neteaseCookieRef: null,
+  qqCookieRef: null,
+};
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
+}
+
+function projectLatestState() {
+  if (!latestState.hasSession || !latestState.isPlaying || !latestState.serverTimeMs) {
+    return latestState;
+  }
+  const nowMs = Date.now();
+  const dt = Math.max(0, Math.min(3600, (nowMs - latestState.serverTimeMs) * 0.001));
+  const dur = Number(latestState.durationSec) || 0;
+  const rawProjected = (Number(latestState.positionSec) || 0) + dt;
+  const positionSec = dur > 0 ? Math.min(dur, rawProjected) : rawProjected;
+  return {
+    ...latestState,
+    positionSec: Number(positionSec.toFixed(4)),
+    serverTimeMs: nowMs,
+  };
+}
 
 function broadcastState(state) {
   const payload = `data: ${JSON.stringify(state)}\n\n`;
@@ -32,7 +117,55 @@ function broadcastState(state) {
   }
 }
 
+function handleWorkerSnapshot(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.hasSession) {
+    const norm = normalizeTrackQuery(msg.title, msg.artist, msg.album);
+    msg.cleanTitle = norm.title;
+    msg.cleanArtist = norm.artist;
+    msg.cleanAlbum = norm.album;
+
+    if (msg.coverChanged || msg.trackKey !== lastTrackKey) {
+      lastTrackKey = msg.trackKey;
+      latestCoverDataUrl = msg.coverDataUrl || null;
+    }
+    const outgoing = { ...msg };
+    if (!msg.coverChanged) {
+      delete outgoing.coverDataUrl;
+    }
+    latestState = { ...msg, coverDataUrl: latestCoverDataUrl };
+    broadcastState(outgoing);
+  } else {
+    lastTrackKey = '';
+    latestCoverDataUrl = null;
+    latestState = msg;
+    broadcastState(msg);
+  }
+}
+
 function startSmtcWorker() {
+  if (process.platform === 'darwin') {
+    if (macWorker) return;
+    console.log('[bridge] Starting native macOS Music.app sync worker (osascript)...');
+    macWorker = createMacOsMusicWorker({
+      onSnapshot: handleWorkerSnapshot,
+      onError: (errMsg) => {
+        console.warn('[macos-music-worker]', errMsg);
+      },
+    });
+    return;
+  }
+
+  if (process.platform !== 'win32') {
+    console.log(`[bridge] Native SMTC/Music.app sync is not enabled on platform "${process.platform}". NetEase/QQ/Lyrics services remain active.`);
+    latestState = {
+      connected: true,
+      hasSession: false,
+      serverTimeMs: Date.now(),
+    };
+    return;
+  }
+
   if (workerProc) return;
 
   console.log('[bridge] Spawning Windows WinRT SMTC worker...');
@@ -40,7 +173,7 @@ function startSmtcWorker() {
     'powershell.exe',
     ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WORKER_SCRIPT, '-CmdFile', CMD_FILE],
     {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     }
   );
@@ -59,34 +192,21 @@ function startSmtcWorker() {
       if (!trimmed.startsWith('{')) continue;
       try {
         const msg = JSON.parse(trimmed);
+        if (msg.type === 'cmd_ack' && msg.id) {
+          const waiter = pendingCmdAcks.get(msg.id);
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            pendingCmdAcks.delete(msg.id);
+            waiter.resolve(msg);
+          }
+          continue;
+        }
         if (msg.error) {
           console.error('[smtc-worker] Error:', msg.error);
           continue;
         }
 
-        if (msg.hasSession) {
-          const norm = normalizeTrackQuery(msg.title, msg.artist, msg.album);
-          msg.cleanTitle = norm.title;
-          msg.cleanArtist = norm.artist;
-          msg.cleanAlbum = norm.album;
-
-          if (msg.coverChanged || msg.trackKey !== lastTrackKey) {
-            lastTrackKey = msg.trackKey;
-            latestCoverDataUrl = msg.coverDataUrl || null;
-          }
-          // Keep coverUrl cached in latestState for new SSE clients, but omit duplicate base64 on heartbeats
-          const outgoing = { ...msg };
-          if (!msg.coverChanged) {
-            delete outgoing.coverDataUrl;
-          }
-          latestState = { ...msg, coverDataUrl: latestCoverDataUrl };
-          broadcastState(outgoing);
-        } else {
-          lastTrackKey = '';
-          latestCoverDataUrl = null;
-          latestState = msg;
-          broadcastState(msg);
-        }
+        handleWorkerSnapshot(msg);
       } catch {
         // ignore non-json log line
       }
@@ -101,35 +221,71 @@ function startSmtcWorker() {
 
   proc.on('exit', (code) => {
     console.warn(`[bridge] SMTC worker exited (code=${code}), restarting in 2s...`);
+    for (const [id, waiter] of pendingCmdAcks.entries()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({ ok: false, method: 'none', reason: 'WORKER_EXITED' });
+      pendingCmdAcks.delete(id);
+    }
     workerProc = null;
     setTimeout(startSmtcWorker, 2000);
   });
 }
 
-function sendControl(action, positionSec) {
-  if (!workerProc) return false;
-  let cmd = '';
-  if (action === 'toggle') cmd = 'TOGGLE_PLAY';
-  else if (action === 'next') cmd = 'NEXT';
-  else if (action === 'prev') cmd = 'PREV';
-  else if (action === 'seek' && typeof positionSec === 'number') {
-    cmd = `SEEK:${Math.max(0, positionSec).toFixed(3)}`;
+function sendControlAsync(payload = {}) {
+  const action = String(payload.action || '').trim();
+  if (!action) {
+    return Promise.resolve({ ok: false, method: 'none', reason: 'MISSING_ACTION' });
   }
-  if (!cmd) return false;
-  try {
-    fs.appendFileSync(CMD_FILE, `${cmd}\n`, 'utf8');
-    return true;
-  } catch {
-    return false;
+  if (macWorker) {
+    return macWorker.sendControl(payload);
   }
+  if (!workerProc) {
+    return Promise.resolve({ ok: false, method: 'none', reason: 'WORKER_OFFLINE' });
+  }
+  const id = `cmd-${++cmdSeq}-${Date.now()}`;
+  const msg = {
+    id,
+    action,
+    ...(typeof payload.positionSec === 'number' ? { positionSec: Math.max(0, payload.positionSec) } : {}),
+    ...(typeof payload.volume === 'number' ? { volume: Math.max(0, Math.min(1, payload.volume)) } : {}),
+    ...(typeof payload.muted === 'boolean' ? { muted: payload.muted } : {}),
+    ...(typeof payload.shuffle === 'boolean' ? { shuffle: payload.shuffle } : {}),
+    ...(typeof payload.repeatMode === 'string' ? { repeatMode: payload.repeatMode } : {}),
+    ...(Array.isArray(payload.titles) ? { titles: payload.titles } : {}),
+    ...(Array.isArray(payload.albums) ? { albums: payload.albums } : {}),
+    ...(typeof payload.maxWaitMs === 'number' ? { maxWaitMs: payload.maxWaitMs } : {}),
+  };
+
+  const timeoutMs =
+    action === 'play_track' ? Math.max(5500, Number(payload.maxWaitMs || 4200) + 2200) : 4500;
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingCmdAcks.delete(id);
+      resolve({ ok: false, method: 'none', reason: 'TIMEOUT' });
+    }, timeoutMs);
+
+    pendingCmdAcks.set(id, { resolve, timer });
+    try {
+      if (workerProc.stdin && !workerProc.stdin.destroyed) {
+        workerProc.stdin.write(`${JSON.stringify(msg)}\n`);
+      } else {
+        fs.appendFileSync(CMD_FILE, `${JSON.stringify(msg)}\n`, 'utf8');
+      }
+    } catch (err) {
+      clearTimeout(timer);
+      pendingCmdAcks.delete(id);
+      resolve({ ok: false, method: 'none', reason: err?.message || 'WRITE_FAILED' });
+    }
+  });
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 262144) {
   return new Promise((resolve) => {
     let data = '';
     req.on('data', (c) => {
       data += c;
-      if (data.length > 65536) req.destroy();
+      if (data.length > maxBytes) req.destroy();
     });
     req.on('end', () => {
       try {
@@ -141,10 +297,427 @@ function readJsonBody(req) {
   });
 }
 
+async function getAccountStatuses(forceRefresh = false) {
+  const settings = loadSettings();
+  const tasks = [];
+
+  const needNe =
+    forceRefresh || !accountStatusCache.netease || accountStatusCache.neteaseCookieRef !== settings.neteaseCookie;
+  const needQq =
+    forceRefresh || !accountStatusCache.qq || accountStatusCache.qqCookieRef !== settings.qqCookie;
+
+  if (needNe) {
+    tasks.push(
+      verifyNeteaseAccount(settings.neteaseCookie)
+        .then((info) => {
+          accountStatusCache.netease = info;
+          accountStatusCache.neteaseCookieRef = settings.neteaseCookie;
+        })
+        .catch((err) => {
+          accountStatusCache.netease = {
+            loggedIn: false,
+            uid: 0,
+            nickname: '',
+            avatarUrl: '',
+            isVip: false,
+            vipLabel: '',
+            message: err.message || '网易云账号验证失败',
+          };
+          accountStatusCache.neteaseCookieRef = settings.neteaseCookie;
+        })
+    );
+  }
+
+  if (needQq) {
+    tasks.push(
+      verifyQqAccount(settings.qqCookie)
+        .then((info) => {
+          accountStatusCache.qq = info;
+          accountStatusCache.qqCookieRef = settings.qqCookie;
+        })
+        .catch((err) => {
+          accountStatusCache.qq = {
+            loggedIn: false,
+            uin: '',
+            nickname: '',
+            avatarUrl: '',
+            hasKey: false,
+            message: err.message || 'QQ 音乐账号验证失败',
+          };
+          accountStatusCache.qqCookieRef = settings.qqCookie;
+        })
+    );
+  }
+
+  if (tasks.length) await Promise.all(tasks);
+  return {
+    netease: accountStatusCache.netease,
+    qq: accountStatusCache.qq,
+  };
+}
+
+async function resolveCachedStream(backend, id, mediaMid = '', forceRefresh = false) {
+  const settings = loadSettings();
+  const quality = backend === 'qq' ? settings.qqQuality : settings.neteaseQuality;
+  const key = `${backend}|${id}|${mediaMid}|${quality}`;
+  if (!forceRefresh) {
+    const cached = streamUrlCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.stream;
+    }
+  } else {
+    streamUrlCache.delete(key);
+  }
+
+  const stream =
+    backend === 'qq'
+      ? await resolveQqStream(id, mediaMid, quality, settings.qqCookie)
+      : await resolveNeteaseStream(id, quality, settings.neteaseCookie);
+
+  streamUrlCache.set(key, { stream, expiresAt: Date.now() + 8 * 60 * 1000 });
+  if (streamUrlCache.size > 60) {
+    const oldest = streamUrlCache.keys().next().value;
+    if (oldest) streamUrlCache.delete(oldest);
+  }
+  return stream;
+}
+
+function normalizeAppleMusicDeepLink(rawUrl, targetStorefront = 'cn') {
+  const sf = VALID_STOREFRONTS.includes(targetStorefront) ? targetStorefront : 'cn';
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    if (u.protocol !== 'https:' && u.protocol !== 'http:' && u.protocol !== 'music:') return '';
+    if (u.hostname.toLowerCase() !== 'music.apple.com') return '';
+    // Rewrite /hk/ or /tw/ storefront segment to user's configured storefront (e.g. /cn/) so local Apple Music opens natively
+    let pathname = u.pathname || '/';
+    pathname = pathname.replace(/^\/(cn|hk|tw|us|jp|gb|sg|kr)\//i, `/${sf}/`);
+    const search = u.search ? u.search.replace(/([?&])uo=\d+&?/i, '$1').replace(/[?&]$/, '') : '';
+    return `music://music.apple.com${pathname}${search}`;
+  } catch {
+    return '';
+  }
+}
+
+const UNOFFICIAL_UPLOAD_TAGS = ['正式版', '完整版', '纯享版', '热播', '抖音', '原版', '高音质', '0.8', '1.2'];
+
+function scoreTrackCandidate(cand, refTitle, refArtist, refAlbum, refDurSec) {
+  const refT = normalizeMatchKey(refTitle);
+  const candT = normalizeMatchKey(cand?.title || '');
+  if (!refT || !candT) return -1e9;
+
+  if (hasMismatchedEditionTag(refTitle, refAlbum, { title: cand.title, album: cand.album })) {
+    return -200;
+  }
+
+  const refRawLow = toSimplifiedChinese(String(refTitle || '')).normalize('NFKC').toLowerCase().trim();
+  const candRawLow = toSimplifiedChinese(String(cand?.title || '')).normalize('NFKC').toLowerCase().trim();
+
+  let score = 0;
+  if (candRawLow === refRawLow) score += 155;
+  else if (candT === refT) score += 120;
+  else if (candT.includes(refT) || refT.includes(candT)) score += 62;
+  else return -100;
+
+  // Penalize unofficial re-uploads like "青花瓷（正式版）" when not in reference
+  for (const tag of UNOFFICIAL_UPLOAD_TAGS) {
+    if (candRawLow.includes(tag) && !refRawLow.includes(tag)) {
+      score -= 65;
+    }
+  }
+
+  const splitArtists = (s) =>
+    toSimplifiedChinese(String(s || ''))
+      .toLowerCase()
+      .split(/[/,&、，]+/)
+      .map((x) => normalizeMatchKey(x))
+      .filter((x) => x.length >= 1);
+
+  const refTokens = splitArtists(refArtist);
+  const candTokens = splitArtists(cand?.artist || '');
+  const refAFull = normalizeMatchKey(refArtist);
+  const candAFull = normalizeMatchKey(cand?.artist || '');
+
+  if (refTokens.length > 0 && candTokens.length > 0) {
+    if (candAFull === refAFull) {
+      score += 125;
+    } else {
+      let hits = 0;
+      for (const tok of refTokens) {
+        if (candTokens.some((c) => c === tok || (tok.length >= 2 && c.includes(tok)))) hits += 1;
+      }
+      if (hits > 0) {
+        const extraArtists = Math.max(0, candTokens.length - refTokens.length);
+        score += 70 + Math.min(25, hits * 10) - extraArtists * 40;
+      } else {
+        score -= 80;
+      }
+    }
+    // Slight penalty for spammy artist spoofing like "周杰伦."
+    if (/\.\s*($|\/)/.test(String(cand?.artist || ''))) {
+      score -= 45;
+    }
+  }
+
+  const candDur = Number(cand?.durationSec || 0);
+  if (refDurSec > 20 && candDur > 20) {
+    const diff = Math.abs(candDur - refDurSec);
+    if (diff <= 3) score += 50;
+    else if (diff <= 7) score += 25;
+    else if (diff <= 14) score += 5;
+    else if (diff > 25) score -= 60;
+  }
+
+  const refAlb = normalizeMatchKey(refAlbum);
+  const candAlb = normalizeMatchKey(cand?.album || '');
+  if (refAlb && candAlb) {
+    if (candAlb === refAlb) score += 45;
+    else if (candAlb.includes(refAlb) || refAlb.includes(candAlb)) score += 25;
+  }
+
+  return score;
+}
+
+async function resolveCrossPlatformFallback({ title, artist, album = '', durationSec = 0, excludeBackend = '' }) {
+  const cleanTitle = toSimplifiedChinese(String(title || '').trim());
+  const cleanArtist = toSimplifiedChinese(String(artist || '').trim());
+  if (!cleanTitle) return null;
+
+  const settings = loadSettings();
+  const query = cleanArtist ? `${cleanTitle} ${cleanArtist.split(/[/,&、，]/)[0].trim()}` : cleanTitle;
+
+  const targetBackends =
+    excludeBackend === 'netease'
+      ? ['qq']
+      : excludeBackend === 'qq'
+        ? ['netease']
+        : ['qq', 'netease'];
+
+  const searchResults = await Promise.allSettled(
+    targetBackends.map(async (target) => {
+      const searched =
+        target === 'qq'
+          ? await searchQqCatalog(query, settings.qqCookie)
+          : await searchNeteaseCatalog(query, settings.neteaseCookie);
+      return (searched?.songs || []).map((song) => ({
+        target,
+        song,
+        score: scoreTrackCandidate(song, cleanTitle, cleanArtist, album, durationSec),
+      }));
+    })
+  );
+
+  // Rank candidates globally across all target platforms so genuine official studio versions beat pirate covers!
+  const ranked = searchResults
+    .flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
+    .filter((x) => x.score >= 120)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 6);
+
+  let bestTrialFallback = null;
+
+  for (const { target, song } of ranked) {
+    try {
+      const stream = await resolveCachedStream(target, song.rawId, song.mediaMid || '', false);
+      if (stream?.url) {
+        const payload = {
+          backend: target,
+          id: song.rawId,
+          mediaMid: song.mediaMid || '',
+          matchedTitle: song.title,
+          matchedArtist: song.artist,
+          stream,
+        };
+        if (!stream.isTrial) {
+          return payload;
+        }
+        if (!bestTrialFallback) {
+          bestTrialFallback = payload;
+        }
+      }
+    } catch {
+      // try next globally ranked candidate
+    }
+  }
+
+  return bestTrialFallback;
+}
+
+async function fetchItunesEntity(query, country, entity, limit = 20) {
+  const params = new URLSearchParams({
+    term: query,
+    media: 'music',
+    entity,
+    limit: String(limit),
+    country,
+  });
+  if (['cn', 'hk', 'tw', 'sg'].includes(country)) {
+    params.set('lang', 'zh_cn');
+  }
+  const url = `https://itunes.apple.com/search?${params.toString()}`;
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': DEFAULT_UA, Accept: 'application/json' },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!resp.ok) throw new Error(`iTunes Search HTTP ${resp.status}`);
+  const data = await resp.json();
+  return Array.isArray(data?.results) ? data.results : [];
+}
+
+async function lookupItunesLocalizedMeta(trackId, storefront = 'us') {
+  const id = String(trackId || '').replace(/^am:/i, '').trim();
+  if (!/^\d+$/.test(id)) return null;
+  const sf = VALID_STOREFRONTS.includes(storefront) ? storefront : 'us';
+  try {
+    const resp = await fetch(
+      `https://itunes.apple.com/lookup?id=${encodeURIComponent(id)}&country=${encodeURIComponent(sf)}`,
+      {
+        headers: { 'User-Agent': DEFAULT_UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(1800),
+      }
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const item = data?.results?.[0];
+    if (!item) return null;
+    return {
+      title: String(item.trackName || '').trim(),
+      album: String(item.collectionName || '').trim(),
+      trackViewUrl: String(item.trackViewUrl || item.collectionViewUrl || '').trim(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function searchItunesCatalog(query, storefront = 'cn') {
+  const q = String(query || '').trim();
+  if (!q) return { songs: [], playlists: [], albums: [], artists: [] };
+  const sf = VALID_STOREFRONTS.includes(storefront) ? storefront : 'cn';
+  const hasCjk = /[\u3400-\u9fff]/u.test(q);
+
+  // Apple retired iTunes Search under country=cn, and US storefront indexes many Chinese tracks under English titles.
+  // For Chinese queries, search hk -> tw first so genuine official Apple Music tracks & universal trackIds are found,
+  // while rewriting music:// deep links to the user's configured storefront (e.g., us / cn).
+  const regionChain =
+    sf === 'cn' || (hasCjk && (sf === 'us' || sf === 'gb'))
+      ? ['hk', 'tw', ...(sf !== 'cn' ? [sf] : []), 'us'].filter((v, i, a) => a.indexOf(v) === i)
+      : [sf, ...(sf !== 'hk' ? ['hk'] : []), ...(sf !== 'us' ? ['us'] : [])];
+
+  let songResults = [];
+  let albumResults = [];
+  let matchedRegion = sf;
+
+  for (const region of regionChain) {
+    try {
+      const [sRes, aRes] = await Promise.all([
+        fetchItunesEntity(q, region, 'song', 20),
+        fetchItunesEntity(q, region, 'album', 8).catch(() => []),
+      ]);
+      if (sRes.length > 0 || aRes.length > 0) {
+        songResults = sRes;
+        albumResults = aRes;
+        matchedRegion = region;
+        break;
+      }
+    } catch {
+      // try next storefront region
+    }
+  }
+
+  const songs = songResults
+    .filter((r) => r?.kind === 'song' && r?.trackId)
+    .map((r) => {
+      const viewUrl = String(r.trackViewUrl || r.collectionViewUrl || '').trim();
+      const appleMusicUrl = normalizeAppleMusicDeepLink(viewUrl, sf);
+      return {
+        id: `am:${r.trackId}`,
+        rawId: String(r.trackId),
+        backend: 'itunes',
+        title: String(r.trackName || ''),
+        artist: String(r.artistName || ''),
+        album: String(r.collectionName || ''),
+        durationSec: Math.round((Number(r.trackTimeMillis) || 0) / 1000),
+        artworkUrl: String(r.artworkUrl100 || '').replace(/100x100bb/i, '500x500bb'),
+        previewUrl: String(r.previewUrl || ''),
+        appleMusicUrl,
+        trackViewUrl: viewUrl,
+        traits: ['lossless'],
+      };
+    });
+
+  const albums = albumResults
+    .filter((r) => r?.collectionId && r?.collectionName)
+    .map((r) => {
+      const viewUrl = String(r.collectionViewUrl || '').trim();
+      return {
+        id: String(r.collectionId),
+        kind: 'am-album',
+        backend: 'itunes',
+        title: String(r.collectionName || ''),
+        subtitle: String(r.artistName || 'Apple Music'),
+        badge: `Apple Music · ${matchedRegion.toUpperCase()}`,
+        artworkUrl: String(r.artworkUrl100 || '').replace(/100x100bb/i, '500x500bb'),
+        appleMusicUrl: normalizeAppleMusicDeepLink(viewUrl, sf),
+      };
+    });
+
+  return { songs, playlists: [], albums, artists: [] };
+}
+
+function interleaveArrays(lists, maxTotal = 36) {
+  const out = [];
+  const maxLen = Math.max(0, ...lists.map((l) => l.length));
+  for (let i = 0; i < maxLen && out.length < maxTotal; i++) {
+    for (const list of lists) {
+      if (i < list.length && out.length < maxTotal) {
+        out.push(list[i]);
+      }
+    }
+  }
+  return out;
+}
+
+function launchAppleMusicDesktopUri(rawUrl, targetStorefront = 'cn') {
+  const safeUri = normalizeAppleMusicDeepLink(rawUrl, targetStorefront);
+  if (!safeUri) {
+    return Promise.resolve({ ok: false, error: '无效的 Apple Music 链接' });
+  }
+  return new Promise((resolve) => {
+    const onDone = (err) => {
+      if (err) {
+        resolve({ ok: false, error: err.message || '唤起 Apple Music 客户端失败', uri: safeUri });
+      } else {
+        resolve({ ok: true, uri: safeUri });
+      }
+    };
+    if (process.platform === 'darwin') {
+      execFile('open', [safeUri], onDone);
+    } else if (process.platform === 'win32') {
+      execFile('rundll32.exe', ['url.dll,FileProtocolHandler', safeUri], { windowsHide: true }, onDone);
+    } else {
+      execFile('xdg-open', [safeUri], onDone);
+    }
+  });
+}
+
+function isAllowedArtworkUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const host = u.hostname.toLowerCase();
+    return ALLOWED_ARTWORK_HOSTS.some((suffix) =>
+      suffix.startsWith('.') ? host.endsWith(suffix) : host === suffix
+    );
+  } catch {
+    return false;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -153,75 +726,809 @@ const server = http.createServer(async (req, res) => {
   }
 
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
+  const pathname = url.pathname;
 
-  if (url.pathname === '/api/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(
-      JSON.stringify({
+  try {
+    /* ==================== Health & SMTC ==================== */
+
+    if (pathname === '/api/health') {
+      sendJson(res, 200, {
         ok: true,
-        smtcRunning: Boolean(workerProc),
+        platform: process.platform,
+        smtcRunning: Boolean(workerProc || macWorker),
         hasSession: Boolean(latestState.hasSession),
         isAppleMusic: Boolean(latestState.isAppleMusic),
-      })
-    );
-    return;
+      });
+      return;
+    }
+
+    if (pathname === '/api/smtc/state') {
+      sendJson(res, 200, projectLatestState());
+      return;
+    }
+
+    if (pathname === '/api/smtc/stream') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      });
+      res.write(`data: ${JSON.stringify(projectLatestState())}\n\n`);
+      sseClients.add(res);
+      req.on('close', () => {
+        sseClients.delete(res);
+      });
+      return;
+    }
+
+    if (pathname === '/api/smtc/control' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const ack = await sendControlAsync(body);
+      sendJson(res, 200, {
+        ok: Boolean(ack?.ok),
+        method: ack?.method || 'none',
+        reason: ack?.reason || '',
+        detail: ack?.detail || '',
+        volume: ack?.volume ?? null,
+        muted: Boolean(ack?.muted),
+      });
+      return;
+    }
+
+    /* ==================== Local Favorites, Recent History & Cloud Like Sync ==================== */
+
+    if (pathname === '/api/library/state' && req.method === 'GET') {
+      const lib = loadLibraryState();
+      const settings = loadSettings();
+      const accounts = await getAccountStatuses(false);
+      let neteaseLikedIds = [];
+      if (accounts.netease?.loggedIn && accounts.netease.uid) {
+        neteaseLikedIds = await fetchNeteaseLikedIds(accounts.netease.uid, settings.neteaseCookie);
+      }
+      sendJson(res, 200, {
+        ok: true,
+        favorites: lib.favorites,
+        recent: lib.recent,
+        neteaseLikedIds,
+      });
+      return;
+    }
+
+    if (pathname === '/api/library/favorite' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const liked = Boolean(body.liked);
+      const { state, track } = setFavoriteTrack(body.track, liked);
+      if (!track) {
+        sendJson(res, 400, { ok: false, error: 'Missing track metadata' });
+        return;
+      }
+
+      let cloudSynced = false;
+      let cloudMessage = '';
+      const settings = loadSettings();
+      if (track.backend === 'netease' && track.rawId) {
+        const accounts = await getAccountStatuses(false);
+        if (accounts.netease?.loggedIn && accounts.netease.uid) {
+          const neRes = await setNeteaseTrackLiked(
+            track.rawId,
+            liked,
+            accounts.netease.uid,
+            settings.neteaseCookie
+          );
+          cloudSynced = Boolean(neRes.ok);
+          cloudMessage = cloudSynced
+            ? liked
+              ? '已同步至网易云「我喜欢的音乐」'
+              : '已从网易云「我喜欢的音乐」移除'
+            : '';
+        }
+      } else if (track.backend === 'smtc') {
+        // Also attempt gentle UIA favorite toggle in Apple Music if window is open (never fails local favorite)
+        const smtcRes = await sendControlAsync({ action: 'favorite' }).catch(() => ({ ok: false }));
+        if (smtcRes?.ok) {
+          cloudSynced = true;
+          cloudMessage = liked ? '已收藏至本地并同步至 Apple Music' : '已取消收藏';
+        }
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        liked,
+        cloudSynced,
+        cloudMessage,
+        favorites: state.favorites,
+      });
+      return;
+    }
+
+    if (pathname === '/api/library/recent' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const state = recordRecentTrack(body.track);
+      sendJson(res, 200, {
+        ok: true,
+        recent: state.recent,
+      });
+      return;
+    }
+
+    if (pathname === '/api/library/export' && req.method === 'GET') {
+      const bundle = exportLibraryBundle();
+      if (url.searchParams.get('download') === '1') {
+        const dateStr = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="am-lyric-library-backup-${dateStr}.json"`,
+        });
+        res.end(JSON.stringify(bundle, null, 2));
+        return;
+      }
+      sendJson(res, 200, bundle);
+      return;
+    }
+
+    if (pathname === '/api/library/import' && req.method === 'POST') {
+      const body = await readJsonBody(req, 4 * 1024 * 1024);
+      const bundle = body?.bundle && typeof body.bundle === 'object' ? body.bundle : body;
+      const mode = body?.mode === 'replace' ? 'replace' : 'merge';
+      const result = importLibraryBundle(bundle, mode);
+      if (!result.ok) {
+        sendJson(res, 400, result);
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        mode: result.mode,
+        addedFavorites: result.addedFavorites,
+        addedRecent: result.addedRecent,
+        totalFavorites: result.totalFavorites,
+        totalRecent: result.totalRecent,
+        favorites: result.state.favorites,
+        recent: result.state.recent,
+      });
+      return;
+    }
+
+    /* ==================== Settings & Accounts ==================== */
+
+    if (pathname === '/api/settings' && req.method === 'GET') {
+      sendJson(res, 200, {
+        settings: getPublicSettings(),
+        lyricSourcePrefs: LYRIC_SOURCE_PREFS,
+        storefronts: VALID_STOREFRONTS,
+      });
+      return;
+    }
+
+    if (pathname === '/api/settings' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      saveSettings(body);
+      sendJson(res, 200, {
+        ok: true,
+        settings: getPublicSettings(),
+      });
+      return;
+    }
+
+    if (pathname === '/api/account/status' && req.method === 'GET') {
+      const force = url.searchParams.get('force') === '1';
+      const accounts = await getAccountStatuses(force);
+      sendJson(res, 200, {
+        settings: getPublicSettings(),
+        accounts,
+      });
+      return;
+    }
+
+    if (pathname === '/api/account/netease/qr/start' && req.method === 'POST') {
+      const qr = await startNeteaseQrLogin();
+      sendJson(res, 200, { ok: true, ...qr });
+      return;
+    }
+
+    if (pathname === '/api/account/netease/qr/poll' && req.method === 'GET') {
+      const key = url.searchParams.get('key') || '';
+      if (!key) {
+        sendJson(res, 400, { ok: false, error: 'Missing unikey' });
+        return;
+      }
+      const poll = await pollNeteaseQrLogin(key);
+      let account = null;
+      if (poll.code === 803 && poll.cookie) {
+        saveSettings({ neteaseCookie: poll.cookie });
+        const statuses = await getAccountStatuses(true);
+        account = statuses.netease;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        code: poll.code,
+        message: poll.message,
+        loggedIn: Boolean(account?.loggedIn),
+        account,
+      });
+      return;
+    }
+
+    if (pathname === '/api/account/netease/cookie' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const normalized = normalizeNeteaseCookie(body.cookie || '');
+      if (!normalized) {
+        sendJson(res, 400, { ok: false, error: '未在粘贴内容中检测到有效的 MUSIC_U Cookie' });
+        return;
+      }
+      const account = await verifyNeteaseAccount(normalized);
+      if (account.loggedIn) {
+        saveSettings({ neteaseCookie: normalized });
+        accountStatusCache.netease = account;
+        accountStatusCache.neteaseCookieRef = normalized;
+      }
+      sendJson(res, 200, { ok: account.loggedIn, account, settings: getPublicSettings() });
+      return;
+    }
+
+    if (pathname === '/api/account/netease/logout' && req.method === 'POST') {
+      saveSettings({ neteaseCookie: '' });
+      const statuses = await getAccountStatuses(true);
+      sendJson(res, 200, { ok: true, account: statuses.netease, settings: getPublicSettings() });
+      return;
+    }
+
+    if (pathname === '/api/account/qq/qr/start' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const mode = body.mode === 'wx' ? 'wx' : 'qq';
+      const qr = await startQqQrLogin(mode);
+      sendJson(res, 200, { ok: true, ...qr });
+      return;
+    }
+
+    if (pathname === '/api/account/qq/qr/poll' && req.method === 'GET') {
+      const key = url.searchParams.get('key') || '';
+      if (!key) {
+        sendJson(res, 400, { ok: false, error: 'Missing key' });
+        return;
+      }
+      const poll = await pollQqQrLogin(key);
+      let account = null;
+      if (poll.code === 803 && poll.cookie) {
+        saveSettings({ qqCookie: poll.cookie });
+        const statuses = await getAccountStatuses(true);
+        account = statuses.qq;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        code: poll.code,
+        message: poll.message,
+        loggedIn: Boolean(account?.loggedIn),
+        account,
+      });
+      return;
+    }
+
+    if (pathname === '/api/account/qq/cookie' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const rawCookie = String(body.cookie || '').trim();
+      if (!rawCookie) {
+        sendJson(res, 400, { ok: false, error: '请粘贴 QQ 音乐网页端 Cookie（需包含 uin 与 qm_keyst）' });
+        return;
+      }
+      const account = await verifyQqAccount(rawCookie);
+      if (account.loggedIn) {
+        saveSettings({ qqCookie: rawCookie });
+        accountStatusCache.qq = account;
+        accountStatusCache.qqCookieRef = rawCookie;
+      }
+      sendJson(res, 200, { ok: account.loggedIn, account, settings: getPublicSettings() });
+      return;
+    }
+
+    if (pathname === '/api/account/qq/logout' && req.method === 'POST') {
+      saveSettings({ qqCookie: '' });
+      const statuses = await getAccountStatuses(true);
+      sendJson(res, 200, { ok: true, account: statuses.qq, settings: getPublicSettings() });
+      return;
+    }
+
+    /* ==================== Multi-Source Lyrics (v5) ==================== */
+
+    if (pathname === '/api/lyrics') {
+      const settings = loadSettings();
+      const title = url.searchParams.get('title') || '';
+      const artist = url.searchParams.get('artist') || '';
+      const album = url.searchParams.get('album') || '';
+      const durationSec = parseFloat(url.searchParams.get('duration') || '0') || 0;
+      const force = url.searchParams.get('force') === '1';
+      const sourcePref = url.searchParams.get('source') || settings.lyricSourcePref || 'auto';
+      const storefront = url.searchParams.get('storefront') || settings.storefront || 'cn';
+      const trackId = url.searchParams.get('trackId') || '';
+      const qqSongId = url.searchParams.get('qqSongId') || '';
+      const backfillParam = url.searchParams.get('backfill');
+      const autoBackfillTranslation =
+        backfillParam == null ? settings.autoBackfillTranslation !== false : backfillParam !== '0';
+
+      const result = await resolveAutoLyrics({
+        title,
+        artist,
+        album,
+        durationSec,
+        force,
+        sourcePref,
+        storefront,
+        trackId,
+        qqSongId,
+        autoBackfillTranslation,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    /* ==================== Music Catalog (Home / Playlists / Detail / Search) ==================== */
+
+    if (pathname === '/api/catalog/home') {
+      const settings = loadSettings();
+      const backend = url.searchParams.get('backend') || (settings.activeBackend === 'qq' ? 'qq' : 'netease');
+      if (backend === 'qq') {
+        const data = await fetchQqHome(settings.qqCookie);
+        sendJson(res, 200, data);
+        return;
+      }
+      const data = await fetchNeteaseHome(settings.neteaseCookie);
+      sendJson(res, 200, data);
+      return;
+    }
+
+    if (pathname === '/api/catalog/playlists') {
+      const settings = loadSettings();
+      const backend = url.searchParams.get('backend') || 'all';
+      const accounts = await getAccountStatuses(false);
+      const result = { netease: [], qq: [] };
+
+      const tasks = [];
+      if ((backend === 'all' || backend === 'netease') && accounts.netease?.loggedIn && accounts.netease.uid) {
+        tasks.push(
+          fetchNeteaseUserPlaylists(accounts.netease.uid, settings.neteaseCookie)
+            .then((list) => {
+              result.netease = list;
+            })
+            .catch(() => {})
+        );
+      }
+      if ((backend === 'all' || backend === 'qq') && accounts.qq?.loggedIn && settings.qqCookie) {
+        tasks.push(
+          fetchQqUserPlaylists(settings.qqCookie)
+            .then((list) => {
+              result.qq = list;
+            })
+            .catch(() => {})
+        );
+      }
+      await Promise.all(tasks);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (pathname === '/api/catalog/detail') {
+      const settings = loadSettings();
+      const backend = url.searchParams.get('backend') || 'netease';
+      const kind = url.searchParams.get('kind') || '';
+      const id = url.searchParams.get('id') || '';
+      const titleHint = url.searchParams.get('title') || '';
+      if (!id && kind !== 'ne-daily') {
+        sendJson(res, 400, { error: 'Missing container id' });
+        return;
+      }
+      const detail =
+        backend === 'qq' || kind.startsWith('qq-')
+          ? await fetchQqDetail(kind, id, titleHint, settings.qqCookie)
+          : await fetchNeteaseDetail(kind, id, titleHint, settings.neteaseCookie);
+      sendJson(res, 200, detail);
+      return;
+    }
+
+    if (pathname === '/api/apple-music/open' && req.method === 'POST') {
+      const settings = loadSettings();
+      const body = await readJsonBody(req);
+      const storefront = body.storefront || settings.storefront || 'cn';
+      const autoPlay = body.autoPlay !== false;
+      let targetUrl = String(body.url || body.appleMusicUrl || '').trim();
+      let trackId = String(body.trackId || '').replace(/^am:/i, '').trim();
+
+      if (!targetUrl && body.title) {
+        const q = body.artist ? `${body.title} ${String(body.artist).split(/[/,&、，]/)[0].trim()}` : String(body.title);
+        const found = await searchItunesCatalog(q, storefront);
+        const best = (found.songs || [])
+          .map((s) => ({ s, score: scoreTrackCandidate(s, body.title, body.artist || '', body.album || '', Number(body.durationSec || 0)) }))
+          .sort((a, b) => b.score - a.score)[0];
+        if (best?.s?.appleMusicUrl) {
+          targetUrl = best.s.appleMusicUrl;
+          if (!trackId) trackId = String(best.s.rawId || '');
+        }
+      }
+
+      if (!trackId && targetUrl) {
+        const m = targetUrl.match(/[?&]i=(\d+)/);
+        if (m?.[1]) trackId = m[1];
+      }
+
+      if (!targetUrl) {
+        sendJson(res, 404, { ok: false, error: '未在 Apple Music 曲库中找到匹配的歌曲链接' });
+        return;
+      }
+
+      // Fetch localized storefront title/url in parallel before/during launch (e.g. US English title + Chinese title)
+      const localizedPromise = trackId
+        ? lookupItunesLocalizedMeta(trackId, storefront)
+        : Promise.resolve(null);
+
+      const localized = await localizedPromise;
+      if (localized?.trackViewUrl) {
+        targetUrl = localized.trackViewUrl;
+      }
+
+      const launched = await launchAppleMusicDesktopUri(targetUrl, storefront);
+      if (!launched.ok) {
+        sendJson(res, 400, launched);
+        return;
+      }
+
+      let autoPlayed = false;
+      let playMethod = '';
+      let playReason = '';
+      let playDetail = '';
+
+      if (autoPlay && (workerProc || macWorker)) {
+        const rawTitle = String(body.title || '').trim();
+        const rawAlbum = String(body.album || '').trim();
+        const titleCandidates = [
+          rawTitle,
+          toSimplifiedChinese(rawTitle),
+          localized?.title || '',
+        ]
+          .map((s) => s.trim())
+          .filter((s, i, a) => s.length > 0 && a.indexOf(s) === i);
+        const albumCandidates = [
+          rawAlbum,
+          toSimplifiedChinese(rawAlbum),
+          localized?.album || '',
+        ]
+          .map((s) => s.trim())
+          .filter((s, i, a) => s.length > 0 && a.indexOf(s) === i);
+
+        // Give Apple Music a brief moment to start navigating to the deep-linked album/song page
+        await new Promise((r) => setTimeout(r, 650));
+        const ack = await sendControlAsync({
+          action: 'play_track',
+          titles: titleCandidates,
+          albums: albumCandidates,
+          maxWaitMs: 5200,
+        });
+        autoPlayed = Boolean(ack?.ok);
+        playMethod = ack?.method || '';
+        playReason = ack?.reason || '';
+        playDetail = ack?.detail || '';
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        uri: launched.uri,
+        autoPlayed,
+        method: playMethod,
+        reason: playReason,
+        detail: playDetail,
+      });
+      return;
+    }
+
+    if (pathname === '/api/catalog/search') {
+      const settings = loadSettings();
+      const q = url.searchParams.get('q') || '';
+      const backend = url.searchParams.get('backend') || 'all';
+      const storefront = url.searchParams.get('storefront') || settings.storefront || 'cn';
+      if (!q.trim()) {
+        sendJson(res, 200, { backend, songs: [], playlists: [], albums: [], artists: [] });
+        return;
+      }
+      if (backend === 'all') {
+        const [neRes, qqRes, amRes] = await Promise.allSettled([
+          searchNeteaseCatalog(q, settings.neteaseCookie),
+          searchQqCatalog(q, settings.qqCookie),
+          searchItunesCatalog(q, storefront),
+        ]);
+        const empty = { songs: [], playlists: [], albums: [], artists: [] };
+        const ne = neRes.status === 'fulfilled' ? neRes.value : empty;
+        const qq = qqRes.status === 'fulfilled' ? qqRes.value : empty;
+        const am = amRes.status === 'fulfilled' ? amRes.value : empty;
+        sendJson(res, 200, {
+          backend: 'all',
+          songs: interleaveArrays([qq.songs || [], ne.songs || [], am.songs || []], 42),
+          playlists: interleaveArrays([ne.playlists || [], qq.playlists || []], 16),
+          albums: interleaveArrays([qq.albums || [], ne.albums || [], am.albums || []], 18),
+          artists: interleaveArrays([qq.artists || [], ne.artists || []], 12),
+          byPlatform: {
+            netease: { backend: 'netease', ...ne },
+            qq: { backend: 'qq', ...qq },
+            itunes: { backend: 'itunes', ...am },
+          },
+        });
+        return;
+      }
+      if (backend === 'qq') {
+        const data = await searchQqCatalog(q, settings.qqCookie);
+        sendJson(res, 200, { backend: 'qq', ...data });
+        return;
+      }
+      if (backend === 'itunes' || backend === 'smtc') {
+        const data = await searchItunesCatalog(q, storefront);
+        sendJson(res, 200, { backend: 'itunes', ...data });
+        return;
+      }
+      const data = await searchNeteaseCatalog(q, settings.neteaseCookie);
+      sendJson(res, 200, { backend: 'netease', ...data });
+      return;
+    }
+
+    /* ==================== Audio Stream Resolver & Range Proxy ==================== */
+
+    if (pathname === '/api/stream/resolve') {
+      const backend = url.searchParams.get('backend') || 'netease';
+      const id = url.searchParams.get('id') || '';
+      const mediaMid = url.searchParams.get('mediaMid') || '';
+      const title = url.searchParams.get('title') || '';
+      const artist = url.searchParams.get('artist') || '';
+      const album = url.searchParams.get('album') || '';
+      const durationSec = Number(url.searchParams.get('duration') || '0') || 0;
+      const allowFallback = url.searchParams.get('fallback') !== '0';
+
+      if (!id && !title) {
+        sendJson(res, 400, { ok: false, error: 'Missing track id or title' });
+        return;
+      }
+
+      // Apple Music catalog tracks -> cross-platform smart audio match (NetEase / QQ full track)
+      if (backend === 'itunes' || backend === 'smtc') {
+        const fb = await resolveCrossPlatformFallback({
+          title,
+          artist,
+          album,
+          durationSec,
+          excludeBackend: '',
+        });
+        if (fb) {
+          const proxyParams = new URLSearchParams({
+            backend: fb.backend,
+            id: fb.id,
+            ...(fb.mediaMid ? { mediaMid: fb.mediaMid } : {}),
+          });
+          const srcName = fb.backend === 'qq' ? 'QQ 音乐' : '网易云音乐';
+          sendJson(res, 200, {
+            ok: true,
+            audioUrl: `/api/stream/audio?${proxyParams.toString()}`,
+            qualityLabel: `${srcName}跨源 · ${fb.stream.qualityLabel}`,
+            bitrateKbps: fb.stream.bitrateKbps,
+            ext: fb.stream.ext,
+            isTrial: Boolean(fb.stream.isTrial),
+            fallbackUsed: true,
+            resolvedBackend: fb.backend,
+            resolvedId: fb.id,
+            fallbackReason: `已跨源匹配 ${srcName} 同名音源（${fb.matchedTitle} - ${fb.matchedArtist}）`,
+          });
+          return;
+        }
+        sendJson(res, 404, { ok: false, error: '未在网易云/QQ音乐找到可播同名音源，请点击在 Apple Music 中播放' });
+        return;
+      }
+
+      let primaryStream = null;
+      let primaryErr = null;
+      try {
+        primaryStream = await resolveCachedStream(backend, id, mediaMid);
+      } catch (err) {
+        primaryErr = err;
+      }
+
+      // If primary platform failed (copyright/VIP) OR only returned a 30s VIP trial, auto-check the other platform!
+      if (allowFallback && title && (!primaryStream || primaryStream.isTrial)) {
+        const fb = await resolveCrossPlatformFallback({
+          title,
+          artist,
+          album,
+          durationSec,
+          excludeBackend: backend,
+        });
+        if (fb && (!primaryStream || !fb.stream.isTrial)) {
+          const proxyParams = new URLSearchParams({
+            backend: fb.backend,
+            id: fb.id,
+            ...(fb.mediaMid ? { mediaMid: fb.mediaMid } : {}),
+          });
+          const fromName = backend === 'qq' ? 'QQ 音乐' : '网易云';
+          const toName = fb.backend === 'qq' ? 'QQ 音乐' : '网易云音乐';
+          sendJson(res, 200, {
+            ok: true,
+            audioUrl: `/api/stream/audio?${proxyParams.toString()}`,
+            qualityLabel: `${toName}替补 · ${fb.stream.qualityLabel}`,
+            bitrateKbps: fb.stream.bitrateKbps,
+            ext: fb.stream.ext,
+            isTrial: Boolean(fb.stream.isTrial),
+            fallbackUsed: true,
+            resolvedBackend: fb.backend,
+            resolvedId: fb.id,
+            fallbackReason: primaryStream?.isTrial
+              ? `${fromName}仅限试听，已自动切换 ${toName} 完整音源`
+              : `${fromName}版权/VIP 受限，已自动切换 ${toName} 同名音源`,
+          });
+          return;
+        }
+      }
+
+      if (!primaryStream) {
+        throw primaryErr || new Error('无法解析音频流');
+      }
+
+      const proxyParams = new URLSearchParams({ backend, id, ...(mediaMid ? { mediaMid } : {}) });
+      sendJson(res, 200, {
+        ok: true,
+        audioUrl: `/api/stream/audio?${proxyParams.toString()}`,
+        qualityLabel: primaryStream.qualityLabel,
+        bitrateKbps: primaryStream.bitrateKbps,
+        ext: primaryStream.ext,
+        isTrial: Boolean(primaryStream.isTrial),
+        fallbackUsed: false,
+        resolvedBackend: backend,
+        resolvedId: id,
+      });
+      return;
+    }
+
+    if (pathname === '/api/stream/audio') {
+      const backend = url.searchParams.get('backend') || 'netease';
+      const id = url.searchParams.get('id') || '';
+      const mediaMid = url.searchParams.get('mediaMid') || '';
+      if (!id) {
+        sendJson(res, 400, { error: 'Missing track id' });
+        return;
+      }
+
+      const fetchUpstream = async (streamInfo) => {
+        const headers = {
+          'User-Agent': DEFAULT_UA,
+          Referer: streamInfo.referer,
+          ...(streamInfo.cookie ? { Cookie: streamInfo.cookie } : {}),
+          ...(req.headers.range ? { Range: req.headers.range } : {}),
+        };
+        // CRITICAL: Only time out initial connect/headers! Never attach AbortSignal.timeout()
+        // to the body stream, or long FLAC Range downloads get killed at 20s and stall <audio>!
+        const controller = new AbortController();
+        const connectTimer = setTimeout(() => controller.abort(), 15000);
+        const onClientClose = () => controller.abort();
+        req.once('close', onClientClose);
+        try {
+          const resp = await fetch(streamInfo.url, { headers, signal: controller.signal });
+          clearTimeout(connectTimer);
+          return { resp, controller, onClientClose };
+        } catch (err) {
+          clearTimeout(connectTimer);
+          req.off('close', onClientClose);
+          throw err;
+        }
+      };
+
+      let stream = await resolveCachedStream(backend, id, mediaMid, false);
+      let fetched = await fetchUpstream(stream);
+
+      // If cached signed CDN URL expired (403/410), refresh stream URL once cleanly
+      if (fetched.resp.status === 403 || fetched.resp.status === 410) {
+        try {
+          await fetched.resp.body?.cancel();
+        } catch {}
+        req.off('close', fetched.onClientClose);
+        stream = await resolveCachedStream(backend, id, mediaMid, true);
+        fetched = await fetchUpstream(stream);
+      }
+
+      const { resp: upstream, controller, onClientClose } = fetched;
+      if (!upstream.ok && upstream.status !== 206) {
+        req.off('close', onClientClose);
+        sendJson(res, upstream.status, { error: `Upstream audio HTTP ${upstream.status}` });
+        return;
+      }
+      const respHeaders = {
+        'Content-Type':
+          upstream.headers.get('content-type') ||
+          (stream.ext === 'flac' ? 'audio/flac' : stream.ext === 'm4a' ? 'audio/mp4' : 'audio/mpeg'),
+        'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
+        'Cache-Control': 'private, max-age=300',
+      };
+      const contentLen = upstream.headers.get('content-length');
+      if (contentLen) respHeaders['Content-Length'] = contentLen;
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) respHeaders['Content-Range'] = contentRange;
+
+      res.writeHead(upstream.status, respHeaders);
+      if (upstream.body) {
+        const nodeStream = Readable.fromWeb(upstream.body);
+        let finished = false;
+        const cleanup = () => {
+          if (finished) return;
+          finished = true;
+          req.off('close', onClientClose);
+        };
+        nodeStream.on('error', () => {
+          cleanup();
+          // Destroy (not end) so browser knows transfer aborted and can auto-retry with Range
+          try {
+            if (!res.writableEnded) res.destroy();
+          } catch {}
+        });
+        nodeStream.on('end', cleanup);
+        res.on('close', () => {
+          cleanup();
+          controller.abort();
+          nodeStream.destroy();
+        });
+        nodeStream.pipe(res);
+      } else {
+        req.off('close', onClientClose);
+        res.end();
+      }
+      return;
+    }
+
+    /* ==================== CORS-Safe Artwork Proxy (for WebGL2 Color Extraction) ==================== */
+
+    if (pathname === '/api/artwork') {
+      const targetUrl = url.searchParams.get('url') || '';
+      if (!isAllowedArtworkUrl(targetUrl)) {
+        sendJson(res, 400, { error: 'Invalid or disallowed artwork host' });
+        return;
+      }
+      const upstream = await fetch(targetUrl, {
+        headers: {
+          'User-Agent': DEFAULT_UA,
+          Referer: targetUrl.includes('qq.com') || targetUrl.includes('gtimg.cn')
+            ? 'https://y.qq.com/'
+            : 'https://music.163.com/',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!upstream.ok) {
+        res.writeHead(upstream.status);
+        res.end();
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.writeHead(200, {
+        'Content-Type': upstream.headers.get('content-type') || 'image/jpeg',
+        'Cache-Control': 'public, max-age=3600',
+        'Content-Length': String(buf.length),
+      });
+      res.end(buf);
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Not found' });
+  } catch (err) {
+    console.error(`[bridge] ${req.method} ${pathname} error:`, err?.message || err);
+    if (!res.headersSent) {
+      sendJson(res, 500, { ok: false, error: err?.message || 'Internal server error' });
+    } else {
+      try {
+        res.end();
+      } catch {}
+    }
   }
-
-  if (url.pathname === '/api/smtc/state') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(latestState));
-    return;
-  }
-
-  if (url.pathname === '/api/smtc/stream') {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-    });
-    res.write(`data: ${JSON.stringify(latestState)}\n\n`);
-    sseClients.add(res);
-    req.on('close', () => {
-      sseClients.delete(res);
-    });
-    return;
-  }
-
-  if (url.pathname === '/api/smtc/control' && req.method === 'POST') {
-    const body = await readJsonBody(req);
-    const ok = sendControl(body.action, body.positionSec);
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok }));
-    return;
-  }
-
-  if (url.pathname === '/api/lyrics') {
-    const title = url.searchParams.get('title') || '';
-    const artist = url.searchParams.get('artist') || '';
-    const album = url.searchParams.get('album') || '';
-    const durationSec = parseFloat(url.searchParams.get('duration') || '0') || 0;
-    const force = url.searchParams.get('force') === '1';
-
-    const result = await resolveAutoLyrics({ title, artist, album, durationSec, force });
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(result));
-    return;
-  }
-
-  res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify({ error: 'Not found' }));
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[bridge] Live SMTC & Multi-Source Lyrics Bridge listening on http://127.0.0.1:${PORT}`);
+  console.log(`[bridge] Live SMTC, Accounts, Catalog & Multi-Source Lyrics Bridge on http://127.0.0.1:${PORT}`);
   startSmtcWorker();
 });
 
 process.on('SIGINT', () => {
   if (workerProc) workerProc.kill();
+  if (macWorker) macWorker.stop();
   process.exit(0);
 });
 process.on('SIGTERM', () => {
   if (workerProc) workerProc.kill();
+  if (macWorker) macWorker.stop();
   process.exit(0);
 });

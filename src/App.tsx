@@ -1,8 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Columns2, Minimize2, Radio, SlidersHorizontal, Smartphone } from 'lucide-react';
+import { Columns2, LayoutGrid, Minimize2, Radio, Smartphone, X } from 'lucide-react';
 import { ControlLab, DiagnosticReadout } from './components/ControlLab';
 import type { StageMode } from './components/GlassControls';
+import type { MiniPlayerPillHandle } from './components/MiniPlayerPill';
 import { PhoneStage, type PhoneStageHandle } from './components/PhoneStage';
+import { PlayerShell } from './components/PlayerShell';
+import { QueueDrawer } from './components/QueueDrawer';
+import type { ShellTab } from './components/CatalogBrowser';
 import { DEFAULT_ENGINE_CONFIG, type EngineConfig } from './core/config';
 import {
   fetchAutoLyrics,
@@ -10,12 +14,51 @@ import {
   sendSmtcControl,
   subscribeSmtc,
   type LiveSyncStatus,
+  type LyricSourcePref,
+  type RepeatMode,
+  type SmtcControlAction,
+  type SmtcControlResult,
   type SmtcSnapshot,
 } from './core/liveSync';
+import {
+  DEFAULT_APP_SETTINGS,
+  fetchAccountStatus,
+  fetchCatalogDetail,
+  fetchCatalogHome,
+  fetchLibraryState,
+  fetchUserPlaylists,
+  getArtworkProxyUrl,
+  openInAppleMusic,
+  recordRecentTrackApi,
+  resolveTrackStream,
+  searchCatalog,
+  setFavoriteTrackApi,
+  updateAppSettings,
+  type AccountsState,
+  type AppSettings,
+  type CatalogCard,
+  type CatalogDetail,
+  type CatalogSearchResult,
+  type CatalogShelf,
+  type CatalogTrack,
+  type LibraryTrackItem,
+  type MusicBackend,
+  type SearchSourceFilter,
+} from './core/musicPlatformApi';
 import { buildMockTracks, createArtworkDataUrl } from './core/lyrics/mockTracks';
+import {
+  EMPTY_MANUAL_GLOW_MARKS,
+  getManualGlowLines,
+  readManualGlowMarks,
+  resolveManualGlowGlyphs,
+  saveManualGlowMarks,
+  type ManualGlowMark,
+} from './core/lyrics/manualGlow';
 import { attachTranslationLrc, createLocalTrack, parseLyricsAuto } from './core/lyrics/parser';
 import type { LyricLine, LyricTrack } from './core/lyrics/types';
 import type { RenderTelemetry } from './renderer/LyricEngineGL';
+
+type SurfaceMode = 'player' | 'dual' | 'phone' | 'lab';
 
 class TelemetryBus {
   private latest: RenderTelemetry = {
@@ -90,25 +133,103 @@ function makePlaceholderLines(primary: string, sub: string): LyricLine[] {
   ];
 }
 
+const EMPTY_ACCOUNTS: AccountsState = {
+  netease: {
+    loggedIn: false,
+    uid: 0,
+    nickname: '',
+    avatarUrl: '',
+    isVip: false,
+    vipLabel: '',
+    message: '未登录网易云账号',
+  },
+  qq: {
+    loggedIn: false,
+    uin: '',
+    nickname: '',
+    avatarUrl: '',
+    hasKey: false,
+    message: '未配置 QQ 音乐 Cookie',
+  },
+};
+
 export const App: React.FC = () => {
   const initialTracks = useMemo(() => buildMockTracks(), []);
   const telemetryBus = useMemo(() => new TelemetryBus(), []);
   const stageRef = useRef<PhoneStageHandle | null>(null);
+  const miniPillRef = useRef<MiniPlayerPillHandle | null>(null);
+  const sheetShellRef = useRef<HTMLDivElement | null>(null);
+  const playerBackdropRef = useRef<HTMLDivElement | null>(null);
+  const sheetTimerRef = useRef<number | null>(null);
 
   const [tracks, setTracks] = useState<LyricTrack[]>(initialTracks);
   const [activeTrackId, setActiveTrackId] = useState<string>(initialTracks[0].id);
   const [config, setConfig] = useState<EngineConfig>(DEFAULT_ENGINE_CONFIG);
-  const [stageMode, setStageMode] = useState<StageMode>(() => {
+  const [manualGlowByTrack, setManualGlowByTrack] = useState(readManualGlowMarks);
+
+  const [surfaceMode, setSurfaceMode] = useState<SurfaceMode>(() => {
     const params = new URLSearchParams(window.location.search);
     const mode = params.get('mode');
-    if (mode === 'dual' || mode === 'phone' || mode === 'lab') return mode;
+    if (mode === 'dual' || mode === 'phone' || mode === 'lab' || mode === 'player') return mode;
     if (params.get('live') === '1' && window.innerWidth >= 960) return 'dual';
-    return 'lab';
+    return window.innerWidth >= 860 ? 'player' : 'phone';
   });
+  const [sheetPhase, setSheetPhase] = useState<'closed' | 'opening' | 'open' | 'closing'>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const mode = params.get('mode');
+    if (mode === 'dual' || mode === 'phone') return 'open';
+    if (mode === 'lab' || mode === 'player') return 'closed';
+    if (params.get('live') === '1' && window.innerWidth >= 960) return 'open';
+    return window.innerWidth >= 860 ? 'closed' : 'open';
+  });
+  const [labDrawerOpen, setLabDrawerOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
   const [showTranslation, setShowTranslation] = useState(true);
   const [dropHint, setDropHint] = useState<string | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [volume, setVolume] = useState<number>(DEFAULT_APP_SETTINGS.playbackVolume);
+  const [muted, setMuted] = useState<boolean>(false);
+  const [shuffleEnabled, setShuffleEnabled] = useState<boolean>(false);
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>('all');
+  const [favorites, setFavorites] = useState<LibraryTrackItem[]>([]);
+  const [recentTracks, setRecentTracks] = useState<LibraryTrackItem[]>([]);
+  const [neteaseLikedIds, setNeteaseLikedIds] = useState<string[]>([]);
 
-  // Live Windows Apple Music SMTC Sync state (auto-enabled when opening with ?live=1, e.g. iPhone second screen)
+  const shuffleHistoryRef = useRef<string[]>([]);
+  const volPersistTimerRef = useRef<number | null>(null);
+  const smtcVolSendTimerRef = useRef<number | null>(null);
+  const smtcVolPendingRef = useRef<number | null>(null);
+  const smtcVolLockUntilRef = useRef<number>(0);
+
+  // Desktop Player Shell & Platform Accounts State
+  const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [accounts, setAccounts] = useState<AccountsState>(EMPTY_ACCOUNTS);
+  const [shellTab, setShellTab] = useState<ShellTab>('home');
+  const [prevTabBeforeDetail, setPrevTabBeforeDetail] = useState<ShellTab>('home');
+  const [browsePlatform, setBrowsePlatform] = useState<'netease' | 'qq'>('netease');
+  const [homeShelves, setHomeShelves] = useState<CatalogShelf[]>([]);
+  const [loadingHome, setLoadingHome] = useState(false);
+  const [homeError, setHomeError] = useState('');
+  const [userPlaylists, setUserPlaylists] = useState<{ netease: CatalogCard[]; qq: CatalogCard[] }>({
+    netease: [],
+    qq: [],
+  });
+  const [detail, setDetail] = useState<CatalogDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchFilter, setSearchFilter] = useState<SearchSourceFilter>('all');
+  const [searchResult, setSearchResult] = useState<CatalogSearchResult | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [playbackHint, setPlaybackHint] = useState('');
+
+  // Online NetEase / QQ / iTunes Playback Queue
+  const [catalogTrack, setCatalogTrack] = useState<LyricTrack | null>(null);
+  const [activeCatalogSource, setActiveCatalogSource] = useState<CatalogTrack | null>(null);
+  const [catalogQueue, setCatalogQueue] = useState<CatalogTrack[]>([]);
+  const [streamQualityLabel, setStreamQualityLabel] = useState<string>('');
+
+  // Live Windows Apple Music SMTC Sync state
   const [liveStatus, setLiveStatus] = useState<LiveSyncStatus>(() => ({
     enabled: new URLSearchParams(window.location.search).get('live') === '1',
     bridgeOnline: false,
@@ -117,15 +238,19 @@ export const App: React.FC = () => {
     appLabel: '等待媒体播放',
     lyricStatus: 'idle',
     lyricSource: '',
+    lyricSourcePref: 'auto',
     syllableSynced: false,
     lyricOffsetSec: 0,
   }));
 
   const [liveTrack, setLiveTrack] = useState<LyricTrack | null>(null);
+  const [localLyricOffsetSec, setLocalLyricOffsetSec] = useState<number>(0);
   const lastLiveKeyRef = useRef<string>('');
   const lastLiveSnapRef = useRef<SmtcSnapshot | null>(null);
   const liveCoverCacheRef = useRef<string>('');
   const lyricRequestSeqRef = useRef<number>(0);
+  const settingsRef = useRef<AppSettings>(appSettings);
+  settingsRef.current = appSettings;
 
   const stagedAudioRef = useRef<{ url: string; name: string } | null>(null);
   const stagedLyricsRef = useRef<{ lines: LyricLine[]; name: string } | null>(null);
@@ -135,98 +260,522 @@ export const App: React.FC = () => {
     tracks.findIndex((t) => t.id === activeTrackId)
   );
   const activeMockOrLocalTrack = tracks[activeTrackIndex] ?? tracks[0];
-  const displayedTrack = liveStatus.enabled && liveTrack ? liveTrack : activeMockOrLocalTrack;
-
-  const loadLyricsForLiveSnap = useCallback(async (snap: SmtcSnapshot, force = false) => {
-    const title = snap.cleanTitle || snap.title || '';
-    const artist = snap.cleanArtist || snap.artist || '';
-    const album = snap.cleanAlbum || snap.album || '';
-    const durationSec = snap.durationSec || 210;
-    const trackId = `live-${snap.trackKey || title}`;
-    const cover =
-      snap.coverDataUrl ||
-      liveCoverCacheRef.current ||
-      createArtworkDataUrl(
-        ['#141b36', '#331d4a', '#0f1629', '#5c92ff'],
-        (title || '♪').slice(0, 1).toUpperCase(),
-        formatAppLabel(snap.appId, snap.isAppleMusic)
-      );
-
-    if (snap.coverDataUrl) {
-      liveCoverCacheRef.current = snap.coverDataUrl;
-    }
-
-    const reqSeq = ++lyricRequestSeqRef.current;
-
-    setLiveStatus((prev) => ({
-      ...prev,
-      lyricStatus: 'loading',
-      lyricSource: '',
-      syllableSynced: false,
-    }));
-
-    setLiveTrack({
-      id: trackId,
-      title: title || '正在播放',
-      artist: artist || formatAppLabel(snap.appId, snap.isAppleMusic),
-      album: album || formatAppLabel(snap.appId, snap.isAppleMusic),
-      badge: 'LIVE',
-      description: 'Windows SMTC 实时同步',
-      duration: Math.max(10, durationSec),
-      coverDataUrl: cover,
-      lines: makePlaceholderLines(title || '正在同步曲目…', '正在自动检索逐字歌词（LunaBeat / am-lyrics / QQ / 酷狗 / 网易云）…'),
-      isMock: false,
+  const displayedTrack = liveStatus.enabled && liveTrack
+    ? liveTrack
+    : catalogTrack || activeMockOrLocalTrack;
+  const manualGlowTrackKey = displayedTrack.id.startsWith('local-')
+    ? JSON.stringify(['local', displayedTrack.title, displayedTrack.artist])
+    : displayedTrack === catalogTrack && activeCatalogSource
+      ? `${activeCatalogSource.backend}:${displayedTrack.id}`
+      : displayedTrack.id;
+  const manualGlowLines = useMemo(() => getManualGlowLines(displayedTrack.lines), [displayedTrack.lines]);
+  const manualGlowMarks = manualGlowByTrack[manualGlowTrackKey] ?? EMPTY_MANUAL_GLOW_MARKS;
+  const manualGlowGlyphs = useMemo(() => resolveManualGlowGlyphs(manualGlowLines, manualGlowMarks),
+    [manualGlowLines, manualGlowMarks]);
+  const handleManualGlowMark = useCallback((mark: ManualGlowMark, enabled: boolean) => {
+    setManualGlowByTrack((previous) => {
+      const remaining = (previous[manualGlowTrackKey] ?? []).filter((item) =>
+        item.lineKey !== mark.lineKey || item.phrase !== mark.phrase);
+      return { ...previous, [manualGlowTrackKey]: enabled ? [...remaining, mark] : remaining };
     });
+  }, [manualGlowTrackKey]);
+  useEffect(() => saveManualGlowMarks(manualGlowByTrack), [manualGlowByTrack]);
 
-    const res = await fetchAutoLyrics({ title, artist, album, durationSec, force });
-    if (reqSeq !== lyricRequestSeqRef.current) return;
-
-    if (res.found && res.content) {
-      let parsed = parseLyricsAuto(res.content, `auto.${res.format || 'ttml'}`);
-      if (res.translationLrc) {
-        parsed = attachTranslationLrc(parsed, res.translationLrc);
-      }
-
-      if (parsed.length > 0) {
-        setLiveStatus((prev) => ({
-          ...prev,
-          lyricStatus: 'matched',
-          lyricSource: `${res.source || '在线歌词'}${res.fromCache ? ' · 缓存' : ''}`,
-          syllableSynced: Boolean(res.syllableSynced),
-        }));
-        setLiveTrack((prev) =>
-          prev && prev.id === trackId
-            ? {
-                ...prev,
-                duration: Math.max(prev.duration, parsed[parsed.length - 1].endTime + 2),
-                lines: parsed,
-              }
-            : prev
-        );
-        return;
-      }
-    }
-
-    setLiveStatus((prev) => ({
-      ...prev,
-      lyricStatus: 'not_found',
-      lyricSource: '',
-      syllableSynced: false,
-    }));
-    setLiveTrack((prev) =>
-      prev && prev.id === trackId
-        ? {
-            ...prev,
-            lines: makePlaceholderLines(
-              title || '纯音乐 / 暂无匹配歌词',
-              '未在多源词库中找到歌词，可直接拖入 .ttml / .yrc / .lrc 覆盖'
-            ),
-          }
-        : prev
-    );
+  const showHintBriefly = useCallback((msg: string) => {
+    setPlaybackHint(msg);
+    window.setTimeout(() => {
+      setPlaybackHint((cur) => (cur === msg ? '' : cur));
+    }, 3600);
   }, []);
 
-  // Subscribe to Windows SMTC bridge SSE stream when Live Sync is enabled
+  /* ==================== Account & Catalog Loaders ==================== */
+
+  const loadLibrary = useCallback(async () => {
+    const lib = await fetchLibraryState();
+    if (lib.ok) {
+      setFavorites(lib.favorites || []);
+      setRecentTracks(lib.recent || []);
+      setNeteaseLikedIds(lib.neteaseLikedIds || []);
+    }
+  }, []);
+
+  const loadAccountAndSettings = useCallback(async (force = false) => {
+    try {
+      const { settings, accounts: accs } = await fetchAccountStatus(force);
+      setAppSettings(settings);
+      setAccounts(accs);
+      if (typeof settings.playbackVolume === 'number') {
+        setVolume(settings.playbackVolume);
+      }
+      if (typeof settings.playbackMuted === 'boolean') {
+        setMuted(settings.playbackMuted);
+      }
+      setLiveStatus((prev) => ({
+        ...prev,
+        lyricSourcePref: settings.lyricSourcePref || 'auto',
+        lyricOffsetSec:
+          prev.enabled ||
+          settings.activeBackend === 'smtc' ||
+          new URLSearchParams(window.location.search).get('live') === '1'
+            ? settings.smtcLyricOffsetSec || 0
+            : prev.lyricOffsetSec,
+        enabled:
+          new URLSearchParams(window.location.search).get('live') === '1'
+            ? true
+            : prev.enabled || settings.activeBackend === 'smtc',
+      }));
+      if (settings.activeBackend === 'qq') setBrowsePlatform('qq');
+      else if (settings.activeBackend === 'netease') setBrowsePlatform('netease');
+
+      if (accs.netease.loggedIn || accs.qq.loggedIn) {
+        const pls = await fetchUserPlaylists('all');
+        setUserPlaylists(pls);
+      } else {
+        setUserPlaylists({ netease: [], qq: [] });
+      }
+      void loadLibrary();
+    } catch {
+      // bridge might still be booting
+    }
+  }, [loadLibrary]);
+
+  useEffect(() => {
+    void loadAccountAndSettings(false);
+  }, [loadAccountAndSettings]);
+
+  const effectiveHomeBackend: 'netease' | 'qq' =
+    appSettings.activeBackend === 'qq'
+      ? 'qq'
+      : appSettings.activeBackend === 'netease'
+        ? 'netease'
+        : browsePlatform;
+
+  const loadHomeCatalog = useCallback(async (backend: 'netease' | 'qq') => {
+    setLoadingHome(true);
+    setHomeError('');
+    try {
+      const data = await fetchCatalogHome(backend);
+      setHomeShelves(data.shelves || []);
+    } catch (err) {
+      setHomeError((err as Error).message || '加载精选内容失败');
+    } finally {
+      setLoadingHome(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHomeCatalog(effectiveHomeBackend);
+  }, [effectiveHomeBackend, loadHomeCatalog]);
+
+  const handleUpdateSettings = useCallback(
+    async (patch: Partial<AppSettings>) => {
+      const next = await updateAppSettings(patch);
+      setAppSettings(next);
+      if (patch.lyricSourcePref) {
+        setLiveStatus((prev) => ({ ...prev, lyricSourcePref: next.lyricSourcePref }));
+      }
+      if (typeof patch.smtcLyricOffsetSec === 'number') {
+        setLiveStatus((prev) =>
+          prev.enabled ? { ...prev, lyricOffsetSec: next.smtcLyricOffsetSec || 0 } : prev
+        );
+      }
+      if (patch.activeBackend) {
+        if (patch.activeBackend === 'smtc') {
+          setCatalogTrack(null);
+          setActiveCatalogSource(null);
+          setStreamQualityLabel('');
+          setLiveStatus((prev) => ({
+            ...prev,
+            enabled: true,
+            lyricOffsetSec: next.smtcLyricOffsetSec || 0,
+          }));
+        } else {
+          setBrowsePlatform(patch.activeBackend);
+          setLocalLyricOffsetSec(0);
+          setLiveStatus((prev) => ({ ...prev, enabled: false, lyricOffsetSec: 0 }));
+        }
+      }
+    },
+    []
+  );
+
+  /* ==================== Lyrics Loading (SMTC + Online Direct-ID Fast-Path) ==================== */
+
+  const loadLyricsForLiveSnap = useCallback(
+    async (snap: SmtcSnapshot, force = false, sourcePrefOverride?: LyricSourcePref) => {
+      const title = snap.cleanTitle || snap.title || '';
+      const artist = snap.cleanArtist || snap.artist || '';
+      const album = snap.cleanAlbum || snap.album || '';
+      const durationSec = snap.durationSec || 210;
+      const trackId = `live-${snap.trackKey || title}`;
+      const pref = sourcePrefOverride || settingsRef.current.lyricSourcePref || 'auto';
+
+      const cover =
+        snap.coverDataUrl ||
+        liveCoverCacheRef.current ||
+        createArtworkDataUrl(
+          ['#141b36', '#331d4a', '#0f1629', '#5c92ff'],
+          (title || '♪').slice(0, 1).toUpperCase(),
+          formatAppLabel(snap.appId, snap.isAppleMusic)
+        );
+
+      if (snap.coverDataUrl) {
+        liveCoverCacheRef.current = snap.coverDataUrl;
+      }
+
+      const reqSeq = ++lyricRequestSeqRef.current;
+
+      setLiveStatus((prev) => ({
+        ...prev,
+        lyricStatus: 'loading',
+        lyricSource: '',
+        lyricSourcePref: pref,
+        syllableSynced: false,
+        translationBackfilled: false,
+      }));
+
+      setLiveTrack((prev) =>
+        prev && prev.id === trackId && prev.lines.length > 1
+          ? prev
+          : {
+              id: trackId,
+              title: title || '正在播放',
+              artist: artist || formatAppLabel(snap.appId, snap.isAppleMusic),
+              album: album || formatAppLabel(snap.appId, snap.isAppleMusic),
+              badge: 'LIVE',
+              description: 'Windows SMTC 实时同步',
+              duration: Math.max(10, durationSec),
+              coverDataUrl: cover,
+              lines: makePlaceholderLines(
+                title || '正在同步曲目…',
+                '正在自动检索逐字歌词（TTML 精校 / QQ / 酷狗 / 网易云 / LRCLIB）…'
+              ),
+              isMock: false,
+            }
+      );
+
+      const res = await fetchAutoLyrics({
+        title,
+        artist,
+        album,
+        durationSec,
+        force,
+        sourcePref: pref,
+        storefront: settingsRef.current.storefront,
+        autoBackfillTranslation: settingsRef.current.autoBackfillTranslation,
+      });
+      if (reqSeq !== lyricRequestSeqRef.current) return;
+
+      if (res.found && res.content) {
+        let parsed = parseLyricsAuto(res.content, `auto.${res.format || 'ttml'}`);
+        if (res.translationLrc) {
+          parsed = attachTranslationLrc(parsed, res.translationLrc);
+        }
+
+        if (parsed.length > 0) {
+          setLiveStatus((prev) => ({
+            ...prev,
+            lyricStatus: 'matched',
+            lyricSource: `${res.source || '在线歌词'}${res.fromCache ? ' · 缓存' : ''}`,
+            syllableSynced: Boolean(res.syllableSynced),
+            translationBackfilled: Boolean(res.translationBackfilled),
+          }));
+          setLiveTrack((prev) =>
+            prev && prev.id === trackId
+              ? {
+                  ...prev,
+                  duration: Math.max(prev.duration, parsed[parsed.length - 1].endTime + 2),
+                  lines: parsed,
+                }
+              : prev
+          );
+          return;
+        }
+      }
+
+      setLiveStatus((prev) => ({
+        ...prev,
+        lyricStatus: res.instrumental ? 'instrumental' : 'not_found',
+        lyricSource: res.instrumental ? '纯音乐' : '',
+        syllableSynced: false,
+      }));
+      setLiveTrack((prev) =>
+        prev && prev.id === trackId
+          ? {
+              ...prev,
+              lines: makePlaceholderLines(
+                res.instrumental ? '纯音乐，请欣赏' : title || '暂无匹配歌词',
+                res.instrumental
+                  ? '检测到该曲目为器乐 / 纯音乐'
+                  : '可点击右下角切源重试，或直接拖入 .ttml / .yrc / .lrc 覆盖'
+              ),
+            }
+          : prev
+      );
+    },
+    []
+  );
+
+  const loadLyricsForCatalogTrack = useCallback(
+    async (src: CatalogTrack, force = false, sourcePrefOverride?: LyricSourcePref) => {
+      const reqSeq = ++lyricRequestSeqRef.current;
+      const pref = sourcePrefOverride || settingsRef.current.lyricSourcePref || 'auto';
+
+      setLiveStatus((prev) => ({
+        ...prev,
+        lyricStatus: 'loading',
+        lyricSource: '',
+        lyricSourcePref: pref,
+        syllableSynced: false,
+        translationBackfilled: false,
+      }));
+
+      const res = await fetchAutoLyrics({
+        title: src.title,
+        artist: src.artist,
+        album: src.album,
+        durationSec: src.durationSec || 210,
+        force,
+        sourcePref: pref,
+        storefront: settingsRef.current.storefront,
+        trackId: src.backend === 'netease' || src.backend === 'qq' ? src.id : '',
+        qqSongId: src.qqSongId || '',
+        autoBackfillTranslation: settingsRef.current.autoBackfillTranslation,
+      });
+      if (reqSeq !== lyricRequestSeqRef.current) return;
+
+      if (res.found && res.content) {
+        let parsed = parseLyricsAuto(res.content, `auto.${res.format || 'ttml'}`);
+        if (res.translationLrc) {
+          parsed = attachTranslationLrc(parsed, res.translationLrc);
+        }
+        if (parsed.length > 0) {
+          setLiveStatus((prev) => ({
+            ...prev,
+            lyricStatus: 'matched',
+            lyricSource: `${res.source || '在线歌词'}${res.fromCache ? ' · 缓存' : ''}`,
+            syllableSynced: Boolean(res.syllableSynced),
+            translationBackfilled: Boolean(res.translationBackfilled),
+          }));
+          setCatalogTrack((prev) =>
+            prev && prev.id === src.id
+              ? {
+                  ...prev,
+                  duration: Math.max(prev.duration, parsed[parsed.length - 1].endTime + 2),
+                  lines: parsed,
+                }
+              : prev
+          );
+          return;
+        }
+      }
+
+      setLiveStatus((prev) => ({
+        ...prev,
+        lyricStatus: res.instrumental ? 'instrumental' : 'not_found',
+        lyricSource: res.instrumental ? '纯音乐' : '',
+        syllableSynced: false,
+      }));
+      setCatalogTrack((prev) =>
+        prev && prev.id === src.id
+          ? {
+              ...prev,
+              lines: makePlaceholderLines(
+                res.instrumental ? '纯音乐，请欣赏' : src.title,
+                res.instrumental
+                  ? '该曲目为纯音乐，享受氛围流光'
+                  : '暂未匹配到逐字歌词，可在右下角切源或拖入本地歌词文件'
+              ),
+            }
+          : prev
+      );
+    },
+    []
+  );
+
+  /* ==================== Open Track / Album in Desktop Apple Music (music://) ==================== */
+
+  const handleOpenInAppleMusic = useCallback(
+    async (target: {
+      appleMusicUrl?: string;
+      trackId?: string;
+      title: string;
+      artist?: string;
+      album?: string;
+      durationSec?: number;
+      autoPlay?: boolean;
+    }) => {
+      showHintBriefly(`正在直连 Apple Music 客户端点播：${target.title}…`);
+      // Stop any in-app catalog audio & enable SMTC sync right away so Apple Music takes over cleanly
+      setCatalogTrack(null);
+      setActiveCatalogSource(null);
+      setStreamQualityLabel('');
+      setLiveStatus((prev) => ({
+        ...prev,
+        enabled: true,
+        lyricOffsetSec: settingsRef.current.smtcLyricOffsetSec || 0,
+      }));
+      try {
+        const res = await openInAppleMusic({
+          url: target.appleMusicUrl,
+          trackId: target.trackId,
+          title: target.title,
+          artist: target.artist,
+          album: target.album,
+          durationSec: target.durationSec,
+          storefront: settingsRef.current.storefront,
+          autoPlay: target.autoPlay !== false,
+        });
+        if (res.ok) {
+          if (res.autoPlayed) {
+            showHintBriefly(`已在 Apple Music 无损开始播放《${target.title}》，正在同步逐字歌词`);
+          } else {
+            showHintBriefly(
+              `已在 Apple Music 客户端定位到《${target.title}》（若未自动开播，请点击客户端播放，并确认设置地区与账号一致）`
+            );
+          }
+        } else {
+          showHintBriefly(res.error || '未能唤起 Apple Music 客户端');
+        }
+      } catch (err) {
+        showHintBriefly((err as Error).message || '唤起 Apple Music 客户端失败');
+      }
+    },
+    [showHintBriefly]
+  );
+
+  /* ==================== Play Catalog Track (NetEase / QQ / Apple Music Direct) ==================== */
+
+  const handlePlayCatalogTrack = useCallback(
+    async (src: CatalogTrack, queue?: CatalogTrack[], opts?: { forceCrossSource?: boolean }) => {
+      if (queue && queue.length > 0) {
+        setCatalogQueue(queue);
+      }
+
+      // Apple Music catalog tracks play DIRECTLY via Windows Apple Music lossless client by default
+      // (unless user explicitly requests cross-platform NetEase/QQ fallback playback).
+      if (src.backend === 'itunes' && !opts?.forceCrossSource) {
+        await handleOpenInAppleMusic({
+          appleMusicUrl: src.appleMusicUrl,
+          trackId: src.rawId,
+          title: src.title,
+          artist: src.artist,
+          album: src.album,
+          durationSec: src.durationSec,
+          autoPlay: true,
+        });
+        return;
+      }
+
+      showHintBriefly(`正在解析音源：${src.title}…`);
+
+      let audioUrl = '';
+      let qualityLabel = '';
+      let fallbackNote = '';
+
+      try {
+        const stream = await resolveTrackStream(src.backend, src.rawId, {
+          mediaMid: src.mediaMid,
+          title: src.title,
+          artist: src.artist,
+          album: src.album,
+          durationSec: src.durationSec,
+          allowFallback: true,
+        });
+
+        if (stream.ok && stream.audioUrl) {
+          audioUrl = stream.audioUrl;
+          qualityLabel =
+            stream.qualityLabel ||
+            (src.backend === 'qq' ? 'QQ 音频' : src.backend === 'itunes' ? '跨源音频' : '网易云音频');
+          if (stream.fallbackUsed && stream.fallbackReason) {
+            fallbackNote = stream.fallbackReason;
+          }
+        } else if (src.backend === 'itunes' && src.previewUrl) {
+          audioUrl = src.previewUrl;
+          qualityLabel = 'Apple 试听 30s';
+          fallbackNote = '未匹配到完整跨源，已播 Apple 官方 30s 试听（点 ↗ 可在客户端播无损）';
+        } else if (src.backend === 'itunes' && src.appleMusicUrl) {
+          await handleOpenInAppleMusic({
+            appleMusicUrl: src.appleMusicUrl,
+            title: src.title,
+            artist: src.artist,
+            album: src.album,
+            durationSec: src.durationSec,
+          });
+          return;
+        } else {
+          showHintBriefly(stream.error || '音源解析失败，请先在设置中扫码登录对应音乐平台');
+          return;
+        }
+      } catch (err) {
+        if (src.backend === 'itunes' && src.previewUrl) {
+          audioUrl = src.previewUrl;
+          qualityLabel = 'Apple 试听 30s';
+          fallbackNote = '已切换 Apple 官方 30s 试听（点 ↗ 可在客户端无损播放）';
+        } else {
+          showHintBriefly((err as Error).message || '音源解析失败');
+          return;
+        }
+      }
+
+      const coverDataUrl =
+        getArtworkProxyUrl(src.artworkUrl) ||
+        createArtworkDataUrl(
+          ['#1c162b', '#3a1a2c', '#101422', '#ff6482'],
+          src.title.slice(0, 1).toUpperCase(),
+          src.backend === 'qq' ? 'QQ MUSIC' : src.backend === 'itunes' ? 'APPLE MUSIC' : 'NETEASE'
+        );
+
+      const platformLabel =
+        src.backend === 'qq' ? 'QQ 音乐' : src.backend === 'itunes' ? 'Apple Music' : '网易云音乐';
+
+      setLocalLyricOffsetSec(0);
+      setLiveStatus((prev) =>
+        prev.enabled || prev.lyricOffsetSec !== 0
+          ? { ...prev, enabled: false, lyricOffsetSec: 0 }
+          : prev
+      );
+      setActiveCatalogSource(src);
+      setStreamQualityLabel(qualityLabel);
+      setCatalogTrack({
+        id: src.id,
+        title: src.title,
+        artist: src.artist,
+        album: src.album || platformLabel,
+        badge: qualityLabel,
+        description: `${platformLabel} · ${qualityLabel}`,
+        duration: Math.max(15, src.durationSec || 210),
+        coverDataUrl,
+        audioUrl,
+        lines: makePlaceholderLines(src.title, '正在精准拉取逐字歌词与翻译…'),
+        isMock: false,
+      });
+
+      showHintBriefly(fallbackNote || `正在播放：${src.title} (${qualityLabel})`);
+      void recordRecentTrackApi({
+        id: src.id,
+        rawId: src.rawId,
+        mediaMid: src.mediaMid,
+        qqSongId: src.qqSongId,
+        backend: src.backend,
+        title: src.title,
+        artist: src.artist,
+        album: src.album,
+        durationSec: src.durationSec,
+        artworkUrl: src.artworkUrl,
+        previewUrl: src.previewUrl,
+        traits: src.traits,
+      }).then((res) => {
+        if (res.ok && res.recent) setRecentTracks(res.recent);
+      });
+      void loadLyricsForCatalogTrack(src, false);
+    },
+    [handleOpenInAppleMusic, loadLyricsForCatalogTrack, showHintBriefly]
+  );
+
+  /* ==================== Subscribe to Windows SMTC Bridge SSE ==================== */
+
   useEffect(() => {
     if (!liveStatus.enabled) {
       lastLiveKeyRef.current = '';
@@ -289,18 +838,58 @@ export const App: React.FC = () => {
           };
         });
 
-        // Update 144Hz external clock smoothly without re-rendering React
         const netDelaySec = snap.serverTimeMs
-          ? Math.max(0, Math.min(0.35, (Date.now() - snap.serverTimeMs) * 0.001))
+          ? Math.max(0, Math.min(1.2, (Date.now() - snap.serverTimeMs) * 0.001))
           : 0;
         const livePos = (snap.positionSec || 0) + (snap.isPlaying ? netDelaySec : 0);
-        stageRef.current?.syncExternalClock(livePos, Boolean(snap.isPlaying), snap.durationSec || 210);
+        stageRef.current?.syncExternalClock(livePos, Boolean(snap.isPlaying), snap.durationSec || 210, {
+          timelineSeq: snap.timelineSeq,
+          positionCalibrated: snap.positionCalibrated,
+          trackKey: snap.trackKey,
+        });
+
+        // Sync live Apple Music Core Audio volume & shuffle/repeat back into player UI
+        if (Date.now() > smtcVolLockUntilRef.current) {
+          if (typeof snap.volume === 'number' && Number.isFinite(snap.volume)) {
+            setVolume(snap.volume);
+          }
+          if (typeof snap.muted === 'boolean') {
+            setMuted(snap.muted);
+          }
+        }
+        if (typeof snap.shuffleActive === 'boolean') {
+          setShuffleEnabled(snap.shuffleActive);
+        }
+        if (snap.repeatMode === 'off' || snap.repeatMode === 'all' || snap.repeatMode === 'one') {
+          setRepeatMode(snap.repeatMode);
+        }
 
         const trackKey = snap.trackKey || `${snap.title}|${snap.artist}`;
         if (trackKey !== lastLiveKeyRef.current) {
           lastLiveKeyRef.current = trackKey;
           liveCoverCacheRef.current = snap.coverDataUrl || '';
+          if (snap.cleanTitle || snap.title) {
+            void recordRecentTrackApi({
+              id: `smtc:${trackKey}`,
+              rawId: trackKey,
+              backend: 'smtc',
+              title: snap.cleanTitle || snap.title || '',
+              artist: snap.cleanArtist || snap.artist || '',
+              album: snap.cleanAlbum || snap.album || '',
+              durationSec: Math.round(snap.durationSec || 0),
+              artworkUrl: snap.coverDataUrl || '',
+            }).then((res) => {
+              if (res.ok && res.recent) setRecentTracks(res.recent);
+            });
+          }
           void loadLyricsForLiveSnap(snap, false);
+        } else if (snap.coverChanged && snap.coverDataUrl) {
+          // Delayed fresh thumbnail arrived from Apple Music SMTC -> update cover cleanly
+          liveCoverCacheRef.current = snap.coverDataUrl;
+          const liveId = `live-${snap.trackKey || snap.cleanTitle || snap.title || ''}`;
+          setLiveTrack((prev) =>
+            prev && prev.id === liveId ? { ...prev, coverDataUrl: snap.coverDataUrl || prev.coverDataUrl } : prev
+          );
         }
       },
       (online) => {
@@ -311,35 +900,141 @@ export const App: React.FC = () => {
     return unsubscribe;
   }, [liveStatus.enabled, loadLyricsForLiveSnap]);
 
+  /* ==================== Catalog Navigation Handlers ==================== */
+
+  const handleOpenCard = useCallback(
+    async (card: CatalogCard) => {
+      if (card.backend === 'itunes') {
+        await handleOpenInAppleMusic({
+          appleMusicUrl: card.appleMusicUrl,
+          title: card.title,
+          artist: card.subtitle,
+          album: card.title,
+          autoPlay: true,
+        });
+        return;
+      }
+      setPrevTabBeforeDetail(shellTab === 'detail' ? prevTabBeforeDetail : shellTab);
+      setShellTab('detail');
+      setLoadingDetail(true);
+      setDetailError('');
+      try {
+        const d = await fetchCatalogDetail(card.backend, card.kind, card.id, card.title);
+        setDetail(d);
+      } catch (err) {
+        setDetailError((err as Error).message || '加载详情失败');
+      } finally {
+        setLoadingDetail(false);
+      }
+    },
+    [handleOpenInAppleMusic, prevTabBeforeDetail, shellTab]
+  );
+
+  const handleSearchSubmit = useCallback(
+    async (q: string) => {
+      setSearchQuery(q);
+      if (!q) return;
+      setShellTab('search');
+      setSearching(true);
+      try {
+        // Always fetch aggregated results across QQ Music + NetEase + Apple Music in parallel
+        // so switching platform tabs in the Search page is instant!
+        const res = await searchCatalog('all', q, appSettings.storefront);
+        setSearchResult(res);
+      } catch (err) {
+        showHintBriefly((err as Error).message || '搜索失败');
+      } finally {
+        setSearching(false);
+      }
+    },
+    [appSettings.storefront, showHintBriefly]
+  );
+
+  const handleChangeSearchFilter = useCallback(
+    (filter: SearchSourceFilter) => {
+      setSearchFilter(filter);
+      if (searchQuery && (!searchResult || (!searchResult.byPlatform && searchResult.backend !== filter))) {
+        setSearching(true);
+        void searchCatalog(filter === 'all' ? 'all' : filter, searchQuery, appSettings.storefront)
+          .then((res) => setSearchResult(res))
+          .catch((err) => showHintBriefly((err as Error).message || '切换搜索源失败'))
+          .finally(() => setSearching(false));
+      }
+    },
+    [appSettings.storefront, searchQuery, searchResult, showHintBriefly]
+  );
+
+  /* ==================== Playback, Lyric Switching & File Drop Handlers ==================== */
+
   const handleToggleLiveSync = useCallback(() => {
-    setLiveStatus((prev) => ({
-      ...prev,
-      enabled: !prev.enabled,
-    }));
-  }, []);
+    setLiveStatus((prev) => {
+      const nextEnabled = !prev.enabled;
+      if (nextEnabled) {
+        setCatalogTrack(null);
+        setActiveCatalogSource(null);
+        setStreamQualityLabel('');
+        return {
+          ...prev,
+          enabled: true,
+          lyricOffsetSec: settingsRef.current.smtcLyricOffsetSec || 0,
+        };
+      }
+      return {
+        ...prev,
+        enabled: false,
+        lyricOffsetSec: localLyricOffsetSec,
+      };
+    });
+  }, [localLyricOffsetSec]);
 
   const handleSelectTrack = useCallback((trackId: string) => {
-    // Selecting a mock/local track exits Live Sync cleanly
-    setLiveStatus((prev) => (prev.enabled ? { ...prev, enabled: false } : prev));
+    setLocalLyricOffsetSec(0);
+    setLiveStatus((prev) =>
+      prev.enabled || prev.lyricOffsetSec !== 0
+        ? { ...prev, enabled: false, lyricOffsetSec: 0 }
+        : prev
+    );
+    setCatalogTrack(null);
+    setActiveCatalogSource(null);
+    setStreamQualityLabel('');
     setActiveTrackId(trackId);
   }, []);
 
   const handleChangeLyricOffset = useCallback((offsetSec: number) => {
-    setLiveStatus((prev) => ({ ...prev, lyricOffsetSec: offsetSec }));
+    const clamped = Math.max(-3.0, Math.min(3.0, Math.round(offsetSec * 100) / 100));
+    setLiveStatus((prev) => {
+      if (prev.enabled) {
+        setAppSettings((s) => ({ ...s, smtcLyricOffsetSec: clamped }));
+        void updateAppSettings({ smtcLyricOffsetSec: clamped }).catch(() => {});
+      } else {
+        setLocalLyricOffsetSec(clamped);
+      }
+      return { ...prev, lyricOffsetSec: clamped };
+    });
   }, []);
 
-  const handleRefetchLiveLyrics = useCallback(() => {
-    if (lastLiveSnapRef.current) {
-      void loadLyricsForLiveSnap(lastLiveSnapRef.current, true);
-    }
-  }, [loadLyricsForLiveSnap]);
+  const handleChangeLyricSourcePref = useCallback(
+    (pref: LyricSourcePref) => {
+      setLiveStatus((prev) => ({ ...prev, lyricSourcePref: pref }));
+      setAppSettings((prev) => ({ ...prev, lyricSourcePref: pref }));
+      void updateAppSettings({ lyricSourcePref: pref }).catch(() => {});
 
-  const handleExternalControl = useCallback(
-    (action: 'toggle' | 'prev' | 'next' | 'seek', positionSec?: number) => {
-      void sendSmtcControl(action, positionSec);
+      if (liveStatus.enabled && lastLiveSnapRef.current) {
+        void loadLyricsForLiveSnap(lastLiveSnapRef.current, true, pref);
+      } else if (activeCatalogSource) {
+        void loadLyricsForCatalogTrack(activeCatalogSource, true, pref);
+      }
     },
-    []
+    [activeCatalogSource, liveStatus.enabled, loadLyricsForCatalogTrack, loadLyricsForLiveSnap]
   );
+
+  const handleRefetchLiveLyrics = useCallback(() => {
+    if (liveStatus.enabled && lastLiveSnapRef.current) {
+      void loadLyricsForLiveSnap(lastLiveSnapRef.current, true);
+    } else if (activeCatalogSource) {
+      void loadLyricsForCatalogTrack(activeCatalogSource, true);
+    }
+  }, [activeCatalogSource, liveStatus.enabled, loadLyricsForCatalogTrack, loadLyricsForLiveSnap]);
 
   const handleChangeConfig = useCallback((patch: Partial<EngineConfig>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
@@ -349,20 +1044,424 @@ export const App: React.FC = () => {
     setConfig(DEFAULT_ENGINE_CONFIG);
   }, []);
 
+  const handleExternalControl = useCallback(
+    async (action: SmtcControlAction, positionSec?: number): Promise<SmtcControlResult> => {
+      const res = await sendSmtcControl(action, positionSec);
+      if (action === 'seek' && !res.ok) {
+        if (res.reason === 'ISOLATED_DESKTOP') {
+          showHintBriefly('桥接服务当前在隔离桌面中运行，请双击项目根目录的 start-live.cmd 启动以解锁进度跳转');
+        } else if (res.reason === 'WINDOW_MINIMIZED' || res.reason === 'NO_WINDOW') {
+          showHintBriefly('Apple Music 最小化或窗口关闭时无法跳转进度，请保持 Apple Music 窗口展开（可放后台）');
+        } else if (res.reason === 'NO_SLIDER') {
+          showHintBriefly('未检测到 Apple Music 进度条控件（请确保窗口未折叠为极简模式）');
+        } else {
+          showHintBriefly('当前外部播放器未开放远程进度跳转接口');
+        }
+      }
+      return res;
+    },
+    [showHintBriefly]
+  );
+
+  const handleChangeVolume = useCallback(
+    (vol: number) => {
+      const clamped = Math.max(0, Math.min(1, Math.round(vol * 100) / 100));
+      setVolume(clamped);
+      if (clamped > 0.001 && muted) {
+        setMuted(false);
+      }
+      if (liveStatus.enabled) {
+        smtcVolLockUntilRef.current = Date.now() + 900;
+        smtcVolPendingRef.current = clamped;
+        if (smtcVolSendTimerRef.current === null) {
+          smtcVolSendTimerRef.current = window.setTimeout(() => {
+            smtcVolSendTimerRef.current = null;
+            const target = smtcVolPendingRef.current;
+            smtcVolPendingRef.current = null;
+            if (typeof target === 'number') {
+              void sendSmtcControl({ action: 'volume', volume: target });
+            }
+          }, 55);
+        }
+      } else {
+        setAppSettings((s) => ({
+          ...s,
+          playbackVolume: clamped,
+          playbackMuted: clamped > 0.001 ? false : s.playbackMuted,
+        }));
+        if (volPersistTimerRef.current !== null) window.clearTimeout(volPersistTimerRef.current);
+        volPersistTimerRef.current = window.setTimeout(() => {
+          volPersistTimerRef.current = null;
+          void updateAppSettings({
+            playbackVolume: clamped,
+            ...(clamped > 0.001 ? { playbackMuted: false } : {}),
+          }).catch(() => {});
+        }, 320);
+      }
+    },
+    [liveStatus.enabled, muted]
+  );
+
+  const handleToggleMute = useCallback(() => {
+    const nextMuted = !muted;
+    setMuted(nextMuted);
+    if (liveStatus.enabled) {
+      smtcVolLockUntilRef.current = Date.now() + 900;
+      void sendSmtcControl({ action: 'mute', muted: nextMuted });
+    } else {
+      setAppSettings((s) => ({ ...s, playbackMuted: nextMuted }));
+      void updateAppSettings({ playbackMuted: nextMuted }).catch(() => {});
+    }
+  }, [liveStatus.enabled, muted]);
+
+  const normFavKey = useCallback((title?: string, artist?: string) => {
+    const t = String(title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const a = String(artist || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    return t ? `meta:${t}|${a}` : '';
+  }, []);
+
+  const isTrackFavorited = useCallback(
+    (tr: { id?: string; title?: string; artist?: string; backend?: string }) => {
+      if (!tr) return false;
+      if (tr.id && neteaseLikedIds.includes(tr.id)) return true;
+      const metaKey = normFavKey(tr.title, tr.artist);
+      return favorites.some((f) => {
+        if (tr.id && (f.id === tr.id || f.key === tr.id)) return true;
+        if (metaKey && normFavKey(f.title, f.artist) === metaKey) return true;
+        return false;
+      });
+    },
+    [favorites, neteaseLikedIds, normFavKey]
+  );
+
+  const currentLibraryTrack = useMemo<LibraryTrackItem>(() => {
+    if (liveStatus.enabled && lastLiveSnapRef.current?.hasSession) {
+      const snap = lastLiveSnapRef.current;
+      const key = snap.trackKey || `${snap.title}|${snap.artist}`;
+      return {
+        id: `smtc:${key}`,
+        rawId: key,
+        backend: 'smtc',
+        title: snap.cleanTitle || snap.title || displayedTrack.title,
+        artist: snap.cleanArtist || snap.artist || displayedTrack.artist,
+        album: snap.cleanAlbum || snap.album || displayedTrack.album,
+        durationSec: Math.round(snap.durationSec || displayedTrack.duration || 0),
+        artworkUrl: displayedTrack.coverDataUrl || '',
+      };
+    }
+    if (activeCatalogSource) {
+      return {
+        id: activeCatalogSource.id,
+        rawId: activeCatalogSource.rawId,
+        mediaMid: activeCatalogSource.mediaMid,
+        qqSongId: activeCatalogSource.qqSongId,
+        backend: activeCatalogSource.backend,
+        title: activeCatalogSource.title,
+        artist: activeCatalogSource.artist,
+        album: activeCatalogSource.album,
+        durationSec: activeCatalogSource.durationSec,
+        artworkUrl: activeCatalogSource.artworkUrl,
+        previewUrl: activeCatalogSource.previewUrl,
+        traits: activeCatalogSource.traits,
+      };
+    }
+    return {
+      id: displayedTrack.id,
+      rawId: displayedTrack.id,
+      backend: 'local',
+      title: displayedTrack.title,
+      artist: displayedTrack.artist,
+      album: displayedTrack.album,
+      durationSec: Math.round(displayedTrack.duration || 0),
+      artworkUrl: displayedTrack.coverDataUrl || '',
+    };
+  }, [activeCatalogSource, displayedTrack, liveStatus.enabled]);
+
+  const currentTrackFavorited = useMemo(
+    () => isTrackFavorited(currentLibraryTrack),
+    [currentLibraryTrack, isTrackFavorited]
+  );
+
+  const handleToggleFavoriteItem = useCallback(
+    async (item: LibraryTrackItem) => {
+      const currentlyLiked = isTrackFavorited(item);
+      const nextLiked = !currentlyLiked;
+      const metaKey = normFavKey(item.title, item.artist);
+
+      // Optimistic local state update for zero-latency star response
+      setFavorites((prev) => {
+        const filtered = prev.filter(
+          (f) => f.id !== item.id && (!metaKey || normFavKey(f.title, f.artist) !== metaKey)
+        );
+        return nextLiked ? [{ ...item, addedAt: Date.now() }, ...filtered] : filtered;
+      });
+      if (item.backend === 'netease' && item.id) {
+        setNeteaseLikedIds((prev) =>
+          nextLiked
+            ? prev.includes(item.id)
+              ? prev
+              : [item.id, ...prev]
+            : prev.filter((id) => id !== item.id)
+        );
+      }
+
+      try {
+        const res = await setFavoriteTrackApi(item, nextLiked);
+        if (res.ok && res.favorites) {
+          setFavorites(res.favorites);
+        }
+        if (res.cloudMessage) {
+          showHintBriefly(res.cloudMessage);
+        } else {
+          showHintBriefly(nextLiked ? `已收藏：${item.title}` : `已取消收藏：${item.title}`);
+        }
+      } catch {
+        showHintBriefly(nextLiked ? `已收藏：${item.title}` : `已取消收藏：${item.title}`);
+      }
+    },
+    [isTrackFavorited, normFavKey, showHintBriefly]
+  );
+
+  const handleToggleCurrentFavorite = useCallback(() => {
+    if (liveStatus.enabled && !liveStatus.hasSession) {
+      showHintBriefly('请先在 Apple Music 中播放歌曲');
+      return;
+    }
+    void handleToggleFavoriteItem(currentLibraryTrack);
+  }, [currentLibraryTrack, handleToggleFavoriteItem, liveStatus.enabled, liveStatus.hasSession, showHintBriefly]);
+
+  const handleToggleShuffle = useCallback(() => {
+    const next = !shuffleEnabled;
+    setShuffleEnabled(next);
+    if (liveStatus.enabled) {
+      void sendSmtcControl({ action: 'shuffle', shuffle: next }).then((res) => {
+        if (!res.ok) {
+          showHintBriefly(
+            res.reason === 'ISOLATED_DESKTOP'
+              ? '请通过 start-live.cmd 在本机桌面启动桥接服务以支持联动切换随机模式'
+              : 'Apple Music 最小化时无法切换随机模式，请保持窗口展开'
+          );
+        }
+      });
+    } else {
+      showHintBriefly(next ? '已开启随机播放' : '已关闭随机播放');
+    }
+  }, [liveStatus.enabled, showHintBriefly, shuffleEnabled]);
+
+  const handleCycleRepeat = useCallback(() => {
+    const next: RepeatMode = repeatMode === 'off' ? 'all' : repeatMode === 'all' ? 'one' : 'off';
+    setRepeatMode(next);
+    const label = next === 'one' ? '单曲循环' : next === 'all' ? '列表循环' : '顺序播放';
+    if (liveStatus.enabled) {
+      void sendSmtcControl({ action: 'repeat', repeatMode: next }).then((res) => {
+        if (!res.ok) {
+          showHintBriefly(
+            res.reason === 'ISOLATED_DESKTOP'
+              ? '请通过 start-live.cmd 在本机桌面启动桥接服务以支持联动切换循环模式'
+              : 'Apple Music 最小化时无法切换循环模式，请保持窗口展开'
+          );
+        }
+      });
+    } else {
+      showHintBriefly(`播放模式：${label}`);
+    }
+  }, [liveStatus.enabled, repeatMode, showHintBriefly]);
+
+  const handlePlayNext = useCallback(
+    (track: CatalogTrack) => {
+      setCatalogQueue((prev) => {
+        const filtered = prev.filter((t) => t.id !== track.id);
+        if (!activeCatalogSource) {
+          return [track, ...filtered];
+        }
+        const curIdx = filtered.findIndex((t) => t.id === activeCatalogSource.id);
+        if (curIdx < 0) return [activeCatalogSource, track, ...filtered];
+        const copy = [...filtered];
+        copy.splice(curIdx + 1, 0, track);
+        return copy;
+      });
+      showHintBriefly(`已添加为下一首播放：${track.title}`);
+    },
+    [activeCatalogSource, showHintBriefly]
+  );
+
+  const handleRemoveQueueTrack = useCallback((trackId: string) => {
+    setCatalogQueue((prev) => prev.filter((t) => t.id !== trackId));
+  }, []);
+
+  const handleClearQueue = useCallback(() => {
+    setCatalogQueue(activeCatalogSource ? [activeCatalogSource] : []);
+    showHintBriefly('已清空待播列表');
+  }, [activeCatalogSource, showHintBriefly]);
+
+  const handlePlayLibraryItem = useCallback(
+    async (item: LibraryTrackItem, list?: LibraryTrackItem[]) => {
+      if (item.backend === 'netease' || item.backend === 'qq' || item.backend === 'itunes') {
+        const toCatalog = (it: LibraryTrackItem): CatalogTrack => ({
+          id: it.id,
+          rawId: it.rawId,
+          mediaMid: it.mediaMid,
+          qqSongId: it.qqSongId,
+          backend: it.backend as 'netease' | 'qq' | 'itunes',
+          title: it.title,
+          artist: it.artist,
+          album: it.album,
+          durationSec: it.durationSec,
+          artworkUrl: it.artworkUrl,
+          previewUrl: it.previewUrl,
+          traits: it.traits,
+        });
+        const playableQueue = (list || [item])
+          .filter((it) => it.backend === 'netease' || it.backend === 'qq' || it.backend === 'itunes')
+          .map(toCatalog);
+        await handlePlayCatalogTrack(toCatalog(item), playableQueue.length ? playableQueue : undefined);
+        return;
+      }
+
+      if (item.backend === 'local') {
+        const existing = tracks.find((t) => t.id === item.id);
+        if (existing) {
+          handleSelectTrack(existing.id);
+          return;
+        }
+      }
+
+      // Saved Apple Music SMTC track -> search across all platforms and play best match
+      const query = `${item.title} ${item.artist}`.trim();
+      showHintBriefly(`正在全平台匹配：${item.title}…`);
+      try {
+        const res = await searchCatalog('all', query, appSettings.storefront);
+        if (res.songs && res.songs.length > 0) {
+          await handlePlayCatalogTrack(res.songs[0], res.songs);
+        } else {
+          void handleSearchSubmit(query);
+        }
+      } catch {
+        void handleSearchSubmit(query);
+      }
+    },
+    [
+      appSettings.storefront,
+      browsePlatform,
+      handlePlayCatalogTrack,
+      handleSearchSubmit,
+      handleSelectTrack,
+      showHintBriefly,
+      tracks,
+    ]
+  );
+
   const handlePrevTrack = useCallback(() => {
+    if (liveStatus.enabled) {
+      void sendSmtcControl('prev');
+      return;
+    }
+    if (activeCatalogSource && catalogQueue.length > 1) {
+      if (shuffleEnabled && shuffleHistoryRef.current.length > 0) {
+        const prevId = shuffleHistoryRef.current.pop();
+        const found = catalogQueue.find((t) => t.id === prevId);
+        if (found) {
+          void handlePlayCatalogTrack(found, catalogQueue);
+          return;
+        }
+      }
+      const idx = catalogQueue.findIndex((t) => t.id === activeCatalogSource.id);
+      if (idx >= 0) {
+        const prevItem = catalogQueue[(idx - 1 + catalogQueue.length) % catalogQueue.length];
+        void handlePlayCatalogTrack(prevItem, catalogQueue);
+        return;
+      }
+    }
     const idx = tracks.findIndex((t) => t.id === activeTrackId);
     const nextIdx = (idx - 1 + tracks.length) % tracks.length;
-    setActiveTrackId(tracks[nextIdx].id);
-  }, [tracks, activeTrackId]);
+    handleSelectTrack(tracks[nextIdx].id);
+  }, [
+    activeCatalogSource,
+    activeTrackId,
+    catalogQueue,
+    handlePlayCatalogTrack,
+    handleSelectTrack,
+    liveStatus.enabled,
+    shuffleEnabled,
+    tracks,
+  ]);
+
+  const advanceQueueTrack = useCallback(
+    (fromEnded: boolean) => {
+      if (liveStatus.enabled) {
+        if (!fromEnded) void sendSmtcControl('next');
+        return;
+      }
+      if (fromEnded && repeatMode === 'one') {
+        stageRef.current?.restartFromZero();
+        return;
+      }
+      if (activeCatalogSource && catalogQueue.length > 0) {
+        if (catalogQueue.length === 1) {
+          if (repeatMode === 'all' || repeatMode === 'one' || !fromEnded) {
+            stageRef.current?.restartFromZero();
+          }
+          return;
+        }
+        const idx = catalogQueue.findIndex((t) => t.id === activeCatalogSource.id);
+        if (shuffleEnabled) {
+          shuffleHistoryRef.current = [...shuffleHistoryRef.current.slice(-40), activeCatalogSource.id];
+          const candidates = catalogQueue.filter((t) => t.id !== activeCatalogSource.id);
+          const pick = candidates[Math.floor(Math.random() * candidates.length)] || catalogQueue[0];
+          void handlePlayCatalogTrack(pick, catalogQueue);
+          return;
+        }
+        if (idx >= 0) {
+          const isLast = idx === catalogQueue.length - 1;
+          if (fromEnded && isLast && repeatMode === 'off') {
+            showHintBriefly('播放队列已播完');
+            return;
+          }
+          const nextItem = catalogQueue[(idx + 1) % catalogQueue.length];
+          void handlePlayCatalogTrack(nextItem, catalogQueue);
+          return;
+        }
+      }
+      const idx = tracks.findIndex((t) => t.id === activeTrackId);
+      const nextIdx = (idx + 1) % tracks.length;
+      handleSelectTrack(tracks[nextIdx].id);
+    },
+    [
+      activeCatalogSource,
+      activeTrackId,
+      catalogQueue,
+      handlePlayCatalogTrack,
+      handleSelectTrack,
+      liveStatus.enabled,
+      repeatMode,
+      showHintBriefly,
+      shuffleEnabled,
+      tracks,
+    ]
+  );
 
   const handleNextTrack = useCallback(() => {
-    const idx = tracks.findIndex((t) => t.id === activeTrackId);
-    const nextIdx = (idx + 1) % tracks.length;
-    setActiveTrackId(tracks[nextIdx].id);
-  }, [tracks, activeTrackId]);
+    advanceQueueTrack(false);
+  }, [advanceQueueTrack]);
+
+  const handleTrackEnded = useCallback(() => {
+    advanceQueueTrack(true);
+  }, [advanceQueueTrack]);
+
+  const handleSeekGlobal = useCallback((sec: number) => {
+    stageRef.current?.seek(sec);
+  }, []);
 
   const handleToggleSynth = useCallback(() => {
     setConfig((prev) => ({ ...prev, synthAudioEnabled: !prev.synthAudioEnabled }));
+  }, []);
+
+  const handleTogglePlayGlobal = useCallback(() => {
+    stageRef.current?.togglePlay();
+  }, []);
+
+  const handleClockTick = useCallback((nowSec: number, duration: number) => {
+    miniPillRef.current?.syncProgressDOM(nowSec, duration);
   }, []);
 
   const handleDropFiles = useCallback(
@@ -380,19 +1479,23 @@ export const App: React.FC = () => {
         }
       }
 
-      // If user drops a lyric file while in Live Sync mode (without audio), override live lyrics directly!
-      if (liveStatus.enabled && foundLyric && !foundAudio && liveTrack) {
+      if (foundLyric && !foundAudio && (liveStatus.enabled ? liveTrack : catalogTrack)) {
         const text = await foundLyric.text();
         const parsed = parseLyricsAuto(text, foundLyric.name);
         if (parsed.length > 0) {
-          setLiveTrack((prev) => (prev ? { ...prev, lines: parsed } : prev));
+          if (liveStatus.enabled && liveTrack) {
+            setLiveTrack((prev) => (prev ? { ...prev, lines: parsed } : prev));
+          } else if (catalogTrack) {
+            setCatalogTrack((prev) => (prev ? { ...prev, lines: parsed } : prev));
+          }
           setLiveStatus((prev) => ({
             ...prev,
             lyricStatus: 'matched',
             lyricSource: `本地覆盖 · ${foundLyric.name}`,
             syllableSynced: true,
           }));
-          setDropHint(`已覆盖当前实时歌词：${foundLyric.name}`);
+          setDropHint(`已覆盖当前歌词：${foundLyric.name}`);
+          showHintBriefly(`已覆盖当前歌词：${foundLyric.name}`);
           return;
         }
       }
@@ -448,146 +1551,608 @@ export const App: React.FC = () => {
         coverDataUrl,
       });
 
-      setLiveStatus((prev) => (prev.enabled ? { ...prev, enabled: false } : prev));
+      setLocalLyricOffsetSec(0);
+      setLiveStatus((prev) =>
+        prev.enabled || prev.lyricOffsetSec !== 0
+          ? { ...prev, enabled: false, lyricOffsetSec: 0 }
+          : prev
+      );
+      setCatalogTrack(null);
+      setActiveCatalogSource(null);
+      setStreamQualityLabel('');
       setTracks((prev) => {
         const withoutPrevLocal = prev.filter((t) => !t.id.startsWith('local-'));
         return [localTrack, ...withoutPrevLocal];
       });
       setActiveTrackId(localTrack.id);
       setDropHint(`已加载：${title}`);
+      showHintBriefly(`已加载本地曲目：${title}`);
     },
-    [activeMockOrLocalTrack.lines, liveStatus.enabled, liveTrack]
+    [activeMockOrLocalTrack.lines, catalogTrack, liveStatus.enabled, liveTrack, showHintBriefly]
   );
 
   const handleToggleTranslation = useCallback(() => {
     setShowTranslation((v) => !v);
   }, []);
 
+  /* ==================== Apple Music Fluid Sheet Open / Swipe-Down Dismiss ==================== */
+
+  const clearSheetTimer = useCallback(() => {
+    if (sheetTimerRef.current !== null) {
+      window.clearTimeout(sheetTimerRef.current);
+      sheetTimerRef.current = null;
+    }
+  }, []);
+
+  const getCollapsedPillStyle = useCallback(() => {
+    const vw = Math.max(320, window.innerWidth);
+    const vh = Math.max(320, window.innerHeight);
+    const rect = miniPillRef.current?.getRect();
+    if (rect && rect.width > 40) {
+      const tx = rect.left + rect.width * 0.5 - vw * 0.5;
+      const ty = rect.top + rect.height * 0.5 - vh * 0.5;
+      const scale = Math.max(0.28, Math.min(0.46, rect.width / vw));
+      return { tx, ty, scale };
+    }
+    return { tx: 0, ty: vh * 0.43, scale: 0.36 };
+  }, []);
+
+  const openNowPlayingSheet = useCallback(
+    (targetMode: 'dual' | 'phone') => {
+      clearSheetTimer();
+      const { tx, ty, scale } = getCollapsedPillStyle();
+      setSurfaceMode(targetMode);
+      setSheetPhase('opening');
+
+      const sheetEl = sheetShellRef.current;
+      const homeEl = playerBackdropRef.current;
+
+      if (sheetEl) {
+        sheetEl.style.transition = 'none';
+        sheetEl.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`;
+        sheetEl.style.borderRadius = '52px';
+        sheetEl.style.opacity = '0.22';
+        sheetEl.style.boxShadow = '0 28px 90px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.22)';
+      }
+      if (homeEl) {
+        homeEl.style.transition = 'none';
+        homeEl.style.transform = 'scale(1)';
+        homeEl.style.filter = 'brightness(1)';
+        homeEl.style.borderRadius = '0px';
+      }
+
+      window.requestAnimationFrame(() => {
+        if (sheetEl) void sheetEl.offsetWidth;
+        window.requestAnimationFrame(() => {
+          if (sheetEl) {
+            sheetEl.style.transition =
+              'transform 480ms cubic-bezier(0.22, 1.03, 0.36, 1), border-radius 440ms cubic-bezier(0.22, 1, 0.36, 1), opacity 210ms ease-out, box-shadow 420ms ease';
+            sheetEl.style.transform = 'translate3d(0px, 0px, 0) scale(1)';
+            sheetEl.style.borderRadius = '0px';
+            sheetEl.style.opacity = '1';
+            sheetEl.style.boxShadow = '0 0 0 rgba(0, 0, 0, 0)';
+          }
+          if (homeEl) {
+            homeEl.style.transition =
+              'transform 460ms cubic-bezier(0.22, 1, 0.36, 1), filter 420ms ease, border-radius 420ms ease';
+            homeEl.style.transform = 'scale(0.955)';
+            homeEl.style.filter = 'brightness(0.54)';
+            homeEl.style.borderRadius = '18px';
+          }
+        });
+      });
+
+      sheetTimerRef.current = window.setTimeout(() => {
+        if (sheetEl) {
+          sheetEl.style.transition = '';
+          sheetEl.style.transform = '';
+          sheetEl.style.borderRadius = '';
+          sheetEl.style.opacity = '';
+          sheetEl.style.boxShadow = '';
+        }
+        setSheetPhase('open');
+      }, 500);
+    },
+    [clearSheetTimer, getCollapsedPillStyle]
+  );
+
+  const dismissNowPlayingSheet = useCallback(() => {
+    if (surfaceMode !== 'dual' && surfaceMode !== 'phone') {
+      setSurfaceMode('player');
+      setSheetPhase('closed');
+      return;
+    }
+    clearSheetTimer();
+    const { tx, ty, scale } = getCollapsedPillStyle();
+    setLabDrawerOpen(false);
+    setSheetPhase('closing');
+
+    const sheetEl = sheetShellRef.current;
+    const homeEl = playerBackdropRef.current;
+
+    window.requestAnimationFrame(() => {
+      if (sheetEl) {
+        sheetEl.style.transition =
+          'transform 410ms cubic-bezier(0.32, 0.72, 0, 1), border-radius 360ms cubic-bezier(0.32, 0.72, 0, 1), opacity 310ms cubic-bezier(0.4, 0, 0.2, 1), box-shadow 360ms ease';
+        sheetEl.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`;
+        sheetEl.style.borderRadius = '56px';
+        sheetEl.style.opacity = '0';
+        sheetEl.style.boxShadow = '0 26px 80px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.24)';
+      }
+      if (homeEl) {
+        homeEl.style.transition =
+          'transform 420ms cubic-bezier(0.22, 1, 0.36, 1), filter 380ms ease, border-radius 380ms ease';
+        homeEl.style.transform = 'scale(1)';
+        homeEl.style.filter = 'brightness(1)';
+        homeEl.style.borderRadius = '0px';
+      }
+    });
+
+    sheetTimerRef.current = window.setTimeout(() => {
+      if (sheetEl) {
+        sheetEl.style.transition = '';
+        sheetEl.style.transform = '';
+        sheetEl.style.borderRadius = '';
+        sheetEl.style.opacity = '';
+        sheetEl.style.boxShadow = '';
+      }
+      if (homeEl) {
+        homeEl.style.transition = '';
+        homeEl.style.transform = '';
+        homeEl.style.filter = '';
+        homeEl.style.borderRadius = '';
+      }
+      setSurfaceMode('player');
+      setSheetPhase('closed');
+    }, 420);
+  }, [clearSheetTimer, getCollapsedPillStyle, surfaceMode]);
+
+  const handleSheetDragMove = useCallback((dy: number) => {
+    const sheetEl = sheetShellRef.current;
+    const homeEl = playerBackdropRef.current;
+    const vh = Math.max(360, window.innerHeight);
+    const p = Math.max(0, Math.min(1, dy / (vh * 0.56)));
+    const scale = 1 - p * 0.16;
+    const radius = Math.min(44, Math.pow(p, 0.72) * 54);
+
+    if (sheetEl) {
+      sheetEl.style.transition = 'none';
+      sheetEl.style.transform = `translate3d(0px, ${dy.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`;
+      sheetEl.style.borderRadius = `${radius.toFixed(1)}px`;
+      sheetEl.style.opacity = `${(1 - p * 0.16).toFixed(3)}`;
+      sheetEl.style.boxShadow =
+        '0 32px 96px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.18)';
+    }
+    if (homeEl) {
+      homeEl.style.transition = 'none';
+      homeEl.style.transform = `scale(${(0.955 + p * 0.045).toFixed(4)})`;
+      homeEl.style.filter = `brightness(${(0.54 + p * 0.46).toFixed(3)})`;
+      homeEl.style.borderRadius = `${((1 - p) * 18).toFixed(1)}px`;
+    }
+  }, []);
+
+  const handleSheetDragEnd = useCallback(
+    (dy: number, velocityY: number) => {
+      if (dy > 112 || velocityY > 0.5) {
+        dismissNowPlayingSheet();
+        return;
+      }
+      // Spring cleanly back to full-screen
+      const sheetEl = sheetShellRef.current;
+      const homeEl = playerBackdropRef.current;
+      if (sheetEl) {
+        sheetEl.style.transition =
+          'transform 380ms cubic-bezier(0.22, 1.08, 0.36, 1), border-radius 340ms ease, opacity 240ms ease, box-shadow 340ms ease';
+        sheetEl.style.transform = 'translate3d(0px, 0px, 0) scale(1)';
+        sheetEl.style.borderRadius = '0px';
+        sheetEl.style.opacity = '1';
+        sheetEl.style.boxShadow = '0 0 0 rgba(0, 0, 0, 0)';
+      }
+      if (homeEl) {
+        homeEl.style.transition =
+          'transform 360ms cubic-bezier(0.22, 1, 0.36, 1), filter 320ms ease, border-radius 320ms ease';
+        homeEl.style.transform = 'scale(0.955)';
+        homeEl.style.filter = 'brightness(0.54)';
+        homeEl.style.borderRadius = '18px';
+      }
+      clearSheetTimer();
+      sheetTimerRef.current = window.setTimeout(() => {
+        if (sheetEl) {
+          sheetEl.style.transition = '';
+          sheetEl.style.transform = '';
+          sheetEl.style.borderRadius = '';
+          sheetEl.style.opacity = '';
+          sheetEl.style.boxShadow = '';
+        }
+      }, 390);
+    },
+    [clearSheetTimer, dismissNowPlayingSheet]
+  );
+
+  useEffect(() => () => clearSheetTimer(), [clearSheetTimer]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ||
+          e.target instanceof HTMLSelectElement) return;
       if (e.key.toLowerCase() === 'f') {
-        setStageMode((prev) =>
-          prev === 'lab' ? (window.innerWidth >= 960 ? 'dual' : 'phone') : 'lab'
-        );
+        if (surfaceMode === 'dual' || surfaceMode === 'phone') {
+          dismissNowPlayingSheet();
+        } else {
+          openNowPlayingSheet(window.innerWidth >= 960 ? 'dual' : 'phone');
+        }
       } else if (e.key === 'Escape') {
-        setStageMode((prev) => (prev !== 'lab' ? 'lab' : prev));
+        if (queueOpen) {
+          setQueueOpen(false);
+        } else if (labDrawerOpen) {
+          setLabDrawerOpen(false);
+        } else if (surfaceMode === 'dual' || surfaceMode === 'phone') {
+          dismissNowPlayingSheet();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [dismissNowPlayingSheet, labDrawerOpen, openNowPlayingSheet, queueOpen, surfaceMode]);
 
   const diagnosticNode = useMemo(() => <DiagnosticSlotView bus={telemetryBus} />, [telemetryBus]);
-  const isImmersive = stageMode !== 'lab';
+
+  const effectiveStageMode: StageMode = surfaceMode === 'player' ? 'dual' : surfaceMode;
+  const isSheetActive =
+    (surfaceMode === 'dual' || surfaceMode === 'phone') && sheetPhase !== 'closed';
+  const isPlayerVisible = surfaceMode !== 'lab';
+  const isStageParked = surfaceMode === 'player' && sheetPhase === 'closed';
+  const isImmersive = surfaceMode !== 'lab';
 
   return (
-    <div className={`studio-shell ${isImmersive ? 'immersive' : ''} mode-${stageMode}`}>
-      <main className="stage-column">
-        {stageMode !== 'dual' && (
-          <div className="stage-top-bar">
-            {stageMode === 'lab' ? (
-              <>
-                <button
-                  type="button"
-                  className="studio-pill-btn primary-mode-pill"
-                  onClick={() => setStageMode('dual')}
-                  title="切换为桌面横屏双栏沉浸播放器（快捷键 F）"
-                >
-                  <Columns2 size={13} />
-                  <span>双栏沉浸</span>
-                </button>
-                <button
-                  type="button"
-                  className="studio-pill-btn"
-                  onClick={() => setStageMode('phone')}
-                  title="切换为全屏竖屏预览"
-                >
-                  <Smartphone size={13} />
-                  <span>全屏竖屏</span>
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="studio-pill-btn"
-                  onClick={() => setStageMode('lab')}
-                  title="返回实验室调参视图（快捷键 F / Esc）"
-                >
-                  <Minimize2 size={13} />
-                  <span>返回实验室</span>
-                </button>
-                <button
-                  type="button"
-                  className="studio-pill-btn"
-                  onClick={() => setStageMode('dual')}
-                  title="切换为桌面横屏双栏播放器"
-                >
-                  <Columns2 size={13} />
-                  <span>横屏双栏</span>
-                </button>
-              </>
-            )}
+    <div className={`app-root-frame mode-${surfaceMode}`}>
+      {/* Desktop Music Player Shell (Always mounted behind Now Playing sheet so swipe-down reveals it seamlessly!) */}
+      {isPlayerVisible && (
+        <div
+          ref={playerBackdropRef}
+          className={`player-backdrop-layer ${
+            sheetPhase === 'open' && (surfaceMode === 'dual' || surfaceMode === 'phone')
+              ? 'receded'
+              : ''
+          }`}
+        >
+          <PlayerShell
+            tab={shellTab}
+            settings={appSettings}
+            accounts={accounts}
+            liveStatus={liveStatus}
+            liveTrack={liveTrack}
+            displayedTrack={displayedTrack}
+            isPlaying={isPlaying}
+            streamQualityLabel={streamQualityLabel}
+            showTranslation={showTranslation}
+            browsePlatform={browsePlatform}
+            shelves={homeShelves}
+            loadingHome={loadingHome}
+            homeError={homeError}
+            userPlaylists={userPlaylists}
+            localTracks={tracks}
+            favorites={favorites}
+            recentTracks={recentTracks}
+            detail={detail}
+            loadingDetail={loadingDetail}
+            detailError={detailError}
+            searchQuery={searchQuery}
+            searchFilter={searchFilter}
+            searchResult={searchResult}
+            searching={searching}
+            playbackHint={playbackHint}
+            miniPillRef={miniPillRef}
+            sheetOpenOrTransitioning={sheetPhase === 'opening' || sheetPhase === 'open'}
+            volume={volume}
+            muted={muted}
+            isFavorited={currentTrackFavorited}
+            shuffleEnabled={shuffleEnabled}
+            repeatMode={repeatMode}
+            queueCount={catalogQueue.length}
+            queueOpen={queueOpen}
+            isTrackFavorited={isTrackFavorited}
+            onChangeTab={setShellTab}
+            onSearchSubmit={(q) => void handleSearchSubmit(q)}
+            onChangeSearchFilter={handleChangeSearchFilter}
+            onOpenInAppleMusic={(t) => void handleOpenInAppleMusic(t)}
+            onSelectBackend={(b: MusicBackend) => void handleUpdateSettings({ activeBackend: b })}
+            onSwitchBrowsePlatform={setBrowsePlatform}
+            onRefreshHome={() => void loadHomeCatalog(effectiveHomeBackend)}
+            onOpenCard={(c) => void handleOpenCard(c)}
+            onBackFromDetail={() => setShellTab(prevTabBeforeDetail)}
+            onPlayCatalogTrack={(tr, q, opts) => void handlePlayCatalogTrack(tr, q, opts)}
+            onPlayNext={handlePlayNext}
+            onToggleFavoriteItem={(it) => void handleToggleFavoriteItem(it)}
+            onPlayLibraryItem={(it, list) => void handlePlayLibraryItem(it, list)}
+            onSelectLocalTrack={(id) => {
+              handleSelectTrack(id);
+              openNowPlayingSheet(window.innerWidth >= 900 ? 'dual' : 'phone');
+            }}
+            onTogglePlay={handleTogglePlayGlobal}
+            onPrevTrack={handlePrevTrack}
+            onNextTrack={handleNextTrack}
+            onSeek={handleSeekGlobal}
+            onChangeVolume={handleChangeVolume}
+            onToggleMute={handleToggleMute}
+            onToggleFavorite={handleToggleCurrentFavorite}
+            onToggleShuffle={handleToggleShuffle}
+            onCycleRepeat={handleCycleRepeat}
+            onToggleQueue={() => setQueueOpen((v) => !v)}
+            onOpenLyricsView={() =>
+              openNowPlayingSheet(window.innerWidth >= 900 ? 'dual' : 'phone')
+            }
+            onOpenStageMode={(m) => {
+              if (m === 'lab') {
+                clearSheetTimer();
+                setSheetPhase('closed');
+                setSurfaceMode('lab');
+              } else {
+                openNowPlayingSheet(m);
+              }
+            }}
+            onToggleLabDrawer={() => setLabDrawerOpen((v) => !v)}
+            onToggleLiveSync={handleToggleLiveSync}
+            onToggleShowTranslation={handleToggleTranslation}
+            onUpdateSettings={handleUpdateSettings}
+            onRefreshAccounts={() => loadAccountAndSettings(true)}
+            onRefreshLibrary={loadLibrary}
+            onDropFiles={handleDropFiles}
+          />
+        </div>
+      )}
 
+      {/* Always-mounted WebGL2 Lyric Stage Sheet & Continuous Audio Clock (0% GPU while closed) */}
+      <div
+        ref={sheetShellRef}
+        className={`studio-shell ${isImmersive ? 'immersive' : ''} mode-${effectiveStageMode} ${
+          isStageParked ? 'stage-parked' : ''
+        } ${isSheetActive ? 'sheet-overlay-layer' : ''}`}
+        aria-hidden={isStageParked}
+      >
+        <main className="stage-column">
+          {!isStageParked && surfaceMode !== 'dual' && (
+            <div className="stage-top-bar">
+              <button
+                type="button"
+                className="studio-pill-btn"
+                onClick={() => {
+                  if (surfaceMode === 'phone') dismissNowPlayingSheet();
+                  else {
+                    clearSheetTimer();
+                    setSheetPhase('closed');
+                    setSurfaceMode('player');
+                  }
+                }}
+                title="返回桌面播放器主界面 (Esc)"
+              >
+                <LayoutGrid size={13} />
+                <span>主界面</span>
+              </button>
+              {surfaceMode === 'lab' ? (
+                <>
+                  <button
+                    type="button"
+                    className="studio-pill-btn primary-mode-pill"
+                    onClick={() => {
+                      clearSheetTimer();
+                      setSheetPhase('open');
+                      setSurfaceMode('dual');
+                    }}
+                    title="切换为桌面横屏双栏沉浸播放器（快捷键 F）"
+                  >
+                    <Columns2 size={13} />
+                    <span>双栏沉浸</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="studio-pill-btn"
+                    onClick={() => {
+                      clearSheetTimer();
+                      setSheetPhase('open');
+                      setSurfaceMode('phone');
+                    }}
+                    title="切换为全屏竖屏预览"
+                  >
+                    <Smartphone size={13} />
+                    <span>全屏竖屏</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="studio-pill-btn"
+                    onClick={() => {
+                      clearSheetTimer();
+                      setSheetPhase('closed');
+                      setSurfaceMode('lab');
+                    }}
+                    title="进入实验室调参视图"
+                  >
+                    <Minimize2 size={13} />
+                    <span>实验室</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="studio-pill-btn"
+                    onClick={() => setSurfaceMode('dual')}
+                    title="切换为桌面横屏双栏播放器"
+                  >
+                    <Columns2 size={13} />
+                    <span>横屏双栏</span>
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                className={`studio-pill-btn ${liveStatus.enabled ? 'live-pill-active' : ''}`}
+                onClick={handleToggleLiveSync}
+                title="实时同步本机 Windows 官方 Apple Music 并自动匹配逐字歌词"
+              >
+                <Radio size={13} />
+                <span>
+                  {liveStatus.enabled
+                    ? liveStatus.hasSession
+                      ? `联动中 · ${liveStatus.appLabel}`
+                      : '联动中 · 等待播放'
+                    : 'Apple Music 联动'}
+                </span>
+              </button>
+
+              <TelemetryPillView bus={telemetryBus} />
+            </div>
+          )}
+
+          <PhoneStage
+            ref={stageRef}
+            track={displayedTrack}
+            config={config}
+            manualGlowGlyphs={manualGlowGlyphs}
+            stageMode={effectiveStageMode}
+            showTranslation={showTranslation}
+            liveStatus={liveStatus}
+            pausedVisual={isStageParked}
+            streamQualityLabel={streamQualityLabel}
+            volume={volume}
+            muted={muted}
+            isFavorited={currentTrackFavorited}
+            shuffleEnabled={shuffleEnabled}
+            repeatMode={repeatMode}
+            queueCount={catalogQueue.length}
+            queueOpen={queueOpen}
+            playbackHint={playbackHint}
+            onPrevTrack={handlePrevTrack}
+            onNextTrack={handleNextTrack}
+            onToggleSynth={handleToggleSynth}
+            onChangeVolume={handleChangeVolume}
+            onToggleMute={handleToggleMute}
+            onToggleFavorite={handleToggleCurrentFavorite}
+            onToggleShuffle={handleToggleShuffle}
+            onCycleRepeat={handleCycleRepeat}
+            onToggleQueue={() => setQueueOpen((v) => !v)}
+            onToggleTranslation={handleToggleTranslation}
+            onToggleLiveSync={handleToggleLiveSync}
+            onChangeLyricOffset={handleChangeLyricOffset}
+            onChangeLyricSourcePref={handleChangeLyricSourcePref}
+            onChangeConfig={handleChangeConfig}
+            onRefetchLiveLyrics={handleRefetchLiveLyrics}
+            onSwitchStageMode={(m) => {
+              if (m === 'lab') {
+                clearSheetTimer();
+                setSheetPhase('closed');
+                setSurfaceMode('lab');
+              } else {
+                setSurfaceMode(m);
+              }
+            }}
+            onReturnToPlayer={dismissNowPlayingSheet}
+            onToggleLabDrawer={() => setLabDrawerOpen((v) => !v)}
+            onSheetDragMove={handleSheetDragMove}
+            onSheetDragEnd={handleSheetDragEnd}
+            onExternalControl={handleExternalControl}
+            onPlaybackStateChange={setIsPlaying}
+            onClockTick={handleClockTick}
+            onTrackEnded={handleTrackEnded}
+            onDropFiles={handleDropFiles}
+            onTelemetry={telemetryBus.publish}
+          />
+        </main>
+
+        {surfaceMode === 'lab' && (
+          <ControlLab
+            config={config}
+            manualGlowTrackKey={manualGlowTrackKey}
+            manualGlowLines={manualGlowLines}
+            manualGlowMarks={manualGlowMarks}
+            onManualGlowMark={handleManualGlowMark}
+            tracks={tracks}
+            activeTrackId={liveStatus.enabled || catalogTrack ? '' : activeMockOrLocalTrack.id}
+            liveStatus={liveStatus}
+            onToggleLiveSync={handleToggleLiveSync}
+            onChangeLyricOffset={handleChangeLyricOffset}
+            onRefetchLiveLyrics={handleRefetchLiveLyrics}
+            onChangeConfig={handleChangeConfig}
+            onResetConfig={handleResetConfig}
+            onSelectTrack={handleSelectTrack}
+            onDropFiles={handleDropFiles}
+            onEnterDualPane={() => {
+              clearSheetTimer();
+              setSheetPhase('open');
+              setSurfaceMode('dual');
+            }}
+            dropHint={dropHint}
+            diagnosticSlot={diagnosticNode}
+          />
+        )}
+      </div>
+
+      {/* Slide-over Up Next / Play Queue Drawer (accessible from Home Mini Pill & Fullscreen Stage) */}
+      <QueueDrawer
+        open={queueOpen}
+        displayedTrack={displayedTrack}
+        isPlaying={isPlaying}
+        liveStatus={liveStatus}
+        queue={catalogQueue}
+        activeCatalogId={activeCatalogSource?.id || ''}
+        recentTracks={recentTracks}
+        shuffleEnabled={shuffleEnabled}
+        repeatMode={repeatMode}
+        onClose={() => setQueueOpen(false)}
+        onToggleShuffle={handleToggleShuffle}
+        onCycleRepeat={handleCycleRepeat}
+        onPlayQueueTrack={(tr) => {
+          void handlePlayCatalogTrack(tr, catalogQueue);
+        }}
+        onRemoveQueueTrack={handleRemoveQueueTrack}
+        onClearQueue={handleClearQueue}
+        onPlayLibraryItem={(it) => {
+          void handlePlayLibraryItem(it, recentTracks);
+        }}
+      />
+
+      {/* Slide-over Control Lab Drawer (accessible from Desktop Player & Full-Screen Dual-Pane) */}
+      {labDrawerOpen && surfaceMode !== 'lab' && (
+        <div className="lab-drawer-backdrop" onClick={() => setLabDrawerOpen(false)}>
+          <div className="lab-drawer-panel" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
-              className={`studio-pill-btn ${liveStatus.enabled ? 'live-pill-active' : ''}`}
-              onClick={handleToggleLiveSync}
-              title="实时同步本机 Windows 官方 Apple Music 并自动匹配逐字歌词"
+              className="lab-drawer-close"
+              onClick={() => setLabDrawerOpen(false)}
+              title="关闭调参抽屉 (Esc)"
+              aria-label="关闭调参抽屉"
             >
-              <Radio size={13} />
-              <span>
-                {liveStatus.enabled
-                  ? liveStatus.hasSession
-                    ? `联动中 · ${liveStatus.appLabel}`
-                    : '联动中 · 等待播放'
-                  : 'Apple Music 联动'}
-              </span>
+              <X size={16} />
             </button>
-
-            <TelemetryPillView bus={telemetryBus} />
+            <ControlLab
+              config={config}
+              manualGlowTrackKey={manualGlowTrackKey}
+              manualGlowLines={manualGlowLines}
+              manualGlowMarks={manualGlowMarks}
+              onManualGlowMark={handleManualGlowMark}
+              tracks={tracks}
+              activeTrackId={liveStatus.enabled || catalogTrack ? '' : activeMockOrLocalTrack.id}
+              liveStatus={liveStatus}
+              onToggleLiveSync={handleToggleLiveSync}
+              onChangeLyricOffset={handleChangeLyricOffset}
+              onRefetchLiveLyrics={handleRefetchLiveLyrics}
+              onChangeConfig={handleChangeConfig}
+              onResetConfig={handleResetConfig}
+              onSelectTrack={(id) => {
+                handleSelectTrack(id);
+                openNowPlayingSheet(window.innerWidth >= 900 ? 'dual' : 'phone');
+              }}
+              onDropFiles={handleDropFiles}
+              onEnterDualPane={() => {
+                setLabDrawerOpen(false);
+                openNowPlayingSheet('dual');
+              }}
+              dropHint={dropHint}
+              diagnosticSlot={diagnosticNode}
+            />
           </div>
-        )}
-
-        <PhoneStage
-          ref={stageRef}
-          track={displayedTrack}
-          config={config}
-          stageMode={stageMode}
-          showTranslation={showTranslation}
-          liveStatus={liveStatus}
-          onPrevTrack={handlePrevTrack}
-          onNextTrack={handleNextTrack}
-          onToggleSynth={handleToggleSynth}
-          onToggleTranslation={handleToggleTranslation}
-          onToggleLiveSync={handleToggleLiveSync}
-          onChangeLyricOffset={handleChangeLyricOffset}
-          onRefetchLiveLyrics={handleRefetchLiveLyrics}
-          onSwitchStageMode={setStageMode}
-          onExternalControl={handleExternalControl}
-          onDropFiles={handleDropFiles}
-          onTelemetry={telemetryBus.publish}
-        />
-      </main>
-
-      {stageMode === 'lab' && (
-        <ControlLab
-          config={config}
-          tracks={tracks}
-          activeTrackId={liveStatus.enabled ? '' : activeMockOrLocalTrack.id}
-          liveStatus={liveStatus}
-          onToggleLiveSync={handleToggleLiveSync}
-          onChangeLyricOffset={handleChangeLyricOffset}
-          onRefetchLiveLyrics={handleRefetchLiveLyrics}
-          onChangeConfig={handleChangeConfig}
-          onResetConfig={handleResetConfig}
-          onSelectTrack={handleSelectTrack}
-          onDropFiles={handleDropFiles}
-          onEnterDualPane={() => setStageMode('dual')}
-          dropHint={dropHint}
-          diagnosticSlot={diagnosticNode}
-        />
+        </div>
       )}
     </div>
   );

@@ -15,6 +15,8 @@ export interface GlyphMetric {
   inkWidth: number;
   /** Ink bounding box height in CSS px */
   inkHeight: number;
+  /** Tight text bounds relative to the pen and baseline, independent of atlas padding. */
+  textBounds?: { left: number; right: number; bottom: number };
   /** Guaranteed padding around ink inside atlas cell (CSS px) */
   padCss: number;
   /** Tight ink UV rectangle inside atlas [0..1] */
@@ -180,6 +182,7 @@ export class GlyphAtlasGL {
       ascent: number;
       inkWidth: number;
       inkHeight: number;
+      textBounds?: GlyphMetric['textBounds'];
       cellW: number;
       cellH: number;
       x: number;
@@ -229,6 +232,11 @@ export class GlyphAtlasGL {
         ascent,
         inkWidth: Math.max(2, left + right),
         inkHeight: Math.max(2, ascent + descent),
+        textBounds: {
+          left: -(tm.actualBoundingBoxLeft ?? 0),
+          right: tm.actualBoundingBoxRight ?? tm.width,
+          bottom: tm.actualBoundingBoxDescent ?? 0,
+        },
         cellW: 0,
         cellH: 0,
         x: 0,
@@ -336,6 +344,7 @@ export class GlyphAtlasGL {
         ascent: g.ascent,
         inkWidth: g.inkWidth,
         inkHeight: g.inkHeight,
+        textBounds: g.textBounds,
         padCss,
         inkU0: inkPxX / chosenW,
         inkV0: inkPxY / chosenH,

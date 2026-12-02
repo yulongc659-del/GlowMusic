@@ -42,28 +42,36 @@ function hslToRgb(h: number, s: number, l: number): RGBColor {
   ];
 }
 
-function boostVibrancy(rgb: RGBColor, minL = 0.14, maxL = 0.58): RGBColor {
+function gradeVelvetColor(
+  rgb: RGBColor,
+  minL = 0.12,
+  maxL = 0.40,
+  maxS = 0.58
+): RGBColor {
   const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
-  const boostedS = Math.min(0.92, Math.max(s * 1.28, 0.35));
-  const clampedL = Math.min(maxL, Math.max(minL, l));
-  return hslToRgb(h, boostedS, clampedL);
+  // Softly compress overly vivid cover colors into refined Apple Music dark-velvet tones,
+  // while keeping near-neutral covers clean and subtle instead of forcing artificial saturation.
+  const compressedS = s / (1 + s * 0.42);
+  const refinedS = Math.min(maxS, s < 0.08 ? s * 1.05 : Math.max(compressedS * 1.08, Math.min(s, 0.18)));
+  const clampedL = Math.min(maxL, Math.max(minL, l * 0.86));
+  return hslToRgb(h, refinedS, clampedL);
 }
 
 function buildHighlight(rgb: RGBColor): RGBColor {
   const [h, s] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
-  return hslToRgb(h, Math.min(0.95, Math.max(s * 1.15, 0.65)), 0.78);
+  return hslToRgb(h, Math.min(0.68, Math.max(s * 0.85, 0.28)), 0.84);
 }
 
 export const FALLBACK_PALETTE: ExtractedPalette = {
   colors: [
-    [0.14, 0.18, 0.42],
-    [0.44, 0.14, 0.36],
-    [0.10, 0.36, 0.48],
-    [0.24, 0.12, 0.34],
-    [0.52, 0.24, 0.32],
-    [0.08, 0.14, 0.28],
+    [0.14, 0.19, 0.30],
+    [0.24, 0.14, 0.24],
+    [0.11, 0.24, 0.30],
+    [0.16, 0.12, 0.22],
+    [0.19, 0.12, 0.17],
+    [0.07, 0.10, 0.16],
   ],
-  highlightColor: [0.68, 0.84, 1.0],
+  highlightColor: [0.80, 0.88, 0.96],
 };
 
 /**
@@ -107,9 +115,9 @@ export async function extractPaletteFromImage(imageUrl: string): Promise<Extract
     const g = data[i + 1] / 255;
     const b = data[i + 2] / 255;
     const [, s, l] = rgbToHsl(r, g, b);
-    // Favor chromatic mid-tones over near-black or pure-white borders
-    const midWeight = 1 - Math.abs(l - 0.46) * 1.45;
-    const weight = Math.max(0.08, (0.25 + s * 2.2) * Math.max(0.15, midWeight));
+    // Balance true cover tonal mass (including rich dark shadows) with chromatic accents
+    const midWeight = 1 - Math.abs(l - 0.34) * 1.15;
+    const weight = Math.max(0.16, (0.45 + s * 1.15) * Math.max(0.28, midWeight));
     samples.push({ rgb: [r, g, b], weight, sat: s, lum: l });
   }
 
@@ -180,16 +188,18 @@ export async function extractPaletteFromImage(imageUrl: string): Promise<Extract
     }
   }
 
-  // Sort by saturation*mid-luminance so anchor 0..2 are vibrant focal colors and 5 is deep anchor
+  // Sort by balanced chromatic presence so anchors 0..2 carry subtle mist hues and 4..5 anchor deep velvet shadows
   centroids.sort((a, b) => {
     const [, sa, la] = rgbToHsl(a[0], a[1], a[2]);
     const [, sb, lb] = rgbToHsl(b[0], b[1], b[2]);
-    return sb * (1 - Math.abs(lb - 0.5)) - sa * (1 - Math.abs(la - 0.5));
+    return sb * (1 - Math.abs(lb - 0.42)) - sa * (1 - Math.abs(la - 0.42));
   });
 
-  const styled = centroids.map((c, idx) =>
-    idx >= 4 ? boostVibrancy(c, 0.08, 0.28) : boostVibrancy(c, 0.18, 0.56)
-  ) as ExtractedPalette['colors'];
+  const styled = centroids.map((c, idx) => {
+    if (idx >= 4) return gradeVelvetColor(c, 0.06, 0.20, 0.42);
+    if (idx === 3) return gradeVelvetColor(c, 0.11, 0.30, 0.50);
+    return gradeVelvetColor(c, 0.15, 0.40, 0.58);
+  }) as ExtractedPalette['colors'];
 
   const highlightColor = buildHighlight(styled[0]);
   return { colors: styled, highlightColor };

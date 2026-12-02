@@ -1,31 +1,43 @@
-import { LONG_NOTE_LIFT_TIMING, MAX_LONG_NOTE_PHRASE_CHARACTERS, type EngineConfig, type ZhTriggerMode } from '../config';
+import { ENGLISH_LONG_NOTE_WAVE, LONG_NOTE_CHARACTER_LIMITS, LONG_NOTE_MOTION, type EngineConfig, type ZhTriggerMode } from '../config';
 import type { LangTag, LyricLine, LyricSyllable } from '../lyrics/types';
 
-export interface UnitCharSpan {
+export interface LongNoteTiming {
   startTime: number;
   endTime: number;
 }
 
-export interface LongNoteUnit {
+export interface LongNoteUnit extends LongNoteTiming {
   unitId: string;
   text: string;
   lang: LangTag;
-  startTime: number;
-  endTime: number;
   duration: number;
   requiredThreshold: number;
   blockedByPhraseLength: boolean;
-  liftLeadSec: number;
   isLongNote: boolean;
-  totalChars: number;
   lyricCharCount: number;
-  /** Continuous per-character timing spans for smooth cursor interpolation */
-  charSpans: UnitCharSpan[];
+  englishWave?: EnglishLongNoteWave;
+}
+
+interface EnglishLongNoteWave extends LongNoteTiming {
+  leadSec: number;
+  glyphSpans: LongNoteTiming[];
+}
+
+export interface EnglishLongNoteWaveFrame {
+  cursor: number;
+  attack: number;
+  release: number;
+  collectiveLift: number;
+}
+
+export interface EnglishLongNoteGlyphFrame {
+  frameScale: number;
+  frameLiftY: number;
+  frameGlow: number;
 }
 
 export interface LongNoteGlyph {
   unit: LongNoteUnit;
-  unitCharIndex: number;
 }
 
 interface EffectSyllable extends LyricSyllable {
@@ -43,20 +55,10 @@ export interface UnitDiagnostic {
   triggered: boolean;
 }
 
-export interface CharLongNoteSample {
-  /** 0..1 geometric silk-wave lift envelope */
-  envelope: number;
-  /** Vertical elastic lift in floating-point px (negative = upward) */
-  liftY: number;
-  /** Subtle breathing scale factor (>= 1.0) */
-  scale: number;
-  /** Soft-capped optical veil glow weight (0..1) */
-  glowWeight: number;
-  /** Whether this char belongs to a triggered long-note unit */
-  isLongNote: boolean;
-}
-
 const PUNCTUATION_SPLIT_REGEX = /[，。！？、；：,.!?;:·—…()（）[\]【】""''「」『』]/;
+const ENGLISH_WORD_START = /^[\p{Script=Latin}\p{Decimal_Number}'’-]/u;
+const ENGLISH_WORD_END = /[\p{Script=Latin}\p{Decimal_Number}'’-]$/u;
+const ENGLISH_WORD_JOINER = /^['’-]+$/u;
 
 let zhSegmenter: Intl.Segmenter | null = null;
 function getZhSegmenter(): Intl.Segmenter | null {
@@ -149,14 +151,34 @@ export function computeUnitThreshold(
   return config.enWordDurationSec;
 }
 
+function canJoinEnglishSpans(left: EffectSyllable, right: EffectSyllable): boolean {
+  return !left.hasTrailingSpace && right.startTime - left.endTime <= 0.36 &&
+    ENGLISH_WORD_END.test(left.text) && ENGLISH_WORD_START.test(right.text);
+}
+
 function groupEffectSyllables(syls: EffectSyllable[], mode: ZhTriggerMode): EffectSyllable[][] {
-  if (mode === 'char') return syls.map((syllable) => [syllable]);
   const groups: EffectSyllable[][] = [];
   let i = 0;
   while (i < syls.length) {
     const cur = syls[i];
 
-    if (cur.lang !== 'zh') {
+    if (cur.lang === 'en') {
+      const start = i++;
+      while (i < syls.length && canJoinEnglishSpans(syls[i - 1], syls[i])) {
+        const next = syls[i];
+        const after = syls[i + 1];
+        if (ENGLISH_WORD_JOINER.test(next.text)) {
+          if (after?.lang !== 'en' || !canJoinEnglishSpans(next, after)) break;
+        } else if (next.lang !== 'en') {
+          break;
+        }
+        i++;
+      }
+      groups.push(syls.slice(start, i));
+      continue;
+    }
+
+    if (cur.lang !== 'zh' || mode === 'char') {
       groups.push([cur]);
       i++;
       continue;
@@ -216,33 +238,28 @@ export function resolveLineLongNoteUnits(
 ): { map: Map<string, LongNoteGlyph[]>; list: LongNoteUnit[] } {
   const map = new Map<string, LongNoteGlyph[]>();
   const list: LongNoteUnit[] = [];
-  const syllables = line.syllables.flatMap(splitEffectSyllable);
+  const syllables: EffectSyllable[] = [];
+  for (const span of line.syllables) {
+    const previous = syllables.at(-1);
+    if (previous?.lang === 'en' && /^\s/u.test(span.text)) previous.hasTrailingSpace = true;
+    syllables.push(...splitEffectSyllable(span));
+  }
   let phraseStart = 0;
   for (let index = 0; index < syllables.length; index++) {
     if (!syllables[index].hasTrailingSpace && index < syllables.length - 1) continue;
 
     const phrase = syllables.slice(phraseStart, index + 1);
     const phraseCharacters = countLyricCharacters(phrase);
-    const liftLeadSec = phraseStart === 0 ? LONG_NOTE_LIFT_TIMING.leadSec : LONG_NOTE_LIFT_TIMING.followingPhraseLeadSec;
 
     for (const group of groupEffectSyllables(phrase, config.zhTriggerMode)) {
       const { lang, startTime } = group[0];
-      const { endTime } = group[group.length - 1];
+      const endTime = lang === 'en'
+        ? group.reduce((end, span) => Math.max(end, span.endTime), startTime)
+        : group[group.length - 1].endTime;
       const duration = Math.max(0, endTime - startTime);
-      const charSpans: UnitCharSpan[] = [];
-      for (const syllable of group) {
-        const count = Array.from(syllable.text).length;
-        const spanDuration = Math.max(0.04, syllable.endTime - syllable.startTime);
-        for (let k = 0; k < count; k++) {
-          charSpans.push({
-            startTime: syllable.startTime + (spanDuration * k) / count,
-            endTime: syllable.startTime + (spanDuration * (k + 1)) / count,
-          });
-        }
-      }
 
       const lyricCharCount = countLyricCharacters(group)[lang];
-      const blockedByPhraseLength = phraseCharacters[lang] > MAX_LONG_NOTE_PHRASE_CHARACTERS;
+      const blockedByPhraseLength = phraseCharacters[lang] > LONG_NOTE_CHARACTER_LIMITS[lang];
       const requiredThreshold = computeUnitThreshold(lang, lyricCharCount, config);
       const isLongNote = lyricCharCount > 0 && !blockedByPhraseLength && duration >= requiredThreshold - 0.005;
       const unit: LongNoteUnit = {
@@ -254,21 +271,28 @@ export function resolveLineLongNoteUnits(
         duration,
         requiredThreshold,
         blockedByPhraseLength,
-        liftLeadSec,
         isLongNote,
-        totalChars: charSpans.length,
         lyricCharCount,
-        charSpans,
       };
       list.push(unit);
       if (!isLongNote) continue;
 
-      let unitCharIndex = 0;
+      const englishWave: EnglishLongNoteWave | undefined = lang === 'en'
+        ? { startTime, endTime, leadSec: phraseStart === 0 ? ENGLISH_LONG_NOTE_WAVE.leadSec : 0, glyphSpans: [] }
+        : undefined;
+      if (englishWave) unit.englishWave = englishWave;
       for (const syllable of group) {
         const glyphs = map.get(syllable.id) ?? [];
         const count = Array.from(syllable.text).length;
+        const spanDuration = Math.max(0.04, syllable.endTime - syllable.startTime);
         for (let k = 0; k < count; k++) {
-          glyphs[syllable.firstGlyph + k] = { unit, unitCharIndex: unitCharIndex++ };
+          glyphs[syllable.firstGlyph + k] = { unit };
+          if (englishWave) {
+            englishWave.glyphSpans.push({
+              startTime: syllable.startTime + spanDuration * k / count,
+              endTime: syllable.startTime + spanDuration * (k + 1) / count,
+            });
+          }
         }
         map.set(syllable.id, glyphs);
       }
@@ -301,162 +325,197 @@ export function describeLongNoteUnit(unit: LongNoteUnit): UnitDiagnostic {
   };
 }
 
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(0.0001, edge1 - edge0)));
+function smootherstep01(progress: number): number {
+  const t = Math.max(0, Math.min(1, progress));
+  return t * t * t * (t * (6 * t - 15) + 10);
+}
+
+/** A continuous, seekable expansion pulse driven by the authored glyph timing. */
+export function sampleLongNoteExpansion(
+  glyph: LongNoteTiming,
+  nowSec: number,
+  riseBaseSec: number,
+  recoveryBaseSec: number
+): number {
+  const elapsed = nowSec - glyph.startTime - LONG_NOTE_MOTION.deformationDelaySec;
+  if (elapsed <= 0) return 0;
+  const duration = Math.max(0, glyph.endTime - glyph.startTime);
+  const rise = Math.min(LONG_NOTE_MOTION.maxRiseSec, riseBaseSec + duration * LONG_NOTE_MOTION.risePerGlyphSec);
+  if (elapsed <= rise) return smootherstep01(elapsed / rise);
+  const recovery = Math.min(LONG_NOTE_MOTION.maxRecoverySec,
+    recoveryBaseSec + duration * LONG_NOTE_MOTION.recoveryPerGlyphSec);
+  return 1 - smootherstep01((elapsed - rise) / recovery);
+}
+
+function smoothstep01(progress: number): number {
+  const t = Math.max(0, Math.min(1, progress));
   return t * t * (3 - 2 * t);
 }
 
-function linearLift(progress: number): number {
+function easedLinearRise(progress: number): number {
   const t = Math.max(0, Math.min(1, progress));
-  const edge = LONG_NOTE_LIFT_TIMING.edgeFraction;
+  const edge = 0.14;
   const slope = 1 / (1 - edge);
-  // The middle runs at constant speed. Quadratic ends start and stop at zero speed.
-  if (t < edge) return (slope * t * t) / (2 * edge);
-  if (t > 1 - edge) return 1 - (slope * (1 - t) ** 2) / (2 * edge);
+  if (t < edge) return slope * t * t / (2 * edge);
+  if (t > 1 - edge) return 1 - slope * (1 - t) ** 2 / (2 * edge);
   return slope * (t - edge / 2);
 }
 
-/**
- * Critically damped feathery settle (zeta = 1.0, zero overshoot):
- * Smoothly glides from 1 -> 0 over `releaseTailSec` like a feather settling on water.
- */
-function slowFeatheryRelease(dt: number, releaseTailSec: number): number {
-  if (dt <= 0) return 1.0;
-  const tau = Math.max(0.25, releaseTailSec);
-  const omega = 3.35 / tau; // ~0.18 remaining at 1*tau, ~0.04 at 1.5*tau
-  const wt = omega * dt;
-  const val = (1 + wt) * Math.exp(-wt);
-  return val < 0.002 ? 0 : val;
-}
-
-/**
- * Computes the continuous floating-point vocal sweep cursor position u_cursor in [0, M]
- * across all M characters of a LongNoteUnit.
- */
-export function computeUnitCursor(unit: LongNoteUnit, nowSec: number): number {
-  const m = unit.charSpans.length;
-  if (m === 0) return 0;
-  if (nowSec <= unit.startTime) return 0;
-  if (nowSec >= unit.endTime) return m;
-
-  for (let i = 0; i < m; i++) {
-    const sp = unit.charSpans[i];
-    if (nowSec <= sp.startTime) {
-      return i;
-    }
-    if (nowSec <= sp.endTime) {
-      const dur = Math.max(0.03, sp.endTime - sp.startTime);
-      return i + (nowSec - sp.startTime) / dur;
-    }
-  }
-  return m;
-}
-
-/**
- * The crest rises first, followed by the quieter lift across the rest of the phrase.
- * Scale and glow ease in as the glyph lifts, and the phrase settles after the unit ends.
- */
-export function sampleCharLongNote(
-  unit: LongNoteUnit | undefined,
-  charIndexInUnit: number,
-  charStartSec: number,
-  charEndSec: number,
+/** The November English wave follows the authored letter spans, including gaps. */
+export function sampleEnglishLongNoteWave(
+  wave: EnglishLongNoteWave,
   nowSec: number,
-  unitCursor: number,
-  config: EngineConfig
-): CharLongNoteSample {
-  if (!unit || !unit.isLongNote) {
-    return {
-      envelope: 0,
-      liftY: 0,
-      scale: 1,
-      glowWeight: 0,
-      isLongNote: false,
-    };
+  riseSec: number,
+  tailSec: number,
+  frame: EnglishLongNoteWaveFrame
+): void {
+  frame.attack = easedLinearRise((nowSec - wave.startTime + wave.leadSec) / riseSec);
+  const elapsed = Math.max(0, nowSec - wave.endTime) * 3.35 / tailSec;
+  frame.release = (1 + elapsed) * Math.exp(-elapsed);
+  frame.collectiveLift = 0.28 * easedLinearRise(nowSec - wave.startTime);
+  frame.cursor = nowSec <= wave.startTime ? 0 : wave.glyphSpans.length;
+  if (frame.attack * frame.release <= 0.002 || nowSec <= wave.startTime || nowSec >= wave.endTime) return;
+
+  for (let index = 0; index < wave.glyphSpans.length; index++) {
+    const span = wave.glyphSpans[index];
+    if (nowSec <= span.endTime) {
+      frame.cursor = index + Math.max(0, nowSec - span.startTime) / Math.max(0.03, span.endTime - span.startTime);
+      break;
+    }
+  }
+}
+
+export function sampleEnglishLongNoteGlyph(
+  wave: EnglishLongNoteWave,
+  frame: EnglishLongNoteWaveFrame,
+  glyph: LongNoteTiming,
+  index: number,
+  nowSec: number,
+  tailSec: number,
+  scaleDelta: number,
+  out: EnglishLongNoteGlyphFrame
+): void {
+  const carrier = frame.attack * frame.release;
+  if (carrier <= 0.002) {
+    out.frameScale = 1;
+    out.frameLiftY = 0;
+    out.frameGlow = 0;
+    return;
   }
 
-  const unitEntryStart = unit.startTime - unit.liftLeadSec;
-  if (nowSec < unitEntryStart) {
-    return {
-      envelope: 0,
-      liftY: 0,
-      scale: 1,
-      glowWeight: 0,
-      isLongNote: true,
-    };
-  }
-
-  const unitAttack = linearLift((nowSec - unitEntryStart) / LONG_NOTE_LIFT_TIMING.riseSec);
-  const unitRelease =
-    nowSec <= unit.endTime
-      ? 1.0
-      : slowFeatheryRelease(nowSec - unit.endTime, config.releaseTailSec);
-
-  const unitCarrier = unitAttack * unitRelease;
-  if (unitCarrier <= 0.002) {
-    return {
-      envelope: 0,
-      liftY: 0,
-      scale: 1,
-      glowWeight: 0,
-      isLongNote: true,
-    };
-  }
-
-  // English letters are narrower horizontally than CJK squares; widen effective char coupling slightly
-  const spread = unit.lang === 'en' ? config.waveSpread * 1.45 : config.waveSpread;
-
-  // Spatial position of character k's visual center in unit-char coordinates
-  const charPos = charIndexInUnit + 0.5;
-  // Signed distance ahead of cursor (>0 = upcoming, <=0 = reached/passed)
-  const distAhead = charPos - unitCursor;
-
-  let waveProfile = 1.0;
-
-  if (unit.totalChars <= 1) {
-    // A single glyph uses the shared rise directly and starts breathing as it reaches its peak.
-    waveProfile = 1.0 + 0.028 * Math.sin((nowSec - unit.startTime) * 3.0) * unitAttack;
-  } else if (distAhead > 0) {
-    // AHEAD OF CURSOR: wide Gaussian lookahead ribbon so k+1, k+2 smoothly rise into a continuous arc
-    const forwardSigma = Math.max(0.55, spread * 0.62);
-    const aheadArc = Math.exp(-0.5 * (distAhead / forwardSigma) * (distAhead / forwardSigma));
-    const collectiveLift = 0.28 * linearLift(nowSec - unit.startTime);
-    waveProfile = collectiveLift + (1.0 - collectiveLift) * aheadArc;
+  const fromWordStart = nowSec - wave.startTime;
+  const distance = index + 0.5 - frame.cursor;
+  const passedTime = Math.max(0, nowSec - glyph.endTime);
+  const { spread } = ENGLISH_LONG_NOTE_WAVE;
+  let profile: number;
+  if (wave.glyphSpans.length <= 1) {
+    profile = 1 + 0.028 * Math.sin(fromWordStart * 3) * frame.attack;
+  } else if (distance > 0) {
+    const arc = Math.exp(-0.5 * (distance / (spread * 0.62)) ** 2);
+    profile = frame.collectiveLift + (1 - frame.collectiveLift) * arc;
   } else {
-    // Maintain a trailing lift as the cursor advances through the rest of the phrase.
-    const passedTime = Math.max(0, nowSec - charEndSec);
-    const slowWake = Math.exp(-passedTime / Math.max(0.35, config.releaseTailSec * 1.15));
-    // Trailing shelf stays gently buoyed (~56%..100%) while the rest of the phrase sings
-    const behindDist = Math.abs(distAhead);
-    const crestSupport = Math.exp(-0.5 * (behindDist / Math.max(0.8, spread * 0.9)) ** 2);
-    waveProfile = Math.max(0.56 + 0.44 * slowWake, 0.48 + 0.52 * crestSupport);
+    const wake = Math.exp(-passedTime / Math.max(0.35, tailSec * 1.15));
+    const crest = Math.exp(-0.5 * (distance / (spread * 0.9)) ** 2);
+    profile = Math.max(0.56 + 0.44 * wake, 0.48 + 0.52 * crest);
   }
 
-  // Let the release taper the shimmer naturally after the note ends.
-  const shimmer = 1.0 + 0.022 * Math.sin((nowSec - unit.startTime) * 2.8 - charIndexInUnit * 0.32);
+  const shimmer = 1 + 0.022 * Math.sin(fromWordStart * 2.8 - index * 0.32);
+  const envelope = Math.max(0, Math.min(1.05, carrier * profile * shimmer));
+  out.frameScale = 1 + scaleDelta * envelope * smoothstep01(envelope / 0.72);
+  out.frameLiftY = -ENGLISH_LONG_NOTE_WAVE.liftPx * envelope;
 
-  const envelope = Math.max(0, Math.min(1.05, unitCarrier * waveProfile * shimmer));
-  const liftY = -config.liftHeightPx * envelope;
-  const scale = 1.0 + (config.scaleBoost - 1.0) * envelope * smoothstep(0, 0.72, envelope);
+  const glowRiseSec = 0.14 + Math.min(0.32, Math.max(0.06, glyph.endTime - glyph.startTime) * 0.85);
+  const glowRise = smoothstep01((nowSec - glyph.startTime + 0.14) / glowRiseSec);
+  const glowWake = 0.48 + 0.52 * Math.exp(-passedTime / Math.max(0.35, tailSec * 1.05));
+  const glowEntry = smoothstep01(frame.attack * profile / 0.64);
+  out.frameGlow = Math.min(1.12, glowEntry * glowRise * glowWake * frame.release * (0.85 + 0.25 * envelope));
+}
 
-  // Optical veil glow: ignites softly as sweep enters char k, stays gracefully lit along the
-  // slow trailing wake (matching lift release!), and fades slowly together after unit.endTime.
-  const charDur = Math.max(0.06, charEndSec - charStartSec);
-  const glowRise = smoothstep(charStartSec - 0.14, charStartSec + Math.min(0.32, charDur * 0.85), nowSec);
-  const glowWake =
-    nowSec <= charEndSec
-      ? 1.0
-      : 0.48 + 0.52 * Math.exp(-(nowSec - charEndSec) / Math.max(0.35, config.releaseTailSec * 1.05));
+/** Keep emission present at the end of the sung unit, then fade into the configured tail. */
+export function sampleLongNoteGlowEnvelope(
+  timing: LongNoteTiming,
+  nowSec: number,
+  releaseSec: number
+): number {
+  const { glowAttackProgress, glowFadeProgress, glowEndWeight } = LONG_NOTE_MOTION;
+  if (nowSec >= timing.endTime) {
+    return glowEndWeight * (1 - smootherstep01((nowSec - timing.endTime) / releaseSec));
+  }
+  const progress = (nowSec - timing.startTime) / (timing.endTime - timing.startTime);
+  const attack = smootherstep01(progress / glowAttackProgress);
+  const fade = smootherstep01((progress - glowFadeProgress) / (1 - glowFadeProgress));
+  return attack * (1 - (1 - glowEndWeight) * fade);
+}
 
-  // Gate the glow on the rise, then let the existing wake and release handle its tail.
-  const glowEntry = smoothstep(0, 0.64, unitAttack * waveProfile);
-  const glowWeight = Math.min(1.12, glowEntry * glowRise * glowWake * unitRelease * (0.85 + 0.25 * envelope));
+export interface LensKnot {
+  time: number;
+  index: number;
+  velocity: number;
+}
 
-  return {
-    envelope,
-    liftY,
-    scale,
-    glowWeight,
-    isLongNote: true,
-  };
+/** A monotone cubic cursor through the times at which the sweep crosses each glyph center. */
+export function buildLongNoteLensPath(timing: LongNoteTiming, centerTimes: readonly number[]): LensKnot[] {
+  const buffer = LONG_NOTE_MOTION.lensBufferChars;
+  const knots: LensKnot[] = [{ time: timing.startTime, index: -buffer, velocity: 0 }];
+  const minStep = Math.min(0.012, (timing.endTime - timing.startTime) / (2 * (centerTimes.length + 1)));
+  for (let index = 0; index < centerTimes.length; index++) {
+    // Overlapping timed spans can put adjacent centers out of order.
+    const earliest = knots[index].time + minStep;
+    const latest = timing.endTime - minStep * (centerTimes.length - index);
+    knots.push({ time: Math.max(earliest, Math.min(latest, centerTimes[index])), index, velocity: 0 });
+  }
+  knots.push({ time: timing.endTime, index: centerTimes.length - 1 + buffer, velocity: 0 });
+
+  for (let i = 1; i < knots.length - 1; i++) {
+    const prev = knots[i - 1];
+    const here = knots[i];
+    const next = knots[i + 1];
+    const incoming = (here.index - prev.index) / (here.time - prev.time);
+    const outgoing = (next.index - here.index) / (next.time - here.time);
+    here.velocity = 2 * incoming * outgoing / (incoming + outgoing);
+  }
+  return knots;
+}
+
+function sampleLensCursor(knots: readonly LensKnot[], time: number): number {
+  if (time <= knots[0].time) return knots[0].index;
+  let i = 1;
+  while (i < knots.length && time > knots[i].time) i++;
+  if (i === knots.length) return knots[i - 1].index;
+  const a = knots[i - 1];
+  const b = knots[i];
+  const dt = b.time - a.time;
+  const u = (time - a.time) / dt;
+  return a.index + (b.index - a.index) * u * u * (3 - 2 * u) +
+    dt * u * (1 - u) * ((1 - u) * a.velocity - u * b.velocity);
+}
+
+export interface DampedLensCursor {
+  near: number;
+  middle: number;
+  far: number;
+}
+
+export function sampleDampedLensCursor(knots: readonly LensKnot[], time: number, out: DampedLensCursor): void {
+  // Three-point quadrature of the critically damped impulse s * exp(-s).
+  // Compensate its mean delay (2 time constants) to stay aligned with the wipe.
+  const tau = LONG_NOTE_MOTION.lensDampingSec;
+  out.near = sampleLensCursor(knots, time + (2 - 0.935822) * tau);
+  out.middle = sampleLensCursor(knots, time + (2 - 3.305407) * tau);
+  out.far = sampleLensCursor(knots, time + (2 - 7.758770) * tau);
+}
+
+function blendDampedLens(near: number, middle: number, far: number): number {
+  return 0.58868148 * near + 0.39121606 * middle + 0.02010246 * far;
+}
+
+export function sampleLongNoteLensWeight(index: number, cursor: DampedLensCursor, gaussianFalloff: number): number {
+  const near = index - cursor.near;
+  const middle = index - cursor.middle;
+  const far = index - cursor.far;
+  return blendDampedLens(
+    Math.exp(-near * near * gaussianFalloff),
+    Math.exp(-middle * middle * gaussianFalloff),
+    Math.exp(-far * far * gaussianFalloff)
+  );
 }

@@ -1,7 +1,13 @@
 @echo off
+chcp 65001 >nul
 title Apple Music Next-Gen Lyric Studio (Live SMTC)
 cd /d "%~dp0"
-echo Starting SMTC & Auto-Lyrics Bridge (port 5174)...
-start "SMTC Bridge" /min node server\bridge.mjs
-echo Starting Vite WebGL2 Studio (port 5173)...
-npx vite --host --port 5173
+echo [0/2] Cleaning stale listeners on ports 5173 / 5174...
+powershell -NoProfile -Command "$pids = Get-NetTCPConnection -LocalPort 5173,5174 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique; foreach ($p in $pids) { if ($p -gt 4) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } }; Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*smtc-worker.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+timeout /t 1 /nobreak >nul
+echo [1/2] Starting SMTC, Core Audio & Auto-Lyrics Bridge (http://127.0.0.1:5174)...
+start "AM Lyric Bridge" /min node server\bridge.mjs
+timeout /t 2 /nobreak >nul
+echo [2/2] Starting Vite WebGL2 Studio (http://localhost:5173)...
+start "" http://localhost:5173/
+npx vite --host --port 5173 --strictPort

@@ -3,27 +3,34 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  backfillParsedTranslationsFromLrc,
+  backfillTtmlTranslationsFromLrc,
+  isEffectivelyInstrumentalOrEmpty,
+  lyricsNeedChineseTranslation,
   lyricsPrecision,
   parseFallbackLyrics,
   rankFallbackCandidates,
   structuredLyricsToTtml,
   tcrrryLyricBody,
+  ttmlHasTranslations,
 } from './providers/fallbackParser.mjs';
 import { nodeRequestJSON, PlatformLyricsProviders } from './providers/platformProviders.mjs';
 import {
   coreTitle,
+  hasMismatchedEditionTag,
   lookupItunesTrack,
   normalize,
   rankTcrrryCandidates,
   sameTcrrryRecording,
   tcrrrySearchPlans,
   textSimilarity,
+  toSimplifiedChinese,
   versionTags,
 } from './providers/tcrrryMatch.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CACHE_DIR = path.join(__dirname, '.lyrics-cache');
-const CACHE_VERSION = 'v3';
+const CACHE_VERSION = 'v5';
 
 const LUNABEAT_BASE = 'https://2755337087.github.io/ttml-hub/';
 const LUNABEAT_CACHE = path.join(CACHE_DIR, 'lunabeat-songs.json');
@@ -39,6 +46,23 @@ const AMLYRICS_RAW_BASES = [
   'https://raw.githubusercontent.com/Zennmn/am-lyrics/main/',
 ];
 const AMLYRICS_CACHE = path.join(CACHE_DIR, 'zennmn-am-lyrics-index.json');
+
+const AMLL_DB_BASES = [
+  'https://fastly.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/am-lyrics/',
+  'https://cdn.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/am-lyrics/',
+];
+
+export const LYRIC_SOURCE_PREFS = [
+  { id: 'auto', label: '自动最优' },
+  { id: 'ttml', label: 'TTML 精校' },
+  { id: 'qq', label: 'QQ 音乐' },
+  { id: 'kugou', label: '酷狗音乐' },
+  { id: 'netease', label: '网易云' },
+  { id: 'soda', label: '汽水音乐' },
+  { id: 'lrclib', label: 'LRCLIB' },
+];
+
+const VALID_SOURCE_PREFS = new Set(LYRIC_SOURCE_PREFS.map((p) => p.id));
 
 fs.mkdirSync(CACHE_DIR, { recursive: true });
 
@@ -71,14 +95,24 @@ export function normalizeTrackQuery(rawTitle = '', rawArtist = '', rawAlbum = ''
   return { title, artist, album };
 }
 
-async function fetchTextWithMirrors(urls, timeoutMs = 12000) {
+async function fetchTextWithMirrors(urls, timeoutMs = 12000, signal) {
   for (const url of urls) {
+    if (signal?.aborted) return '';
     try {
-      const res = await fetch(url, {
-        headers: { 'User-Agent': 'AppleMusicLyricLab/2.3' },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (res.ok) return await res.text();
+      const controller = new AbortController();
+      const onParentAbort = () => controller.abort();
+      signal?.addEventListener('abort', onParentAbort, { once: true });
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, {
+          headers: { 'User-Agent': 'AppleMusicLyricLab/2.5' },
+          signal: controller.signal,
+        });
+        if (res.ok) return await res.text();
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onParentAbort);
+      }
     } catch {
       // try next mirror
     }
@@ -96,6 +130,7 @@ function scoreCatalogEntry(query, entryTitle, entryArtists, entryAlbums = []) {
   const qAlbum = query.album;
 
   if (!equalVersionSets(versionTags(qTitle), versionTags(entryTitle))) return 0;
+  if (hasMismatchedEditionTag(qTitle, qAlbum || '', `${entryTitle} ${entryAlbums.join(' ')}`)) return 0;
 
   const tSim = Math.max(
     textSimilarity(qTitle, entryTitle),
@@ -125,6 +160,29 @@ function scoreCatalogEntry(query, entryTitle, entryArtists, entryAlbums = []) {
   }
 
   return tSim * 65 + aSim * 35 + albBonus;
+}
+
+function ttmlIsSyllableSynced(ttmlXml) {
+  const xml = String(ttmlXml || '');
+  if (/itunes:timing=["']Word["']/i.test(xml)) return true;
+  return /<span\b[^>]*\bbegin=["'][^"']+["'][^>]*>/i.test(xml);
+}
+
+function ttmlPlainLines(ttmlXml) {
+  const xml = String(ttmlXml || '');
+  const matches = [...xml.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)];
+  return matches
+    .map((m) =>
+      m[1]
+        .replace(/<span\b[^>]*ttm:role=["']x-translation["'][^>]*>[\s\S]*?<\/span>/gi, '')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .trim()
+    )
+    .filter(Boolean);
 }
 
 /* ==================== Source 1: LunaBeat TTML Hub ==================== */
@@ -178,14 +236,13 @@ async function ensureLunaBeatIndex() {
   }
 }
 
-async function fetchFromLunaBeat(query, appleIds = []) {
+async function fetchFromLunaBeat(query, appleIds = [], altQueries = [], signal) {
   const songs = await ensureLunaBeatIndex();
-  if (!songs.length) return null;
+  if (!songs.length || signal?.aborted) return null;
 
   let matched = null;
   const idSet = new Set(appleIds.map(String));
 
-  // Exact Apple Music ID match first (highest accuracy, guarantees identical release timing)
   if (idSet.size > 0) {
     matched = songs.find((s) => {
       const ids = s.sourceIds?.appleMusicId;
@@ -193,15 +250,17 @@ async function fetchFromLunaBeat(query, appleIds = []) {
     });
   }
 
-  // Strict title + artist + album + version fallback
   if (!matched) {
+    const queryVariants = [query, ...altQueries];
     let bestScore = 0;
     for (const s of songs) {
       const albums = [...new Set([s.album, ...(Array.isArray(s.albums) ? s.albums : [])].filter(Boolean))];
-      const score = scoreCatalogEntry(query, s.title || '', s.artists || [], albums);
-      if (score > bestScore && score >= 92) {
-        bestScore = score;
-        matched = s;
+      for (const q of queryVariants) {
+        const score = scoreCatalogEntry(q, s.title || '', s.artists || [], albums);
+        if (score > bestScore && score >= 92) {
+          bestScore = score;
+          matched = s;
+        }
       }
     }
   }
@@ -209,13 +268,15 @@ async function fetchFromLunaBeat(query, appleIds = []) {
   if (!matched?.path) return null;
 
   const ttmlUrl = new URL(matched.path, LUNABEAT_BASE).href;
-  const ttml = await fetchTextWithMirrors([ttmlUrl], 10000);
+  const ttml = await fetchTextWithMirrors([ttmlUrl], 8000, signal);
   if (!ttml || !ttml.includes('<p')) return null;
+  if (isEffectivelyInstrumentalOrEmpty(ttmlPlainLines(ttml))) return null;
 
   return {
+    sourceId: 'ttml',
     source: 'LunaBeat TTML (精校逐字)',
     format: 'ttml',
-    syllableSynced: true,
+    syllableSynced: ttmlIsSyllableSynced(ttml),
     content: ttml,
     matchedTitle: matched.title || query.title,
     matchedArtist: Array.isArray(matched.artists) ? matched.artists.join(' / ') : query.artist,
@@ -265,9 +326,9 @@ async function ensureAmLyricsIndex() {
   }
 }
 
-async function fetchFromAmLyrics(query, appleIds = []) {
+async function fetchFromAmLyrics(query, appleIds = [], altQueries = [], signal) {
   const entries = await ensureAmLyricsIndex();
-  if (!entries.length) return null;
+  if (!entries.length || signal?.aborted) return null;
 
   let matched = null;
   const idSet = new Set(appleIds.map(String));
@@ -282,12 +343,15 @@ async function fetchFromAmLyrics(query, appleIds = []) {
   }
 
   if (!matched) {
+    const queryVariants = [query, ...altQueries];
     let bestScore = 0;
     for (const e of entries) {
-      const score = scoreCatalogEntry(query, e.title || '', e.artist || '', e.album ? [e.album] : []);
-      if (score > bestScore && score >= 92) {
-        bestScore = score;
-        matched = e;
+      for (const q of queryVariants) {
+        const score = scoreCatalogEntry(q, e.title || '', e.artist || '', e.album ? [e.album] : []);
+        if (score > bestScore && score >= 92) {
+          bestScore = score;
+          matched = e;
+        }
       }
     }
   }
@@ -300,21 +364,48 @@ async function fetchFromAmLyrics(query, appleIds = []) {
     .join('/');
   const ttml = await fetchTextWithMirrors(
     AMLYRICS_RAW_BASES.map((base) => `${base}${encodedPath}`),
-    10000
+    8000,
+    signal
   );
   if (!ttml || !ttml.includes('<p')) return null;
+  if (isEffectivelyInstrumentalOrEmpty(ttmlPlainLines(ttml))) return null;
 
   return {
+    sourceId: 'ttml',
     source: 'am-lyrics TTML (精校逐字)',
     format: 'ttml',
-    syllableSynced: true,
+    syllableSynced: ttmlIsSyllableSynced(ttml),
     content: ttml,
     matchedTitle: matched.title || query.title,
     matchedArtist: matched.artist || query.artist,
   };
 }
 
-/* ==================== Source 3-6: QQ / Kugou / NetEase / Soda ==================== */
+/* ==================== Source 3: AMLL TTML DB (Direct Apple Music ID) ==================== */
+
+async function fetchFromAmllDb(query, appleIds = [], signal) {
+  if (!appleIds.length || signal?.aborted) return null;
+  for (const aid of appleIds.slice(0, 2)) {
+    if (!/^\d+$/.test(String(aid))) continue;
+    const urls = AMLL_DB_BASES.map((base) => `${base}${aid}.ttml`);
+    const ttml = await fetchTextWithMirrors(urls, 1600, signal);
+    if (ttml && ttml.includes('<p') && !isEffectivelyInstrumentalOrEmpty(ttmlPlainLines(ttml))) {
+      const syl = ttmlIsSyllableSynced(ttml);
+      return {
+        sourceId: 'ttml',
+        source: syl ? 'AMLL TTML (精校逐字)' : 'AMLL 同步歌词',
+        format: 'ttml',
+        syllableSynced: syl,
+        content: ttml,
+        matchedTitle: query.title,
+        matchedArtist: query.artist,
+      };
+    }
+  }
+  return null;
+}
+
+/* ==================== Source 4-7: QQ / Kugou / NetEase / Soda ==================== */
 
 const PLATFORM_LABELS = {
   qq: 'QQ 音乐',
@@ -349,6 +440,7 @@ function candidateQuality(parsed, matchScore) {
 async function fetchFromPlatform(provider, song, signal) {
   const attempted = new Set();
   let best = null;
+  let sawInstrumental = false;
 
   if (TCRRRY_PLATFORMS.has(provider)) {
     for (const plan of tcrrrySearchPlans(song)) {
@@ -378,7 +470,10 @@ async function fetchFromPlatform(provider, song, signal) {
           const parsed = await parseFallbackLyrics(payload, song, cand);
           const prec = lyricsPrecision(parsed);
           if (prec < 2) continue;
-          if (!tcrrryLyricBody(parsed.data.map((l) => l.text)).length) continue;
+          if (!tcrrryLyricBody(parsed.data.map((l) => l.text)).length || isEffectivelyInstrumentalOrEmpty(parsed.data)) {
+            sawInstrumental = true;
+            continue;
+          }
 
           const q = candidateQuality(parsed, cand.matchScore);
           if (!best || q > best.quality) {
@@ -392,7 +487,6 @@ async function fetchFromPlatform(provider, song, signal) {
       if (isRichWordHit(best)) break;
     }
   } else {
-    // Soda (汽水音乐)
     const queries = [...new Set([`${song.artist} ${song.title}`.trim(), song.title].filter(Boolean))];
     for (const q of queries) {
       if (signal?.aborted) break;
@@ -411,6 +505,10 @@ async function fetchFromPlatform(provider, song, signal) {
           const parsed = await parseFallbackLyrics(payload, song, cand);
           const prec = lyricsPrecision(parsed);
           if (prec < 2) continue;
+          if (isEffectivelyInstrumentalOrEmpty(parsed.data)) {
+            sawInstrumental = true;
+            continue;
+          }
           if (!best || prec > best.precision) {
             best = { provider, candidate: cand, parsed, precision: prec, quality: candidateQuality(parsed, cand.matchScore) };
           }
@@ -421,31 +519,229 @@ async function fetchFromPlatform(provider, song, signal) {
     }
   }
 
-  return best;
+  if (best) best.sawInstrumental = sawInstrumental;
+  return best || (sawInstrumental ? { sawInstrumental: true, empty: true } : null);
+}
+
+/* ==================== Direct Native Track-ID Fast-Path (ne:<id> / qq:<mid>) ==================== */
+
+async function fetchDirectByTrackId(trackId, qqSongId, songQuery, sourcePref, signal) {
+  const raw = String(trackId || '').trim();
+  if (!raw || signal?.aborted) return null;
+
+  if (raw.startsWith('ne:') && (sourcePref === 'auto' || sourcePref === 'netease')) {
+    const id = raw.slice(3).trim();
+    if (/^\d+$/.test(id)) {
+      try {
+        const cand = { id, title: songQuery.title, artist: songQuery.artist, duration: songQuery.duration };
+        const payload = await platformProviders.lyrics('netease', cand, songQuery, signal);
+        if (payload) {
+          const parsed = await parseFallbackLyrics(payload, songQuery, cand);
+          const prec = lyricsPrecision(parsed);
+          if (prec >= 2 && !isEffectivelyInstrumentalOrEmpty(parsed.data)) {
+            return {
+              provider: 'netease',
+              candidate: cand,
+              parsed,
+              precision: prec,
+              quality: candidateQuality(parsed, 110),
+              directHit: true,
+            };
+          }
+        }
+      } catch {
+        // fall through to standard multi-source
+      }
+    }
+  }
+
+  if (raw.startsWith('qq:') && (sourcePref === 'auto' || sourcePref === 'qq')) {
+    const mid = raw.slice(3).trim();
+    if (mid) {
+      try {
+        const cand = {
+          id: mid,
+          title: songQuery.title,
+          artist: songQuery.artist,
+          duration: songQuery.duration,
+          ...(qqSongId ? { extra: { songId: String(qqSongId) } } : {}),
+        };
+        const payload = await platformProviders.lyrics('qq', cand, songQuery, signal);
+        if (payload) {
+          const parsed = await parseFallbackLyrics(payload, songQuery, cand);
+          const prec = lyricsPrecision(parsed);
+          if (prec >= 2 && !isEffectivelyInstrumentalOrEmpty(parsed.data)) {
+            return {
+              provider: 'qq',
+              candidate: cand,
+              parsed,
+              precision: prec,
+              quality: candidateQuality(parsed, 110),
+              directHit: true,
+            };
+          }
+        }
+      } catch {
+        // fall through
+      }
+    }
+  }
+
+  return null;
+}
+
+/* ==================== Source 8: LRCLIB Synced Fallback ==================== */
+
+async function fetchFromLrclib(song, signal) {
+  if (!song.title || signal?.aborted) return null;
+  try {
+    const params = new URLSearchParams({ track_name: song.title });
+    if (song.artist) params.set('artist_name', song.artist);
+    if (song.album) params.set('album_name', song.album);
+    const items = await nodeRequestJSON(`https://lrclib.net/api/search?${params.toString()}`, {
+      signal,
+      timeoutMs: 4500,
+    });
+    if (!Array.isArray(items) || !items.length) return null;
+
+    const candidates = items
+      .filter((it) => typeof it?.syncedLyrics === 'string' && it.syncedLyrics.trim())
+      .map((it, idx) => ({
+        id: String(it.id || idx),
+        title: String(it.trackName || ''),
+        artist: String(it.artistName || ''),
+        album: String(it.albumName || ''),
+        duration: Number(it.duration) || 0,
+        searchIndex: idx,
+        syncedLyrics: it.syncedLyrics,
+      }));
+
+    const ranked = rankTcrrryCandidates(song, candidates, { allowRankFallback: false });
+    for (const cand of ranked.slice(0, 2)) {
+      const parsed = await parseFallbackLyrics(
+        { format: 'lrc', content: cand.syncedLyrics, language: 'und' },
+        song,
+        cand
+      );
+      if (parsed && lyricsPrecision(parsed) >= 2 && !isEffectivelyInstrumentalOrEmpty(parsed.data)) {
+        return {
+          provider: 'lrclib',
+          candidate: cand,
+          parsed,
+          precision: 2,
+          quality: candidateQuality(parsed, cand.matchScore),
+        };
+      }
+    }
+  } catch {
+    // ignore lrclib network failure
+  }
+  return null;
+}
+
+/* ==================== Cross-Source NetEase Translation Backfill ==================== */
+
+async function fetchNetEaseTranslationLrc(queries, signal) {
+  if (signal?.aborted) return '';
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  signal?.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), 2400);
+
+  try {
+    for (const song of queries.filter(Boolean)) {
+      if (controller.signal.aborted) break;
+      const plan = tcrrrySearchPlans(song)[0];
+      if (!plan) continue;
+      let rawResults = [];
+      try {
+        rawResults = await platformProviders.search('netease', plan.query, controller.signal);
+      } catch {
+        continue;
+      }
+      const candidates = rankTcrrryCandidates(song, rawResults, {
+        searchTitle: plan.title,
+        allowRankFallback: plan.includesArtist,
+      }).slice(0, 2);
+
+      for (const cand of candidates) {
+        if (controller.signal.aborted) break;
+        try {
+          const payload = await platformProviders.lyrics('netease', cand, song, controller.signal);
+          if (payload?.translation && payload.translation.trim()) {
+            return payload.translation;
+          }
+        } catch {
+          // try next
+        }
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onParentAbort);
+  }
+  return '';
+}
+
+function buildPlatformResult(hit) {
+  const isWord = hit.precision === 3;
+  const label = PLATFORM_LABELS[hit.provider] || (hit.provider === 'lrclib' ? 'LRCLIB' : hit.provider);
+  const ttml = structuredLyricsToTtml(hit.parsed);
+  return {
+    sourceId: hit.provider,
+    source: `${label} (${isWord ? '逐字' : '逐行'}${hit.directHit ? ' · 精确 ID' : ''})`,
+    format: 'ttml',
+    syllableSynced: isWord,
+    content: ttml,
+    matchedTitle: hit.candidate.title,
+    matchedArtist: hit.candidate.artist,
+    hasTranslation: hit.parsed.data.some((l) => Boolean(l.translation?.text)),
+  };
 }
 
 /**
- * Clean Multi-Source Syllable Lyrics Resolver (v3 — MuiscPlus / AM++ grade):
- *   1. LunaBeat TTML Hub (2,796 Apple Music ID-indexed TTMLs)
+ * Multi-Source Syllable Lyrics Resolver (v5 — AM Light + MuiscPlus grade):
+ *   0. Direct Native ID Fast-Path (`ne:<id>` / `qq:<mid>`)
+ *   1. LunaBeat TTML Hub (Apple Music ID-indexed curated TTMLs)
  *   2. Zennmn/am-lyrics (curated Apple Music TTMLs)
- *   3. QQ 音乐 (QRC 逐字 + 翻译)
- *   4. 酷狗音乐 (KRC 逐字 + 翻译)
- *   5. 网易云音乐 (EAPI YRC 逐字 + 翻译)
- *   6. 汽水音乐 (Soda 逐字/逐行 + 翻译)
+ *   3. AMLL TTML DB (fastly jsDelivr direct Apple Music ID TTML)
+ *   4. QQ 音乐 (QRC 逐字 + 翻译)
+ *   5. 酷狗音乐 (KRC 逐字 + 翻译)
+ *   6. 网易云音乐 (EAPI YRC 逐字 + 翻译)
+ *   7. 汽水音乐 (Soda 逐字/逐行 + 翻译)
+ *   8. LRCLIB (Synced LRC fallback)
  *
- * Strictly enforces duration & version-tag matching (never mixes Live/Cover/Remix with Studio)
- * and upgrades line-synced hits whenever a later platform provides true syllable-synced lyrics.
+ * Plus:
+ *   - Word-boundary 37-tag timing-shift edition guard
+ *   - Smart instrumental / credit-only classifier
+ *   - Manual `sourcePref` switching & `storefront` preference
+ *   - Automatic O(L+T) monotonic NetEase Chinese translation backfill for non-Chinese lyrics
  */
-export async function resolveAutoLyrics({ title, artist, album, durationSec = 0, force = false }) {
+export async function resolveAutoLyrics({
+  title,
+  artist,
+  album,
+  durationSec = 0,
+  force = false,
+  sourcePref = 'auto',
+  storefront = 'cn',
+  trackId = '',
+  qqSongId = '',
+  autoBackfillTranslation = true,
+}) {
   const norm = normalizeTrackQuery(title, artist, album);
   if (!norm.title) {
     return { found: false, reason: 'EMPTY_TITLE' };
   }
 
+  const pref = VALID_SOURCE_PREFS.has(sourcePref) ? sourcePref : 'auto';
+  const sf = String(storefront || 'cn').toLowerCase();
   const durBucket = durationSec > 10 ? Math.round(durationSec / 4) : 0;
   const cacheHash = crypto
     .createHash('sha1')
-    .update(`${CACHE_VERSION}|${normalize(norm.title)}|${normalize(norm.artist)}|${durBucket}`)
+    .update(
+      `${CACHE_VERSION}|${pref}|${sf}|${trackId || ''}|${autoBackfillTranslation ? '1' : '0'}|${normalize(norm.title)}|${normalize(norm.artist)}|${durBucket}`
+    )
     .digest('hex');
   const cachePath = path.join(CACHE_DIR, `${CACHE_VERSION}-${cacheHash}.json`);
 
@@ -467,54 +763,115 @@ export async function resolveAutoLyrics({ title, artist, album, durationSec = 0,
     duration: Number(durationSec) || 0,
   };
 
+  let sawInstrumental = false;
+
   try {
-    // Resolve Apple Music ID + localized metadata via public iTunes Search (fast, ~350ms, cached)
-    const itunes = await lookupItunesTrack(nodeRequestJSON, songQuery, controller.signal);
+    // 0. Direct Native ID Fast-Path (`ne:<id>` / `qq:<mid>`)
+    let directLineFallback = null;
+    if (trackId) {
+      const directHit = await fetchDirectByTrackId(trackId, qqSongId, songQuery, pref, controller.signal);
+      if (directHit) {
+        if (directHit.precision === 3 || pref !== 'auto') {
+          let result = buildPlatformResult(directHit);
+          if (
+            autoBackfillTranslation &&
+            !result.hasTranslation &&
+            directHit.provider !== 'netease' &&
+            lyricsNeedChineseTranslation(directHit.parsed.data.map((l) => l.text).join('\n'))
+          ) {
+            const tLrc = await fetchNetEaseTranslationLrc([songQuery], controller.signal);
+            if (tLrc) {
+              const attached = backfillParsedTranslationsFromLrc(directHit.parsed, tLrc, 1.35);
+              if (attached > 0) {
+                result = {
+                  ...buildPlatformResult(directHit),
+                  source: `${result.source} + 网易云译`,
+                  translationBackfilled: true,
+                };
+              }
+            }
+          }
+          const payload = { found: true, fromCache: false, sourcePref: pref, query: norm, ...result };
+          try {
+            fs.writeFileSync(cachePath, JSON.stringify(payload), 'utf8');
+          } catch {}
+          return payload;
+        }
+        directLineFallback = directHit;
+      }
+    }
+
+    // Resolve Apple Music ID + official Chinese localized metadata via public iTunes Search + Lookup
+    const needItunes = pref === 'auto' || pref === 'ttml' || !/[\u3400-\u9fff]/u.test(`${songQuery.title} ${songQuery.artist}`);
+    const itunes = needItunes
+      ? await lookupItunesTrack(nodeRequestJSON, songQuery, controller.signal, sf)
+      : null;
     const appleIds = itunes?.appleMusicIds || [];
     if (!songQuery.duration && itunes?.duration) {
       songQuery.duration = itunes.duration;
     }
 
-    // Priority 1: LunaBeat TTML
-    let result = await fetchFromLunaBeat(songQuery, appleIds);
+    const localizedTitle = toSimplifiedChinese(itunes?.localizedTitle || itunes?.title || '');
+    const localizedArtist = toSimplifiedChinese(itunes?.localizedArtist || itunes?.artist || '');
+    const localizedAlbum = toSimplifiedChinese(itunes?.localizedAlbum || itunes?.album || '');
+    const hasLocalizedVariant =
+      !!localizedTitle &&
+      (normalize(localizedTitle) !== normalize(songQuery.title) ||
+        (!!localizedArtist && normalize(localizedArtist) !== normalize(songQuery.artist)));
 
-    // Priority 2: Zennmn/am-lyrics TTML
-    if (!result) {
-      result = await fetchFromAmLyrics(songQuery, appleIds);
+    const localizedQuery = hasLocalizedVariant
+      ? {
+          ...songQuery,
+          title: localizedTitle,
+          artist: localizedArtist || songQuery.artist,
+          album: localizedAlbum || songQuery.album,
+        }
+      : null;
+
+    const altQueries = localizedQuery ? [localizedQuery] : [];
+    const hasCjk = (s) => /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(String(s || ''));
+    const preferLocalizedFirst =
+      !!localizedQuery &&
+      (hasCjk(localizedQuery.title) || hasCjk(localizedQuery.artist)) &&
+      (!hasCjk(songQuery.title) || (!!songQuery.artist && !hasCjk(songQuery.artist)));
+    const primaryQuery = preferLocalizedFirst ? localizedQuery : songQuery;
+    const secondaryQuery = preferLocalizedFirst ? songQuery : localizedQuery;
+
+    let result = null;
+    let bestHit = directLineFallback;
+
+    // 1-3. TTML Tier (LunaBeat -> Zennmn/am-lyrics -> AMLL DB)
+    if (pref === 'auto' || pref === 'ttml') {
+      result = await fetchFromLunaBeat(songQuery, appleIds, altQueries, controller.signal);
+      if (!result) {
+        result = await fetchFromAmLyrics(songQuery, appleIds, altQueries, controller.signal);
+      }
+      if (!result) {
+        result = await fetchFromAmllDb(songQuery, appleIds, controller.signal);
+      }
     }
 
-    // Priority 3-6: QQ -> Kugou -> NetEase -> Soda (preferring true syllable-synced precision === 3)
-    if (!result) {
-      let bestHit = null;
-      const platformOrder = ['qq', 'kugou', 'netease', 'soda'];
+    // 4-7. Chinese Multi-Platform Tier (QQ / Kugou / NetEase / Soda)
+    if (!result && pref !== 'ttml' && pref !== 'lrclib') {
+      const platformOrder = pref === 'auto' ? ['qq', 'kugou', 'netease', 'soda'] : [pref];
 
       for (const provider of platformOrder) {
         if (controller.signal.aborted) break;
-        const hit = await fetchFromPlatform(provider, songQuery, controller.signal);
-        if (hit && (!bestHit || hit.quality > bestHit.quality)) {
+        const hit = await fetchFromPlatform(provider, primaryQuery, controller.signal);
+        if (hit?.sawInstrumental) sawInstrumental = true;
+        if (hit && !hit.empty && (!bestHit || hit.quality > bestHit.quality)) {
           bestHit = hit;
         }
         if (isRichWordHit(bestHit)) break;
       }
 
-      // If iTunes returned a localized title/artist (e.g. Traditional -> Simplified or EN -> JP) and we still lack rich word timing, retry QQ/Kugou/NetEase
-      if (
-        !isRichWordHit(bestHit) &&
-        itunes?.title &&
-        (normalize(itunes.title) !== normalize(songQuery.title) ||
-          (itunes.artist && normalize(itunes.artist) !== normalize(songQuery.artist))) &&
-        !controller.signal.aborted
-      ) {
-        const localizedQuery = {
-          ...songQuery,
-          title: itunes.title,
-          artist: itunes.artist || songQuery.artist,
-          album: itunes.album || songQuery.album,
-        };
-        for (const provider of ['qq', 'kugou', 'netease']) {
+      if (!isRichWordHit(bestHit) && secondaryQuery && !controller.signal.aborted) {
+        const secondOrder = pref === 'auto' ? ['qq', 'kugou', 'netease'] : [pref];
+        for (const provider of secondOrder) {
           if (controller.signal.aborted) break;
-          const hit = await fetchFromPlatform(provider, localizedQuery, controller.signal);
-          if (hit && (!bestHit || hit.quality > bestHit.quality)) {
+          const hit = await fetchFromPlatform(provider, secondaryQuery, controller.signal);
+          if (hit?.sawInstrumental) sawInstrumental = true;
+          if (hit && !hit.empty && (!bestHit || hit.quality > bestHit.quality)) {
             bestHit = hit;
           }
           if (isRichWordHit(bestHit)) break;
@@ -522,30 +879,85 @@ export async function resolveAutoLyrics({ title, artist, album, durationSec = 0,
       }
 
       if (bestHit) {
-        const isWord = bestHit.precision === 3;
-        const ttml = structuredLyricsToTtml(bestHit.parsed);
-        result = {
-          source: `${PLATFORM_LABELS[bestHit.provider]} (${isWord ? '逐字' : '逐行'})`,
-          format: 'ttml',
-          syllableSynced: isWord,
-          content: ttml,
-          matchedTitle: bestHit.candidate.title,
-          matchedArtist: bestHit.candidate.artist,
-        };
+        // Cross-source translation backfill for non-Chinese lyrics missing translations
+        let backfilled = false;
+        if (
+          autoBackfillTranslation &&
+          bestHit.provider !== 'netease' &&
+          !bestHit.parsed.data.some((l) => l.translation?.text) &&
+          lyricsNeedChineseTranslation(bestHit.parsed.data.map((l) => l.text).join('\n'))
+        ) {
+          const tLrc = await fetchNetEaseTranslationLrc([songQuery, localizedQuery], controller.signal);
+          if (tLrc && backfillParsedTranslationsFromLrc(bestHit.parsed, tLrc, 1.35) > 0) {
+            backfilled = true;
+          }
+        }
+        result = buildPlatformResult(bestHit);
+        if (backfilled) {
+          result.source = `${result.source} + 网易云译`;
+          result.translationBackfilled = true;
+        }
+      }
+    }
+
+    // 8. LRCLIB Fallback
+    if (!result && (pref === 'auto' || pref === 'lrclib') && !controller.signal.aborted) {
+      const lrcHit =
+        (await fetchFromLrclib(songQuery, controller.signal)) ||
+        (localizedQuery ? await fetchFromLrclib(localizedQuery, controller.signal) : null);
+      if (lrcHit) {
+        let backfilled = false;
+        if (
+          autoBackfillTranslation &&
+          lyricsNeedChineseTranslation(lrcHit.parsed.data.map((l) => l.text).join('\n'))
+        ) {
+          const tLrc = await fetchNetEaseTranslationLrc([songQuery, localizedQuery], controller.signal);
+          if (tLrc && backfillParsedTranslationsFromLrc(lrcHit.parsed, tLrc, 1.35) > 0) {
+            backfilled = true;
+          }
+        }
+        result = buildPlatformResult(lrcHit);
+        if (backfilled) {
+          result.source = `${result.source} + 网易云译`;
+          result.translationBackfilled = true;
+        }
+      }
+    }
+
+    // Cross-source translation backfill for TTML hits (LunaBeat / am-lyrics / AMLL)
+    if (
+      result &&
+      result.format === 'ttml' &&
+      result.sourceId === 'ttml' &&
+      autoBackfillTranslation &&
+      !ttmlHasTranslations(result.content) &&
+      lyricsNeedChineseTranslation(ttmlPlainLines(result.content).join('\n'))
+    ) {
+      const tLrc = await fetchNetEaseTranslationLrc([songQuery, localizedQuery], controller.signal);
+      if (tLrc) {
+        const { xml, attachedCount } = backfillTtmlTranslationsFromLrc(result.content, tLrc, 1.35);
+        if (attachedCount > 0) {
+          result.content = xml;
+          result.source = `${result.source} + 网易云译`;
+          result.translationBackfilled = true;
+        }
       }
     }
 
     if (!result) {
       return {
         found: false,
+        instrumental: sawInstrumental,
+        sourcePref: pref,
         query: norm,
-        reason: 'NOT_FOUND',
+        reason: sawInstrumental ? 'INSTRUMENTAL' : 'NOT_FOUND',
       };
     }
 
     const payload = {
       found: true,
       fromCache: false,
+      sourcePref: pref,
       query: norm,
       ...result,
     };

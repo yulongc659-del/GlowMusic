@@ -17,6 +17,7 @@ export interface LyricLine {
   startTime: number; // seconds
   endTime: number; // seconds
   role: LyricRole;
+  alignment?: 'left' | 'right';
   translation?: string;
   syllables: LyricSyllable[];
 }

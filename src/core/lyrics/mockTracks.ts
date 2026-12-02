@@ -114,7 +114,7 @@ export function buildMockTracks(): LyricTrack[] {
   const zhLines = buildLines('zh-long', [
     {
       start: 0.6,
-      translation: '7 字常速行 · 默认时长未达阈值',
+      translation: '7 字常速行 · 仅扫光',
       syls: [
         { t: '风', d: 0.22 },
         { t: '穿', d: 0.22 },
@@ -204,7 +204,7 @@ export function buildMockTracks(): LyricTrack[] {
         { t: '不', d: 0.52 },
         { t: '要', d: 0.55 },
         { t: '害', d: 0.60 },
-        { t: '怕', d: 1.15 },
+        { t: '怕', d: 1.38 },
       ],
     },
     {
@@ -217,7 +217,7 @@ export function buildMockTracks(): LyricTrack[] {
         { t: '没', d: 0.54 },
         { t: '有', d: 0.56 },
         { t: '惧', d: 0.62 },
-        { t: '怕', d: 1.05 },
+        { t: '怕', d: 1.42 },
       ],
     },
     {
@@ -241,7 +241,7 @@ export function buildMockTracks(): LyricTrack[] {
         { t: '这', d: 0.52 },
         { t: '是', d: 0.52 },
         { t: '一', d: 0.58 },
-        { t: '条', d: 1.15, sp: true },
+        { t: '条', d: 1.44, sp: true },
         { t: 'Ah-ooh', d: 1.75, sp: false },
       ],
     },
@@ -286,7 +286,7 @@ export function buildMockTracks(): LyricTrack[] {
     },
     {
       start: 6.9,
-      translation: 'Tonight 7 字母 · 单独按时长判断',
+      translation: 'Tonight 7 字母 · 满足时长可触发长音',
       syls: [
         { t: 'Stay', d: 0.40 },
         { t: 'with', d: 0.32 },
@@ -427,7 +427,7 @@ export function buildMockTracks(): LyricTrack[] {
       artist: '纯中文动态阈值基准 · Track 02',
       album: 'All-Language Lyric Benchmark',
       badge: '纯中文',
-      description: '对照 8 字禁用、单字拖腔与满足时值的 4 字长音',
+      description: '对照 7 字以上仅扫光、单字拖腔与满足时值的 4 字长音',
       duration: 26.2,
       coverDataUrl: createArtworkDataUrl(
         ['#0f1638', '#2a1859', '#091f38', '#4f7cff'],

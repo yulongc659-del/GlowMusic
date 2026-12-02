@@ -1,15 +1,33 @@
-import type { EngineConfig } from '../core/config';
+import {
+  ENGLISH_LONG_NOTE_WAVE,
+  LONG_NOTE_MOTION,
+  MIN_ENGLISH_LONG_NOTE_DURATION_SEC,
+  ORDINARY_LYRIC_LIFT,
+  getEnglishLongNoteMotion,
+  type EngineConfig,
+} from '../core/config';
 import { FALLBACK_PALETTE } from '../core/colorExtractor';
 import {
-  computeUnitCursor,
+  buildLongNoteLensPath,
   describeLongNoteUnit,
   resolveLineLongNoteUnits,
-  sampleCharLongNote,
+  sampleDampedLensCursor,
+  sampleEnglishLongNoteGlyph,
+  sampleEnglishLongNoteWave,
+  sampleLongNoteExpansion,
+  sampleLongNoteGlowEnvelope,
+  sampleLongNoteLensWeight,
+  type DampedLensCursor,
+  type EnglishLongNoteGlyphFrame,
+  type EnglishLongNoteWaveFrame,
+  type LensKnot,
   type LongNoteGlyph,
+  type LongNoteTiming,
   type LongNoteUnit,
   type UnitDiagnostic,
 } from '../core/engine/longNote';
-import type { CascadeSpringScrollEngine, LineSpringState } from '../core/engine/physics';
+import type { CascadeSpringScrollEngine, InterludeScrollFocus, LineSpringState } from '../core/engine/physics';
+import type { ManualGlowGlyphs } from '../core/lyrics/manualGlow';
 import type { ExtractedPalette, LyricLine, LyricSyllable, RGBColor } from '../core/lyrics/types';
 import { GLYPH_FONT_FAMILY, GlyphAtlasGL, type GlyphMetric, type GlyphRequest } from './GlyphAtlasGL';
 
@@ -20,16 +38,45 @@ import glyphFragSrc from './shaders/glyph.frag.glsl?raw';
 import downFragSrc from './shaders/kawaseDown.frag.glsl?raw';
 import upFragSrc from './shaders/kawaseUp.frag.glsl?raw';
 import bloomCompFragSrc from './shaders/bloomComposite.frag.glsl?raw';
-import { buildLyricSweep, updateLyricSweep, type LyricSweep, type SweepSpan } from './lyricSweep';
+import { buildLyricSweep, sweepCrossingTime, updateLyricSweep, type LyricSweep, type SweepSpan } from './lyricSweep';
 
 interface LaidOutChar {
   char: string;
-  /** Exact kerning-preserved X offset via measureText(word.slice(0, k)) */
+  han: boolean;
+  /** X offset from the measured prefix plus any static tracking. */
   offsetX: number;
   advance: number;
   startTime: number;
   endTime: number;
   indexInSyllable: number;
+  longNote?: LaidOutNoteGlyph;
+}
+
+interface LaidOutLongNote extends LongNoteTiming {
+  lensPath: LensKnot[];
+  englishWave?: LongNoteUnit['englishWave'];
+  manual?: boolean;
+}
+
+interface LongNoteLayoutEntry {
+  unit: LaidOutLongNote;
+  centerTimes: number[];
+  glyphCount: number;
+}
+
+interface LaidOutNoteGlyph extends LongNoteTiming, EnglishLongNoteGlyphFrame {
+  unit: LaidOutLongNote;
+  index: number;
+  inkWidth: number;
+  frameExtraWidth: number;
+  frameContour: number;
+}
+
+interface LaidOutExpansionRow {
+  chars: LaidOutChar[];
+  /** Each entry caps the total added ink width across a gap. */
+  gapLimits: number[];
+  hasManualNotes: boolean;
 }
 
 interface LaidOutSyllable {
@@ -37,10 +84,139 @@ interface LaidOutSyllable {
   x: number;
   rowY: number;
   sweepOffsetX: number;
-  firstSweepGlyph: number;
+  /** Added to the original syllable's character index, including for wrapped fragments. */
+  sweepGlyphOffset: number;
   width: number;
   spaceWidth: number;
   chars: LaidOutChar[];
+}
+
+interface MeasuredLyricSpan {
+  syl: LyricSyllable;
+  width: number;
+  trailSpace: number;
+  chars: LaidOutChar[];
+}
+
+interface LyricWrapGroup {
+  englishWord: boolean;
+  items: MeasuredLyricSpan[];
+}
+
+interface LyricRow {
+  items: (MeasuredLyricSpan & { leadTracking: number })[];
+  totalWidth: number;
+}
+
+const ENGLISH_WRAP_WORD = /[\p{Script=Latin}\p{Decimal_Number}][\p{Script=Latin}\p{Decimal_Number}\p{Mark}]*(?:['’\u2010\u2011-][\p{Script=Latin}\p{Decimal_Number}][\p{Script=Latin}\p{Decimal_Number}\p{Mark}]*)*/gu;
+
+function sliceMeasuredLyricSpan(span: MeasuredLyricSpan, start: number, end: number): MeasuredLyricSpan {
+  if (start === 0 && end === span.chars.length) return span;
+  const offset = span.chars[start].offsetX;
+  return {
+    syl: span.syl,
+    width: (span.chars[end]?.offsetX ?? span.width) - offset,
+    trailSpace: end === span.chars.length ? span.trailSpace : 0,
+    chars: span.chars.slice(start, end).map((char) => ({ ...char, offsetX: char.offsetX - offset })),
+  };
+}
+
+function groupLyricsForWrap(spans: readonly MeasuredLyricSpan[]): LyricWrapGroup[] {
+  const text = spans.map(({ syl }) => syl.text + (syl.hasTrailingSpace ? ' ' : '')).join('');
+  const words = Array.from(text.matchAll(ENGLISH_WRAP_WORD), (match) => ({
+    start: match.index, end: match.index + match[0].length,
+  }));
+  if (!words.length) return spans.map((span) => ({ englishWord: false, items: [span] }));
+
+  const groups: LyricWrapGroup[] = [];
+  let offset = 0;
+  let cursor = 0;
+  let previousWord = -1;
+  for (const span of spans) {
+    let sliceStart = 0;
+    let sliceWord = -1;
+    const append = (end: number) => {
+      if (end === sliceStart) return;
+      const item = sliceMeasuredLyricSpan(span, sliceStart, end);
+      const previous = groups.at(-1);
+      if (sliceWord !== -1 && sliceWord === previousWord && previous) {
+        previous.items.push(item);
+      } else {
+        groups.push({ englishWord: sliceWord !== -1, items: [item] });
+      }
+      previousWord = sliceWord;
+    };
+    span.chars.forEach((char, idx) => {
+      while (cursor < words.length && offset >= words[cursor].end) cursor++;
+      const word = cursor < words.length && offset >= words[cursor].start ? cursor : -1;
+      if (word !== sliceWord) {
+        append(idx);
+        sliceStart = idx;
+        sliceWord = word;
+      }
+      offset += char.char.length;
+    });
+    append(span.chars.length);
+    if (span.syl.hasTrailingSpace) offset++;
+  }
+  return groups;
+}
+
+function wrapLyricRows(
+  groups: readonly LyricWrapGroup[],
+  maxWidth: number,
+  measureLeadTracking: (previous: MeasuredLyricSpan | undefined, next: MeasuredLyricSpan) => number
+): LyricRow[] {
+  const rows: LyricRow[] = [];
+  let row: LyricRow = { items: [], totalWidth: 0 };
+
+  for (const group of groups) {
+    const { items } = group;
+    let width = items[0].width;
+    for (let i = 1; i < items.length; i++) {
+      width += items[i - 1].trailSpace + measureLeadTracking(items[i - 1], items[i]) + items[i].width;
+    }
+
+    // Only a word wider than a whole row can fall back to character wrapping.
+    let parts = [items];
+    if (group.englishWord && width > maxWidth) {
+      parts = [];
+      for (const span of items) {
+        let start = 0;
+        while (start < span.chars.length) {
+          let end = start + 1;
+          while (end < span.chars.length &&
+                 (span.chars[end + 1]?.offsetX ?? span.width) - span.chars[start].offsetX <= maxWidth) {
+            end++;
+          }
+          parts.push([sliceMeasuredLyricSpan(span, start, end)]);
+          start = end;
+        }
+      }
+    }
+
+    for (const part of parts) {
+      const partWidth = part === items ? width : part[0].width;
+      const lead = measureLeadTracking(row.items.at(-1), part[0]);
+      if (row.items.length > 0 && row.totalWidth + lead + partWidth > maxWidth) {
+        rows.push(row);
+        row = { items: [], totalWidth: 0 };
+      }
+      for (const item of part) {
+        const leadTracking = measureLeadTracking(row.items.at(-1), item);
+        row.items.push({ ...item, leadTracking });
+        row.totalWidth += leadTracking + item.width + item.trailSpace;
+      }
+    }
+  }
+
+  if (row.items.length > 0) {
+    const last = row.items[row.items.length - 1];
+    row.totalWidth -= last.trailSpace;
+    last.trailSpace = 0;
+    rows.push(row);
+  }
+  return rows;
 }
 
 interface LaidOutTransChar {
@@ -55,14 +231,279 @@ interface LaidOutLine {
   fontWeight: number;
   lineHeight: number;
   isBacking: boolean;
+  isRightAligned: boolean;
   docY: number;
   height: number;
+  vocalStartSec: number;
+  vocalEndSec: number;
   syllables: LaidOutSyllable[];
   sweep: LyricSweep;
   transFontSize: number;
   transChars: LaidOutTransChar[];
-  longNoteGlyphs: Map<string, LongNoteGlyph[]>;
+  expansionRows: LaidOutExpansionRow[];
   unitList: LongNoteUnit[];
+}
+
+function layoutLongNotes(
+  syllables: LaidOutSyllable[],
+  glyphsBySyllable: Map<string, LongNoteGlyph[]>,
+  sweep: LyricSweep,
+  manualGlyphs?: ManualGlowGlyphs
+): void {
+  const automaticUnits = new Map<LongNoteUnit, LongNoteLayoutEntry>();
+  const units: LongNoteLayoutEntry[] = [];
+  let manualEntry: LongNoteLayoutEntry | undefined;
+  for (const syllable of syllables) {
+    const glyphs = glyphsBySyllable.get(syllable.syl.id);
+    const marked = manualGlyphs?.get(syllable.syl);
+    for (const char of syllable.chars) {
+      const effect = glyphs?.[char.indexInSyllable];
+      char.longNote = undefined;
+      let entry: LongNoteLayoutEntry;
+
+      if (effect) {
+        manualEntry = undefined;
+        const automatic = automaticUnits.get(effect.unit);
+        entry = automatic ?? {
+          unit: { startTime: char.startTime, endTime: char.endTime, lensPath: [], englishWave: effect.unit.englishWave },
+          centerTimes: [], glyphCount: 0,
+        };
+        if (!automatic) {
+          automaticUnits.set(effect.unit, entry);
+          units.push(entry);
+        }
+      } else if ((marked === true || marked?.has(char.indexInSyllable)) && !/\s/u.test(char.char)) {
+        const english = !char.han &&
+          (syllable.syl.lang === 'en' || /[\p{Script=Latin}\p{Decimal_Number}]/u.test(char.char));
+        if (!manualEntry || Boolean(manualEntry.unit.englishWave) !== english) {
+          const timing = { startTime: char.startTime, endTime: char.endTime };
+          manualEntry = {
+            unit: {
+              ...timing, lensPath: [], manual: true,
+              englishWave: english ? { ...timing, leadSec: 0, glyphSpans: [] } : undefined,
+            },
+            centerTimes: [], glyphCount: 0,
+          };
+          units.push(manualEntry);
+        }
+        entry = manualEntry;
+      } else {
+        manualEntry = undefined;
+        continue;
+      }
+      const { unit } = entry;
+      unit.startTime = Math.min(unit.startTime, char.startTime);
+      unit.endTime = Math.max(unit.endTime, char.endTime);
+      char.longNote = {
+        unit, index: entry.glyphCount++, startTime: char.startTime, endTime: char.endTime,
+        inkWidth: 0,
+        frameScale: 1, frameExtraWidth: 0, frameContour: 0, frameLiftY: 0, frameGlow: 0,
+      };
+      if (unit.englishWave && unit.manual) {
+        unit.englishWave.endTime = unit.endTime;
+        unit.englishWave.glyphSpans.push({ startTime: char.startTime, endTime: char.endTime });
+      } else if (!unit.englishWave) {
+        const glyphIndex = syllable.sweepGlyphOffset + char.indexInSyllable;
+        const centerX = syllable.x + syllable.sweepOffsetX + char.offsetX + char.advance * 0.5;
+        entry.centerTimes.push(sweepCrossingTime(sweep, glyphIndex, centerX));
+      }
+    }
+    if (syllable.spaceWidth > 0) manualEntry = undefined;
+  }
+  for (const { unit, centerTimes } of units) {
+    if (!unit.englishWave) unit.lensPath = buildLongNoteLensPath(unit, centerTimes);
+  }
+}
+
+interface RowInk {
+  char: LaidOutChar;
+  left: number;
+  right: number;
+}
+
+function needsHanTracking(left: LaidOutChar | undefined, rightChar: string, rightHan: boolean): boolean {
+  if (!left) return false;
+  return left.han ? /[\p{Letter}\p{Number}]/u.test(rightChar) :
+    rightHan && /[\p{Letter}\p{Number}]/u.test(left.char);
+}
+
+function measureEnglishPairTracking(
+  ctx: CanvasRenderingContext2D,
+  left: string,
+  right: string,
+  advance: number,
+  limit: number
+): number {
+  const a = ctx.measureText(left);
+  const b = ctx.measureText(right);
+  const naturalGap = advance - a.actualBoundingBoxRight - b.actualBoundingBoxLeft;
+  const inkWidth = a.actualBoundingBoxLeft + a.actualBoundingBoxRight +
+    b.actualBoundingBoxLeft + b.actualBoundingBoxRight;
+  const preferredGap = inkWidth * LONG_NOTE_MOTION.englishLongNoteGapPerInkWidth;
+  return Math.min(limit, Math.max(0, preferredGap - naturalGap));
+}
+
+function layoutExpansionRows(line: LaidOutLine, atlas: GlyphAtlasGL): LaidOutExpansionRow[] {
+  if (!line.syllables.some(({ chars }) => chars.some((char) => char.longNote))) return [];
+  const rows: LaidOutExpansionRow[] = [];
+  const edgeLimit = LONG_NOTE_MOTION.edgeExpansionLimitPx * 2;
+  let row: RowInk[] = [];
+  let rowY = -Infinity;
+
+  const flushRow = () => {
+    if (!row.some(({ char }) => char.longNote)) return;
+    const gapLimits = [edgeLimit];
+    for (let i = 1; i < row.length; i++) {
+      gapLimits.push(2 * Math.max(0, row[i].left - row[i - 1].right));
+    }
+    gapLimits.push(edgeLimit);
+    rows.push({ chars: row.map(({ char }) => char), gapLimits, hasManualNotes: row.some(({ char }) => char.longNote?.unit.manual) });
+  };
+
+  for (const syllable of line.syllables) {
+    if (syllable.rowY !== rowY) {
+      flushRow();
+      row = [];
+      rowY = syllable.rowY;
+    }
+    for (const ch of syllable.chars) {
+      const metric = atlas.get(ch.char, line.fontSize, line.fontWeight);
+      const bounds = metric?.textBounds;
+      if (!bounds || bounds.right <= bounds.left) continue;
+      const penX = syllable.x + ch.offsetX;
+      if (ch.longNote) ch.longNote.inkWidth = bounds.right - bounds.left;
+      row.push({ char: ch, left: penX + bounds.left, right: penX + bounds.right });
+    }
+  }
+  flushRow();
+  return rows;
+}
+
+function fitExpansionWidth(width: number, limit: number): number {
+  // Ease into the width cap so a moving peak does not change speed abruptly.
+  const knee = limit * 0.18;
+  if (width <= limit - knee) return 1;
+  if (width >= limit + knee) return limit / width;
+  const excess = width - (limit - knee);
+  return 1 - excess * excess / (4 * knee * width);
+}
+
+function automaticNote(char: LaidOutChar | undefined): LaidOutNoteGlyph | undefined {
+  const note = char?.longNote;
+  return note?.unit.manual ? undefined : note;
+}
+
+function fitManualGap(
+  width: number, neighbour: LaidOutNoteGlyph | undefined, limit: number, englishPeak: number,
+  showExpansion: boolean, showEnglishWave: boolean
+): number {
+  if (!neighbour || !(neighbour.unit.englishWave ? showEnglishWave : showExpansion)) {
+    return fitExpansionWidth(width, limit);
+  }
+  if (neighbour.unit.manual) {
+    const otherWidth = neighbour.unit.englishWave ? neighbour.inkWidth * englishPeak : neighbour.frameExtraWidth;
+    return fitExpansionWidth(width + otherWidth, limit);
+  }
+  const occupied = (neighbour.frameScale - 1) * neighbour.inkWidth + 2 * neighbour.frameContour;
+  return fitExpansionWidth(width, Math.max(0, limit - occupied));
+}
+
+function sampleExpansionRows(
+  rows: readonly LaidOutExpansionRow[],
+  nowSec: number,
+  config: EngineConfig,
+  englishMotion: ReturnType<typeof getEnglishLongNoteMotion>,
+  englishFrame: EnglishLongNoteWaveFrame,
+  showExpansion: boolean,
+  showEnglishWave: boolean
+): void {
+  const {
+    maxScale, contourLeadSec, contourLiftPx, contourMaxRadiusPx, contourWidthShare,
+    hanContourWidthShare, hanContourLiftPx,
+  } = LONG_NOTE_MOTION;
+  const scaleDelta = Math.max(1, Math.min(config.longNoteScale, maxScale)) - 1;
+  const amplitude = scaleDelta / (maxScale - 1);
+  const { longNoteRiseSec, longNoteRecoverySec } = config;
+  let currentEnglishWave: LongNoteUnit['englishWave'];
+  for (const { chars, gapLimits, hasManualNotes } of rows) {
+    for (const char of chars) {
+      const note = char.longNote;
+      if (!note) continue;
+      const wave = note.unit.englishWave;
+      if (wave) {
+        if (!showEnglishWave) continue;
+        if (wave !== currentEnglishWave) {
+          currentEnglishWave = wave;
+          sampleEnglishLongNoteWave(wave, nowSec, englishMotion.riseSec, englishMotion.tailSec, englishFrame);
+        }
+        sampleEnglishLongNoteGlyph(wave, englishFrame, note, note.index, nowSec,
+          englishMotion.tailSec, englishMotion.scaleDelta, note);
+        continue;
+      }
+      if (!showExpansion) continue;
+      const widthShare = char.han ? hanContourWidthShare : contourWidthShare;
+      const liftPx = char.han ? hanContourLiftPx : contourLiftPx;
+      const peakWidth = note.inkWidth * scaleDelta;
+      const shape = sampleLongNoteExpansion(note, nowSec, longNoteRiseSec, longNoteRecoverySec);
+      const edge = sampleLongNoteExpansion(note, nowSec + contourLeadSec, longNoteRiseSec, longNoteRecoverySec);
+      const peakContour = Math.min(contourMaxRadiusPx, peakWidth * widthShare);
+      const bodyWidth = (peakWidth - 2 * peakContour) * shape;
+      note.frameScale = 1 + bodyWidth / note.inkWidth;
+      note.frameContour = peakContour * edge;
+      note.frameLiftY = -liftPx * edge * amplitude;
+      note.frameExtraWidth = bodyWidth + 2 * note.frameContour;
+    }
+    // Each fixed-center glyph spends half its added width in either gap.
+    const first = automaticNote(chars[0]);
+    const englishPeak = englishMotion.scaleDelta * 1.05;
+    const firstWidth = first?.unit.englishWave ? first.inkWidth * englishPeak : first?.frameExtraWidth ?? 0;
+    let leftFit = fitExpansionWidth(firstWidth, gapLimits[0]);
+    for (let i = 0; i < chars.length; i++) {
+      const note = automaticNote(chars[i]);
+      const right = automaticNote(chars[i + 1]);
+      const leftEnglish = Boolean(note?.unit.englishWave);
+      const rightEnglish = Boolean(right?.unit.englishWave);
+      const mixedEffectGap = Boolean(note && right) && leftEnglish !== rightEnglish;
+      // Keep the existing width budget between English and non-English effects.
+      const width = leftEnglish || rightEnglish
+        ? ((note?.inkWidth ?? 0) + (right?.inkWidth ?? 0)) * (mixedEffectGap ? scaleDelta : englishPeak)
+        : (note?.frameExtraWidth ?? 0) + (right?.frameExtraWidth ?? 0);
+      const rightFit = fitExpansionWidth(width, gapLimits[i + 1]);
+      if (note && (leftEnglish ? showEnglishWave : showExpansion)) {
+        const fit = Math.min(leftFit, rightFit);
+        note.frameScale = 1 + (note.frameScale - 1) * fit;
+        note.frameContour *= fit;
+      }
+      leftFit = rightFit;
+    }
+    // Manual highlights use the space left by automatic expansion.
+    if (!hasManualNotes) continue;
+    for (let i = 0; i < chars.length; i++) {
+      const note = chars[i].longNote;
+      if (!note?.unit.manual) continue;
+      const english = Boolean(note.unit.englishWave);
+      if (!(english ? showEnglishWave : showExpansion)) continue;
+      const width = english ? note.inkWidth * englishPeak : note.frameExtraWidth;
+      const left = fitManualGap(width, chars[i - 1]?.longNote, gapLimits[i], englishPeak, showExpansion, showEnglishWave);
+      const right = fitManualGap(width, chars[i + 1]?.longNote, gapLimits[i + 1], englishPeak, showExpansion, showEnglishWave);
+      const fit = Math.min(left, right);
+      note.frameScale = 1 + (note.frameScale - 1) * fit;
+      note.frameContour *= fit;
+    }
+  }
+}
+
+interface Interlude {
+  previousLineIndex: number;
+  nextLineIndex: number;
+  showStart: number;
+  showEnd: number;
+}
+
+interface PlaybackLyricLayout {
+  lineYs: number[];
+  interlude?: Interlude;
+  focus?: InterludeScrollFocus;
 }
 
 interface MipTarget {
@@ -102,9 +543,20 @@ const MAX_INSTANCES = 4096;
 const DOF_PX_PER_LEVEL = 2.4;
 const EDGE_BLUR_MARGIN = 0.08;
 const MIN_EDGE_FADE_SPAN = 0.0001;
+const VOCAL_FOCUS_LEAD_SEC = 0.12;
+const VOCAL_FOCUS_RELEASE_SEC = 0.22;
+const INTERLUDE_OPEN_SEC = 0.46;
+const INTERLUDE_CLOSE_SEC = 0.48;
+const INTERLUDE_EXIT_LEAD_SEC = 0.34;
+const INTERLUDE_FOCUS_RELEASE_SEC = 0.55;
 
 function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
+}
+
+function smoothstep01(value: number): number {
+  const t = clamp01(value);
+  return t * t * (3 - 2 * t);
 }
 
 function edgeMaskPosition(override: number | undefined, fallback: number): number {
@@ -182,6 +634,8 @@ export class LyricEngineGL {
   private uFluidRes: WebGLUniformLocation | null;
   private uFluidColors: WebGLUniformLocation | null;
   private uFluidScrim: WebGLUniformLocation | null;
+  private uFluidSaturation: WebGLUniformLocation | null;
+  private uFluidContrast: WebGLUniformLocation | null;
 
   // Uniforms: Glyph
   private uGlyphViewport: WebGLUniformLocation | null;
@@ -235,10 +689,18 @@ export class LyricEngineGL {
 
   private lines: LyricLine[] = [];
   private laidOut: LaidOutLine[] = [];
+  private interludes: Interlude[] = [];
   private lineDocYs: number[] = [];
+  private readonly interludeLineYs: number[] = [];
+  private readonly interludeFocus: InterludeScrollFocus = { docY: 0, nextLineIndex: 0, weight: 0, gapPx: 0 };
+  private readonly playbackLayout: PlaybackLyricLayout = { lineYs: [] };
+  private layoutTimeSec = NaN;
   private totalContentHeight = 0;
 
   private cachedLongNoteSig = '';
+  private cachedManualGlowGlyphs?: ManualGlowGlyphs;
+  private readonly dampedLensCursor: DampedLensCursor = { near: 0, middle: 0, far: 0 };
+  private readonly englishWaveFrame: EnglishLongNoteWaveFrame = { cursor: 0, attack: 0, release: 0, collectiveLift: 0 };
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', {
@@ -296,6 +758,8 @@ export class LyricEngineGL {
     this.uFluidRes = gl.getUniformLocation(this.fluidProg, 'uResolution');
     this.uFluidColors = gl.getUniformLocation(this.fluidProg, 'uColors[0]');
     this.uFluidScrim = gl.getUniformLocation(this.fluidProg, 'uScrimStrength');
+    this.uFluidSaturation = gl.getUniformLocation(this.fluidProg, 'uBgSaturation');
+    this.uFluidContrast = gl.getUniformLocation(this.fluidProg, 'uBgContrast');
 
     this.uGlyphViewport = gl.getUniformLocation(this.glyphProg, 'uViewport');
     this.uGlyphAtlas0 = gl.getUniformLocation(this.glyphProg, 'uAtlas0');
@@ -335,6 +799,49 @@ export class LyricEngineGL {
 
   public getTotalContentHeight(): number {
     return this.totalContentHeight;
+  }
+
+  public getPlaybackLayout(nowSec: number): PlaybackLyricLayout {
+    const layout = this.playbackLayout;
+    if (nowSec === this.layoutTimeSec) return layout;
+    this.layoutTimeSec = nowSec;
+    layout.lineYs = this.lineDocYs;
+    layout.focus = undefined;
+
+    const interlude = this.interludes.find(({ showStart, showEnd }) => nowSec > showStart && nowSec < showEnd);
+    layout.interlude = interlude;
+    if (!interlude) return layout;
+
+    const { previousLineIndex, nextLineIndex, showStart, showEnd } = interlude;
+    const elapsed = nowSec - showStart;
+    const remaining = showEnd - nowSec;
+    const widescreen = this.stageLayout?.widescreen ?? false;
+    const hasPreviousLine = previousLineIndex >= 0;
+    const gapPx = hasPreviousLine
+      ? (widescreen ? 40 : 32) * smoothstep01(elapsed / INTERLUDE_OPEN_SEC) * smoothstep01(remaining / INTERLUDE_CLOSE_SEC)
+      : 0;
+    if (gapPx > 0) {
+      for (let i = 0; i < this.lineDocYs.length; i++) {
+        this.interludeLineYs[i] = this.lineDocYs[i] + (i >= nextLineIndex ? gapPx : 0);
+      }
+      layout.lineYs = this.interludeLineYs;
+    }
+
+    const nextY = layout.lineYs[nextLineIndex];
+    const previous = this.laidOut[previousLineIndex];
+    const dotY = previous ? (previous.docY + previous.height + nextY) * 0.5 : nextY - (widescreen ? 54 : 44);
+    const dotFocusY = dotY - this.laidOut[nextLineIndex].fontSize * 0.64;
+    const focusWeight = smoothstep01((elapsed - 0.14) / 0.50)
+      * smoothstep01(remaining / INTERLUDE_FOCUS_RELEASE_SEC);
+    // The focus starts at the previous lyric and settles on the next as the gap closes.
+    const baseY = remaining < INTERLUDE_FOCUS_RELEASE_SEC ? nextY : previous?.docY ?? nextY;
+    const focus = this.interludeFocus;
+    focus.docY = baseY + (dotFocusY - baseY) * focusWeight;
+    focus.nextLineIndex = nextLineIndex;
+    focus.weight = focusWeight;
+    focus.gapPx = gapPx;
+    layout.focus = focus;
+    return layout;
   }
 
   public getLineDiagnostics(lineIndex: number): UnitDiagnostic[] {
@@ -456,14 +963,16 @@ export class LyricEngineGL {
     this.relayout(config);
   }
 
-  public syncLongNoteConfig(config: EngineConfig): boolean {
+  public syncLongNoteConfig(config: EngineConfig, manualGlowGlyphs?: ManualGlowGlyphs): boolean {
     const sig = `${config.zhTriggerMode}|${config.zhBaseDurationSec.toFixed(3)}|${config.zhStepDurationSec.toFixed(3)}|${config.enWordDurationSec.toFixed(3)}`;
-    if (sig === this.cachedLongNoteSig) return false;
+    if (sig === this.cachedLongNoteSig && manualGlowGlyphs === this.cachedManualGlowGlyphs) return false;
     this.cachedLongNoteSig = sig;
+    this.cachedManualGlowGlyphs = manualGlowGlyphs;
     for (const item of this.laidOut) {
       const resolved = resolveLineLongNoteUnits(item.line, config);
-      item.longNoteGlyphs = resolved.map;
+      layoutLongNotes(item.syllables, resolved.map, item.sweep, manualGlowGlyphs);
       item.unitList = resolved.list;
+      item.expansionRows = layoutExpansionRows(item, this.atlas);
     }
     return true;
   }
@@ -496,25 +1005,30 @@ export class LyricEngineGL {
     const glyphRequests: GlyphRequest[] = [];
     const results: LaidOutLine[] = [];
     const docYs: number[] = [];
+    const interludes: Interlude[] = [];
+    let latestVocalEndSec = 0;
     let cursorY = 12;
 
     for (const line of this.lines) {
       const isBacking = line.role === 'backing';
+      const isRightAligned = line.alignment ? line.alignment === 'right' : isBacking;
       const fontSize = isBacking ? backingFontSize : leadFontSize;
       const fontWeight = 700;
       const lineHeight = fontSize * (isBacking ? 1.24 : 1.18);
       const maxWidthForLine = isBacking ? maxLineWidth * 0.86 : maxLineWidth;
+      const resolved = resolveLineLongNoteUnits(line, config);
+      // Reserve space for words that can trigger at any supported threshold.
+      // Adjusting the threshold during playback then leaves the layout in place.
+      const englishTrackingGlyphs = config.enWordDurationSec <= MIN_ENGLISH_LONG_NOTE_DURATION_SEC
+        ? resolved.map
+        : resolveLineLongNoteUnits(line, { ...config, enWordDurationSec: MIN_ENGLISH_LONG_NOTE_DURATION_SEC }).map;
 
       ctx.font = `${fontWeight} ${fontSize}px ${GLYPH_FONT_FAMILY}`;
       const spaceWidth = ctx.measureText(' ').width;
+      const hanTracking = fontSize * LONG_NOTE_MOTION.hanTrackingEm;
+      const englishTrackingLimit = fontSize * LONG_NOTE_MOTION.englishLongNoteTrackingEm;
 
-      interface TempRow {
-        items: { syl: LyricSyllable; width: number; trailSpace: number; chars: LaidOutChar[] }[];
-        totalWidth: number;
-      }
-
-      const rows: TempRow[] = [];
-      let currentRow: TempRow = { items: [], totalWidth: 0 };
+      const spans: MeasuredLyricSpan[] = [];
 
       for (let sIdx = 0; sIdx < line.syllables.length; sIdx++) {
         const syl = line.syllables[sIdx];
@@ -524,9 +1038,14 @@ export class LyricEngineGL {
         const graphemes = Array.from(syl.text);
         const chars: LaidOutChar[] = [];
         const sylDur = Math.max(0.04, syl.endTime - syl.startTime);
+        const trackingGlyphs = englishTrackingGlyphs.get(syl.id);
 
+        let innerTracking = 0;
         for (let k = 0; k < graphemes.length; k++) {
           const ch = graphemes[k];
+          const han = /\p{Script=Han}/u.test(ch);
+          const previousChar = chars[k - 1];
+          const word = trackingGlyphs?.[k]?.unit;
           glyphRequests.push({ char: ch, fontSize, fontWeight });
 
           // Exact kerning via full-word prefix width
@@ -536,6 +1055,12 @@ export class LyricEngineGL {
               ? wordW
               : ctx.measureText(graphemes.slice(0, k + 1).join('')).width;
           const advance = Math.max(1, nextPrefixW - prefixW);
+          if (needsHanTracking(previousChar, ch, han)) {
+            innerTracking += hanTracking;
+          } else if (previousChar && word?.lang === 'en' && word === trackingGlyphs?.[k - 1]?.unit) {
+            const naturalAdvance = prefixW - (previousChar.offsetX - innerTracking);
+            innerTracking += measureEnglishPairTracking(ctx, previousChar.char, ch, naturalAdvance, englishTrackingLimit);
+          }
 
           // Proportional time interpolation across character advances inside multi-char words
           const fracStart = wordW > 0 ? prefixW / wordW : k / graphemes.length;
@@ -543,7 +1068,8 @@ export class LyricEngineGL {
 
           chars.push({
             char: ch,
-            offsetX: prefixW,
+            han,
+            offsetX: prefixW + innerTracking,
             advance,
             startTime: syl.startTime + sylDur * fracStart,
             endTime: syl.startTime + sylDur * fracEnd,
@@ -551,21 +1077,22 @@ export class LyricEngineGL {
           });
         }
 
-        if (currentRow.items.length > 0 && currentRow.totalWidth + wordW > maxWidthForLine) {
-          rows.push(currentRow);
-          currentRow = { items: [], totalWidth: 0 };
-        }
-
-        currentRow.items.push({ syl, width: wordW, trailSpace: trail, chars });
-        currentRow.totalWidth += wordW + trail;
+        if (chars.length) spans.push({ syl, width: wordW + innerTracking, trailSpace: trail, chars });
       }
 
-      if (currentRow.items.length > 0) {
-        const last = currentRow.items[currentRow.items.length - 1];
-        currentRow.totalWidth -= last.trailSpace;
-        last.trailSpace = 0;
-        rows.push(currentRow);
-      }
+      const rows = wrapLyricRows(groupLyricsForWrap(spans), maxWidthForLine, (last, next) => {
+        // Geometry within a timed span already includes its kerning and tracking.
+        if (!last || last.syl === next.syl || last.trailSpace > 0) return 0;
+        const lastChar = last.chars[last.chars.length - 1];
+        const firstChar = next.chars[0];
+        if (needsHanTracking(lastChar, firstChar.char, firstChar.han)) return hanTracking;
+        const firstWord = englishTrackingGlyphs.get(next.syl.id)?.[firstChar.indexInSyllable]?.unit;
+        const previousWord = englishTrackingGlyphs.get(last.syl.id)?.[lastChar.indexInSyllable]?.unit;
+        return firstWord?.lang === 'en' && firstWord === previousWord
+          ? measureEnglishPairTracking(
+            ctx, lastChar.char, firstChar.char, last.width - lastChar.offsetX + firstChar.offsetX, englishTrackingLimit)
+          : 0;
+      });
 
       const syllables: LaidOutSyllable[] = [];
       const sweepSpans: SweepSpan[] = [];
@@ -573,16 +1100,18 @@ export class LyricEngineGL {
       rows.forEach((row, rIdx) => {
         const baselineY = rIdx * lineHeight + fontSize * 0.88;
         const rowInkWidth = row.totalWidth - (row.items.at(-1)?.trailSpace ?? 0);
-        let x = isBacking ? backingX - rowInkWidth : leadX;
+        let x = isRightAligned ? backingX - rowInkWidth : leadX;
         // Consecutive wrapped rows share one reading coordinate, regardless of their visual alignment.
         const sweepOffsetX = readingX - x;
         for (const item of row.items) {
+          x += item.leadTracking;
+          readingX += item.leadTracking;
           syllables.push({
             syl: item.syl,
             x,
             rowY: baselineY,
             sweepOffsetX,
-            firstSweepGlyph: sweepSpans.length,
+            sweepGlyphOffset: sweepSpans.length - item.chars[0].indexInSyllable,
             width: item.width,
             spaceWidth: item.trailSpace,
             chars: item.chars,
@@ -613,7 +1142,7 @@ export class LyricEngineGL {
 
         wrappedTrans.forEach((txt, tIdx) => {
           const rowW = ctx.measureText(txt).width;
-          const rowX = isBacking ? backingX - rowW : leadX;
+          const rowX = isRightAligned ? backingX - rowW : leadX;
           const rowY = transStartY + tIdx * transLineHeight;
           const gs = Array.from(txt);
           for (let k = 0; k < gs.length; k++) {
@@ -627,20 +1156,38 @@ export class LyricEngineGL {
         lineTotalHeight += 8 + wrappedTrans.length * transLineHeight;
       }
 
-      const resolved = resolveLineLongNoteUnits(line, config);
+      const sweep = buildLyricSweep(sweepSpans, fontSize);
+      layoutLongNotes(syllables, resolved.map, sweep, this.cachedManualGlowGlyphs);
+      const vocalStartSec = Math.min(line.startTime, sweep.startTime);
+      const vocalEndSec = sweepSpans.reduce((end, span) => Math.max(end, span.endTime), line.endTime);
+      const lineIndex = results.length;
+      const isIntro = lineIndex === 0;
+      if (vocalStartSec - latestVocalEndSec >= (isIntro ? 4 : 5)) {
+        interludes.push({
+          previousLineIndex: lineIndex - 1,
+          nextLineIndex: lineIndex,
+          showStart: isIntro ? 0.35 : latestVocalEndSec + 0.65,
+          showEnd: vocalStartSec - INTERLUDE_EXIT_LEAD_SEC,
+        });
+      }
+      latestVocalEndSec = Math.max(latestVocalEndSec, vocalEndSec);
+
       results.push({
         line,
         fontSize,
         fontWeight,
         lineHeight,
         isBacking,
+        isRightAligned,
         docY: cursorY,
         height: lineTotalHeight,
+        vocalStartSec,
+        vocalEndSec,
         syllables,
-        sweep: buildLyricSweep(sweepSpans, fontSize),
+        sweep,
         transFontSize,
         transChars,
-        longNoteGlyphs: resolved.map,
+        expansionRows: [],
         unitList: resolved.list,
       });
       docYs.push(cursorY);
@@ -650,11 +1197,15 @@ export class LyricEngineGL {
     }
 
     this.laidOut = results;
+    this.interludes = interludes;
     this.lineDocYs = docYs;
+    this.interludeLineYs.length = docYs.length;
+    this.layoutTimeSec = NaN;
     this.totalContentHeight = cursorY + this.cssHeight * 0.55;
 
     // Build static High-DPI GPU Glyph Atlas + pre-baked 3-level DOF blur textures ONCE
     this.atlas.build(glyphRequests);
+    for (const item of this.laidOut) item.expansionRows = layoutExpansionRows(item, this.atlas);
   }
 
   private wrapPlainText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
@@ -703,21 +1254,29 @@ export class LyricEngineGL {
   public findActiveLineIndex(nowSec: number): number {
     if (this.laidOut.length === 0) return 0;
 
-    let activeLead = -1;
-    let activeAny = -1;
+    let activeBacking = -1;
+    let nearbyLead = -1;
+    let nearbyLine = -1;
     for (let i = 0; i < this.laidOut.length; i++) {
-      const l = this.laidOut[i].line;
-      if (nowSec >= l.startTime - 0.12 && nowSec <= l.endTime + 0.18) {
-        activeAny = i;
-        if (l.role === 'lead') activeLead = i;
+      const item = this.laidOut[i];
+      // Hold the scroll on the first singing lead during an overlap.
+      if (nowSec >= item.vocalStartSec && nowSec < item.vocalEndSec) {
+        if (!item.isBacking) return i;
+        if (activeBacking === -1) activeBacking = i;
+      }
+      if (nowSec >= item.vocalStartSec - VOCAL_FOCUS_LEAD_SEC && nowSec <= item.vocalEndSec + 0.18) {
+        nearbyLine = i;
+        if (!item.isBacking) nearbyLead = i;
       }
     }
-    if (activeLead !== -1) return activeLead;
-    if (activeAny !== -1) return activeAny;
+    if (activeBacking !== -1) return activeBacking;
+    if (nearbyLead !== -1) return nearbyLead;
+    if (nearbyLine !== -1) return nearbyLine;
 
     for (let i = 0; i < this.laidOut.length; i++) {
-      if (nowSec < this.laidOut[i].line.startTime) {
-        if (this.laidOut[i].line.startTime - nowSec < 0.45) return i;
+      const untilStart = this.laidOut[i].vocalStartSec - nowSec;
+      if (untilStart > 0) {
+        if (untilStart < 0.45) return i;
         return Math.max(0, i - 1);
       }
     }
@@ -771,10 +1330,10 @@ export class LyricEngineGL {
     g: GlyphMetric,
     penX: number,
     baselineY: number,
-    charCenterX: number,
-    charCenterY: number,
-    charScale: number,
-    charLiftY: number,
+    scalePivotX: number,
+    scalePivotY: number,
+    glyphScale: number,
+    liftY: number,
     linePivotX: number,
     linePivotY: number,
     lineScale: number,
@@ -784,7 +1343,8 @@ export class LyricEngineGL {
     dofLevel: number,
     feather: number,
     flags: number,
-    sweepOffsetX = 0
+    sweepOffsetX = 0,
+    contourPx = 0
   ): number {
     // Each blend needs the complete footprint of its wider atlas, even at a small blend weight.
     const expandCss = dofLevel <= 0.002 ? 1.5 : dofLevel <= 1 ? 10 : dofLevel <= 2 ? 18 : g.padCss;
@@ -794,11 +1354,10 @@ export class LyricEngineGL {
     const rawW = g.inkWidth + expandCss * 2;
     const rawH = g.inkHeight + expandCss * 2;
 
-    // Apply per-character long-note scale & floating-point liftY around character center
-    let x0 = charCenterX + (rawX - charCenterX) * charScale;
-    let y0 = charCenterY + charLiftY + (rawY - charCenterY) * charScale;
-    let w = rawW * charScale;
-    let h = rawH * charScale;
+    let x0 = scalePivotX + (rawX - scalePivotX) * glyphScale;
+    let y0 = scalePivotY + (rawY - scalePivotY) * glyphScale + liftY;
+    let w = rawW * glyphScale;
+    let h = rawH * glyphScale;
 
     // Apply per-line scale around line pivot
     if (Math.abs(lineScale - 1.0) > 0.0005) {
@@ -834,7 +1393,8 @@ export class LyricEngineGL {
       sweepDistanceLeft,
       sweepDistanceLeft + rawW,
       feather,
-      flags
+      // Integer flags identify the pass; the fractional part carries a subpixel contour radius.
+      flags + Math.min(0.45, contourPx * lineScale * 0.5)
     );
   }
 
@@ -845,11 +1405,13 @@ export class LyricEngineGL {
     activeLineIndex: number;
     scrollEngine: CascadeSpringScrollEngine;
     config: EngineConfig;
+    manualGlowGlyphs?: ManualGlowGlyphs;
   }): { activeBloomCount: number; bloomSkipped: boolean } {
     const { nowSec, elapsedPerfSec, dtSec, activeLineIndex, scrollEngine, config } = params;
     const gl = this.gl;
 
-    this.syncLongNoteConfig(config);
+    const manualGlowGlyphs = params.manualGlowGlyphs;
+    this.syncLongNoteConfig(config, manualGlowGlyphs?.size ? manualGlowGlyphs : undefined);
 
     // Smooth crossfade palette & highlight color on track switch
     const palAlpha = 1 - Math.exp(-3.4 * Math.min(0.05, Math.max(0.001, dtSec)));
@@ -888,12 +1450,19 @@ export class LyricEngineGL {
     let emissiveCount = 0;
 
     // 1. Build GPU instance buffers (pure floating-point math, zero DOM/Canvas text calls!)
-    // Interlude 3-dot indicator
-    if (lineCount > 0) {
-      mainCount = this.appendInterludeDots(mainCount, nowSec, elapsedPerfSec, states);
+    const playbackLayout = this.getPlaybackLayout(nowSec);
+    if (playbackLayout.interlude) {
+      mainCount = this.appendInterludeDots(mainCount, nowSec, playbackLayout.interlude, states);
     }
 
     const bloomEnabled = config.bloomIntensity > 0.005;
+    const gaussianFalloff = 0.5 / (config.lensSigma * config.lensSigma);
+    const { heightEm, maxHeightPx, baseRiseSec, syllableDurationWeight, maxShortNoteRiseSec } = ORDINARY_LYRIC_LIFT;
+    const maxExpansionTime = LONG_NOTE_MOTION.deformationDelaySec
+      + LONG_NOTE_MOTION.maxRiseSec + LONG_NOTE_MOTION.maxRecoverySec;
+    const contourPreRoll = Math.max(0, LONG_NOTE_MOTION.contourLeadSec - LONG_NOTE_MOTION.deformationDelaySec);
+    const englishMotion = getEnglishLongNoteMotion(config);
+    const englishSettleTime = englishMotion.tailSec * 2.6;
 
     for (let i = 0; i < lineCount; i++) {
       const item = this.laidOut[i];
@@ -902,9 +1471,11 @@ export class LyricEngineGL {
 
       if (st.y + item.height < -90 || st.y > this.cssHeight + 100) continue;
 
-      const line = item.line;
-      const linePivotX = item.isBacking ? backingX : leadX;
+      const linePivotX = item.isRightAligned ? backingX : leadX;
       const lineCenterY = st.y + item.height * 0.5;
+      // Each singing line retains its own focus independently of the scroll anchor.
+      const vocalFocus = smoothstep01(1 + (nowSec - item.vocalStartSec) / VOCAL_FOCUS_LEAD_SEC) *
+        (1 - smoothstep01((nowSec - item.vocalEndSec) / VOCAL_FOCUS_RELEASE_SEC));
       let edgeBlurPx = 0;
       if (!isBrowsing && i !== activeLineIndex) {
         const yNorm = lineCenterY / this.cssHeight;
@@ -913,36 +1484,37 @@ export class LyricEngineGL {
         const edge = Math.max(top, bottom);
         edgeBlurPx = edge * edge * (3 - 2 * edge) * maxEdgeBlurPx;
       }
-      const effectiveBlur = Math.max(st.blur, edgeBlurPx);
+      const effectiveBlur = Math.max(st.blur, edgeBlurPx) * (1 - vocalFocus);
       const dofLevel = Math.max(0, Math.min(3, effectiveBlur / DOF_PX_PER_LEVEL));
 
       const releaseWindow = Math.max(1.8, config.releaseTailSec * 2.4);
       const isLineNearPlayback =
         i === activeLineIndex ||
-        (nowSec >= line.startTime - 0.3 && nowSec <= line.endTime + releaseWindow);
-      const lineAlpha = st.opacity;
-      const showLongNotes = isLineNearPlayback || isBrowsing || st.blur < DOF_PX_PER_LEVEL * 0.25;
+        (nowSec >= item.vocalStartSec - 0.3 && nowSec <= item.vocalEndSec + releaseWindow);
+      const lineAlpha = st.opacity + (1 - st.opacity) * vocalFocus;
+      const lineScale = st.scale + (1 - st.scale) * vocalFocus;
+      const showGlow = bloomEnabled && (isLineNearPlayback || isBrowsing || st.blur < DOF_PX_PER_LEVEL * 0.25);
+      const showExpansion = item.expansionRows.length > 0 &&
+        nowSec >= item.vocalStartSec - contourPreRoll && nowSec < item.vocalEndSec + maxExpansionTime;
+      const showEnglishWave = item.expansionRows.length > 0 &&
+        nowSec >= item.vocalStartSec - ENGLISH_LONG_NOTE_WAVE.leadSec && nowSec < item.vocalEndSec + englishSettleTime;
+      if (showExpansion || showEnglishWave) {
+        sampleExpansionRows(item.expansionRows, nowSec, config, englishMotion, this.englishWaveFrame, showExpansion, showEnglishWave);
+      }
+      const ordinaryLiftPx = Math.min(item.fontSize * heightEm, maxHeightPx);
 
       // The dim part of a glyph follows the continuous focus animation across the
       // sweep handoff. Keep the previous endpoints for pending and fully focused text.
       const baseAlpha = Math.min(0.52 * lineAlpha, 0.17 + 0.17 * lineAlpha);
-      const releaseProgress = Math.min(1, Math.max(0, (nowSec - line.endTime) / releaseWindow));
-      const releaseFade = releaseProgress ** 2 * (3 - 2 * releaseProgress);
+      const releaseFade = smoothstep01((nowSec - item.vocalEndSec) / releaseWindow);
       const focusHold = Math.min(1, Math.max(0, (lineAlpha - 0.76) / 0.24));
       const sweepWeight = 1 - releaseFade * (1 - focusHold);
       const showSweep = nowSec >= item.sweep.startTime && sweepWeight > 0;
       if (showSweep) updateLyricSweep(item.sweep, nowSec);
       const hiAlpha = baseAlpha + (0.99 * lineAlpha - baseAlpha) * sweepWeight;
-
-      const unitCursors = new Map<LongNoteUnit, number>();
-      if (showLongNotes) {
-        for (const unit of item.unitList) {
-          if (unit.isLongNote) unitCursors.set(unit, computeUnitCursor(unit, nowSec));
-        }
-      }
-
+      let currentUnit: LaidOutLongNote | undefined;
+      let glowEnvelope = 0;
       for (const s of item.syllables) {
-        const glyphEffects = showLongNotes ? item.longNoteGlyphs.get(s.syl.id) : undefined;
         const baseBaselineY = st.y + s.rowY;
 
         for (const ch of s.chars) {
@@ -951,30 +1523,51 @@ export class LyricEngineGL {
 
           const charPenX = s.x + ch.offsetX;
           const cx = charPenX + ch.advance * 0.5;
-          const cy = baseBaselineY - item.fontSize * 0.34;
+          const sweepRun = item.sweep.runs[item.sweep.glyphRuns[s.sweepGlyphOffset + ch.indexInSyllable]];
+          const runFrontX = sweepRun.frontX;
 
-          let liftY = 0;
-          let charScale = 1.0;
-          let glowWeight = 0;
-          const effect = glyphEffects?.[ch.indexInSyllable];
-          if (effect) {
-            const sample = sampleCharLongNote(
-              effect.unit,
-              effect.unitCharIndex,
-              ch.startTime,
-              ch.endTime,
-              nowSec,
-              unitCursors.get(effect.unit) ?? 0,
-              config
-            );
-            liftY = sample.liftY;
-            charScale = sample.scale;
-            glowWeight = sample.glowWeight;
+          let baseEmission = 0;
+          let peakEmission = 0;
+          const sweepFrontX = showSweep ? runFrontX : null;
+          const effect = ch.longNote;
+          const english = Boolean(effect?.unit.englishWave);
+          const expansion = (english ? showEnglishWave : showExpansion) ? effect : undefined;
+          const glyphScale = expansion?.frameScale ?? 1;
+          const contourPx = expansion?.frameContour ?? 0;
+          let liftY = expansion?.frameLiftY ?? 0;
+          const bounds = expansion ? g.textBounds : undefined;
+          const anchorX = bounds ? charPenX + (bounds.left + bounds.right) * 0.5 : cx;
+          const anchorY = expansion && english
+            ? baseBaselineY - item.fontSize * 0.34
+            : bounds ? baseBaselineY + bounds.bottom : baseBaselineY;
+          if (showGlow && sweepFrontX !== null && effect) {
+            const inkStartX = charPenX - g.bearingLeft + s.sweepOffsetX;
+            if (english) {
+              if (expansion && runFrontX > sweepRun.anchors[0].x && inkStartX < sweepFrontX + item.sweep.feather) {
+                const glow = expansion.frameGlow * lineAlpha;
+                baseEmission = 0.28 * glow;
+                peakEmission = 0.68 * sweepWeight * glow;
+              }
+            } else {
+              if (effect.unit !== currentUnit) {
+                currentUnit = effect.unit;
+                glowEnvelope = sampleLongNoteGlowEnvelope(currentUnit, nowSec, config.unitReleaseSec);
+                if (glowEnvelope > 0) sampleDampedLensCursor(currentUnit.lensPath, nowSec, this.dampedLensCursor);
+              }
+              if (glowEnvelope > 0 && runFrontX > sweepRun.anchors[0].x &&
+                  inkStartX < sweepFrontX + item.sweep.feather) {
+                const weight = sampleLongNoteLensWeight(effect.index, this.dampedLensCursor, gaussianFalloff);
+                const glow = glowEnvelope * lineAlpha;
+                baseEmission = LONG_NOTE_MOTION.baseGlow * glow;
+                peakEmission = LONG_NOTE_MOTION.lensGlow * weight * glow;
+              }
+            }
+          } else if (!effect && nowSec >= ch.startTime) {
+            // Fast syllables keep easing upward after their highlight passes.
+            const duration = ch.endTime - ch.startTime;
+            const riseSec = Math.max(duration, Math.min(maxShortNoteRiseSec, baseRiseSec + duration * syllableDurationWeight));
+            liftY = -ordinaryLiftPx * smoothstep01((nowSec - ch.startTime) / riseSec);
           }
-
-          const sweepFrontX = showSweep
-            ? item.sweep.runs[item.sweep.glyphRuns[s.firstSweepGlyph + ch.indexInSyllable]].frontX
-            : null;
 
           mainCount = this.emitGlyphQuad(
             this.mainInstances,
@@ -982,46 +1575,46 @@ export class LyricEngineGL {
             g,
             charPenX,
             baseBaselineY,
-            cx,
-            cy,
-            charScale,
+            anchorX,
+            anchorY,
+            glyphScale,
             liftY,
             linePivotX,
             lineCenterY,
-            st.scale,
+            lineScale,
             sweepFrontX,
             baseAlpha,
             hiAlpha,
             dofLevel,
             item.sweep.feather,
             0.0,
-            s.sweepOffsetX
+            s.sweepOffsetX,
+            contourPx
           );
 
-          // Direct GPU emissive quad for long-note characters (full luminous radiance)
-          if (bloomEnabled && glowWeight > 0.006) {
-            const emBase = Math.min(1.0, glowWeight * 0.28 * lineAlpha);
-            const emHi = Math.min(1.0, glowWeight * (0.28 + 0.68 * sweepWeight) * lineAlpha);
+          // Pack the veil and tighter lens highlight into the same emissive batch.
+          if (baseEmission + peakEmission > 0.001) {
             emissiveCount = this.emitGlyphQuad(
               this.emissiveInstances,
               emissiveCount,
               g,
               charPenX,
               baseBaselineY,
-              cx,
-              cy,
-              charScale * 1.015,
+              anchorX,
+              anchorY,
+              glyphScale,
               liftY,
               linePivotX,
               lineCenterY,
-              st.scale,
+              lineScale,
               sweepFrontX,
-              emBase,
-              emHi,
+              baseEmission,
+              peakEmission,
               0.0,
               item.sweep.feather,
               1.0,
-              s.sweepOffsetX
+              s.sweepOffsetX,
+              contourPx
             );
           }
         }
@@ -1046,7 +1639,7 @@ export class LyricEngineGL {
             0,
             linePivotX,
             lineCenterY,
-            st.scale,
+            lineScale,
             null,
             transAlpha,
             transAlpha,
@@ -1060,7 +1653,7 @@ export class LyricEngineGL {
 
     // Slim translucent right-edge browse scrollbar pill
     if (isBrowsing && lineCount > 0 && states.length > 0) {
-      mainCount = this.appendBrowseScrollbar(mainCount, states);
+      mainCount = this.appendBrowseScrollbar(mainCount, states, playbackLayout.focus?.gapPx ?? 0);
     }
 
     // =========================================================================
@@ -1143,6 +1736,8 @@ export class LyricEngineGL {
     gl.uniform2f(this.uFluidRes, this.fbWidth, this.fbHeight);
     gl.uniform3fv(this.uFluidColors, this.colorUniformBuf);
     gl.uniform1f(this.uFluidScrim, config.scrimStrength);
+    gl.uniform1f(this.uFluidSaturation, config.bgSaturation);
+    gl.uniform1f(this.uFluidContrast, config.bgDepthContrast);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // 2b. Additive Optical Bloom Composite (frame-locked to lyrics, zero stutter!)
@@ -1227,66 +1822,40 @@ export class LyricEngineGL {
   private appendInterludeDots(
     count: number,
     nowSec: number,
-    elapsedPerfSec: number,
+    interlude: Interlude,
     states: readonly LineSpringState[]
   ): number {
     const dot = this.atlas.getSpecial('__DOT__');
-    if (!dot || this.laidOut.length === 0) return count;
-
-    // 1. Never show interlude dots while ANY vocal line (lead or overlapping duet/backing) is singing
-    let lastEndedSec = 0;
-    let nextLineIdx = -1;
-    let nextStartSec = Infinity;
-
-    for (let i = 0; i < this.laidOut.length; i++) {
-      const l = this.laidOut[i].line;
-      if (nowSec >= l.startTime - 0.15 && nowSec <= l.endTime + 0.35) {
-        return count;
-      }
-      if (l.endTime <= nowSec && l.endTime > lastEndedSec) {
-        lastEndedSec = l.endTime;
-      }
-      if (l.startTime > nowSec && l.startTime < nextStartSec) {
-        nextStartSec = l.startTime;
-        nextLineIdx = i;
-      }
-    }
-
-    if (nextLineIdx === -1) return count;
-
-    // 2. Only trigger on true intros (>= 4.0s) or genuine instrumental interludes (>= 5.0s)
-    const isIntro = lastEndedSec === 0;
-    const minInterludeDur = isIntro ? 4.0 : 5.0;
-    const totalSilence = nextStartSec - lastEndedSec;
-    if (totalSilence < minInterludeDur) return count;
-
-    const showStart = isIntro ? 0.35 : lastEndedSec + 0.65;
-    const showEnd = nextStartSec - 0.25;
-    if (nowSec < showStart || nowSec > showEnd || showEnd <= showStart + 0.4) return count;
+    if (!dot) return count;
+    const { previousLineIndex, nextLineIndex, showStart, showEnd } = interlude;
+    const nextLine = states[nextLineIndex];
+    if (!nextLine) return count;
 
     const span = showEnd - showStart;
     const progress = Math.max(0, Math.min(1, (nowSec - showStart) / span));
 
-    const fadeIn = Math.min(1, (nowSec - showStart) / 0.45);
-    const fadeOut = Math.min(1, (showEnd - nowSec) / 0.40);
-    const envelope = fadeIn * fadeOut;
-    if (envelope <= 0.005) return count;
+    const fadeOut = smoothstep01((showEnd - nowSec) / 0.38);
+    if (fadeOut <= 0.005) return count;
 
-    const anchorY = (states[nextLineIdx]?.y ?? this.cssHeight * 0.25) - 24;
+    const previousLine = states[previousLineIndex];
+    const anchorY = previousLine
+      ? (previousLine.y + this.laidOut[previousLineIndex].height + nextLine.y) * 0.5
+      : nextLine.y - (this.stageLayout?.widescreen ? 54 : 44);
     const startX = this.contentLeftPx + this.paddingX;
 
     let c = count;
     for (let d = 0; d < 3; d++) {
-      const lit = Math.max(0, Math.min(1, (progress - d / 3) * 3.1));
-      const pulse = 0.92 + 0.10 * Math.sin(elapsedPerfSec * 3.0 - d * 0.85);
-      const size = 11.2 * pulse;
-      const alpha = (0.26 + 0.68 * lit) * envelope;
-      const x = startX + d * 21;
+      const fadeIn = smoothstep01((nowSec - showStart - d * 0.045) / 0.34);
+      if (fadeIn <= 0.005) continue;
+      const lit = smoothstep01((progress - d / 3) * 4.4);
+      const size = 11.2 * (0.79 + 0.21 * fadeIn) * (0.90 + 0.10 * fadeOut);
+      const alpha = (0.24 + 0.70 * lit) * fadeIn * fadeOut;
+      const x = startX + d * 21 + (11.2 - size) * 0.5;
       c = this.pushInstance(
         this.mainInstances,
         c,
         x,
-        anchorY - size * 0.5,
+        anchorY - size * 0.5 + (1 - fadeIn) * 5,
         size,
         size,
         dot.inkU0,
@@ -1306,20 +1875,21 @@ export class LyricEngineGL {
     return c;
   }
 
-  private appendBrowseScrollbar(count: number, states: readonly LineSpringState[]): number {
+  private appendBrowseScrollbar(count: number, states: readonly LineSpringState[], gapPx: number): number {
     const pill = this.atlas.getSpecial('__PILL__');
-    if (!pill || this.totalContentHeight <= this.cssHeight || this.contentWidthPx <= 8) return count;
+    const totalHeight = this.totalContentHeight + gapPx;
+    if (!pill || totalHeight <= this.cssHeight || this.contentWidthPx <= 8) return count;
 
     const firstY = states[0].y;
     const scrolled = Math.max(0, -firstY + this.cssHeight * 0.25);
-    const maxScroll = Math.max(1, this.totalContentHeight - this.cssHeight * 0.7);
+    const maxScroll = Math.max(1, totalHeight - this.cssHeight * 0.7);
     const ratio = Math.max(0, Math.min(1, scrolled / maxScroll));
 
     const trackTop = 148;
     const trackHeight = this.cssHeight - 290;
     const thumbHeight = Math.max(
       46,
-      Math.min(140, (this.cssHeight / this.totalContentHeight) * trackHeight)
+      Math.min(140, (this.cssHeight / totalHeight) * trackHeight)
     );
     const thumbY = trackTop + ratio * (trackHeight - thumbHeight);
 

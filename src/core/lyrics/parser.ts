@@ -11,6 +11,11 @@ export function detectLang(text: string): LangTag {
   return 'other';
 }
 
+function preserveLeadingEnglishSpace(syllables: LyricSyllable[], text: string): void {
+  const previous = syllables.at(-1);
+  if (previous?.lang === 'en' && /^\s/u.test(text)) previous.hasTrailingSpace = true;
+}
+
 function parseClockTime(raw: string | null | undefined): number {
   if (!raw) return 0;
   const s = raw.trim();
@@ -111,7 +116,7 @@ export function parseTTML(xmlText: string): LyricLine[] {
     const agent = (getAttr(p, 'agent') || '').toLowerCase();
     const roleAttr = (getAttr(p, 'role') || '').toLowerCase();
     const role: LyricRole =
-      roleAttr.includes('x-bg') || agent === 'v2' || agent.includes('bg') ? 'backing' : 'lead';
+      roleAttr.includes('x-bg') || agent.includes('bg') ? 'backing' : 'lead';
 
     let translation: string | undefined = itunesKey ? itunesTranslations.get(itunesKey) : undefined;
     const syllables: LyricSyllable[] = [];
@@ -142,6 +147,7 @@ export function parseTTML(xmlText: string): LyricLine[] {
                 return;
               }
               const rawText = bs.textContent || '';
+              preserveLeadingEnglishSpace(bgSyllables, rawText);
               const trimmed = rawText.trim();
               if (!trimmed) return;
               const nextSib = bs.nextSibling;
@@ -181,6 +187,7 @@ export function parseTTML(xmlText: string): LyricLine[] {
         }
 
         const rawText = span.textContent || '';
+        preserveLeadingEnglishSpace(syllables, rawText);
         const trimmed = rawText.trim();
         if (!trimmed) return;
         const nextSib = span.nextSibling;
@@ -213,6 +220,7 @@ export function parseTTML(xmlText: string): LyricLine[] {
         startTime: begin || syllables[0].startTime,
         endTime: end || syllables[syllables.length - 1].endTime,
         role,
+        alignment: agent === 'v2' ? 'right' : undefined,
         translation,
         syllables,
       });
@@ -256,6 +264,7 @@ export function parseYRC(text: string): LyricLine[] {
       const chunk = m[3];
       if (!chunk) continue;
 
+      preserveLeadingEnglishSpace(syllables, chunk);
       const hasTrailingSpace = /\s$/.test(chunk);
       const clean = chunk.trim();
       if (!clean) {
@@ -374,13 +383,14 @@ export function parseLRC(text: string): LyricLine[] {
             : lineEnd;
           const rawTxt = em[4] || '';
           const clean = rawTxt.trim();
+          const lang = detectLang(clean);
           return {
             id: `elrc-${i}-${idx}`,
             text: clean,
             startTime: st,
             endTime: Math.max(st + 0.06, et),
-            lang: detectLang(clean),
-            hasTrailingSpace: /\s$/.test(rawTxt),
+            lang,
+            hasTrailingSpace: /\s$/.test(rawTxt) || (lang === 'en' && /^\s/u.test(nextEm?.[4] ?? '')),
           };
         })
         .filter((s) => s.text.length > 0);

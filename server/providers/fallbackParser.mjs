@@ -695,3 +695,288 @@ export function structuredLyricsToTtml(parsed) {
     `</tt>`,
   ].join('\n');
 }
+
+/* ==================== Instrumental Classifier & O(L+T) Translation Backfill ==================== */
+
+const CREDIT_PREFIXES = [
+  '作词',
+  '作詞',
+  '作曲',
+  '编曲',
+  '編曲',
+  '制作人',
+  '製作人',
+  '制作',
+  '混音',
+  '母带',
+  '录音',
+  '錄音',
+  '监制',
+  '出品',
+  '统筹',
+  '企划',
+  '演唱',
+  '原唱',
+  '和声',
+  '吉他',
+  '贝斯',
+  '弦乐',
+  '鼓',
+  '词',
+  '曲',
+  '编',
+  'lyricist',
+  'lyrics by',
+  'composer',
+  'composed by',
+  'arranged by',
+  'arranger',
+  'produced by',
+  'producer',
+  'written by',
+  'mixed by',
+  'mastered by',
+];
+
+export function isInstrumentalMarkerLine(raw) {
+  const low = String(raw || '').trim().toLowerCase();
+  if (!low) return false;
+  const compact = low.replace(/[\s,，。.!！()（）[\]【】\-—~·]/g, '');
+  if (!compact) return false;
+  return (
+    compact.includes('纯音乐') ||
+    compact.includes('純音樂') ||
+    compact.includes('纯伴奏') ||
+    compact.includes('纯器乐') ||
+    compact.includes('没有填词') ||
+    compact.includes('暂无歌词') ||
+    compact.includes('没有歌词') ||
+    compact === '伴奏' ||
+    compact === '请欣赏' ||
+    (compact.includes('请欣赏') && compact.length <= 16) ||
+    compact === 'instrumental' ||
+    compact === 'musiconly' ||
+    compact === 'nolyrics' ||
+    low.includes('[instrumental]') ||
+    low.includes('(instrumental)') ||
+    (low.includes('instrumental') && low.length <= 28)
+  );
+}
+
+export function isCreditOrMetaLine(raw) {
+  const t = String(raw || '').trim();
+  if (!t) return true;
+  const low = t.toLowerCase();
+  if (/^[\s♪♫♬.…\-~/*—]+$/u.test(low)) return true;
+  const colonIdx = low.search(/[:：]/);
+  if (colonIdx > 0 && colonIdx <= 14) {
+    const head = low.slice(0, colonIdx).trim();
+    if (CREDIT_PREFIXES.some((kw) => head === kw || head.startsWith(kw) || head.endsWith(kw))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if the parsed lines have no vocal lyrics, only explicit instrumental prompts
+ * ("纯音乐，请欣赏", "[Instrumental]"), or only 1-3 production credit lines.
+ */
+export function isEffectivelyInstrumentalOrEmpty(lines = []) {
+  if (!Array.isArray(lines) || lines.length === 0) return true;
+  let instMarkers = 0;
+  let creditLines = 0;
+  let vocalLines = 0;
+
+  for (const item of lines) {
+    const txt = String(typeof item === 'string' ? item : item?.text || '').trim();
+    if (!txt) continue;
+    if (isInstrumentalMarkerLine(txt)) instMarkers += 1;
+    else if (isCreditOrMetaLine(txt)) creditLines += 1;
+    else vocalLines += 1;
+
+    const tr = typeof item === 'object' ? String(item?.translation?.text || item?.translation || '') : '';
+    if (tr && isInstrumentalMarkerLine(tr)) instMarkers += 1;
+  }
+
+  if (vocalLines === 0) return true;
+  if (instMarkers > 0 && vocalLines <= 2) return true;
+  if (lines.length <= 3 && creditLines >= 1 && vocalLines <= 1) return true;
+  return false;
+}
+
+/**
+ * Parses an LRC translation string into sorted [{ timeSec, text }] entries.
+ */
+export function parseTranslationLrcEntries(tlyric) {
+  if (!hasText(tlyric)) return [];
+  const parsed = parseLrc(tlyric);
+  const out = [];
+  for (const line of parsed.lines) {
+    if (line.start == null) continue;
+    const body = String(line.text || '').trim();
+    if (!body || body === '//' || isCreditOrMetaLine(body) || isInstrumentalMarkerLine(body)) continue;
+    out.push({ timeSec: line.start / 1000, text: body });
+  }
+  out.sort((a, b) => a.timeSec - b.timeSec);
+  return out;
+}
+
+/**
+ * O(L + T) monotonic two-pointer alignment from sorted translation entries onto sorted lyric lines.
+ * Matches each line to the closest unused translation within toleranceSec (default ±1.35s).
+ */
+export function matchMonotonicTranslations(lineTimesSec, transEntries, toleranceSec = 1.35) {
+  const results = new Array(lineTimesSec.length).fill('');
+  if (!lineTimesSec.length || !transEntries.length) return results;
+
+  const used = new Uint8Array(transEntries.length);
+  let cursor = 0;
+  let prevT = -Infinity;
+
+  for (let i = 0; i < lineTimesSec.length; i++) {
+    const t = lineTimesSec[i];
+    if (!Number.isFinite(t)) continue;
+    const minT = t - toleranceSec;
+    const maxT = t + toleranceSec;
+
+    if (t < prevT) {
+      // Binary search lower bound for non-monotonic lines (e.g. overlapping vocals)
+      let lo = 0;
+      let hi = transEntries.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (transEntries[mid].timeSec < minT) lo = mid + 1;
+        else hi = mid;
+      }
+      cursor = lo;
+    } else {
+      while (cursor < transEntries.length && (used[cursor] || transEntries[cursor].timeSec < minT)) {
+        cursor += 1;
+      }
+    }
+    prevT = t;
+
+    let bestIdx = -1;
+    let bestDiff = toleranceSec + 1;
+    for (let j = cursor; j < transEntries.length && transEntries[j].timeSec <= maxT; j++) {
+      if (used[j]) continue;
+      const diff = Math.abs(transEntries[j].timeSec - t);
+      if (diff <= toleranceSec && diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = j;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      used[bestIdx] = 1;
+      while (cursor < transEntries.length && used[cursor]) cursor += 1;
+      results[i] = transEntries[bestIdx].text;
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Attaches sorted LRC translations onto structured parsed lyrics via O(L+T) monotonic matching.
+ * Returns count of newly attached translation lines.
+ */
+export function backfillParsedTranslationsFromLrc(parsed, translationLrc, toleranceSec = 1.35) {
+  const lines = Array.isArray(parsed?.data) ? parsed.data : [];
+  if (!lines.length || lines.some((l) => l.translation?.text)) return 0;
+  const entries = parseTranslationLrcEntries(translationLrc);
+  if (!entries.length) return 0;
+
+  const times = lines.map((l) => Number(l.startTime) || 0);
+  const matched = matchMonotonicTranslations(times, entries, toleranceSec);
+  let count = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const tr = matched[i];
+    if (tr && tr.trim() !== String(lines[i].text || '').trim()) {
+      lines[i].translation = { text: tr, lang: 'zh' };
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function parseTtmlClockSec(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return NaN;
+  if (/^\d+(\.\d+)?s$/i.test(s)) return parseFloat(s);
+  if (/^\d+(\.\d+)?ms$/i.test(s)) return parseFloat(s) * 0.001;
+  const parts = s.split(':').map((p) => parseFloat(p));
+  if (parts.some((n) => !Number.isFinite(n))) return NaN;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0];
+}
+
+export function ttmlHasTranslations(ttmlXml) {
+  const xml = String(ttmlXml || '');
+  return (
+    /ttm:role=["']x-translation["']/i.test(xml) ||
+    /<translations\b/i.test(xml) ||
+    /<translation\b/i.test(xml)
+  );
+}
+
+/**
+ * Inspects plain text extracted from TTML or structured lines to check whether
+ * the song lyrics are predominantly non-Chinese (so Chinese translation backfill is helpful).
+ */
+export function lyricsNeedChineseTranslation(rawText) {
+  const stripped = String(rawText || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&[a-z#0-9]+;/gi, ' ');
+  const hanCount = (stripped.match(/[\u4e00-\u9fff]/g) || []).length;
+  const foreignCount = (stripped.match(/[A-Za-z\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+  if (foreignCount < 24) return false;
+  return hanCount / (hanCount + foreignCount) < 0.25;
+}
+
+/**
+ * Injects `<span ttm:role="x-translation">...</span>` into TTML `<p begin="...">...</p>` lines
+ * using O(L+T) monotonic alignment (±1.35s) when the TTML lacks built-in translations.
+ */
+export function backfillTtmlTranslationsFromLrc(ttmlXml, translationLrc, toleranceSec = 1.35) {
+  const xml = String(ttmlXml || '');
+  if (!xml || ttmlHasTranslations(xml)) return { xml, attachedCount: 0 };
+  const entries = parseTranslationLrcEntries(translationLrc);
+  if (!entries.length) return { xml, attachedCount: 0 };
+
+  const pRegex = /(<p\b[^>]*\bbegin=["']([^"']+)["'][^>]*>)([\s\S]*?)(<\/p>)/gi;
+  const matches = [...xml.matchAll(pRegex)];
+  if (!matches.length) return { xml, attachedCount: 0 };
+
+  const times = matches.map((m) => parseTtmlClockSec(m[2]));
+  const matched = matchMonotonicTranslations(times, entries, toleranceSec);
+
+  let attachedCount = 0;
+  let out = '';
+  let lastIdx = 0;
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    const startIdx = m.index;
+    const endIdx = startIdx + m[0].length;
+    out += xml.slice(lastIdx, startIdx);
+    const tr = matched[i];
+    const plainLine = m[3].replace(/<[^>]+>/g, '').trim();
+    if (tr && plainLine && tr !== plainLine && !isCreditOrMetaLine(plainLine)) {
+      out += `${m[1]}${m[3]}<span ttm:role="x-translation">${escapeXml(tr)}</span>${m[4]}`;
+      attachedCount += 1;
+    } else {
+      out += m[0];
+    }
+    lastIdx = endIdx;
+  }
+  out += xml.slice(lastIdx);
+
+  // Ensure xmlns:ttm is declared on <tt ...> if missing
+  if (attachedCount > 0 && !/xmlns:ttm=/i.test(out)) {
+    out = out.replace(/<tt\b/i, '<tt xmlns:ttm="http://www.w3.org/ns/ttml#metadata"');
+  }
+
+  return { xml: out, attachedCount };
+}

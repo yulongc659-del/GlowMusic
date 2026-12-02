@@ -4,13 +4,25 @@
  * for Node.js 24 without browser-only dependencies.
  */
 
+import * as OpenCC from 'opencc-js';
+
 const MIN_ACCEPTABLE_SCORE = 50;
 const ITUNES_SEARCH_ENDPOINT = 'https://itunes.apple.com/search';
+const ITUNES_LOOKUP_ENDPOINT = 'https://itunes.apple.com/lookup';
 const IDENTITY_CACHE_LIMIT = 200;
 const identityCache = new Map();
 
+const convertHK2S = OpenCC.Converter({ from: 'hk', to: 'cn' });
+const convertT2S = OpenCC.Converter({ from: 't', to: 'cn' });
+
 const text = (value) => (typeof value === 'string' ? value : '');
 const hasText = (value) => typeof value === 'string' && value.length <= 512 && value.trim().length > 0;
+
+export function toSimplifiedChinese(value) {
+  const raw = text(value);
+  if (!raw || !/[\u3400-\u9fff]/u.test(raw)) return raw;
+  return convertT2S(convertHK2S(raw));
+}
 
 function artistText(value) {
   if (Array.isArray(value)) {
@@ -36,7 +48,7 @@ function equalSets(first, second) {
 }
 
 export function normalize(value) {
-  return text(value)
+  return toSimplifiedChinese(text(value))
     .normalize('NFKC')
     .toLowerCase()
     .replace(/[（(\[].*?(live|remaster|版|伴奏|纯音乐|翻唱).*?[）)\]]/giu, '')
@@ -49,16 +61,211 @@ function titleIdentityKey(value) {
   return text(value).normalize('NFKC').toLowerCase().replace(/\s+/gu, '');
 }
 
+const TIMING_SHIFT_EDITION_TAGS = [
+  'live',
+  '现场',
+  '演唱会',
+  '音乐节',
+  'concert',
+  'remix',
+  '伴奏',
+  'instrumental',
+  'karaoke',
+  'off vocal',
+  'less vocal',
+  'backing track',
+  'cover',
+  '翻唱',
+  'acoustic',
+  'unplugged',
+  'demo',
+  'radio edit',
+  'extended',
+  'tv size',
+  'tv-size',
+  'tv ver',
+  'short ver',
+  'movie ver',
+  'sped up',
+  'slowed',
+  '加快',
+  '慢速',
+  'dj版',
+  'dj ',
+  'nightcore',
+  '1.2x',
+  '0.8x',
+  '片段',
+  '串烧',
+  '铃声',
+  '纯享',
+];
+
+const BRACKET_EDITION_KEYWORDS = [
+  ...TIMING_SHIFT_EDITION_TAGS,
+  'remaster',
+  'original',
+  'deluxe',
+  'version',
+  'ver',
+  'edit',
+  'mix',
+  '重生版',
+  '重制',
+];
+
+function isAsciiAlnum(ch) {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/**
+ * Word-boundary-aware edition keyword matcher so ASCII tags ("demo", "cover", "live", "mix")
+ * never false-positive inside normal words ("Demon Slayer", "Discovery", "Deliver", "Alive"),
+ * while still matching "(Live)", "Live版", "2021 Remastered", "TV Version", and CJK tags ("现场").
+ */
+export function containsEditionKeyword(haystackLower, kw) {
+  if (!haystackLower || !kw) return false;
+  const checkLeft = isAsciiAlnum(kw[0]);
+  const checkRight = isAsciiAlnum(kw[kw.length - 1]);
+
+  let from = 0;
+  while (from <= haystackLower.length - kw.length) {
+    const start = haystackLower.indexOf(kw, from);
+    if (start < 0) break;
+    from = start + 1;
+    const end = start + kw.length;
+    const leftOk = !checkLeft || start === 0 || !isAsciiAlnum(haystackLower[start - 1]);
+    if (!leftOk) continue;
+
+    let rightOk = false;
+    if (!checkRight || end === haystackLower.length || !isAsciiAlnum(haystackLower[end])) {
+      rightOk = true;
+    } else if (kw === 'remaster' && haystackLower.startsWith('ed', end)) {
+      rightOk = end + 2 === haystackLower.length || !isAsciiAlnum(haystackLower[end + 2]);
+    } else if (kw.endsWith(' ver') && haystackLower.startsWith('sion', end)) {
+      rightOk = end + 4 === haystackLower.length || !isAsciiAlnum(haystackLower[end + 4]);
+    }
+    if (rightOk) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true if candidateMeta carries a live/remix/cover/instrumental/TV-size/sped-up tag
+ * that is NOT present on the playing track's title or album (bidirectional timing-shift guard).
+ */
+export function hasMismatchedEditionTag(trackTitle, trackAlbum, candidateMeta) {
+  const refLow = toSimplifiedChinese(`${text(trackTitle)} ${text(trackAlbum)}`).normalize('NFKC').toLowerCase();
+  const candLow = toSimplifiedChinese(text(candidateMeta)).normalize('NFKC').toLowerCase();
+  return TIMING_SHIFT_EDITION_TAGS.some(
+    (tag) => containsEditionKeyword(candLow, tag) && !containsEditionKeyword(refLow, tag)
+  );
+}
+
+/**
+ * Strips balanced (...), [...], 【...】, （...） non-edition noise (e.g. "(feat. X)", "[Explicit]")
+ * while preserving bracketed segments that contain genuine edition keywords (e.g. "(Live)", "(TV Size)").
+ */
+export function stripNonEditionBrackets(raw) {
+  const chars = Array.from(toSimplifiedChinese(text(raw)).trim().normalize('NFKC').toLowerCase());
+  const pairs = { '(': ')', '[': ']', '【': '】', '（': '）', '［': '］' };
+  let out = '';
+  let i = 0;
+  while (i < chars.length) {
+    const closeCh = pairs[chars[i]];
+    if (closeCh) {
+      const openCh = chars[i];
+      let depth = 1;
+      let j = i + 1;
+      let matched = -1;
+      while (j < chars.length) {
+        if (chars[j] === openCh) depth += 1;
+        else if (chars[j] === closeCh) {
+          depth -= 1;
+          if (depth === 0) {
+            matched = j;
+            break;
+          }
+        }
+        j += 1;
+      }
+      if (matched > i) {
+        const interior = chars.slice(i + 1, matched).join('');
+        const isEdition = BRACKET_EDITION_KEYWORDS.some((kw) => containsEditionKeyword(interior, kw));
+        if (isEdition) {
+          out += chars.slice(i, matched + 1).join('');
+        }
+        i = matched + 1;
+        continue;
+      }
+    }
+    out += chars[i];
+    i += 1;
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
 export function versionTags(value) {
-  const normalized = text(value).normalize('NFKC').toLowerCase();
+  const normalized = toSimplifiedChinese(text(value)).normalize('NFKC').toLowerCase();
   const tags = new Set();
-  if (/\blive\b|现场|現場|演唱会|演唱會|ライヴ|ライブ/u.test(normalized)) tags.add('live');
-  if (/instrumental|伴奏|纯音乐|純音楽|純音樂|off\s*vocal/u.test(normalized)) tags.add('instrumental');
-  if (/remix|混音|リミックス/u.test(normalized)) tags.add('remix');
-  if (/acoustic|不插电|不插電|アコースティック/u.test(normalized)) tags.add('acoustic');
-  if (/karaoke|カラオケ/u.test(normalized)) tags.add('karaoke');
-  if (/\bcover\b|翻唱|翻奏/u.test(normalized)) tags.add('cover');
-  if (/\bdj\b|加速|降调|降調|慢速|sped\s*up|slowed/u.test(normalized)) tags.add('alt');
+  if (
+    containsEditionKeyword(normalized, 'live') ||
+    containsEditionKeyword(normalized, 'concert') ||
+    /现场|演唱会|音乐节|ライヴ|ライブ/u.test(normalized)
+  ) {
+    tags.add('live');
+  }
+  if (
+    containsEditionKeyword(normalized, 'instrumental') ||
+    containsEditionKeyword(normalized, 'off vocal') ||
+    containsEditionKeyword(normalized, 'less vocal') ||
+    containsEditionKeyword(normalized, 'backing track') ||
+    /伴奏|纯音乐|純音楽|纯伴奏/u.test(normalized)
+  ) {
+    tags.add('instrumental');
+  }
+  if (containsEditionKeyword(normalized, 'remix') || /混音|リミックス/u.test(normalized)) {
+    tags.add('remix');
+  }
+  if (
+    containsEditionKeyword(normalized, 'acoustic') ||
+    containsEditionKeyword(normalized, 'unplugged') ||
+    /不插电|アコースティック/u.test(normalized)
+  ) {
+    tags.add('acoustic');
+  }
+  if (containsEditionKeyword(normalized, 'karaoke') || /カラオケ/u.test(normalized)) {
+    tags.add('karaoke');
+  }
+  if (containsEditionKeyword(normalized, 'cover') || /翻唱|翻奏/u.test(normalized)) {
+    tags.add('cover');
+  }
+  if (
+    containsEditionKeyword(normalized, 'tv size') ||
+    containsEditionKeyword(normalized, 'tv-size') ||
+    containsEditionKeyword(normalized, 'tv ver') ||
+    containsEditionKeyword(normalized, 'short ver') ||
+    containsEditionKeyword(normalized, 'movie ver') ||
+    containsEditionKeyword(normalized, 'radio edit') ||
+    containsEditionKeyword(normalized, 'extended') ||
+    containsEditionKeyword(normalized, 'demo')
+  ) {
+    tags.add('cut');
+  }
+  if (
+    containsEditionKeyword(normalized, 'dj') ||
+    containsEditionKeyword(normalized, 'dj版') ||
+    containsEditionKeyword(normalized, 'sped up') ||
+    containsEditionKeyword(normalized, 'slowed') ||
+    containsEditionKeyword(normalized, 'nightcore') ||
+    containsEditionKeyword(normalized, '1.2x') ||
+    containsEditionKeyword(normalized, '0.8x') ||
+    /加速|加快|降调|慢速|片段|串烧|铃声|纯享/u.test(normalized)
+  ) {
+    tags.add('alt');
+  }
   return tags;
 }
 
@@ -209,7 +416,8 @@ function rankedSearchFallbackScore(
       textSimilarity(artist, candidateArtist) >= 0.58);
   const bonus = durationScore(expectedMs, candidateMs);
 
-  if (titleExact && index <= 6 && (artistStrong || !(containsCjk(artist) && containsCjk(candidateArtist)))) {
+  const crossScriptArtist = containsCjk(artist) !== containsCjk(candidateArtist);
+  if (titleExact && index <= 6 && (artistStrong || crossScriptArtist)) {
     return 82 + bonus - Math.min(index, 6);
   }
   if (!blocked && artistStrong && index <= 2 && !(containsCjk(searchTitle) && containsCjk(candidateTitle))) {
@@ -250,14 +458,17 @@ function matchesLocalizedRelease(track, artist, candidateTrack, candidateArtist,
 
 function searchTrackVariants(track) {
   const original = text(track).trim();
-  const simplified = coreTitle(original);
-  return [...new Set([original, simplified].filter(Boolean))];
+  const simplifiedText = toSimplifiedChinese(original);
+  const core = coreTitle(original);
+  const simplifiedCore = toSimplifiedChinese(core);
+  return [...new Set([simplifiedText, original, simplifiedCore, core].filter(Boolean))];
 }
 
 export function tcrrrySearchPlans(song = {}) {
   const title = text(song.title).trim();
-  const artist = artistText(song.artist).trim();
-  if (!hasText(title) || artist.length > 512) return [];
+  const rawArtist = artistText(song.artist).trim();
+  const artist = toSimplifiedChinese(rawArtist);
+  if (!hasText(title) || rawArtist.length > 512) return [];
   const variants = searchTrackVariants(title);
   const plans = variants.map((variant) => ({
     query: `${variant} ${artist}`.trim(),
@@ -286,6 +497,9 @@ export function rankTcrrryCandidates(song = {}, candidates = [], options = {}) {
   candidates.forEach((candidate, position) => {
     if (!candidate || !hasText(candidate.title)) return;
     if (!equalSets(requiredVersions, versionTags(candidate.title))) return;
+    if (hasMismatchedEditionTag(song.title, song.album || '', `${candidate.title} ${candidate.album || ''}`)) {
+      return;
+    }
     const candidateArtist = artistText(candidate.artist);
     if (candidateArtist.length > 512) return;
     const candidateMs = durationMs(candidate);
@@ -349,35 +563,190 @@ export function sameTcrrryRecording(first = {}, second = {}) {
 }
 
 /**
- * Look up Apple Music track IDs & localized metadata via public iTunes Search API.
- * Used to match LunaBeat / Zennmn/am-lyrics by exact Apple Music track IDs and
- * bridge Simplified/Traditional/Japanese/English catalog titles.
+ * Resolve an English/romanized artist name (e.g. "Zheng Runze", "Jay Chou", "Faye Wong")
+ * to its official Simplified Chinese name on Apple Music CN/HK catalog.
  */
-export async function lookupItunesTrack(requestJSON, song = {}, signal) {
+async function resolveChineseArtistName(requestJSON, artist, signal) {
+  if (!hasText(artist) || containsCjk(artist) || signal?.aborted) return '';
+  try {
+    const searchUrl = `${ITUNES_SEARCH_ENDPOINT}?${new URLSearchParams({
+      term: artist,
+      media: 'music',
+      entity: 'musicArtist',
+      limit: '5',
+      country: 'us',
+      lang: 'en_us',
+    })}`;
+    const searchRoot = await requestJSON(searchUrl, {
+      signal,
+      timeoutMs: 2500,
+      headers: { Accept: 'application/json' },
+    });
+    const wanted = normalize(artist);
+    const matchedArtists = (searchRoot?.results || []).filter(
+      (a) =>
+        a?.artistId &&
+        (normalize(a.artistName) === wanted ||
+          artistsCompatible(wanted, normalize(a.artistName), artist, a.artistName))
+    );
+    const artistIds = matchedArtists.slice(0, 3).map((a) => String(a.artistId));
+    if (!artistIds.length) return '';
+
+    for (const [country, lang] of [
+      ['cn', 'zh_cn'],
+      ['hk', 'zh_cn'],
+    ]) {
+      if (signal?.aborted) break;
+      const luUrl = `${ITUNES_LOOKUP_ENDPOINT}?${new URLSearchParams({
+        id: artistIds.join(','),
+        country,
+        lang,
+      })}`;
+      const luRoot = await requestJSON(luUrl, {
+        signal,
+        timeoutMs: 2500,
+        headers: { Accept: 'application/json' },
+      });
+      const hit = (luRoot?.results || []).find((r) => containsCjk(r?.artistName));
+      if (hit?.artistName) return toSimplifiedChinese(hit.artistName);
+    }
+  } catch {
+    // ignore artist lookup failure
+  }
+  return '';
+}
+
+/**
+ * Given Apple Music track IDs (often from US/English Windows Apple Music),
+ * query iTunes /lookup on CN (fallback HK) to recover official Chinese trackName & artistName.
+ */
+async function localizeTrackIdsToChinese(requestJSON, orderedIds, expectedVersions, expectedDurationMs, signal) {
+  const ids = orderedIds.slice(0, 6);
+  if (!ids.length || signal?.aborted) return null;
+
+  for (const [country, lang] of [
+    ['cn', 'zh_cn'],
+    ['hk', 'zh_cn'],
+  ]) {
+    if (signal?.aborted) break;
+    try {
+      const url = `${ITUNES_LOOKUP_ENDPOINT}?${new URLSearchParams({
+        id: ids.join(','),
+        country,
+        lang,
+      })}`;
+      const root = await requestJSON(url, {
+        signal,
+        timeoutMs: 2800,
+        headers: { Accept: 'application/json' },
+      });
+      const songs = (root?.results || []).filter((r) => r?.kind === 'song' && r?.trackId);
+      if (!songs.length) continue;
+
+      // Prefer the highest-priority matched trackId that preserves version & duration
+      const byId = new Map(songs.map((s) => [String(s.trackId), s]));
+      let picked = null;
+      for (const id of ids) {
+        const cand = byId.get(id);
+        if (!cand) continue;
+        const cMs = Number(cand.trackTimeMillis) || 0;
+        if (expectedDurationMs > 10000 && cMs > 10000 && Math.abs(expectedDurationMs - cMs) > 12000) {
+          continue;
+        }
+        if (expectedVersions.size > 0 && !equalSets(expectedVersions, versionTags(cand.trackName))) {
+          continue;
+        }
+        picked = cand;
+        break;
+      }
+      if (!picked) picked = songs[0];
+
+      const locTitle = toSimplifiedChinese(text(picked.trackName));
+      const locArtist = toSimplifiedChinese(text(picked.artistName));
+      const locAlbum = toSimplifiedChinese(text(picked.collectionName));
+      const hasCjk = containsCjk(locTitle) || containsCjk(locArtist);
+
+      if (hasCjk) {
+        return {
+          title: locTitle,
+          artist: locArtist,
+          album: locAlbum,
+          storefront: country,
+          trackId: String(picked.trackId),
+        };
+      }
+      // Track exists on CN storefront but has no CJK metadata -> genuinely Western/non-Chinese track; skip HK call
+      if (country === 'cn') {
+        return null;
+      }
+    } catch {
+      // try next storefront
+    }
+  }
+  return null;
+}
+
+/**
+ * Look up Apple Music track IDs & localized Chinese metadata via public iTunes Search + Lookup API.
+ * Bridges US/English Windows Apple Music metadata (e.g. "Forget | Zheng Runze",
+ * "Unconditional | Eason Chan", "Snow in June | Eason Chan", "紅豆 | Faye Wong")
+ * to exact Apple Music IDs AND official Simplified Chinese titles/artists.
+ */
+const STOREFRONT_LANGS = {
+  cn: 'zh_cn',
+  hk: 'zh_hk',
+  tw: 'zh_tw',
+  jp: 'ja_jp',
+  kr: 'ko_kr',
+  us: 'en_us',
+  gb: 'en_gb',
+  sg: 'en_sg',
+};
+
+export async function lookupItunesTrack(requestJSON, song = {}, signal, preferredStorefront = 'cn') {
   const title = text(song?.title).trim();
   const artist = artistText(song?.artist).trim();
   const album = text(song?.album).trim();
   const expectedDurationMs = durationMs(song);
   if (!hasText(title)) return null;
 
-  const cacheKey = [title, artist, album, String(Math.trunc(expectedDurationMs / 2000))]
+  const sfCode = STOREFRONT_LANGS[String(preferredStorefront || 'cn').toLowerCase()]
+    ? String(preferredStorefront).toLowerCase()
+    : 'cn';
+
+  const cacheKey = [sfCode, title, artist, album, String(Math.trunc(expectedDurationMs / 2000))]
     .map(normalize)
     .join('\u0000');
   if (identityCache.has(cacheKey)) return identityCache.get(cacheKey);
 
-  const storefronts = [
-    { country: 'cn', lang: 'zh_cn' },
-    { country: 'us', lang: 'en_us' },
-  ];
+  const needsEnglishFirst = !containsCjk(title) || (!!artist && !containsCjk(artist));
+  const rawStorefronts = [];
+  if (needsEnglishFirst) {
+    if (sfCode !== 'cn' && sfCode !== 'us') {
+      rawStorefronts.push({ country: sfCode, lang: STOREFRONT_LANGS[sfCode] });
+    }
+    rawStorefronts.push({ country: 'us', lang: 'en_us' }, { country: 'cn', lang: 'zh_cn' });
+  } else {
+    rawStorefronts.push({ country: sfCode, lang: STOREFRONT_LANGS[sfCode] });
+    if (sfCode !== 'cn') rawStorefronts.push({ country: 'cn', lang: 'zh_cn' });
+    if (sfCode !== 'us') rawStorefronts.push({ country: 'us', lang: 'en_us' });
+  }
+  const seenSf = new Set();
+  const storefronts = rawStorefronts.filter((item) => {
+    if (seenSf.has(item.country)) return false;
+    seenSf.add(item.country);
+    return true;
+  });
 
-  const appleIds = new Set();
+  const scoredIds = new Map();
   let bestMatch = null;
   let bestScore = 0;
+  const inputVersions = versionTags(title);
 
-  for (const sf of storefronts) {
-    if (signal?.aborted) break;
+  const runSearch = async (sf, searchTitle, searchArtist) => {
+    if (signal?.aborted) return;
     try {
-      const query = `${coreTitle(title) || title} ${artist}`.trim();
+      const query = `${coreTitle(searchTitle) || searchTitle} ${searchArtist}`.trim();
       const url = `${ITUNES_SEARCH_ENDPOINT}?${new URLSearchParams({
         term: query,
         media: 'music',
@@ -387,9 +756,8 @@ export async function lookupItunesTrack(requestJSON, song = {}, signal) {
         lang: sf.lang,
       })}`;
       const root = await requestJSON(url, { signal, timeoutMs: 2800, headers: { Accept: 'application/json' } });
-      if (!Array.isArray(root?.results)) continue;
+      if (!Array.isArray(root?.results)) return;
 
-      const inputVersions = versionTags(title);
       root.results.forEach((cand, idx) => {
         if (cand?.kind !== 'song' || !cand?.trackId) return;
         const cTitle = text(cand.trackName);
@@ -402,42 +770,116 @@ export async function lookupItunesTrack(requestJSON, song = {}, signal) {
           return;
         }
 
-        const tSim = textSimilarity(coreTitle(title) || title, coreTitle(cTitle) || cTitle);
-        const aSim = artist ? textSimilarity(artist, cArtist) : 0.7;
+        const tSim = textSimilarity(coreTitle(searchTitle) || searchTitle, coreTitle(cTitle) || cTitle);
+        const aSim = searchArtist ? textSimilarity(searchArtist, cArtist) : 0.7;
         const albSim = album && cAlbum ? textSimilarity(album, cAlbum) : 0;
         const durBonus = expectedDurationMs > 0 && cMs > 0 ? durationScore(expectedDurationMs, cMs) : 0;
 
         if (tSim < 0.65) return;
-        if (artist && aSim < 0.45 && !artistsCompatible(normalize(artist), normalize(cArtist), artist, cArtist)) {
+        if (
+          searchArtist &&
+          aSim < 0.45 &&
+          !artistsCompatible(normalize(searchArtist), normalize(cArtist), searchArtist, cArtist)
+        ) {
           return;
         }
 
         const score = tSim * 50 + aSim * 25 + albSim * 15 + durBonus + Math.max(0, 8 - idx);
         if (score >= 58) {
-          appleIds.add(String(cand.trackId));
+          const id = String(cand.trackId);
+          if (!scoredIds.has(id) || score > scoredIds.get(id)) {
+            scoredIds.set(id, score);
+          }
           if (score > bestScore) {
             bestScore = score;
             bestMatch = {
-              appleMusicId: String(cand.trackId),
+              appleMusicId: id,
               title: cTitle,
               artist: cArtist,
               album: cAlbum,
+              storefront: sf.country,
               duration: cMs > 0 ? cMs / 1000 : song.duration || 0,
             };
           }
         }
       });
-      if (bestScore >= 82) break;
     } catch {
       // ignore storefront failure
     }
+  };
+
+  for (const sf of storefronts) {
+    if (signal?.aborted) break;
+    await runSearch(sf, title, artist);
+    if (bestScore >= 82) break;
   }
 
-  const result = bestMatch
-    ? { ...bestMatch, appleMusicIds: [...appleIds] }
-    : appleIds.size > 0
-      ? { appleMusicId: [...appleIds][0], appleMusicIds: [...appleIds] }
+  // Fallback for mixed CJK title + English/romanized artist (e.g. "瞬 | Zheng Runze")
+  let localized = null;
+  if (scoredIds.size === 0 && artist && !containsCjk(artist) && !signal?.aborted) {
+    const cnArtist = await resolveChineseArtistName(requestJSON, artist, signal);
+    if (cnArtist) {
+      await runSearch({ country: 'cn', lang: 'zh_cn' }, toSimplifiedChinese(title), cnArtist);
+      if (bestMatch) {
+        localized = {
+          title: toSimplifiedChinese(bestMatch.title),
+          artist: toSimplifiedChinese(bestMatch.artist),
+          album: toSimplifiedChinese(bestMatch.album),
+        };
+      } else {
+        localized = {
+          title: toSimplifiedChinese(title),
+          artist: cnArtist,
+          album: toSimplifiedChinese(album),
+        };
+      }
+    }
+  }
+
+  const orderedIds = [...scoredIds.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([id]) => id);
+
+  // Cross-storefront CN/HK Track-ID localization when matched track is English/non-CJK or non-CN
+  const bestNeedsCnLookup =
+    orderedIds.length > 0 &&
+    !localized &&
+    (!bestMatch ||
+      bestMatch.storefront !== 'cn' ||
+      !containsCjk(bestMatch.title) ||
+      (!!artist && !containsCjk(bestMatch.artist)));
+
+  if (bestNeedsCnLookup && !signal?.aborted) {
+    const cnHit = await localizeTrackIdsToChinese(
+      requestJSON,
+      orderedIds,
+      inputVersions,
+      expectedDurationMs,
+      signal
+    );
+    if (cnHit) {
+      localized = {
+        title: cnHit.title,
+        artist: cnHit.artist,
+        album: cnHit.album,
+      };
+    }
+  }
+
+  let result = bestMatch
+    ? { ...bestMatch, appleMusicIds: orderedIds }
+    : orderedIds.length > 0
+      ? { appleMusicId: orderedIds[0], appleMusicIds: orderedIds }
       : null;
+
+  if (localized && (localized.title || localized.artist)) {
+    result = {
+      ...(result || { appleMusicIds: [] }),
+      localizedTitle: localized.title || undefined,
+      localizedArtist: localized.artist || undefined,
+      localizedAlbum: localized.album || undefined,
+    };
+  }
 
   if (identityCache.size >= IDENTITY_CACHE_LIMIT) {
     identityCache.delete(identityCache.keys().next().value);

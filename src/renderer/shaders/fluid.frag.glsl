@@ -8,6 +8,8 @@ uniform float uTime;
 uniform vec2 uResolution;
 uniform vec3 uColors[6];
 uniform float uScrimStrength;
+uniform float uBgSaturation;
+uniform float uBgContrast;
 
 // 2D Simplex Noise (Ashima / Gustavson) — 1:1 portable to Metal MSL
 vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
@@ -75,8 +77,8 @@ void main() {
 
   for (int i = 0; i < 6; i++) {
     float d = length(warped - anchors[i]);
-    // Soft inverse-distance power kernel for silky Apple-like atmospheric washes
-    float w = 1.0 / pow(d * d + 0.26, 2.05);
+    // Soft inverse-distance power kernel with gentle spatial separation for dark velvet pools & mist washes
+    float w = 1.0 / pow(d * d + 0.23, 2.15);
     vec3 cLin = pow(max(uColors[i], vec3(0.001)), vec3(2.2));
     colLinear += cLin * w;
     totalW += w;
@@ -84,19 +86,28 @@ void main() {
 
   colLinear /= max(totalW, 0.0001);
 
-  // Subtle vertical depth vignette (velvety darker bottom & edges like Apple Music iOS)
-  float edgeVignette = smoothstep(1.15, 0.12, length(p * vec2(1.1, 0.85)));
-  colLinear *= mix(0.62, 1.04, edgeVignette);
+  // Plush dark-velvet vignette (subtle darker edges & bottom like native iOS Apple Music)
+  float edgeVignette = smoothstep(1.24, 0.10, length(p * vec2(1.06, 0.88)));
+  colLinear *= mix(0.56, 1.06, edgeVignette);
 
-  // Adaptive luminance ceiling so bright covers never wash out white lyrics
+  // Velvet depth contrast around mid-dark linear pivot (~0.28 sRGB)
+  float contrast = clamp(uBgContrast, 0.45, 1.65);
+  float pivot = 0.065;
+  colLinear = pivot * pow(max(colLinear / pivot, vec3(0.0001)), vec3(contrast));
+
+  // Real-time Rec.709 saturation control (default ~0.72 yields refined Apple Music velvet restraint)
+  float lumSat = dot(colLinear, vec3(0.2126, 0.7152, 0.0722));
+  colLinear = max(mix(vec3(lumSat), colLinear, clamp(uBgSaturation, 0.0, 1.6)), vec3(0.0));
+
+  // Smooth soft-knee luminance ceiling + velvet darkness scrim so bright covers never wash out lyrics
+  float scrim = clamp(uScrimStrength, 0.0, 0.92);
   float lum = dot(colLinear, vec3(0.2126, 0.7152, 0.0722));
-  float maxAllowedLum = mix(0.42, 0.14, clamp(uScrimStrength, 0.0, 1.0));
-  if (lum > maxAllowedLum) {
-    colLinear *= maxAllowedLum / lum;
-  }
+  float maxAllowedLum = mix(0.32, 0.030, scrim);
+  float softLum = maxAllowedLum * (1.0 - exp(-lum / max(maxAllowedLum, 0.001)));
+  colLinear *= softLum / max(lum, 0.0001);
 
-  // Gentle scrim compression
-  colLinear *= (1.0 - uScrimStrength * 0.48);
+  // Smooth overall velvet exposure scaling across manual scrim slider (0% bright -> 56% Apple velvet -> 85% obsidian)
+  colLinear *= mix(1.16, 0.26, scrim);
 
   // Back to sRGB
   vec3 srgb = pow(max(colLinear, vec3(0.0)), vec3(1.0 / 2.2));

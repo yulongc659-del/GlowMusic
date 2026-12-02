@@ -1,6 +1,8 @@
 import React, { forwardRef, useImperativeHandle, useRef, useState } from 'react';
 import {
+  ChevronDown,
   Languages,
+  ListMusic,
   Maximize2,
   MessageSquareQuote,
   Minus,
@@ -11,6 +13,7 @@ import {
   Radio,
   RefreshCw,
   Repeat,
+  Repeat1,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -21,7 +24,13 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { LiveSyncStatus } from '../core/liveSync';
+import { FLUID_VELVET_PRESETS, type EngineConfig } from '../core/config';
+import {
+  LYRIC_SOURCE_OPTIONS,
+  type LiveSyncStatus,
+  type LyricSourcePref,
+  type RepeatMode,
+} from '../core/liveSync';
 import type { LyricTrack } from '../core/lyrics/types';
 
 export type StageMode = 'lab' | 'dual' | 'phone';
@@ -37,19 +46,43 @@ interface GlassControlsProps {
   isPlaying: boolean;
   controlsDimmed: boolean;
   synthEnabled: boolean;
+  bgScrimStrength: number;
+  bgSaturation: number;
+  bgDepthContrast: number;
   stageMode: StageMode;
   showTranslation: boolean;
   liveStatus: LiveSyncStatus;
+  streamQualityLabel?: string;
+  volume: number;
+  muted: boolean;
+  isFavorited: boolean;
+  shuffleEnabled: boolean;
+  repeatMode: RepeatMode;
+  queueCount: number;
+  queueOpen: boolean;
+  playbackHint?: string;
   onTogglePlay: () => void;
   onSeek: (sec: number) => void;
   onPrevTrack: () => void;
   onNextTrack: () => void;
   onToggleSynth: () => void;
+  onChangeVolume: (vol: number) => void;
+  onToggleMute: () => void;
+  onToggleFavorite: () => void;
+  onToggleShuffle: () => void;
+  onCycleRepeat: () => void;
+  onToggleQueue: () => void;
   onToggleTranslation: () => void;
   onToggleLiveSync: () => void;
   onChangeLyricOffset: (offsetSec: number) => void;
+  onChangeLyricSourcePref?: (pref: LyricSourcePref) => void;
+  onChangeConfig: (patch: Partial<EngineConfig>) => void;
   onRefetchLiveLyrics: () => void;
   onSwitchStageMode: (mode: StageMode) => void;
+  onReturnToPlayer?: () => void;
+  onToggleLabDrawer?: () => void;
+  onSheetDragMove?: (dy: number) => void;
+  onSheetDragEnd?: (dy: number, velocityY: number) => void;
   onUserActivity: () => void;
 }
 
@@ -88,96 +121,335 @@ export const GlassControls = React.memo(
         isPlaying,
         controlsDimmed,
         synthEnabled,
+        bgScrimStrength,
+        bgSaturation,
+        bgDepthContrast,
         stageMode,
         showTranslation,
         liveStatus,
+        streamQualityLabel,
+        volume,
+        muted,
+        isFavorited,
+        shuffleEnabled,
+        repeatMode,
+        queueCount,
+        queueOpen,
+        playbackHint = '',
         onTogglePlay,
         onSeek,
         onPrevTrack,
         onNextTrack,
         onToggleSynth,
+        onChangeVolume,
+        onToggleMute,
+        onToggleFavorite,
+        onToggleShuffle,
+        onCycleRepeat,
+        onToggleQueue,
         onToggleTranslation,
         onToggleLiveSync,
         onChangeLyricOffset,
+        onChangeLyricSourcePref,
+        onChangeConfig,
         onRefetchLiveLyrics,
         onSwitchStageMode,
+        onReturnToPlayer,
+        onToggleLabDrawer,
+        onSheetDragMove,
+        onSheetDragEnd,
         onUserActivity,
       },
       ref
     ) => {
-      const [favorited, setFavorited] = useState(false);
       const [coverViewOpen, setCoverViewOpen] = useState(false);
       const [menuOpen, setMenuOpen] = useState(false);
-      const [shuffleOn, setShuffleOn] = useState(false);
-      const [repeatOn, setRepeatOn] = useState(false);
       const [dragging, setDragging] = useState(false);
+      const [volDragging, setVolDragging] = useState(false);
 
       const scrubRef = useRef<HTMLDivElement | null>(null);
       const fillRef = useRef<HTMLDivElement | null>(null);
       const elapsedRef = useRef<HTMLSpanElement | null>(null);
       const remainingRef = useRef<HTMLSpanElement | null>(null);
+      const scrubDraggingRef = useRef<boolean>(false);
+      const scrubPreviewSecRef = useRef<number>(0);
+      const volTrackRef = useRef<HTMLDivElement | null>(null);
+
+      // Interactive Apple Music swipe-down-to-dismiss gesture tracker (zero per-frame React state!)
+      const sheetDragRef = useRef<{
+        active: boolean;
+        engaged: boolean;
+        pointerId: number;
+        startX: number;
+        startY: number;
+        lastY: number;
+        lastTimeMs: number;
+        vy: number;
+        fromGrabber: boolean;
+      } | null>(null);
+
+      const handleSheetPointerDown = (e: React.PointerEvent<HTMLElement>, fromGrabber = false) => {
+        if (!onReturnToPlayer || !onSheetDragMove || !onSheetDragEnd) return;
+        if (e.button !== 0) return;
+        const target = e.target as HTMLElement | null;
+        if (
+          !fromGrabber &&
+          target?.closest('button, input, .am-scrub-zone, .am-quick-popover, .dual-vol-zone, .dual-vol-track')
+        ) {
+          return;
+        }
+        e.stopPropagation();
+        onUserActivity();
+        sheetDragRef.current = {
+          active: true,
+          engaged: false,
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          lastY: e.clientY,
+          lastTimeMs: performance.now(),
+          vy: 0,
+          fromGrabber,
+        };
+      };
+
+      const handleSheetPointerMove = (e: React.PointerEvent<HTMLElement>) => {
+        const st = sheetDragRef.current;
+        if (!st || !st.active || st.pointerId !== e.pointerId) return;
+        const dx = e.clientX - st.startX;
+        const dy = e.clientY - st.startY;
+        if (!st.engaged) {
+          if (dy > 8 && dy > Math.abs(dx) * 1.08) {
+            st.engaged = true;
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+          } else if (Math.abs(dx) > 14 || dy < -14) {
+            st.active = false;
+            return;
+          } else {
+            return;
+          }
+        }
+        e.stopPropagation();
+        const now = performance.now();
+        const dt = Math.max(1, now - st.lastTimeMs);
+        const instVy = (e.clientY - st.lastY) / dt;
+        st.vy = st.vy * 0.55 + instVy * 0.45;
+        st.lastY = e.clientY;
+        st.lastTimeMs = now;
+        onSheetDragMove?.(Math.max(0, dy));
+      };
+
+      const handleSheetPointerUp = (e: React.PointerEvent<HTMLElement>) => {
+        const st = sheetDragRef.current;
+        if (!st || st.pointerId !== e.pointerId) return;
+        sheetDragRef.current = null;
+        if (st.engaged) {
+          e.stopPropagation();
+          try {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          } catch {}
+          const dy = Math.max(0, e.clientY - st.startY);
+          onSheetDragEnd?.(dy, st.vy);
+        } else if (st.fromGrabber && Math.hypot(e.clientX - st.startX, e.clientY - st.startY) < 8) {
+          e.stopPropagation();
+          onReturnToPlayer?.();
+        }
+      };
+
+      const handleSheetPointerCancel = (e: React.PointerEvent<HTMLElement>) => {
+        const st = sheetDragRef.current;
+        if (!st || st.pointerId !== e.pointerId) return;
+        sheetDragRef.current = null;
+        if (st.engaged) {
+          onSheetDragEnd?.(0, 0);
+        }
+      };
 
       const lastWholeSecRef = useRef<number>(-1);
       const lastDurationRef = useRef<number>(duration);
       lastDurationRef.current = Math.max(0.1, duration);
 
+      const paintScrubDOM = (sec: number, dur: number, forceText = false) => {
+        const safeDur = Math.max(0.1, dur);
+        const ratio = Math.max(0, Math.min(1, sec / safeDur));
+        if (fillRef.current) {
+          fillRef.current.style.transform = `scaleX(${ratio.toFixed(5)})`;
+        }
+        const whole = Math.floor(sec);
+        if (forceText || whole !== lastWholeSecRef.current) {
+          lastWholeSecRef.current = whole;
+          if (elapsedRef.current) {
+            elapsedRef.current.textContent = formatTime(sec);
+          }
+          if (remainingRef.current) {
+            remainingRef.current.textContent = `-${formatTime(Math.max(0, safeDur - sec))}`;
+          }
+        }
+      };
+
       useImperativeHandle(
         ref,
         () => ({
           syncClockDOM(nowSec: number, dur: number) {
-            const safeDur = Math.max(0.1, dur);
-            const ratio = Math.max(0, Math.min(1, nowSec / safeDur));
-            if (fillRef.current) {
-              fillRef.current.style.transform = `scaleX(${ratio.toFixed(5)})`;
-            }
-
-            const whole = Math.floor(nowSec);
-            if (whole !== lastWholeSecRef.current) {
-              lastWholeSecRef.current = whole;
-              if (elapsedRef.current) {
-                elapsedRef.current.textContent = formatTime(nowSec);
-              }
-              if (remainingRef.current) {
-                remainingRef.current.textContent = `-${formatTime(Math.max(0, safeDur - nowSec))}`;
-              }
-            }
+            if (scrubDraggingRef.current) return;
+            paintScrubDOM(nowSec, dur, false);
           },
         }),
         []
       );
 
-      const seekFromClientX = (clientX: number) => {
+      const computeScrubSec = (clientX: number): number | null => {
         const rect = scrubRef.current?.getBoundingClientRect();
-        if (!rect || rect.width <= 0) return;
+        if (!rect || rect.width <= 0) return null;
         const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-        lastWholeSecRef.current = -1;
-        onSeek(ratio * lastDurationRef.current);
+        return ratio * lastDurationRef.current;
       };
 
       const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
         e.stopPropagation();
         onUserActivity();
+        const sec = computeScrubSec(e.clientX);
+        if (sec === null) return;
+        scrubDraggingRef.current = true;
+        scrubPreviewSecRef.current = sec;
         setDragging(true);
-        e.currentTarget.setPointerCapture(e.pointerId);
-        seekFromClientX(e.clientX);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {}
+        paintScrubDOM(sec, lastDurationRef.current, true);
       };
 
       const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-        if (!dragging) return;
+        if (!scrubDraggingRef.current) return;
         e.stopPropagation();
-        seekFromClientX(e.clientX);
+        const sec = computeScrubSec(e.clientX);
+        if (sec === null) return;
+        scrubPreviewSecRef.current = sec;
+        paintScrubDOM(sec, lastDurationRef.current, true);
       };
 
       const handleScrubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-        if (!dragging) return;
+        if (!scrubDraggingRef.current) return;
         e.stopPropagation();
+        const sec = computeScrubSec(e.clientX) ?? scrubPreviewSecRef.current;
+        scrubDraggingRef.current = false;
         setDragging(false);
-        e.currentTarget.releasePointerCapture(e.pointerId);
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {}
+        lastWholeSecRef.current = -1;
+        paintScrubDOM(sec, lastDurationRef.current, true);
+        onSeek(sec);
       };
+
+      const handleScrubPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (!scrubDraggingRef.current) return;
+        scrubDraggingRef.current = false;
+        setDragging(false);
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {}
+      };
+
+      const updateVolumeFromClientX = (clientX: number) => {
+        const rect = volTrackRef.current?.getBoundingClientRect();
+        if (!rect || rect.width <= 0) return;
+        const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        onChangeVolume(Math.round(ratio * 100) / 100);
+      };
+
+      const handleVolPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+        e.stopPropagation();
+        onUserActivity();
+        setVolDragging(true);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {}
+        updateVolumeFromClientX(e.clientX);
+      };
+
+      const handleVolPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (!volDragging) return;
+        e.stopPropagation();
+        updateVolumeFromClientX(e.clientX);
+      };
+
+      const handleVolPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (!volDragging) return;
+        e.stopPropagation();
+        setVolDragging(false);
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {}
+      };
+
+      const effectiveVol = muted ? 0 : Math.max(0, Math.min(1, volume));
+      const repeatTitle =
+        repeatMode === 'one'
+          ? '单曲循环（点击关闭循环）'
+          : repeatMode === 'all'
+            ? '列表循环（点击切换单曲循环）'
+            : '顺序播放（点击开启列表循环）';
+
+      const renderVolumeRow = () => (
+        <div className="dual-volume-row" onClick={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            className={`dual-vol-icon ${muted || effectiveVol <= 0.001 ? 'muted' : ''}`}
+            onClick={() => {
+              onUserActivity();
+              onToggleMute();
+            }}
+            title={muted ? '取消静音' : '静音'}
+            aria-label={muted ? '取消静音' : '静音'}
+          >
+            {muted || effectiveVol <= 0.001 ? <VolumeX size={15} /> : <Volume1 size={15} />}
+          </button>
+          <div
+            ref={volTrackRef}
+            className={`dual-vol-zone ${volDragging ? 'dragging' : ''}`}
+            onPointerDown={handleVolPointerDown}
+            onPointerMove={handleVolPointerMove}
+            onPointerUp={handleVolPointerUp}
+            onPointerCancel={handleVolPointerUp}
+            role="slider"
+            aria-label="音量"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(effectiveVol * 100)}
+            title={
+              liveStatus.enabled
+                ? `Apple Music 音量 ${Math.round(effectiveVol * 100)}%（拖动调节）`
+                : `播放器音量 ${Math.round(effectiveVol * 100)}%（拖动调节）`
+            }
+          >
+            <div className="dual-vol-track">
+              <div
+                className={`dual-vol-fill ${muted ? 'muted' : ''}`}
+                style={{ width: `${(effectiveVol * 100).toFixed(1)}%` }}
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            className="dual-vol-icon"
+            onClick={() => {
+              onUserActivity();
+              onChangeVolume(1);
+            }}
+            title="最大音量 (100%)"
+            aria-label="最大音量"
+          >
+            <Volume2 size={15} />
+          </button>
+        </div>
+      );
 
       const stepOffset = (delta: number) => {
         onUserActivity();
-        const next = Math.max(-2.0, Math.min(2.0, Math.round((liveStatus.lyricOffsetSec + delta) * 20) / 20));
+        const next = Math.max(-3.0, Math.min(3.0, Math.round((liveStatus.lyricOffsetSec + delta) * 20) / 20));
         onChangeLyricOffset(next);
       };
 
@@ -188,6 +460,7 @@ export const GlassControls = React.memo(
           onPointerDown={handleScrubPointerDown}
           onPointerMove={handleScrubPointerMove}
           onPointerUp={handleScrubPointerUp}
+          onPointerCancel={handleScrubPointerCancel}
         >
           <div className="am-scrub-track">
             <div ref={fillRef} className="am-scrub-fill" />
@@ -195,9 +468,16 @@ export const GlassControls = React.memo(
           <div className="am-time-row">
             <span ref={elapsedRef}>0:00</span>
             {showLosslessBadge && (
-              <span className="am-lossless-badge" title={liveStatus.enabled ? 'Apple Music 无损联动' : '高解析音频原型'}>
+              <span
+                className="am-lossless-badge"
+                title={liveStatus.enabled ? 'Apple Music 无损联动' : streamQualityLabel || '高解析音频'}
+              >
                 <LosslessIcon />
-                <span>{liveStatus.enabled && liveStatus.isAppleMusic ? '无损' : '无损'}</span>
+                <span>
+                  {liveStatus.enabled && liveStatus.isAppleMusic
+                    ? '无损'
+                    : streamQualityLabel || '无损'}
+                </span>
               </span>
             )}
             <span ref={remainingRef}>-{formatTime(duration)}</span>
@@ -226,22 +506,50 @@ export const GlassControls = React.memo(
             <div className="am-popover-row">
               <span className="am-popover-label">当前词源</span>
               <span className="am-popover-val">
-                {liveStatus.enabled
-                  ? liveStatus.lyricSource || (liveStatus.lyricStatus === 'loading' ? '匹配中…' : '等待曲目')
-                  : track.isMock
-                    ? '内置边界原型'
-                    : '本地导入歌词'}
+                {liveStatus.lyricSource ||
+                  (liveStatus.lyricStatus === 'loading'
+                    ? '匹配中…'
+                    : liveStatus.lyricStatus === 'instrumental'
+                      ? '纯音乐'
+                      : track.isMock
+                        ? '内置边界原型'
+                        : '在线 / 本地歌词')}
               </span>
             </div>
 
+            {onChangeLyricSourcePref && (
+              <div className="am-popover-source-wrap">
+                <div className="am-popover-subhead">
+                  <span>手动切换词源</span>
+                </div>
+                <div className="am-popover-source-chips">
+                  {LYRIC_SOURCE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`am-preset-chip ${liveStatus.lyricSourcePref === opt.id ? 'active' : ''}`}
+                      onClick={() => {
+                        onUserActivity();
+                        onChangeLyricSourcePref(opt.id);
+                      }}
+                    >
+                      {opt.shortLabel}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="am-popover-row">
-              <span className="am-popover-label">时轴偏移</span>
+              <span className="am-popover-label">
+                {liveStatus.enabled ? '联动时轴补偿' : '单曲时轴偏移'}
+              </span>
               <div className="am-offset-stepper">
                 <button
                   type="button"
                   className="am-step-btn"
                   onClick={() => stepOffset(-0.1)}
-                  title="歌词提前 0.1s"
+                  title="歌词延后 0.1s"
                 >
                   <Minus size={12} />
                 </button>
@@ -249,7 +557,7 @@ export const GlassControls = React.memo(
                   type="button"
                   className="am-step-val"
                   onClick={() => onChangeLyricOffset(0)}
-                  title="点击归零"
+                  title="点击归零（正值让歌词提前，负值让歌词延后）"
                 >
                   {liveStatus.lyricOffsetSec >= 0 ? '+' : ''}
                   {liveStatus.lyricOffsetSec.toFixed(2)}s
@@ -258,12 +566,94 @@ export const GlassControls = React.memo(
                   type="button"
                   className="am-step-btn"
                   onClick={() => stepOffset(0.1)}
-                  title="歌词延后 0.1s"
+                  title="歌词提前 0.1s"
                 >
                   <Plus size={12} />
                 </button>
               </div>
             </div>
+
+            <div className="am-popover-divider" />
+
+            <div className="am-popover-subhead">
+              <span>流光暗丝绒背景</span>
+              <div className="am-popover-presets">
+                {FLUID_VELVET_PRESETS.map((preset) => {
+                  const isActive =
+                    Math.abs(bgScrimStrength - preset.scrimStrength) < 0.025 &&
+                    Math.abs(bgSaturation - preset.bgSaturation) < 0.04 &&
+                    Math.abs(bgDepthContrast - preset.bgDepthContrast) < 0.04;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`am-preset-chip ${isActive ? 'active' : ''}`}
+                      onClick={() => {
+                        onUserActivity();
+                        onChangeConfig({
+                          scrimStrength: preset.scrimStrength,
+                          bgSaturation: preset.bgSaturation,
+                          bgDepthContrast: preset.bgDepthContrast,
+                        });
+                      }}
+                    >
+                      {preset.id === 'velvet' ? '暗丝绒' : preset.id === 'midnight' ? '极夜' : '鲜活'}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <label className="am-mini-slider-row">
+              <span className="am-mini-slider-label">暗度</span>
+              <input
+                type="range"
+                className="am-mini-range"
+                min={0}
+                max={0.85}
+                step={0.02}
+                value={bgScrimStrength}
+                onChange={(e) => {
+                  onUserActivity();
+                  onChangeConfig({ scrimStrength: Number(e.target.value) });
+                }}
+              />
+              <span className="am-mini-slider-val">{Math.round(bgScrimStrength * 100)}%</span>
+            </label>
+
+            <label className="am-mini-slider-row">
+              <span className="am-mini-slider-label">浓度</span>
+              <input
+                type="range"
+                className="am-mini-range"
+                min={0.2}
+                max={1.4}
+                step={0.02}
+                value={bgSaturation}
+                onChange={(e) => {
+                  onUserActivity();
+                  onChangeConfig({ bgSaturation: Number(e.target.value) });
+                }}
+              />
+              <span className="am-mini-slider-val">{Math.round(bgSaturation * 100)}%</span>
+            </label>
+
+            <label className="am-mini-slider-row">
+              <span className="am-mini-slider-label">层次</span>
+              <input
+                type="range"
+                className="am-mini-range"
+                min={0.5}
+                max={1.5}
+                step={0.02}
+                value={bgDepthContrast}
+                onChange={(e) => {
+                  onUserActivity();
+                  onChangeConfig({ bgDepthContrast: Number(e.target.value) });
+                }}
+              />
+              <span className="am-mini-slider-val">{Math.round(bgDepthContrast * 100)}%</span>
+            </label>
 
             <div className="am-popover-actions">
               <button
@@ -278,7 +668,7 @@ export const GlassControls = React.memo(
                 <span>{liveStatus.enabled ? '关闭联动' : 'Apple Music 联动'}</span>
               </button>
 
-              {liveStatus.enabled && liveStatus.hasSession && (
+              {(liveStatus.hasSession || !track.isMock) && (
                 <button
                   type="button"
                   className="am-popover-pill"
@@ -301,13 +691,29 @@ export const GlassControls = React.memo(
       if (stageMode === 'dual') {
         return (
           <div className="dual-overlay" onClick={() => setMenuOpen(false)}>
-            <div className="dual-top-grabber" />
+            {playbackHint && <div className="stage-hint-toast">{playbackHint}</div>}
+            <div
+              className="dual-grabber-zone"
+              onPointerDown={(e) => handleSheetPointerDown(e, true)}
+              onPointerMove={handleSheetPointerMove}
+              onPointerUp={handleSheetPointerUp}
+              onPointerCancel={handleSheetPointerCancel}
+              title="下滑或点击收起返回主页"
+            >
+              <div className="dual-top-grabber" />
+            </div>
 
-            {/* Left Column: Hero Album Art + Frameless Apple Transport */}
+            {/* Left Column: Hero Album Art + Frameless Apple Transport (pull down anywhere to dismiss!) */}
             <aside
               className="dual-left-column"
               onClick={(e) => e.stopPropagation()}
-              onPointerDown={(e) => e.stopPropagation()}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                handleSheetPointerDown(e, false);
+              }}
+              onPointerMove={handleSheetPointerMove}
+              onPointerUp={handleSheetPointerUp}
+              onPointerCancel={handleSheetPointerCancel}
             >
               <div className="dual-left-inner">
                 <div className="dual-artwork-stage">
@@ -332,18 +738,18 @@ export const GlassControls = React.memo(
                   <div className="dual-meta-actions">
                     <button
                       type="button"
-                      className={`am-circle-btn ${favorited ? 'favorited' : ''}`}
+                      className={`am-circle-btn ${isFavorited ? 'favorited' : ''}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         onUserActivity();
-                        setFavorited((v) => !v);
+                        onToggleFavorite();
                       }}
-                      aria-label="收藏"
-                      title="收藏"
+                      aria-label={isFavorited ? '取消收藏' : '收藏喜欢'}
+                      title={isFavorited ? '已喜欢（点击取消收藏）' : '喜欢 / 收藏'}
                     >
                       <Star
                         size={16}
-                        fill={favorited ? 'currentColor' : 'none'}
+                        fill={isFavorited ? 'currentColor' : 'none'}
                         strokeWidth={2}
                       />
                     </button>
@@ -372,13 +778,13 @@ export const GlassControls = React.memo(
                 <div className="dual-transport-row">
                   <button
                     type="button"
-                    className={`dual-sub-btn ${shuffleOn ? 'active' : ''}`}
+                    className={`dual-sub-btn ${shuffleEnabled ? 'active' : ''}`}
                     onClick={() => {
                       onUserActivity();
-                      setShuffleOn((v) => !v);
+                      onToggleShuffle();
                     }}
                     aria-label="随机播放"
-                    title="随机播放"
+                    title={shuffleEnabled ? '随机播放：已开启' : '随机播放：已关闭'}
                   >
                     <Shuffle size={18} strokeWidth={2} />
                   </button>
@@ -430,42 +836,23 @@ export const GlassControls = React.memo(
 
                   <button
                     type="button"
-                    className={`dual-sub-btn ${repeatOn ? 'active' : ''}`}
+                    className={`dual-sub-btn ${repeatMode !== 'off' ? 'active' : ''}`}
                     onClick={() => {
                       onUserActivity();
-                      setRepeatOn((v) => !v);
+                      onCycleRepeat();
                     }}
-                    aria-label="循环播放"
-                    title="循环播放"
+                    aria-label="循环模式"
+                    title={repeatTitle}
                   >
-                    <Repeat size={18} strokeWidth={2} />
+                    {repeatMode === 'one' ? (
+                      <Repeat1 size={18} strokeWidth={2} />
+                    ) : (
+                      <Repeat size={18} strokeWidth={2} />
+                    )}
                   </button>
                 </div>
 
-                <div className="dual-volume-row">
-                  <button
-                    type="button"
-                    className="dual-vol-icon"
-                    onClick={() => {
-                      onUserActivity();
-                      onToggleSynth();
-                    }}
-                    title={synthEnabled ? '静音合成伴奏' : '开启合成伴奏'}
-                  >
-                    {synthEnabled ? <Volume1 size={15} /> : <VolumeX size={15} />}
-                  </button>
-                  <div
-                    className="dual-vol-track"
-                    onClick={() => {
-                      onUserActivity();
-                      onToggleSynth();
-                    }}
-                    title={track.isMock ? '点击切换预览伴奏静音' : '系统音频由 Apple Music 控制'}
-                  >
-                    <div className={`dual-vol-fill ${synthEnabled ? '' : 'muted'}`} />
-                  </div>
-                  <Volume2 size={15} className="dual-vol-icon static" />
-                </div>
+                {renderVolumeRow()}
               </div>
             </aside>
 
@@ -505,46 +892,102 @@ export const GlassControls = React.memo(
                 </button>
               </div>
 
-              <div className="dual-bottom-center">
-                <button
-                  type="button"
-                  className={`dual-trans-pill ${showTranslation ? 'active' : ''}`}
-                  onClick={() => {
-                    onUserActivity();
-                    onToggleTranslation();
-                  }}
-                  title={showTranslation ? '隐藏翻译' : '显示翻译'}
-                  aria-label="切换歌词翻译"
-                >
-                  <Languages size={18} strokeWidth={2} />
-                </button>
-              </div>
+              <div className="dual-bottom-center" />
 
               <div className="dual-bottom-right">
-                <button
-                  type="button"
-                  className="dual-corner-icon"
-                  onClick={() => {
-                    onUserActivity();
-                    onSwitchStageMode('phone');
-                  }}
-                  title="切换竖屏沉浸视图"
-                  aria-label="切换竖屏视图"
-                >
-                  <Smartphone size={18} strokeWidth={1.9} />
-                </button>
-                <button
-                  type="button"
-                  className="dual-corner-icon active"
-                  onClick={() => {
-                    onUserActivity();
-                    onSwitchStageMode('lab');
-                  }}
-                  title="返回调参实验室 (快捷键 F)"
-                  aria-label="返回调参实验室"
-                >
-                  <SlidersHorizontal size={18} strokeWidth={1.9} />
-                </button>
+                <div className="dual-compact-pill">
+                  <button
+                    type="button"
+                    className={`dual-pill-chip ${showTranslation ? 'active' : ''}`}
+                    onClick={() => {
+                      onUserActivity();
+                      onToggleTranslation();
+                    }}
+                    title={showTranslation ? '隐藏中文翻译' : '显示中文翻译'}
+                  >
+                    <Languages size={14} strokeWidth={2.1} />
+                    <span>译</span>
+                  </button>
+
+                  {onChangeLyricSourcePref && (
+                    <button
+                      type="button"
+                      className="dual-pill-chip source"
+                      onClick={() => {
+                        onUserActivity();
+                        const idx = LYRIC_SOURCE_OPTIONS.findIndex(
+                          (o) => o.id === liveStatus.lyricSourcePref
+                        );
+                        const next =
+                          LYRIC_SOURCE_OPTIONS[(idx + 1) % LYRIC_SOURCE_OPTIONS.length];
+                        onChangeLyricSourcePref(next.id);
+                      }}
+                      title="一键循环切换歌词源（自动 / TTML / QQ / 酷狗 / 网易云 / 汽水 / LRC）"
+                    >
+                      <span>
+                        {LYRIC_SOURCE_OPTIONS.find((o) => o.id === liveStatus.lyricSourcePref)
+                          ?.shortLabel || '自动'}
+                      </span>
+                    </button>
+                  )}
+
+                  <span className="dual-pill-sep" />
+
+                  <button
+                    type="button"
+                    className={`dual-corner-icon ${queueOpen ? 'active' : ''}`}
+                    onClick={() => {
+                      onUserActivity();
+                      onToggleQueue();
+                    }}
+                    title={queueCount > 0 ? `待播列表 (${queueCount} 首)` : '待播列表'}
+                    aria-label="待播列表"
+                  >
+                    <ListMusic size={16} strokeWidth={1.9} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className="dual-corner-icon"
+                    onClick={() => {
+                      onUserActivity();
+                      onSwitchStageMode('phone');
+                    }}
+                    title="切换竖屏沉浸视图"
+                    aria-label="切换竖屏视图"
+                  >
+                    <Smartphone size={16} strokeWidth={1.9} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className="dual-corner-icon"
+                    onClick={() => {
+                      onUserActivity();
+                      if (onToggleLabDrawer) onToggleLabDrawer();
+                      else onSwitchStageMode('lab');
+                    }}
+                    title={onToggleLabDrawer ? '打开歌词调参抽屉' : '返回调参实验室 (快捷键 F)'}
+                    aria-label="打开调参实验室"
+                  >
+                    <SlidersHorizontal size={16} strokeWidth={1.9} />
+                  </button>
+
+                  {onReturnToPlayer && (
+                    <button
+                      type="button"
+                      className="dual-corner-icon"
+                      onClick={() => {
+                        onUserActivity();
+                        onReturnToPlayer();
+                      }}
+                      title="收起歌词返回桌面播放器 (Esc)"
+                      aria-label="返回主界面"
+                    >
+                      <ChevronDown size={18} strokeWidth={2.1} />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -556,9 +999,25 @@ export const GlassControls = React.memo(
          ===================================================================== */
       return (
         <div className="am-overlay" onClick={() => setMenuOpen(false)}>
-          {/* Top Apple Music Lyrics Header */}
-          <div>
-            <div className="am-top-grabber" />
+          {playbackHint && <div className="stage-hint-toast">{playbackHint}</div>}
+          {/* Top Apple Music Lyrics Header (drag down to dismiss sheet!) */}
+          <div
+            className="am-sheet-drag-header"
+            onPointerDown={(e) => handleSheetPointerDown(e, false)}
+            onPointerMove={handleSheetPointerMove}
+            onPointerUp={handleSheetPointerUp}
+            onPointerCancel={handleSheetPointerCancel}
+          >
+            <div
+              className="am-grabber-hit"
+              onPointerDown={(e) => handleSheetPointerDown(e, true)}
+              onPointerMove={handleSheetPointerMove}
+              onPointerUp={handleSheetPointerUp}
+              onPointerCancel={handleSheetPointerCancel}
+              title="下滑或点击收起返回主页"
+            >
+              <div className="am-top-grabber" />
+            </div>
             <div className="am-header">
               <div
                 className="am-header-left"
@@ -580,15 +1039,16 @@ export const GlassControls = React.memo(
               <div className="am-header-actions">
                 <button
                   type="button"
-                  className={`am-circle-btn sm ${favorited ? 'favorited' : ''}`}
+                  className={`am-circle-btn sm ${isFavorited ? 'favorited' : ''}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onUserActivity();
-                    setFavorited((v) => !v);
+                    onToggleFavorite();
                   }}
-                  aria-label="收藏"
+                  aria-label={isFavorited ? '取消收藏' : '收藏喜欢'}
+                  title={isFavorited ? '已喜欢' : '喜欢 / 收藏'}
                 >
-                  <Star size={15} fill={favorited ? 'currentColor' : 'none'} strokeWidth={2} />
+                  <Star size={15} fill={isFavorited ? 'currentColor' : 'none'} strokeWidth={2} />
                 </button>
                 <div className="am-popover-anchor">
                   <button
@@ -618,6 +1078,10 @@ export const GlassControls = React.memo(
                 e.stopPropagation();
                 onUserActivity();
               }}
+              onPointerDown={(e) => handleSheetPointerDown(e, false)}
+              onPointerMove={handleSheetPointerMove}
+              onPointerUp={handleSheetPointerUp}
+              onPointerCancel={handleSheetPointerCancel}
             >
               <div
                 className="am-top-grabber"
@@ -661,10 +1125,11 @@ export const GlassControls = React.memo(
                   <div className="am-header-actions">
                     <button
                       type="button"
-                      className={`am-circle-btn ${favorited ? 'favorited' : ''}`}
-                      onClick={() => setFavorited((v) => !v)}
+                      className={`am-circle-btn ${isFavorited ? 'favorited' : ''}`}
+                      onClick={onToggleFavorite}
+                      aria-label={isFavorited ? '取消收藏' : '收藏喜欢'}
                     >
-                      <Star size={16} fill={favorited ? 'currentColor' : 'none'} />
+                      <Star size={16} fill={isFavorited ? 'currentColor' : 'none'} />
                     </button>
                   </div>
                 </div>
@@ -710,7 +1175,9 @@ export const GlassControls = React.memo(
                   </button>
                 </div>
 
-                <div style={{ display: 'flex', justifyContent: 'space-around', marginTop: 22 }}>
+                <div style={{ marginTop: 14 }}>{renderVolumeRow()}</div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-around', marginTop: 16 }}>
                   <button
                     type="button"
                     className="am-aux-btn active"
@@ -732,11 +1199,11 @@ export const GlassControls = React.memo(
                   </button>
                   <button
                     type="button"
-                    className={`am-aux-btn ${synthEnabled ? 'active' : ''}`}
-                    onClick={onToggleSynth}
-                    title={synthEnabled ? '静音合成伴奏' : '开启合成伴奏'}
+                    className={`am-aux-btn ${queueOpen ? 'active' : ''}`}
+                    onClick={onToggleQueue}
+                    title="待播列表"
                   >
-                    {synthEnabled ? <Volume2 size={20} /> : <VolumeX size={20} />}
+                    <ListMusic size={19} />
                   </button>
                 </div>
               </div>
@@ -842,20 +1309,26 @@ export const GlassControls = React.memo(
                   )}
                   <button
                     type="button"
-                    className={`am-aux-btn ${synthEnabled ? '' : 'active'}`}
+                    className={`am-aux-btn ${queueOpen ? 'active' : ''}`}
                     onClick={() => {
                       onUserActivity();
-                      onToggleSynth();
+                      onToggleQueue();
                     }}
-                    title={
-                      track.isMock
-                        ? synthEnabled
-                          ? '静音合成伴奏'
-                          : '开启合成伴奏'
-                        : '音频输出'
-                    }
+                    title="待播列表"
                   >
-                    {synthEnabled ? <Volume2 size={17} /> : <VolumeX size={17} />}
+                    <ListMusic size={17} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`am-aux-btn ${muted || effectiveVol <= 0.001 ? 'active' : ''}`}
+                    onClick={() => {
+                      onUserActivity();
+                      if (track.isMock && !synthEnabled) onToggleSynth();
+                      else onToggleMute();
+                    }}
+                    title={muted ? '取消静音' : `静音（当前音量 ${Math.round(effectiveVol * 100)}%）`}
+                  >
+                    {muted || effectiveVol <= 0.001 ? <VolumeX size={17} /> : <Volume2 size={17} />}
                   </button>
                 </div>
               </div>

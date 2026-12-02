@@ -31,6 +31,13 @@ export interface LineSpringState {
   scale: number;
 }
 
+export interface InterludeScrollFocus {
+  docY: number;
+  nextLineIndex: number;
+  weight: number;
+  gapPx: number;
+}
+
 /**
  * Critically damped Semi-implicit Euler cascade spring scroll & progressive DOF state machine.
  * Fixed sub-stepping (<= 1/240s) + pure float32 coordinates eliminate micro-jitter at 120Hz+.
@@ -46,6 +53,7 @@ export class CascadeSpringScrollEngine {
   private browseVelocityY = 0;
   private lastInteractionPerfSec = 0;
   private totalContentHeight = 0;
+  private interludeGapPx = 0;
   private viewportHeight = 874;
   private anchorYRatio = 0.25;
 
@@ -58,6 +66,7 @@ export class CascadeSpringScrollEngine {
   public reset(lineLayoutYs: number[], viewportHeight: number, totalContentHeight: number): void {
     this.viewportHeight = viewportHeight;
     this.totalContentHeight = totalContentHeight;
+    this.interludeGapPx = 0;
     this.activeLineIndex = 0;
     this.lastAnchorLineIndex = 0;
     this.focusInitialized = false;
@@ -106,7 +115,7 @@ export class CascadeSpringScrollEngine {
     }
     this.lastInteractionPerfSec = nowPerfSec;
     const minScroll = -this.viewportHeight * 0.22;
-    const maxScroll = Math.max(minScroll, this.totalContentHeight - this.viewportHeight * 0.45);
+    const maxScroll = Math.max(minScroll, this.totalContentHeight + this.interludeGapPx - this.viewportHeight * 0.45);
     this.browseOffsetY = Math.max(minScroll, Math.min(maxScroll, this.browseOffsetY + deltaY));
     this.browseVelocityY = deltaY * 5.2;
   }
@@ -129,8 +138,11 @@ export class CascadeSpringScrollEngine {
     nowPerfSec: number,
     activeLineIndex: number,
     lineLayoutYs: number[],
-    config: EngineConfig
+    config: EngineConfig,
+    interludeFocus?: InterludeScrollFocus
   ): void {
+    const previousGapPx = this.interludeGapPx;
+    this.interludeGapPx = interludeFocus?.gapPx ?? 0;
     if (this.states.length === 0 || lineLayoutYs.length === 0) return;
 
     const clampedDt = Math.min(0.05, Math.max(0.0005, dtSec));
@@ -145,16 +157,17 @@ export class CascadeSpringScrollEngine {
     const anchorChanged = safeActive !== this.lastAnchorLineIndex;
     this.activeLineIndex = safeActive;
 
-    const focusedScrollY = lineLayoutYs[safeActive] - anchorY;
+    const focusedScrollY = (interludeFocus?.docY ?? lineLayoutYs[safeActive]) - anchorY;
 
     if (!this.browsing) {
       this.browseOffsetY = focusedScrollY;
-    } else if (Math.abs(this.browseVelocityY) > 0.25) {
+    } else if (Math.abs(this.browseVelocityY) > 0.25 || previousGapPx !== this.interludeGapPx) {
       const minScroll = -this.viewportHeight * 0.22;
-      const maxScroll = Math.max(minScroll, this.totalContentHeight - this.viewportHeight * 0.45);
+      const maxScroll = Math.max(minScroll, this.totalContentHeight + this.interludeGapPx - this.viewportHeight * 0.45);
+      const inertia = Math.abs(this.browseVelocityY) > 0.25 ? this.browseVelocityY * clampedDt : 0;
       this.browseOffsetY = Math.max(
         minScroll,
-        Math.min(maxScroll, this.browseOffsetY + this.browseVelocityY * clampedDt)
+        Math.min(maxScroll, this.browseOffsetY + inertia)
       );
       this.browseVelocityY *= Math.exp(-9.0 * clampedDt);
     }
@@ -219,12 +232,24 @@ export class CascadeSpringScrollEngine {
 
       if (this.browsing) {
         targetOpacity = i === safeActive ? 1.0 : 0.78;
-      } else if (lineDist > 0) {
-        const profile = i < safeActive ? SUNG_LYRIC_FOCUS : UPCOMING_LYRIC_FOCUS;
-        const focus = profile[Math.min(lineDist, profile.length) - 1];
-        targetBlur = config.maxDofBlurPx * focus.blurFraction;
-        targetOpacity = focus.opacity;
-        targetScale = Math.max(0.955, 1.0 - lineDist * 0.011);
+      } else {
+        if (lineDist > 0) {
+          const profile = i < safeActive ? SUNG_LYRIC_FOCUS : UPCOMING_LYRIC_FOCUS;
+          const focus = profile[Math.min(lineDist, profile.length) - 1];
+          targetBlur = config.maxDofBlurPx * focus.blurFraction;
+          targetOpacity = focus.opacity;
+          targetScale = Math.max(0.955, 1.0 - lineDist * 0.011);
+        }
+        if (interludeFocus) {
+          const relative = i - interludeFocus.nextLineIndex;
+          const profile = relative < 0 ? SUNG_LYRIC_FOCUS : UPCOMING_LYRIC_FOCUS;
+          const dist = relative < 0 ? -relative : relative + 1;
+          const focus = profile[Math.min(dist, profile.length) - 1];
+          const weight = interludeFocus.weight;
+          targetBlur += (config.maxDofBlurPx * focus.blurFraction - targetBlur) * weight;
+          targetOpacity += (focus.opacity - targetOpacity) * weight;
+          targetScale += (Math.max(0.955, 1.0 - dist * 0.011) - targetScale) * weight;
+        }
       }
 
       if (!this.focusInitialized) {

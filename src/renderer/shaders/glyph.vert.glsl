@@ -11,7 +11,7 @@ layout(location = 1) in vec4 aRect;
 layout(location = 2) in vec4 aUvRect;
 // aAnim: (sweepEnabled, baseAlpha, highlightAlpha, dofLevel [0..3])
 layout(location = 3) in vec4 aAnim;
-// aSweep: (distance at quad left, distance at quad right, feather radius, flags)
+// aSweep: (distance at quad left, distance at quad right, feather radius, flags + half contour radius)
 layout(location = 4) in vec4 aSweep;
 
 uniform vec2 uViewport; // (cssWidth, cssHeight)
@@ -21,6 +21,7 @@ out vec2 vScreenNorm;
 out vec4 vAnim;
 out float vSweepDistance;
 flat out vec2 vSweepParams;
+flat out vec2 vContourUv;
 
 void main() {
   vec2 posCss = aRect.xy + aQuadPos * aRect.zw;
@@ -32,5 +33,8 @@ void main() {
   vScreenNorm = norm;
   vAnim = aAnim;
   vSweepDistance = mix(aSweep.x, aSweep.y, aQuadPos.x);
-  vSweepParams = aSweep.zw;
+  float flags = floor(aSweep.w + 0.5);
+  float contourPx = (aSweep.w - flags) * 2.0;
+  vSweepParams = vec2(aSweep.z, flags);
+  vContourUv = contourPx * (aUvRect.zw - aUvRect.xy) / max(aRect.zw, vec2(1.0e-6));
 }

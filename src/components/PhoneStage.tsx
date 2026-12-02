@@ -1,65 +1,133 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { Upload } from 'lucide-react';
 import type { EngineConfig } from '../core/config';
-import { PlaybackClock } from '../core/clock';
+import { PlaybackClock, type ExternalSyncMeta } from '../core/clock';
 import { extractPaletteFromImage } from '../core/colorExtractor';
 import { CascadeSpringScrollEngine } from '../core/engine/physics';
-import type { LiveSyncStatus } from '../core/liveSync';
+import type {
+  LiveSyncStatus,
+  LyricSourcePref,
+  RepeatMode,
+  SmtcControlAction,
+  SmtcControlResult,
+} from '../core/liveSync';
+import type { ManualGlowGlyphs } from '../core/lyrics/manualGlow';
 import type { LyricTrack } from '../core/lyrics/types';
 import { LyricEngineGL, type LyricStageLayout, type RenderTelemetry } from '../renderer/LyricEngineGL';
 import { GlassControls, type GlassControlsHandle, type StageMode } from './GlassControls';
 
 export interface PhoneStageHandle {
-  syncExternalClock: (positionSec: number, isPlaying: boolean, durationSec: number) => void;
+  syncExternalClock: (
+    positionSec: number,
+    isPlaying: boolean,
+    durationSec: number,
+    meta?: ExternalSyncMeta
+  ) => void;
+  togglePlay: () => boolean;
+  seek: (sec: number) => void;
+  restartFromZero: () => void;
 }
 
 interface PhoneStageProps {
   track: LyricTrack;
   config: EngineConfig;
+  manualGlowGlyphs?: ManualGlowGlyphs;
   stageMode: StageMode;
   showTranslation: boolean;
   liveStatus: LiveSyncStatus;
+  pausedVisual?: boolean;
+  streamQualityLabel?: string;
+  volume: number;
+  muted: boolean;
+  isFavorited: boolean;
+  shuffleEnabled: boolean;
+  repeatMode: RepeatMode;
+  queueCount: number;
+  queueOpen: boolean;
+  playbackHint?: string;
   onPrevTrack: () => void;
   onNextTrack: () => void;
   onToggleSynth: () => void;
+  onChangeVolume: (vol: number) => void;
+  onToggleMute: () => void;
+  onToggleFavorite: () => void;
+  onToggleShuffle: () => void;
+  onCycleRepeat: () => void;
+  onToggleQueue: () => void;
   onToggleTranslation: () => void;
   onToggleLiveSync: () => void;
   onChangeLyricOffset: (offsetSec: number) => void;
+  onChangeLyricSourcePref?: (pref: LyricSourcePref) => void;
+  onChangeConfig: (patch: Partial<EngineConfig>) => void;
   onRefetchLiveLyrics: () => void;
   onSwitchStageMode: (mode: StageMode) => void;
-  onExternalControl?: (action: 'toggle' | 'prev' | 'next' | 'seek', positionSec?: number) => void;
+  onReturnToPlayer?: () => void;
+  onToggleLabDrawer?: () => void;
+  onSheetDragMove?: (dy: number) => void;
+  onSheetDragEnd?: (dy: number, velocityY: number) => void;
+  onExternalControl?: (
+    action: SmtcControlAction,
+    positionSec?: number
+  ) => Promise<SmtcControlResult> | void;
+  onPlaybackStateChange?: (playing: boolean) => void;
+  onClockTick?: (nowSec: number, duration: number) => void;
+  onTrackEnded?: () => void;
   onDropFiles: (files: FileList) => void;
   onTelemetry: (t: RenderTelemetry) => void;
 }
 
-function computeStageLayout(
+interface DualStageMetrics {
+  layout: LyricStageLayout;
+  outerPad: number;
+  leftColW: number;
+  artPx: number;
+}
+
+function computeStageMetrics(
   stageMode: StageMode,
   width: number,
+  height: number,
   showTranslation: boolean
-): LyricStageLayout {
+): DualStageMetrics {
   if (stageMode === 'dual' && width >= 860) {
-    // Left 43% (capped cleanly at 560px) hosts album art + transport; right column hosts full-height lyrics
-    const leftColumnW = Math.min(560, Math.max(360, width * 0.435));
-    const rightMargin = Math.max(24, width * 0.03);
-    const contentLeftPx = Math.round(leftColumnW + Math.max(12, width * 0.015));
-    const contentWidthPx = Math.max(320, Math.round(width - contentLeftPx - rightMargin));
+    // Balanced Apple Music centered two-column composition across laptops, 1080p, 2K & ultrawide displays
+    const maxStageW = Math.min(1680, Math.max(1320, Math.round(height * 1.56)));
+    const stageW = Math.min(width, maxStageW);
+    const outerPad = Math.max(0, Math.round((width - stageW) * 0.5));
+    const leftColW = Math.round(stageW * 0.44);
+    const colGap = Math.round(Math.max(24, Math.min(68, stageW * 0.036)));
+    const rightMargin = Math.max(24, outerPad + Math.round(stageW * 0.025));
+    const contentLeftPx = outerPad + leftColW + colGap;
+    const contentWidthPx = Math.max(320, width - contentLeftPx - rightMargin);
+    const artPx = Math.round(Math.max(260, Math.min(leftColW - 56, height * 0.48, 520)));
+
     return {
-      contentLeftPx,
-      contentWidthPx,
-      edgeTopStart: 0.03,
-      edgeTopSolid: 0.14,
-      edgeBotSolid: 0.84,
-      edgeBotEnd: 0.96,
-      showTranslation,
-      widescreen: true,
+      layout: {
+        contentLeftPx,
+        contentWidthPx,
+        edgeTopStart: 0.03,
+        edgeTopSolid: 0.14,
+        edgeBotSolid: 0.84,
+        edgeBotEnd: 0.96,
+        showTranslation,
+        widescreen: true,
+      },
+      outerPad,
+      leftColW,
+      artPx,
     };
   }
 
   return {
-    contentLeftPx: 0,
-    contentWidthPx: width,
-    showTranslation,
-    widescreen: false,
+    layout: {
+      contentLeftPx: 0,
+      contentWidthPx: width,
+      showTranslation,
+      widescreen: false,
+    },
+    outerPad: 0,
+    leftColW: 0,
+    artPx: 320,
   };
 }
 
@@ -69,18 +137,44 @@ export const PhoneStage = React.memo(
       {
         track,
         config,
+        manualGlowGlyphs,
         stageMode,
         showTranslation,
         liveStatus,
+        pausedVisual = false,
+        streamQualityLabel,
+        volume,
+        muted,
+        isFavorited,
+        shuffleEnabled,
+        repeatMode,
+        queueCount,
+        queueOpen,
+        playbackHint = '',
         onPrevTrack,
         onNextTrack,
         onToggleSynth,
+        onChangeVolume,
+        onToggleMute,
+        onToggleFavorite,
+        onToggleShuffle,
+        onCycleRepeat,
+        onToggleQueue,
         onToggleTranslation,
         onToggleLiveSync,
         onChangeLyricOffset,
+        onChangeLyricSourcePref,
+        onChangeConfig,
         onRefetchLiveLyrics,
         onSwitchStageMode,
+        onReturnToPlayer,
+        onToggleLabDrawer,
+        onSheetDragMove,
+        onSheetDragEnd,
         onExternalControl,
+        onPlaybackStateChange,
+        onClockTick,
+        onTrackEnded,
         onDropFiles,
         onTelemetry,
       },
@@ -102,14 +196,29 @@ export const PhoneStage = React.memo(
       const lyricOffsetRef = useRef<number>(liveStatus.lyricOffsetSec);
       lyricOffsetRef.current = liveStatus.lyricOffsetSec;
 
+      const manualGlowGlyphsRef = useRef(manualGlowGlyphs);
+      manualGlowGlyphsRef.current = manualGlowGlyphs;
+
       const stageModeRef = useRef<StageMode>(stageMode);
       stageModeRef.current = stageMode;
 
       const showTranslationRef = useRef<boolean>(showTranslation);
       showTranslationRef.current = showTranslation;
 
+      const pausedVisualRef = useRef<boolean>(pausedVisual);
+      pausedVisualRef.current = pausedVisual;
+
       const onExternalControlRef = useRef(onExternalControl);
       onExternalControlRef.current = onExternalControl;
+
+      const onPlaybackStateChangeRef = useRef(onPlaybackStateChange);
+      onPlaybackStateChangeRef.current = onPlaybackStateChange;
+
+      const onClockTickRef = useRef(onClockTick);
+      onClockTickRef.current = onClockTick;
+
+      const onTrackEndedRef = useRef(onTrackEnded);
+      onTrackEndedRef.current = onTrackEnded;
 
       const onTelemetryRef = useRef(onTelemetry);
       onTelemetryRef.current = onTelemetry;
@@ -125,27 +234,95 @@ export const PhoneStage = React.memo(
       const [dragOver, setDragOver] = useState(false);
 
       const idleTimerRef = useRef<number | null>(null);
+      const startPerfMsRef = useRef<number>(performance.now());
       const touchStartYRef = useRef<number | null>(null);
       const touchLastYRef = useRef<number | null>(null);
       const touchMovedRef = useRef<boolean>(false);
 
       const lastExternalTrackIdRef = useRef<string>('');
+      const lastAudioTrackKeyRef = useRef<string>('');
+      const lastLoadedPaletteCoverRef = useRef<string>('');
+
+      const updatePlayingState = useCallback((nextPlaying: boolean) => {
+        setIsPlaying((prev) => (prev === nextPlaying ? prev : nextPlaying));
+        onPlaybackStateChangeRef.current?.(nextPlaying);
+      }, []);
+
+      const dispatchSeek = useCallback((sec: number, targetLineIdx?: number) => {
+        const clock = clockRef.current;
+        if (!clock) return;
+        const prevSec = clock.getRawTime();
+        clock.seek(sec);
+        controlsRef.current?.syncClockDOM(sec, durationRef.current);
+        onClockTickRef.current?.(sec, durationRef.current);
+        scrollEngineRef.current.exitBrowsing(targetLineIdx);
+
+        if (liveModeRef.current) {
+          const maybePromise = onExternalControlRef.current?.('seek', sec);
+          if (maybePromise && typeof (maybePromise as Promise<SmtcControlResult>).then === 'function') {
+            void (maybePromise as Promise<SmtcControlResult>).then((res) => {
+              if (res && !res.ok && liveModeRef.current && clockRef.current === clock) {
+                // External seek unsupported (e.g. Apple Music window minimized): revert optimistic jump cleanly
+                clock.clearExternalSeekGuard();
+                clock.seek(prevSec);
+                clock.clearExternalSeekGuard();
+                controlsRef.current?.syncClockDOM(prevSec, durationRef.current);
+                onClockTickRef.current?.(prevSec, durationRef.current);
+              }
+            });
+          }
+        }
+      }, []);
+
+      const dispatchTogglePlay = useCallback(() => {
+        const clock = clockRef.current;
+        if (!clock) return false;
+        const wasPlaying = clock.isPlaying();
+        if (liveModeRef.current) {
+          // Send explicit play/pause intent so Apple Music never desyncs state
+          void onExternalControlRef.current?.(wasPlaying ? 'pause' : 'play');
+        }
+        const playing = clock.toggle();
+        updatePlayingState(playing);
+        return playing;
+      }, [updatePlayingState]);
 
       useImperativeHandle(
         ref,
         () => ({
-          syncExternalClock(positionSec: number, playing: boolean, durationSec: number) {
+          syncExternalClock(
+            positionSec: number,
+            playing: boolean,
+            durationSec: number,
+            meta?: ExternalSyncMeta
+          ) {
             const clock = clockRef.current;
             if (!clock) return;
-            clock.syncExternal(positionSec, playing, durationSec);
+            clock.syncExternal(positionSec, playing, durationSec, meta);
             if (durationSec > 1 && Math.abs(durationSec - durationRef.current) > 0.5) {
               durationRef.current = durationSec;
               setUiDuration(durationSec);
             }
-            setIsPlaying((prev) => (prev === playing ? prev : playing));
+            updatePlayingState(playing);
+          },
+          togglePlay() {
+            return dispatchTogglePlay();
+          },
+          seek(sec: number) {
+            dispatchSeek(sec);
+          },
+          restartFromZero() {
+            const clock = clockRef.current;
+            if (!clock) return;
+            clock.seek(0);
+            clock.play();
+            scrollEngineRef.current.exitBrowsing(0);
+            controlsRef.current?.syncClockDOM(0, durationRef.current);
+            onClockTickRef.current?.(0, durationRef.current);
+            updatePlayingState(true);
           },
         }),
-        []
+        [dispatchSeek, dispatchTogglePlay, updatePlayingState]
       );
 
       const markUserActivity = useCallback(() => {
@@ -162,10 +339,19 @@ export const PhoneStage = React.memo(
         const el = frameRef.current;
         const engine = glEngineRef.current;
         if (!el || !engine) return;
-        const rect = el.getBoundingClientRect();
-        const w = Math.max(240, rect.width);
-        const h = Math.max(320, rect.height);
-        const layout = computeStageLayout(stageModeRef.current, w, showTranslationRef.current);
+        const w = Math.max(240, el.clientWidth || window.innerWidth);
+        const h = Math.max(320, el.clientHeight || window.innerHeight);
+        const { layout, outerPad, leftColW, artPx } = computeStageMetrics(
+          stageModeRef.current,
+          w,
+          h,
+          showTranslationRef.current
+        );
+        if (layout.widescreen) {
+          el.style.setProperty('--dual-outer-pad', `${outerPad}px`);
+          el.style.setProperty('--dual-left-w', `${leftColW}px`);
+          el.style.setProperty('--dual-art-size', `${artPx}px`);
+        }
         scrollEngineRef.current.setAnchorYRatio(layout.widescreen ? 0.34 : 0.25);
 
         const resized = engine.resize(w, h, configRef.current);
@@ -181,13 +367,22 @@ export const PhoneStage = React.memo(
 
       // Initialize single unified WebGL2 engine + playback clock once
       useEffect(() => {
-        const clock = new PlaybackClock(() => {
-          if (liveModeRef.current) return;
-          clock.seek(0);
-          clock.play();
-          scrollEngineRef.current.exitBrowsing(0);
-          setIsPlaying(true);
-        });
+        const clock = new PlaybackClock(
+          () => {
+            if (liveModeRef.current) return;
+            if (onTrackEndedRef.current && !trackRef.current.isMock) {
+              onTrackEndedRef.current();
+              return;
+            }
+            clock.seek(0);
+            clock.play();
+            scrollEngineRef.current.exitBrowsing(0);
+            updatePlayingState(true);
+          },
+          (nextPlaying) => {
+            updatePlayingState(nextPlaying);
+          }
+        );
         clockRef.current = clock;
 
         if (glCanvasRef.current) {
@@ -202,6 +397,7 @@ export const PhoneStage = React.memo(
         let rafId = 0;
         let lastPerfMs = performance.now();
         const startPerfMs = lastPerfMs;
+        startPerfMsRef.current = startPerfMs;
         let fpsFrames = 0;
         let fpsLastMs = lastPerfMs;
         let currentFps = 60;
@@ -215,18 +411,25 @@ export const PhoneStage = React.memo(
           lastPerfMs = nowMs;
           const elapsedSec = (nowMs - startPerfMs) * 0.001;
 
+          const cfg = configRef.current;
+          const rawSec = clock.getRawTime(nowMs);
+          const lyricSec = clock.getTime(nowMs);
+          const engine = glEngineRef.current;
+          const scrollEngine = scrollEngineRef.current;
+
+          onClockTickRef.current?.(rawSec, durationRef.current);
+
+          if (pausedVisualRef.current) {
+            rafId = window.requestAnimationFrame(frame);
+            return;
+          }
+
           fpsFrames++;
           if (nowMs - fpsLastMs >= 450) {
             currentFps = Math.round((fpsFrames * 1000) / (nowMs - fpsLastMs));
             fpsFrames = 0;
             fpsLastMs = nowMs;
           }
-
-          const cfg = configRef.current;
-          const rawSec = clock.getRawTime(nowMs);
-          const lyricSec = clock.getTime(nowMs);
-          const engine = glEngineRef.current;
-          const scrollEngine = scrollEngineRef.current;
 
           controlsRef.current?.syncClockDOM(rawSec, durationRef.current);
 
@@ -235,7 +438,8 @@ export const PhoneStage = React.memo(
 
           if (engine) {
             activeLineIndex = engine.findActiveLineIndex(lyricSec);
-            scrollEngine.step(dtSec, elapsedSec, activeLineIndex, engine.getLineDocYs(), cfg);
+            const playbackLayout = engine.getPlaybackLayout(lyricSec);
+            scrollEngine.step(dtSec, elapsedSec, activeLineIndex, playbackLayout.lineYs, cfg, playbackLayout.focus);
             bloomInfo = engine.renderFrame({
               nowSec: lyricSec,
               elapsedPerfSec: elapsedSec,
@@ -243,6 +447,7 @@ export const PhoneStage = React.memo(
               activeLineIndex,
               scrollEngine,
               config: cfg,
+              manualGlowGlyphs: manualGlowGlyphsRef.current,
             });
           }
 
@@ -283,129 +488,181 @@ export const PhoneStage = React.memo(
         };
       }, [markUserActivity, syncEngineGeometry]);
 
-      // Re-sync layout when switching between lab / dual / phone or toggling translations
+      // Re-sync layout when switching between lab / dual / phone, showing lyrics, or toggling translations
       useEffect(() => {
+        if (pausedVisual) return;
         const raf = window.requestAnimationFrame(syncEngineGeometry);
         return () => window.cancelAnimationFrame(raf);
-      }, [stageMode, showTranslation, syncEngineGeometry]);
+      }, [stageMode, showTranslation, pausedVisual, syncEngineGeometry]);
 
       useEffect(() => {
         clockRef.current?.setSynthEnabled(config.synthAudioEnabled);
       }, [config.synthAudioEnabled]);
 
       useEffect(() => {
-        clockRef.current?.setTimeOffset(liveStatus.enabled ? liveStatus.lyricOffsetSec : 0);
-      }, [liveStatus.enabled, liveStatus.lyricOffsetSec]);
+        clockRef.current?.setVolume(volume);
+      }, [volume]);
 
-      // Load track, extract palette, build static GPU Glyph Atlas ONCE, and start/sync playback
+      useEffect(() => {
+        clockRef.current?.setMuted(muted);
+      }, [muted]);
+
+      useEffect(() => {
+        clockRef.current?.setTimeOffset(liveStatus.lyricOffsetSec);
+      }, [liveStatus.lyricOffsetSec]);
+
+      // 1. Extract album fluid palette independently (never cancelled when async lyrics arrive)
+      useEffect(() => {
+        const engine = glEngineRef.current;
+        if (!engine || !track.coverDataUrl) return;
+        if (lastLoadedPaletteCoverRef.current === track.coverDataUrl) return;
+
+        let cancelled = false;
+        void extractPaletteFromImage(track.coverDataUrl).then((pal) => {
+          if (cancelled || !glEngineRef.current) return;
+          lastLoadedPaletteCoverRef.current = track.coverDataUrl;
+          glEngineRef.current.setPalette(pal, false);
+        });
+        return () => {
+          cancelled = true;
+        };
+      }, [track.coverDataUrl]);
+
+      // 2. Build static GPU Glyph Atlas & sync scroll position whenever lyrics change (zero audio interruption)
       useEffect(() => {
         const clock = clockRef.current;
         const engine = glEngineRef.current;
         const el = frameRef.current;
         if (!clock || !engine || !el) return;
 
+        const w = Math.max(240, el.clientWidth || window.innerWidth);
+        const h = Math.max(320, el.clientHeight || window.innerHeight);
+        const { layout, outerPad, leftColW, artPx } = computeStageMetrics(
+          stageModeRef.current,
+          w,
+          h,
+          showTranslationRef.current
+        );
+        if (layout.widescreen) {
+          el.style.setProperty('--dual-outer-pad', `${outerPad}px`);
+          el.style.setProperty('--dual-left-w', `${leftColW}px`);
+          el.style.setProperty('--dual-art-size', `${artPx}px`);
+        }
+        scrollEngineRef.current.setAnchorYRatio(layout.widescreen ? 0.34 : 0.25);
+        engine.resize(w, h, configRef.current);
+        engine.setStageLayout(layout, configRef.current);
+        engine.setLines(track.lines, configRef.current);
+        scrollEngineRef.current.reset(
+          engine.getLineDocYs(),
+          h,
+          engine.getTotalContentHeight()
+        );
+
+        const curLine = engine.findActiveLineIndex(clock.getTime());
+        scrollEngineRef.current.exitBrowsing(curLine);
+        if (track.duration > durationRef.current && clock.getMode() !== 'audio') {
+          durationRef.current = track.duration;
+          setUiDuration(track.duration);
+        }
+        onTelemetryRef.current({
+          fps: 60,
+          activeLineIndex: curLine,
+          activeBloomCount: 0,
+          bloomSkipped: true,
+          isBrowsing: false,
+          diagnostics: engine.getLineDiagnostics(curLine),
+        });
+      }, [track.id, track.lines, track.duration]);
+
+      // 3. Dedicated audio/clock lifecycle (ONLY runs when track identity, audioUrl, or live mode changes!)
+      // Decoupled from track.lines so async cached lyrics can NEVER cancel loadAudio() before clock.play()!
+      useEffect(() => {
+        const clock = clockRef.current;
+        if (!clock) return;
+
         let cancelled = false;
+        const curTrack = trackRef.current;
 
-        const loadTrack = async () => {
-          const pal = await extractPaletteFromImage(track.coverDataUrl);
-          if (cancelled) return;
-          engine.setPalette(pal, false);
-
-          const rect = el.getBoundingClientRect();
-          const layout = computeStageLayout(stageModeRef.current, rect.width, showTranslationRef.current);
-          scrollEngineRef.current.setAnchorYRatio(layout.widescreen ? 0.34 : 0.25);
-          engine.resize(rect.width, rect.height, configRef.current);
-          engine.setStageLayout(layout, configRef.current);
-          engine.setLines(track.lines, configRef.current);
-          scrollEngineRef.current.reset(
-            engine.getLineDocYs(),
-            rect.height,
-            engine.getTotalContentHeight()
-          );
-
+        const initPlayback = async () => {
           if (liveStatus.enabled) {
-            const isSameLiveSong =
-              lastExternalTrackIdRef.current === track.id && clock.getMode() === 'external';
-            lastExternalTrackIdRef.current = track.id;
-            if (!isSameLiveSong) {
-              clock.loadExternal(
-                track.duration,
-                clock.getMode() === 'external' ? clock.getRawTime() : 0,
-                clock.isPlaying()
-              );
+            lastAudioTrackKeyRef.current = '';
+            lastExternalTrackIdRef.current = curTrack.id;
+            if (clock.getMode() !== 'external') {
+              clock.loadExternal(curTrack.duration, 0, false);
             }
-            durationRef.current = Math.max(1, track.duration);
+            durationRef.current = Math.max(1, curTrack.duration);
             setUiDuration(durationRef.current);
-            setIsPlaying(clock.isPlaying());
-            const curLine = engine.findActiveLineIndex(clock.getTime());
-            scrollEngineRef.current.exitBrowsing(curLine);
-            onTelemetryRef.current({
-              fps: 60,
-              activeLineIndex: curLine,
-              activeBloomCount: 0,
-              bloomSkipped: true,
-              isBrowsing: false,
-              diagnostics: engine.getLineDiagnostics(curLine),
-            });
+            updatePlayingState(clock.isPlaying());
             return;
           }
 
           lastExternalTrackIdRef.current = '';
+          const audioTrackKey = curTrack.audioUrl ? `${curTrack.id}|${curTrack.audioUrl}` : '';
 
-          if (track.audioUrl) {
-            const dur = await clock.loadAudio(track.audioUrl, track.duration);
+          if (
+            audioTrackKey &&
+            lastAudioTrackKeyRef.current === audioTrackKey &&
+            clock.getMode() === 'audio' &&
+            clock.getAudioSrc() === curTrack.audioUrl
+          ) {
+            return;
+          }
+
+          if (curTrack.audioUrl) {
+            lastAudioTrackKeyRef.current = audioTrackKey;
+            const dur = await clock.loadAudio(curTrack.audioUrl, curTrack.duration);
             if (cancelled) return;
             durationRef.current = dur;
             setUiDuration(dur);
           } else {
-            clock.loadMock(track.duration, track.bpm ?? 74, track.chordProgression);
-            durationRef.current = track.duration;
-            setUiDuration(track.duration);
+            lastAudioTrackKeyRef.current = '';
+            clock.loadMock(curTrack.duration, curTrack.bpm ?? 74, curTrack.chordProgression);
+            durationRef.current = curTrack.duration;
+            setUiDuration(curTrack.duration);
           }
 
           clock.setSynthEnabled(configRef.current.synthAudioEnabled);
           controlsRef.current?.syncClockDOM(0, durationRef.current);
-          clock.play();
-          setIsPlaying(true);
+          onClockTickRef.current?.(0, durationRef.current);
+          // Do not auto-blare mock synth audio when starting in Desktop Player browse view
+          if (curTrack.audioUrl || !pausedVisualRef.current) {
+            clock.play();
+            updatePlayingState(true);
+          } else {
+            updatePlayingState(false);
+          }
           markUserActivity();
-
-          onTelemetryRef.current({
-            fps: 60,
-            activeLineIndex: 0,
-            activeBloomCount: 0,
-            bloomSkipped: true,
-            isBrowsing: false,
-            diagnostics: engine.getLineDiagnostics(0),
-          });
         };
 
-        void loadTrack();
+        void initPlayback();
         return () => {
           cancelled = true;
         };
-      }, [track, liveStatus.enabled, markUserActivity]);
+      }, [track.id, track.audioUrl, track.isMock, liveStatus.enabled, markUserActivity, updatePlayingState]);
 
       // Spacebar play/pause
       useEffect(() => {
         const onKeyDown = (e: KeyboardEvent) => {
-          if (e.code === 'Space' && !(e.target instanceof HTMLInputElement)) {
+          if (
+            e.code === 'Space' &&
+            !(e.target instanceof HTMLInputElement) &&
+            !(e.target instanceof HTMLTextAreaElement)
+          ) {
             e.preventDefault();
-            if (liveModeRef.current) {
-              onExternalControlRef.current?.('toggle');
-            }
-            const playing = clockRef.current?.toggle() ?? false;
-            setIsPlaying(playing);
+            dispatchTogglePlay();
             markUserActivity();
           }
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
-      }, [markUserActivity]);
+      }, [dispatchTogglePlay, markUserActivity]);
 
       const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
         e.preventDefault();
         markUserActivity();
-        scrollEngineRef.current.applyUserScroll(e.deltaY * 0.85, performance.now() * 0.001);
+        // MUST use identical elapsed timebase as scrollEngine.step() so 4.2s auto-return works!
+        const elapsedSec = (performance.now() - startPerfMsRef.current) * 0.001;
+        scrollEngineRef.current.applyUserScroll(e.deltaY * 0.85, elapsedSec);
       };
 
       const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -422,7 +679,8 @@ export const PhoneStage = React.memo(
           touchMovedRef.current = true;
         }
         if (touchMovedRef.current) {
-          scrollEngineRef.current.applyUserScroll(dy * 1.15, performance.now() * 0.001);
+          const elapsedSec = (performance.now() - startPerfMsRef.current) * 0.001;
+          scrollEngineRef.current.applyUserScroll(dy * 1.15, elapsedSec);
           touchLastYRef.current = e.clientY;
         }
       };
@@ -452,39 +710,29 @@ export const PhoneStage = React.memo(
         const hitIdx = engine.hitTestLine(localY, scrollEngineRef.current.getStates(), localX);
         if (hitIdx >= 0 && hitIdx < trackRef.current.lines.length) {
           const targetLine = trackRef.current.lines[hitIdx];
+          const seekMargin = targetLine.startTime > 0 ? 0.025 : 0;
           const targetSec = Math.max(
             0,
-            targetLine.startTime - (liveModeRef.current ? lyricOffsetRef.current : 0)
+            targetLine.startTime + seekMargin - lyricOffsetRef.current
           );
-          if (liveModeRef.current) {
-            onExternalControlRef.current?.('seek', targetSec);
-          }
-          clock.seek(targetSec);
+          dispatchSeek(targetSec, hitIdx);
           if (!clock.isPlaying() && !liveModeRef.current) {
             clock.play();
-            setIsPlaying(true);
+            updatePlayingState(true);
           }
-          scrollEngineRef.current.exitBrowsing(hitIdx);
-          controlsRef.current?.syncClockDOM(targetSec, durationRef.current);
         }
       };
 
       const handleTogglePlay = useCallback(() => {
-        if (liveModeRef.current) {
-          onExternalControlRef.current?.('toggle');
-        }
-        const playing = clockRef.current?.toggle() ?? false;
-        setIsPlaying(playing);
-      }, []);
+        dispatchTogglePlay();
+      }, [dispatchTogglePlay]);
 
-      const handleSeek = useCallback((sec: number) => {
-        if (liveModeRef.current) {
-          onExternalControlRef.current?.('seek', sec);
-        }
-        clockRef.current?.seek(sec);
-        controlsRef.current?.syncClockDOM(sec, durationRef.current);
-        scrollEngineRef.current.exitBrowsing();
-      }, []);
+      const handleSeek = useCallback(
+        (sec: number) => {
+          dispatchSeek(sec);
+        },
+        [dispatchSeek]
+      );
 
       const handlePrev = useCallback(() => {
         if (liveModeRef.current) {
@@ -541,19 +789,43 @@ export const PhoneStage = React.memo(
               isPlaying={isPlaying}
               controlsDimmed={controlsDimmed}
               synthEnabled={config.synthAudioEnabled}
+              bgScrimStrength={config.scrimStrength}
+              bgSaturation={config.bgSaturation}
+              bgDepthContrast={config.bgDepthContrast}
               stageMode={stageMode}
               showTranslation={showTranslation}
               liveStatus={liveStatus}
+              streamQualityLabel={streamQualityLabel}
+              volume={volume}
+              muted={muted}
+              isFavorited={isFavorited}
+              shuffleEnabled={shuffleEnabled}
+              repeatMode={repeatMode}
+              queueCount={queueCount}
+              queueOpen={queueOpen}
+              playbackHint={playbackHint}
               onTogglePlay={handleTogglePlay}
               onSeek={handleSeek}
               onPrevTrack={handlePrev}
               onNextTrack={handleNext}
               onToggleSynth={onToggleSynth}
+              onChangeVolume={onChangeVolume}
+              onToggleMute={onToggleMute}
+              onToggleFavorite={onToggleFavorite}
+              onToggleShuffle={onToggleShuffle}
+              onCycleRepeat={onCycleRepeat}
+              onToggleQueue={onToggleQueue}
               onToggleTranslation={onToggleTranslation}
               onToggleLiveSync={onToggleLiveSync}
               onChangeLyricOffset={onChangeLyricOffset}
+              onChangeLyricSourcePref={onChangeLyricSourcePref}
+              onChangeConfig={onChangeConfig}
               onRefetchLiveLyrics={onRefetchLiveLyrics}
               onSwitchStageMode={onSwitchStageMode}
+              onReturnToPlayer={onReturnToPlayer}
+              onToggleLabDrawer={onToggleLabDrawer}
+              onSheetDragMove={onSheetDragMove}
+              onSheetDragEnd={onSheetDragEnd}
               onUserActivity={markUserActivity}
             />
 

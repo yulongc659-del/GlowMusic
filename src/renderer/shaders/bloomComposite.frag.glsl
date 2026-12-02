@@ -13,9 +13,11 @@ uniform vec4 uEdgeMask; // (topStart, topSolid, botSolid, botEnd) in top-down no
 
 void main() {
   // Unified WebGL2 FBO orientation: vUv.y = 1 at top, 0 at bottom
-  vec3 tight = texture(uBloomTight, vUv).rgb;
-  vec3 wide = texture(uBloomWide, vUv).rgb;
-  vec3 energy = (tight * 0.72 + wide * 0.92) * uIntensity;
+  vec2 tight = texture(uBloomTight, vUv).rg;
+  vec2 wide = texture(uBloomWide, vUv).rg;
+  float veil = tight.r * 0.82 + wide.r * 0.42;
+  float lens = tight.g * 0.93 + wide.g * 0.07;
+  float energy = (veil + lens) * uIntensity;
 
   // Match vertical header/footer fade mask so bloom vanishes smoothly beneath top header
   float topDownY = 1.0 - vUv.y;
