@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -47,6 +48,21 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = path.join(__dirname, 'smtc-worker.ps1');
 const CMD_FILE = path.join(__dirname, '.smtc-cmd.txt');
 const PORT = Number(process.env.BRIDGE_PORT || 5174);
+const HOST = process.env.BRIDGE_HOST || '0.0.0.0';
+
+function getLanUrls(port) {
+  const urls = [];
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const entries of Object.values(ifaces)) {
+      for (const info of entries || []) {
+        if (!info || info.internal || info.family !== 'IPv4') continue;
+        urls.push(`http://${info.address}:${port}`);
+      }
+    }
+  } catch {}
+  return [...new Set(urls)];
+}
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -738,6 +754,7 @@ const server = http.createServer(async (req, res) => {
         smtcRunning: Boolean(workerProc || macWorker),
         hasSession: Boolean(latestState.hasSession),
         isAppleMusic: Boolean(latestState.isAppleMusic),
+        lanUrls: getLanUrls(PORT),
       });
       return;
     }
@@ -1298,9 +1315,10 @@ const server = http.createServer(async (req, res) => {
             ...(fb.mediaMid ? { mediaMid: fb.mediaMid } : {}),
           });
           const srcName = fb.backend === 'qq' ? 'QQ 音乐' : '网易云音乐';
+          const extSuffix = fb.stream.ext ? `.${String(fb.stream.ext).toLowerCase()}` : '';
           sendJson(res, 200, {
             ok: true,
-            audioUrl: `/api/stream/audio?${proxyParams.toString()}`,
+            audioUrl: `/api/stream/audio${extSuffix}?${proxyParams.toString()}`,
             qualityLabel: `${srcName}跨源 · ${fb.stream.qualityLabel}`,
             bitrateKbps: fb.stream.bitrateKbps,
             ext: fb.stream.ext,
@@ -1341,9 +1359,10 @@ const server = http.createServer(async (req, res) => {
           });
           const fromName = backend === 'qq' ? 'QQ 音乐' : '网易云';
           const toName = fb.backend === 'qq' ? 'QQ 音乐' : '网易云音乐';
+          const extSuffix = fb.stream.ext ? `.${String(fb.stream.ext).toLowerCase()}` : '';
           sendJson(res, 200, {
             ok: true,
-            audioUrl: `/api/stream/audio?${proxyParams.toString()}`,
+            audioUrl: `/api/stream/audio${extSuffix}?${proxyParams.toString()}`,
             qualityLabel: `${toName}替补 · ${fb.stream.qualityLabel}`,
             bitrateKbps: fb.stream.bitrateKbps,
             ext: fb.stream.ext,
@@ -1364,9 +1383,10 @@ const server = http.createServer(async (req, res) => {
       }
 
       const proxyParams = new URLSearchParams({ backend, id, ...(mediaMid ? { mediaMid } : {}) });
+      const extSuffix = primaryStream.ext ? `.${String(primaryStream.ext).toLowerCase()}` : '';
       sendJson(res, 200, {
         ok: true,
-        audioUrl: `/api/stream/audio?${proxyParams.toString()}`,
+        audioUrl: `/api/stream/audio${extSuffix}?${proxyParams.toString()}`,
         qualityLabel: primaryStream.qualityLabel,
         bitrateKbps: primaryStream.bitrateKbps,
         ext: primaryStream.ext,
@@ -1378,7 +1398,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (pathname === '/api/stream/audio') {
+    if (pathname === '/api/stream/audio' || pathname.startsWith('/api/stream/audio.')) {
       const backend = url.searchParams.get('backend') || 'netease';
       const id = url.searchParams.get('id') || '';
       const mediaMid = url.searchParams.get('mediaMid') || '';
@@ -1430,10 +1450,20 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, upstream.status, { error: `Upstream audio HTTP ${upstream.status}` });
         return;
       }
+      const extMimeMap = {
+        flac: 'audio/flac',
+        m4a: 'audio/mp4',
+        mp4: 'audio/mp4',
+        aac: 'audio/aac',
+        mp3: 'audio/mpeg',
+        ogg: 'audio/ogg',
+        wav: 'audio/wav',
+      };
+      const extKey = String(stream.ext || '').toLowerCase();
       const respHeaders = {
-        'Content-Type':
-          upstream.headers.get('content-type') ||
-          (stream.ext === 'flac' ? 'audio/flac' : stream.ext === 'm4a' ? 'audio/mp4' : 'audio/mpeg'),
+        // 网易云等 CDN 常对 FLAC 文件错误返回 audio/mpeg，必须优先按真实格式声明 MIME，
+        // 否则 AVPlayer 会把无损 FLAC 当作 MP3 做线性字节估算导致跳转严重错位
+        'Content-Type': extMimeMap[extKey] || upstream.headers.get('content-type') || 'audio/mpeg',
         'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
         'Cache-Control': 'private, max-age=300',
       };
@@ -1517,8 +1547,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[bridge] Live SMTC, Accounts, Catalog & Multi-Source Lyrics Bridge on http://127.0.0.1:${PORT}`);
+server.listen(PORT, HOST, () => {
+  const lanUrls = getLanUrls(PORT);
+  console.log(`[bridge] Live SMTC, Accounts, Catalog & Multi-Source Lyrics Bridge listening on ${HOST}:${PORT}`);
+  console.log(`[bridge] Local: http://127.0.0.1:${PORT}`);
+  if (lanUrls.length > 0) {
+    console.log(`[bridge] LAN (iPhone Wi-Fi): ${lanUrls.join(' , ')}`);
+  }
   startSmtcWorker();
 });
 

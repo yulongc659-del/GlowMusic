@@ -335,7 +335,8 @@ export function sampleLongNoteExpansion(
   glyph: LongNoteTiming,
   nowSec: number,
   riseBaseSec: number,
-  recoveryBaseSec: number
+  recoveryBaseSec: number,
+  settledValue = 0,
 ): number {
   const elapsed = nowSec - glyph.startTime - LONG_NOTE_MOTION.deformationDelaySec;
   if (elapsed <= 0) return 0;
@@ -344,7 +345,7 @@ export function sampleLongNoteExpansion(
   if (elapsed <= rise) return smootherstep01(elapsed / rise);
   const recovery = Math.min(LONG_NOTE_MOTION.maxRecoverySec,
     recoveryBaseSec + duration * LONG_NOTE_MOTION.recoveryPerGlyphSec);
-  return 1 - smootherstep01((elapsed - rise) / recovery);
+  return 1 - (1 - settledValue) * smootherstep01((elapsed - rise) / recovery);
 }
 
 function smoothstep01(progress: number): number {
@@ -385,23 +386,16 @@ export function sampleEnglishLongNoteWave(
   }
 }
 
-export function sampleEnglishLongNoteGlyph(
+export function sampleEnglishLongNoteGlow(
   wave: EnglishLongNoteWave,
   frame: EnglishLongNoteWaveFrame,
   glyph: LongNoteTiming,
   index: number,
   nowSec: number,
   tailSec: number,
-  scaleDelta: number,
-  out: EnglishLongNoteGlyphFrame
-): void {
+): number {
   const carrier = frame.attack * frame.release;
-  if (carrier <= 0.002) {
-    out.frameScale = 1;
-    out.frameLiftY = 0;
-    out.frameGlow = 0;
-    return;
-  }
+  if (carrier <= 0.002) return 0;
 
   const fromWordStart = nowSec - wave.startTime;
   const distance = index + 0.5 - frame.cursor;
@@ -421,14 +415,11 @@ export function sampleEnglishLongNoteGlyph(
 
   const shimmer = 1 + 0.022 * Math.sin(fromWordStart * 2.8 - index * 0.32);
   const envelope = Math.max(0, Math.min(1.05, carrier * profile * shimmer));
-  out.frameScale = 1 + scaleDelta * envelope * smoothstep01(envelope / 0.72);
-  out.frameLiftY = -ENGLISH_LONG_NOTE_WAVE.liftPx * envelope;
-
   const glowRiseSec = 0.14 + Math.min(0.32, Math.max(0.06, glyph.endTime - glyph.startTime) * 0.85);
   const glowRise = smoothstep01((nowSec - glyph.startTime + 0.14) / glowRiseSec);
   const glowWake = 0.48 + 0.52 * Math.exp(-passedTime / Math.max(0.35, tailSec * 1.05));
   const glowEntry = smoothstep01(frame.attack * profile / 0.64);
-  out.frameGlow = Math.min(1.12, glowEntry * glowRise * glowWake * frame.release * (0.85 + 0.25 * envelope));
+  return Math.min(1.12, glowEntry * glowRise * glowWake * frame.release * (0.85 + 0.25 * envelope));
 }
 
 /** Keep emission present at the end of the sung unit, then fade into the configured tail. */

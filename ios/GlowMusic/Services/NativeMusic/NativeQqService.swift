@@ -1,0 +1,861 @@
+import Foundation
+
+/// 拦截 302 重定向以精确捕获 QQ 登录 Set-Cookie 与 OAuth Location 授权码
+private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+/// 纯 Swift 手机端 QQ 音乐全功能直连服务（1:1 移植 server/qqService.mjs）：
+/// 支持手机 QQ / 微信扫码登录、Cookie 校验、主页精选与巅峰榜、歌单/专辑/艺人/榜单详情、全站搜索与无损音频流直连解析。
+actor NativeQqService {
+    static let shared = NativeQqService()
+
+    private static let referer = "https://y.qq.com/"
+    private static let musicuURL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
+    private static let placeholderAlbumMid = "000MkMni19ClKG"
+    private static let defaultUA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private static let cookieDefaultsKey = "glowmusic.nativeQqCookie.v1"
+
+    private let session: URLSession
+    private let manualRedirectSession: URLSession
+    private let redirectDelegate = NoRedirectSessionDelegate()
+
+    private struct QrSession {
+        var mode: String // "qq" | "wx"
+        var uuid: String
+        var qrsig: String
+        var createdAt: Date
+    }
+    private var qrSessions: [String: QrSession] = [:]
+
+    init() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 16
+        cfg.waitsForConnectivity = false
+        self.session = URLSession(configuration: cfg)
+        self.manualRedirectSession = URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
+    }
+
+    // MARK: - Cookie Persistence & Field Parsing
+
+    func savedCookie() -> String {
+        UserDefaults.standard.string(forKey: Self.cookieDefaultsKey) ?? ""
+    }
+
+    func saveCookie(_ raw: String) -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.cookieDefaultsKey)
+        } else {
+            UserDefaults.standard.set(cleaned, forKey: Self.cookieDefaultsKey)
+        }
+        return cleaned
+    }
+
+    func clearCookie() {
+        UserDefaults.standard.removeObject(forKey: Self.cookieDefaultsKey)
+    }
+
+    struct CookieFields {
+        var uin: String = ""
+        var keyst: String = ""
+        var tmeLoginType: String = ""
+    }
+
+    static func parseCookieFields(_ raw: String) -> CookieFields {
+        var f = CookieFields()
+        for seg in raw.split(separator: ";") {
+            guard let eq = seg.firstIndex(of: "=") else { continue }
+            let k = String(seg[..<eq]).trimmingCharacters(in: .whitespaces).lowercased()
+            let v = String(seg[seg.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if ["uin", "p_uin", "wxuin", "musicid"].contains(k) && f.uin.isEmpty {
+                let cleaned = v.replacingOccurrences(of: #"^[oO]+|^0+"#, with: "", options: .regularExpression)
+                if !cleaned.isEmpty && cleaned.allSatisfy(\.isNumber) { f.uin = cleaned }
+            } else if ["qm_keyst", "qqmusic_key", "musickey"].contains(k) && !v.isEmpty {
+                f.keyst = v
+            } else if k == "tmelogintype" && !v.isEmpty {
+                f.tmeLoginType = v
+            }
+        }
+        return f
+    }
+
+    // MARK: - QQ & WeChat QR Login
+
+    func startQRLogin(mode: String) async throws -> QRStartResponse {
+        cleanupSessions()
+        let normMode = (mode == "wx") ? "wx" : "qq"
+        let key = "qqqr-\(normMode)-\(UUID().uuidString.prefix(12))"
+
+        if normMode == "wx" {
+            let redirect = "https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/"
+                .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+            let pageUrl = "https://open.weixin.qq.com/connect/qrconnect?appid=wx48db31d50e334801&redirect_uri=\(redirect)&response_type=code&scope=snsapi_login&state=STATE&href=https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect"
+            guard let url = URL(string: pageUrl) else { throw URLError(.badURL) }
+            var req = URLRequest(url: url, timeoutInterval: 8)
+            req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+            let (htmlData, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let html = String(data: htmlData, encoding: .utf8),
+                  let regex = try? NSRegularExpression(pattern: #"/connect/qrcode/([A-Za-z0-9_-]+)"#),
+                  let m = regex.firstMatch(in: html, range: NSRange(location: 0, length: (html as NSString).length)) else {
+                return QRStartResponse(ok: false, error: "未能解析微信登录二维码标识")
+            }
+            let uuid = (html as NSString).substring(with: m.range(at: 1))
+            guard let imgURL = URL(string: "https://open.weixin.qq.com/connect/qrcode/\(uuid)") else {
+                throw URLError(.badURL)
+            }
+            var imgReq = URLRequest(url: imgURL, timeoutInterval: 8)
+            imgReq.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+            imgReq.setValue("https://open.weixin.qq.com/", forHTTPHeaderField: "Referer")
+            let (imgData, imgResp) = try await session.data(for: imgReq)
+            guard (imgResp as? HTTPURLResponse)?.statusCode == 200 else {
+                return QRStartResponse(ok: false, error: "拉取微信二维码图片失败")
+            }
+            let dataUrl = "data:image/jpeg;base64,\(imgData.base64EncodedString())"
+            qrSessions[key] = QrSession(mode: "wx", uuid: uuid, qrsig: "", createdAt: Date())
+            return QRStartResponse(
+                ok: true, unikey: nil, key: key, mode: "wx",
+                qrUrl: nil, qrDataUrl: dataUrl,
+                message: "请使用微信扫一扫登录 QQ 音乐（可保存图片到相册扫码）", error: nil
+            )
+        }
+
+        // QQ App QR login via ptlogin2
+        let rand = Double.random(in: 0..<1)
+        guard let qqUrl = URL(string: "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=\(rand)&daid=383&pt_3rd_aid=100497308") else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: qqUrl, timeoutInterval: 8)
+        req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
+        let (imgData, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+            return QRStartResponse(ok: false, error: "QQ 登录二维码请求失败")
+        }
+        let cookies = Self.extractResponseCookies(http, url: qqUrl)
+        guard let qrsig = cookies["qrsig"], !qrsig.isEmpty else {
+            return QRStartResponse(ok: false, error: "未获取到 QQ 登录 qrsig 凭证")
+        }
+        let dataUrl = "data:image/png;base64,\(imgData.base64EncodedString())"
+        qrSessions[key] = QrSession(mode: "qq", uuid: "", qrsig: qrsig, createdAt: Date())
+        return QRStartResponse(
+            ok: true, unikey: nil, key: key, mode: "qq",
+            qrUrl: nil, qrDataUrl: dataUrl,
+            message: "请使用手机 QQ 扫一扫登录 QQ 音乐（可保存图片到相册扫码）", error: nil
+        )
+    }
+
+    func pollQRLogin(key: String) async throws -> QRPollResponse {
+        cleanupSessions()
+        guard let sess = qrSessions[key] else {
+            return QRPollResponse(ok: true, code: 800, message: "二维码会话已失效，请重新生成", loggedIn: false, error: nil)
+        }
+
+        if sess.mode == "wx" {
+            let ts = Int64(Date().timeIntervalSince1970 * 1000)
+            guard let url = URL(string: "https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid=\(sess.uuid)&_=\(ts)") else {
+                throw URLError(.badURL)
+            }
+            var req = URLRequest(url: url, timeoutInterval: 4)
+            req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://open.weixin.qq.com/", forHTTPHeaderField: "Referer")
+            let text: String
+            do {
+                let (data, _) = try await session.data(for: req)
+                text = String(data: data, encoding: .utf8) ?? ""
+            } catch {
+                return QRPollResponse(ok: true, code: 801, message: "等待微信扫码…", loggedIn: false, error: nil)
+            }
+            let errCode = Self.firstGroupInt(in: text, pattern: #"wx_errcode\s*=\s*(\d+)"#) ?? 408
+            let wxCode = Self.firstGroupString(in: text, pattern: #"wx_code\s*=\s*'([^']*)'"#) ?? ""
+
+            if errCode == 408 { return QRPollResponse(ok: true, code: 801, message: "等待微信扫码…", loggedIn: false, error: nil) }
+            if errCode == 404 { return QRPollResponse(ok: true, code: 802, message: "已扫码，请在微信点击确认登录", loggedIn: false, error: nil) }
+            if [402, 403, 500].contains(errCode) {
+                qrSessions.removeValue(forKey: key)
+                return QRPollResponse(ok: true, code: 800, message: "微信二维码已过期或已取消，请重新获取", loggedIn: false, error: nil)
+            }
+            if errCode == 405 && !wxCode.isEmpty {
+                qrSessions.removeValue(forKey: key)
+                let exchBody: [String: Any] = [
+                    "comm": ["ct": 11, "cv": 13050008, "tmeAppID": "qqmusic", "tmeLoginType": "1"],
+                    "req": [
+                        "module": "music.login.LoginServer",
+                        "method": "Login",
+                        "param": ["code": wxCode, "strAppid": "wx48db31d50e334801"],
+                    ],
+                ]
+                let exch = try await rawPostJSON(Self.musicuURL, body: exchBody)
+                let loginData = ((exch["req"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+                let cookie = Self.buildCookieFromLoginData(loginData, loginType: "1")
+                if cookie.isEmpty {
+                    return QRPollResponse(ok: true, code: 800, message: "微信授权成功，但换取 QQ 音乐凭证失败", loggedIn: false, error: nil)
+                }
+                _ = saveCookie(cookie)
+                return QRPollResponse(ok: true, code: 803, message: "微信扫码登录成功！", loggedIn: true, error: nil)
+            }
+            return QRPollResponse(ok: true, code: 801, message: "等待微信扫码…", loggedIn: false, error: nil)
+        }
+
+        // QQ App poll
+        let ptqrtoken = Self.calcPtQrToken(sess.qrsig)
+        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        var comp = URLComponents(string: "https://ssl.ptlogin2.qq.com/ptqrlogin")!
+        comp.queryItems = [
+            URLQueryItem(name: "u1", value: "https://graph.qq.com/oauth2.0/login_jump"),
+            URLQueryItem(name: "ptqrtoken", value: "\(ptqrtoken)"),
+            URLQueryItem(name: "ptredirect", value: "0"),
+            URLQueryItem(name: "h", value: "1"),
+            URLQueryItem(name: "t", value: "1"),
+            URLQueryItem(name: "g", value: "1"),
+            URLQueryItem(name: "from_ui", value: "1"),
+            URLQueryItem(name: "ptlang", value: "2052"),
+            URLQueryItem(name: "action", value: "0-0-\(ts)"),
+            URLQueryItem(name: "js_ver", value: "20102616"),
+            URLQueryItem(name: "js_type", value: "1"),
+            URLQueryItem(name: "login_sig", value: ""),
+            URLQueryItem(name: "pt_uistyle", value: "40"),
+            URLQueryItem(name: "aid", value: "716027609"),
+            URLQueryItem(name: "daid", value: "383"),
+            URLQueryItem(name: "pt_3rd_aid", value: "100497308"),
+            URLQueryItem(name: "has_onekey", value: "1"),
+        ]
+        guard let pollURL = comp.url else { throw URLError(.badURL) }
+        var req = URLRequest(url: pollURL, timeoutInterval: 8)
+        req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue("qrsig=\(sess.qrsig)", forHTTPHeaderField: "Cookie")
+
+        let (data, resp) = try await session.data(for: req)
+        let body = String(data: data, encoding: .utf8) ?? ""
+        guard let regex = try? NSRegularExpression(pattern: #"ptuiCB\('([^']*)','([^']*)','([^']*)','([^']*)','([^']*)','([^']*)'\)"#),
+              let m = regex.firstMatch(in: body, range: NSRange(location: 0, length: (body as NSString).length)) else {
+            return QRPollResponse(ok: true, code: 801, message: "等待手机 QQ 扫码…", loggedIn: false, error: nil)
+        }
+        let ns = body as NSString
+        let status = ns.substring(with: m.range(at: 1))
+        let sigxUrl = ns.substring(with: m.range(at: 3))
+        let msg = ns.substring(with: m.range(at: 5))
+
+        if status == "66" { return QRPollResponse(ok: true, code: 801, message: "请打开手机 QQ 扫一扫", loggedIn: false, error: nil) }
+        if status == "67" { return QRPollResponse(ok: true, code: 802, message: "已扫码，请在手机 QQ 点击确认登录", loggedIn: false, error: nil) }
+        if status == "65" || status == "68" {
+            qrSessions.removeValue(forKey: key)
+            return QRPollResponse(ok: true, code: 800, message: msg.isEmpty ? "QQ 二维码已过期，请重新生成" : msg, loggedIn: false, error: nil)
+        }
+
+        if status == "0", let sigURL = URL(string: sigxUrl) {
+            qrSessions.removeValue(forKey: key)
+            var jar: [String: String] = [:]
+            if let http = resp as? HTTPURLResponse {
+                for (k, v) in Self.extractResponseCookies(http, url: pollURL) { jar[k] = v }
+            }
+
+            // Step 1: check_sig without auto-redirect to capture p_skey / skey / uin
+            var sigReq = URLRequest(url: sigURL, timeoutInterval: 8)
+            sigReq.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+            sigReq.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
+            let (_, sigResp) = try await manualRedirectSession.data(for: sigReq)
+            if let sigHttp = sigResp as? HTTPURLResponse {
+                for (k, v) in Self.extractResponseCookies(sigHttp, url: sigURL) { jar[k] = v }
+            }
+            let pSkey = jar["p_skey"] ?? jar["skey"] ?? ""
+            let fallbackUin = (jar["uin"] ?? jar["p_uin"] ?? "")
+                .replacingOccurrences(of: #"^[oO]+|^0+"#, with: "", options: .regularExpression)
+            guard !pSkey.isEmpty else {
+                return QRPollResponse(ok: true, code: 800, message: "QQ 授权未返回 p_skey，请重试或改用微信扫码", loggedIn: false, error: nil)
+            }
+
+            // Step 2: graph.qq.com/oauth2.0/authorize without auto-redirect to capture Location code
+            let gTk = Self.calcGtk(pSkey)
+            let jarHeader = jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            guard let authURL = URL(string: "https://graph.qq.com/oauth2.0/authorize") else { throw URLError(.badURL) }
+            var authReq = URLRequest(url: authURL, timeoutInterval: 8)
+            authReq.httpMethod = "POST"
+            authReq.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+            authReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            authReq.setValue(jarHeader, forHTTPHeaderField: "Cookie")
+            authReq.setValue(
+                "https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fqq_redirect.html&state=state&scope=get_user_info",
+                forHTTPHeaderField: "Referer"
+            )
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+            let formPairs: [(String, String)] = [
+                ("response_type", "code"), ("client_id", "100497308"),
+                ("redirect_uri", "https://y.qq.com/portal/qq_redirect.html"),
+                ("scope", "get_user_info"), ("state", "state"), ("switch", ""),
+                ("from_ptlogin", "1"), ("src", "1"), ("update_auth", "1"),
+                ("openapi", "1010_1030"), ("g_tk", "\(gTk)"),
+                ("auth_time", "\(Int64(Date().timeIntervalSince1970 * 1000))"),
+                ("ui", UUID().uuidString.uppercased()),
+            ]
+            authReq.httpBody = Data(formPairs.map { k, v in
+                let ek = k.addingPercentEncoding(withAllowedCharacters: allowed) ?? k
+                let ev = v.addingPercentEncoding(withAllowedCharacters: allowed) ?? v
+                return "\(ek)=\(ev)"
+            }.joined(separator: "&").utf8)
+
+            let (_, authResp) = try await manualRedirectSession.data(for: authReq)
+            let loc = (authResp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Location") ?? ""
+            var oauthCode = ""
+            if let locURL = URL(string: loc), let c = URLComponents(url: locURL, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "code" })?.value {
+                oauthCode = c
+            } else if let c = Self.firstGroupString(in: loc, pattern: #"[?&]code=([^&]+)"#) {
+                oauthCode = c.removingPercentEncoding ?? c
+            }
+            guard !oauthCode.isEmpty else {
+                return QRPollResponse(ok: true, code: 800, message: "未能换取 QQ 互联授权码，请重试或改用微信扫码", loggedIn: false, error: nil)
+            }
+
+            // Step 3: Exchange OAuth code for QQ Music musicid + musickey
+            let exchBody: [String: Any] = [
+                "comm": ["g_tk": 5381, "platform": "yqq", "ct": 24, "cv": 0, "tmeAppID": "qqmusic", "tmeLoginType": "2"],
+                "req": [
+                    "module": "QQConnectLogin.LoginServer",
+                    "method": "QQLogin",
+                    "param": ["code": oauthCode],
+                ],
+            ]
+            let exch = try await rawPostJSON(Self.musicuURL, body: exchBody)
+            let loginData = ((exch["req"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+            let cookie = Self.buildCookieFromLoginData(loginData, loginType: "2", fallbackUin: fallbackUin)
+            if cookie.isEmpty {
+                return QRPollResponse(ok: true, code: 800, message: "QQ 授权成功，但换取 QQ 音乐凭证失败", loggedIn: false, error: nil)
+            }
+            _ = saveCookie(cookie)
+            return QRPollResponse(ok: true, code: 803, message: "手机 QQ 扫码登录成功！", loggedIn: true, error: nil)
+        }
+
+        return QRPollResponse(ok: true, code: 801, message: msg.isEmpty ? "等待扫码…" : msg, loggedIn: false, error: nil)
+    }
+
+    func verifyAccount(rawCookie: String? = nil) async -> QQAccountInfo {
+        let trimmed = (rawCookie ?? savedCookie()).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        let fields = Self.parseCookieFields(trimmed)
+        guard !fields.uin.isEmpty else {
+            return QQAccountInfo(
+                loggedIn: false, uin: "", nickname: "", avatarUrl: "", hasKey: false,
+                message: "未从 Cookie 中解析到 uin 字段，请从 y.qq.com 复制完整 Cookie"
+            )
+        }
+        let urlStr = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=\(fields.uin)&reqfrom=1&format=json"
+        guard let url = URL(string: urlStr) else { return .empty }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(Self.referer, forHTTPHeaderField: "Referer")
+        req.setValue(trimmed, forHTTPHeaderField: "Cookie")
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return QQAccountInfo(
+                loggedIn: !fields.keyst.isEmpty, uin: fields.uin, nickname: fields.uin, avatarUrl: "",
+                hasKey: !fields.keyst.isEmpty, message: "QQ \(fields.uin)（主页拉取超时，已保留本地凭证）"
+            )
+        }
+        let creator = ((json["data"] as? [String: Any])?["creator"] as? [String: Any]) ?? [:]
+        let nick = (creator["nick"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fields.uin
+        let avatar = Self.upgradeHttps((creator["headpic"] as? String) ?? "")
+        let hasKey = !fields.keyst.isEmpty
+        let loggedIn = hasKey || ((creator["nick"] as? String)?.isEmpty == false)
+        let msg = hasKey
+            ? "已连接：\(nick) (QQ \(fields.uin) · 已携带鉴权 Key)"
+            : "已识别账号：\(nick) (QQ \(fields.uin) · 未检测到 qm_keyst)"
+        return QQAccountInfo(loggedIn: loggedIn, uin: fields.uin, nickname: nick, avatarUrl: avatar, hasKey: hasKey, message: msg)
+    }
+
+    // MARK: - Home / Detail / Search
+
+    func fetchHome() async -> [CatalogShelf] {
+        let cookie = savedCookie()
+        let body: [String: Any] = [
+            "rec_square": ["module": "music.playlist.PlaylistSquare", "method": "GetRecommendFeed", "param": ["From": 0, "Size": 12]],
+            "toplist_all": ["module": "musicToplist.ToplistInfoServer", "method": "GetAll", "param": [String: Any]()],
+            "hot_songs": ["module": "musicToplist.ToplistInfoServer", "method": "GetDetail", "param": ["topId": 26, "offset": 0, "num": 12]],
+            "new_albums": ["module": "newalbum.NewAlbumServer", "method": "get_new_album_info", "param": ["area": 1, "sin": 0, "num": 12]],
+        ]
+        guard let json = try? await qqMusicu(body, cookie: cookie) else { return [] }
+        var shelves: [CatalogShelf] = []
+
+        if let list = ((json["rec_square"] as? [String: Any])?["data"] as? [String: Any])?["List"] as? [[String: Any]] {
+            let items = list.prefix(12).compactMap { entry -> CatalogCard? in
+                guard let basic = (entry["Playlist"] as? [String: Any])?["basic"] as? [String: Any],
+                      let tid = basic["tid"] else { return nil }
+                let id = "\(tid)"
+                guard !id.isEmpty else { return nil }
+                let nick = ((basic["creator"] as? [String: Any])?["nick"] as? String) ?? "QQ 音乐达人"
+                let cover = (basic["cover"] as? [String: Any])
+                let pic = (cover?["default_url"] as? String) ?? (cover?["medium_url"] as? String) ?? ""
+                return CatalogCard(
+                    id: id, kind: "qq-playlist", backend: "qq",
+                    title: NativeLyricsCrypto.decodeEntities((basic["title"] as? String) ?? ""),
+                    subtitle: "by \(NativeLyricsCrypto.decodeEntities(nick))",
+                    description: nil, badge: "精选歌单",
+                    artworkUrl: Self.upgradeHttps(pic),
+                    trackCount: nil, appleMusicUrl: nil
+                )
+            }
+            if !items.isEmpty {
+                shelves.append(CatalogShelf(
+                    id: "qq-rec-playlists", title: "QQ 音乐 · 为你推荐歌单", subtitle: "广场高赞精选歌单",
+                    layout: "hero", items: items, tracks: nil
+                ))
+            }
+        }
+
+        if let list = ((json["hot_songs"] as? [String: Any])?["data"] as? [String: Any])?["songInfoList"] as? [[String: Any]] {
+            let tracks = list.prefix(12).compactMap { Self.parseSong($0) }
+            if !tracks.isEmpty {
+                shelves.append(CatalogShelf(
+                    id: "qq-hot-songs", title: "巅峰热歌榜精选", subtitle: "手机直连播放并匹配 QRC 逐字歌词",
+                    layout: "tracks", items: nil, tracks: tracks
+                ))
+            }
+        }
+
+        if let groups = ((json["toplist_all"] as? [String: Any])?["data"] as? [String: Any])?["group"] as? [[String: Any]] {
+            var charts: [CatalogCard] = []
+            for group in groups {
+                for item in (group["toplist"] as? [[String: Any]]) ?? [] {
+                    guard let topId = item["topId"] else { continue }
+                    let pic = (item["frontPicUrl"] as? String) ?? (item["headPicUrl"] as? String) ?? ""
+                    let sub = (item["updateTips"] as? String) ?? (item["period"] as? String) ?? "巅峰榜"
+                    charts.append(CatalogCard(
+                        id: "\(topId)", kind: "qq-toplist", backend: "qq",
+                        title: NativeLyricsCrypto.decodeEntities((item["title"] as? String) ?? ""),
+                        subtitle: NativeLyricsCrypto.decodeEntities(sub),
+                        description: nil, badge: "巅峰榜",
+                        artworkUrl: Self.upgradeHttps(pic),
+                        trackCount: nil, appleMusicUrl: nil
+                    ))
+                    if charts.count >= 12 { break }
+                }
+                if charts.count >= 12 { break }
+            }
+            if !charts.isEmpty {
+                shelves.append(CatalogShelf(
+                    id: "qq-toplists", title: "QQ 音乐巅峰榜", subtitle: "热歌榜 · 新歌榜 · 飙升榜 · 流行指数榜",
+                    layout: "cards", items: charts, tracks: nil
+                ))
+            }
+        }
+
+        if let list = ((json["new_albums"] as? [String: Any])?["data"] as? [String: Any])?["albums"] as? [[String: Any]] {
+            let items = list.prefix(12).compactMap { item -> CatalogCard? in
+                let mid = ((item["mid"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !mid.isEmpty else { return nil }
+                let singers = ((item["singers"] as? [[String: Any]]) ?? []).compactMap { $0["name"] as? String }.joined(separator: " / ")
+                return CatalogCard(
+                    id: mid, kind: "qq-album", backend: "qq",
+                    title: NativeLyricsCrypto.decodeEntities((item["name"] as? String) ?? ""),
+                    subtitle: NativeLyricsCrypto.decodeEntities(singers.isEmpty ? "QQ 音乐新碟" : singers),
+                    description: nil, badge: "新碟",
+                    artworkUrl: Self.albumCover(mid),
+                    trackCount: nil, appleMusicUrl: nil
+                )
+            }
+            if !items.isEmpty {
+                shelves.append(CatalogShelf(
+                    id: "qq-new-albums", title: "新碟首发", subtitle: "QQ 音乐最新发行专辑",
+                    layout: "cards", items: items, tracks: nil
+                ))
+            }
+        }
+
+        return shelves
+    }
+
+    func searchCatalog(query: String) async -> CatalogSearchBucket {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: []) }
+        let cookie = savedCookie()
+
+        let body: [String: Any] = [
+            "s_song": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 0, "num_per_page": 20, "page_num": 1, "grp": 1]],
+            "s_art": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 1, "num_per_page": 8, "page_num": 1]],
+            "s_alb": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 2, "num_per_page": 10, "page_num": 1, "grp": 1]],
+            "s_pl": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 3, "num_per_page": 10, "page_num": 1]],
+        ]
+        let json = (try? await qqMusicu(body, cookie: cookie)) ?? [:]
+
+        var songs = (((((json["s_song"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["song"] as? [String: Any])?["list"] as? [[String: Any]] ?? [])
+            .compactMap { Self.parseSong($0) }
+
+        // 游客模式 DoSearchForQQMusicDesktop 返回 2001 时自动降级到 c.y.qq.com 公开搜歌接口
+        if songs.isEmpty {
+            var comp = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp")!
+            comp.queryItems = [
+                URLQueryItem(name: "format", value: "json"),
+                URLQueryItem(name: "p", value: "1"),
+                URLQueryItem(name: "n", value: "20"),
+                URLQueryItem(name: "w", value: q),
+            ]
+            if let url = comp.url {
+                var req = URLRequest(url: url, timeoutInterval: 7)
+                req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+                req.setValue(Self.referer, forHTTPHeaderField: "Referer")
+                if let (data, resp) = try? await session.data(for: req),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let cpObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let list = ((cpObj["data"] as? [String: Any])?["song"] as? [String: Any])?["list"] as? [[String: Any]] {
+                    songs = list.compactMap { Self.parseSong($0) }
+                }
+            }
+        }
+
+        let artists = (((((json["s_art"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["singer"] as? [String: Any])?["list"] as? [[String: Any]] ?? [])
+            .compactMap { v -> CatalogCard? in
+                let mid = ((v["singerMID"] as? String) ?? (v["singerMid"] as? String) ?? (v["singer_mid"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !mid.isEmpty else { return nil }
+                let pic = Self.upgradeHttps((v["singerPic"] as? String) ?? (v["singer_pic"] as? String) ?? "")
+                return CatalogCard(
+                    id: mid, kind: "qq-artist", backend: "qq",
+                    title: NativeLyricsCrypto.decodeEntities((v["singerName"] as? String) ?? (v["singer_name"] as? String) ?? ""),
+                    subtitle: "QQ 音乐艺人", description: nil, badge: "艺人",
+                    artworkUrl: pic.isEmpty ? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg" : pic,
+                    trackCount: nil, appleMusicUrl: nil
+                )
+            }
+
+        let albums = (((((json["s_alb"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["album"] as? [String: Any])?["list"] as? [[String: Any]] ?? [])
+            .compactMap { v -> CatalogCard? in
+                let mid = ((v["albumMID"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !mid.isEmpty else { return nil }
+                let pic = Self.upgradeHttps((v["albumPic"] as? String) ?? "")
+                return CatalogCard(
+                    id: mid, kind: "qq-album", backend: "qq",
+                    title: NativeLyricsCrypto.decodeEntities((v["albumName"] as? String) ?? ""),
+                    subtitle: NativeLyricsCrypto.decodeEntities((v["singerName"] as? String) ?? "QQ 音乐专辑"),
+                    description: nil, badge: "专辑",
+                    artworkUrl: pic.isEmpty ? Self.albumCover(mid) : pic,
+                    trackCount: nil, appleMusicUrl: nil
+                )
+            }
+
+        let playlists = (((((json["s_pl"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["songlist"] as? [String: Any])?["list"] as? [[String: Any]] ?? [])
+            .compactMap { v -> CatalogCard? in
+                guard let idVal = v["dissid"] else { return nil }
+                let id = "\(idVal)"
+                guard !id.isEmpty else { return nil }
+                return CatalogCard(
+                    id: id, kind: "qq-playlist", backend: "qq",
+                    title: NativeLyricsCrypto.decodeEntities((v["dissname"] as? String) ?? ""),
+                    subtitle: NativeLyricsCrypto.decodeEntities(((v["creator"] as? [String: Any])?["name"] as? String) ?? "QQ 歌单"),
+                    description: nil, badge: "歌单",
+                    artworkUrl: Self.upgradeHttps((v["imgurl"] as? String) ?? ""),
+                    trackCount: nil, appleMusicUrl: nil
+                )
+            }
+
+        return CatalogSearchBucket(songs: songs, playlists: playlists, albums: albums, artists: artists)
+    }
+
+    func fetchDetail(kind: String, id: String, titleHint: String = "") async throws -> CatalogDetail {
+        let cookie = savedCookie()
+
+        if kind == "qq-toplist" {
+            let topId = Int(id) ?? 26
+            let json = try await qqMusicu([
+                "top": ["module": "musicToplist.ToplistInfoServer", "method": "GetDetail", "param": ["topId": topId, "offset": 0, "num": 60]],
+            ], cookie: cookie)
+            let topData = ((json["top"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+            let meta = (topData["data"] as? [String: Any]) ?? [:]
+            let tracks = ((topData["songInfoList"] as? [[String: Any]]) ?? []).compactMap { Self.parseSong($0) }
+            let pic = (meta["frontPicUrl"] as? String) ?? (meta["headPicUrl"] as? String) ?? ""
+            return CatalogDetail(
+                id: id, kind: "qq-toplist", backend: "qq",
+                title: NativeLyricsCrypto.decodeEntities((meta["title"] as? String) ?? (titleHint.isEmpty ? "QQ 巅峰榜" : titleHint)),
+                subtitle: NativeLyricsCrypto.decodeEntities((meta["titleDetail"] as? String) ?? "QQ 音乐巅峰榜"),
+                description: NativeLyricsCrypto.decodeEntities((meta["intro"] as? String) ?? ""),
+                artworkUrl: Self.upgradeHttps(pic), tracks: tracks
+            )
+        }
+
+        if kind == "qq-album" {
+            let json = try await qqMusicu([
+                "info": ["module": "music.musichallAlbum.AlbumInfoServer", "method": "GetAlbumDetail", "param": ["albumMid": id]],
+                "songs": ["module": "music.musichallAlbum.AlbumSongList", "method": "GetAlbumSongList", "param": ["albumMid": id, "begin": 0, "num": 80]],
+            ], cookie: cookie)
+            let infoData = ((json["info"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+            let basic = (infoData["basicInfo"] as? [String: Any]) ?? [:]
+            let art = Self.albumCover(id)
+            let singers = (((infoData["singer"] as? [String: Any])?["singerList"] as? [[String: Any]]) ?? [])
+                .compactMap { $0["name"] as? String }.joined(separator: " / ")
+            let list = (((json["songs"] as? [String: Any])?["data"] as? [String: Any])?["songList"] as? [[String: Any]]) ?? []
+            let tracks = list.compactMap { Self.parseSong(($0["songInfo"] as? [String: Any]) ?? $0, fallbackArt: art) }
+            return CatalogDetail(
+                id: id, kind: "qq-album", backend: "qq",
+                title: NativeLyricsCrypto.decodeEntities((basic["albumName"] as? String) ?? (titleHint.isEmpty ? "QQ 音乐专辑" : titleHint)),
+                subtitle: NativeLyricsCrypto.decodeEntities(singers.isEmpty ? "QQ 音乐专辑" : singers),
+                description: NativeLyricsCrypto.decodeEntities((basic["desc"] as? String) ?? ""),
+                artworkUrl: art, tracks: tracks
+            )
+        }
+
+        if kind == "qq-artist" {
+            let json = try await qqMusicu([
+                "songs": ["module": "musichall.song_list_server", "method": "GetSingerSongList", "param": ["singerMid": id, "begin": 0, "num": 50, "order": 1]],
+            ], cookie: cookie)
+            let list = (((json["songs"] as? [String: Any])?["data"] as? [String: Any])?["songList"] as? [[String: Any]]) ?? []
+            let tracks = list.compactMap { Self.parseSong(($0["songInfo"] as? [String: Any]) ?? $0) }
+            return CatalogDetail(
+                id: id, kind: "qq-artist", backend: "qq",
+                title: titleHint.isEmpty ? "QQ 音乐艺人" : titleHint,
+                subtitle: "QQ 音乐艺人 · \(tracks.count) 首热门歌曲",
+                description: "",
+                artworkUrl: "https://y.gtimg.cn/music/photo_new/T001R500x500M000\(id).jpg",
+                tracks: tracks
+            )
+        }
+
+        // qq-playlist
+        let disstid = Int64(id) ?? 0
+        let firstJson = try await qqMusicu([
+            "pl": ["module": "music.srfDissInfo.aiDissInfo", "method": "uniform_get_Dissinfo", "param": ["disstid": disstid, "userinfo": 1, "tag": 1, "song_begin": 0, "song_num": 100]],
+        ], cookie: cookie)
+        let plData = ((firstJson["pl"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+        let dir = (plData["dirinfo"] as? [String: Any]) ?? [:]
+        let tracks = ((plData["songlist"] as? [[String: Any]]) ?? []).compactMap { Self.parseSong($0) }
+        let nick = ((dir["creator"] as? [String: Any])?["nick"] as? String) ?? "QQ 音乐歌单"
+        return CatalogDetail(
+            id: id, kind: "qq-playlist", backend: "qq",
+            title: NativeLyricsCrypto.decodeEntities((dir["title"] as? String) ?? (titleHint.isEmpty ? "QQ 歌单" : titleHint)),
+            subtitle: "\(NativeLyricsCrypto.decodeEntities(nick)) · \(tracks.count) 首歌曲",
+            description: NativeLyricsCrypto.decodeEntities((dir["desc"] as? String) ?? ""),
+            artworkUrl: Self.upgradeHttps((dir["picurl"] as? String) ?? ""),
+            tracks: tracks
+        )
+    }
+
+    // MARK: - Audio Stream Resolver
+
+    func resolveStream(rawSongMid: String, mediaMidOpt: String?, quality: QQQuality) async -> NativeNeteaseService.DirectStream? {
+        let songMid = rawSongMid.replacingOccurrences(of: #"^(?:qq-song:|qq:)"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !songMid.isEmpty else { return nil }
+        let mediaMid = (mediaMidOpt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? mediaMidOpt! : songMid
+        let cookie = savedCookie()
+        let fields = Self.parseCookieFields(cookie)
+        let uinParam = fields.uin.isEmpty ? "0" : fields.uin
+
+        let chain: [(String, String, String, Int)]
+        switch quality {
+        case .flac:
+            chain = [("F000", "flac", "无损 FLAC", 900), ("M800", "mp3", "HQ 320k", 320), ("M500", "mp3", "标准 128k", 128), ("C400", "m4a", "M4A 标准", 96)]
+        case .mp3_320:
+            chain = [("M800", "mp3", "HQ 320k", 320), ("M500", "mp3", "标准 128k", 128), ("C400", "m4a", "M4A 标准", 96)]
+        case .mp3_128:
+            chain = [("M500", "mp3", "标准 128k", 128), ("C400", "m4a", "M4A 标准", 96)]
+        case .m4a:
+            chain = [("C400", "m4a", "M4A 标准", 96)]
+        }
+
+        for (prefix, ext, label, kbps) in chain {
+            let filename = "\(prefix)\(mediaMid).\(ext)"
+            if let stream = await requestVkeyStream(songMid: songMid, uin: uinParam, filename: filename, ext: ext, label: label, kbps: kbps, cookie: cookie) {
+                return stream
+            }
+        }
+        return await requestVkeyStream(songMid: songMid, uin: uinParam, filename: nil, ext: "m4a", label: "M4A 试听/标准", kbps: 96, cookie: cookie)
+    }
+
+    private func requestVkeyStream(
+        songMid: String, uin: String, filename: String?, ext: String, label: String, kbps: Int, cookie: String
+    ) async -> NativeNeteaseService.DirectStream? {
+        var param: [String: Any] = [
+            "guid": "542516244",
+            "songmid": [songMid],
+            "songtype": [0],
+            "uin": uin,
+            "loginflag": 1,
+            "platform": "20",
+        ]
+        if let filename { param["filename"] = [filename] }
+        guard let vj = try? await qqMusicu([
+            "req_0": ["module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": param],
+        ], cookie: cookie, timeout: 8),
+        let data = (vj["req_0"] as? [String: Any])?["data"] as? [String: Any],
+        let info = (data["midurlinfo"] as? [[String: Any]])?.first,
+        let purl = (info["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !purl.isEmpty else { return nil }
+
+        let sip = ((data["sip"] as? [String])?.first { $0.hasPrefix("http") }) ?? "https://ws.stream.qqmusic.qq.com/"
+        let full = (purl.hasPrefix("http") ? purl : "\(sip)\(purl)")
+            .replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
+        guard let url = URL(string: full) else { return nil }
+        var hdrs = ["User-Agent": Self.defaultUA, "Referer": Self.referer]
+        if !cookie.isEmpty { hdrs["Cookie"] = cookie }
+        return NativeNeteaseService.DirectStream(
+            url: url, ext: ext, qualityLabel: label, bitrateKbps: kbps, isTrial: false, headers: hdrs
+        )
+    }
+
+    // MARK: - Helpers
+
+    private func qqMusicu(_ bodyObj: [String: Any], cookie: String, timeout: TimeInterval = 10) async throws -> [String: Any] {
+        let fields = Self.parseCookieFields(cookie)
+        var comm: [String: Any] = [
+            "ct": 11, "cv": 1003006, "v": 1003006,
+            "os_ver": "12", "phonetype": "0", "devicelevel": "31",
+            "tmeAppID": "qqmusiclight",
+        ]
+        if !fields.uin.isEmpty { comm["uin"] = fields.uin }
+        if !fields.keyst.isEmpty { comm["authst"] = fields.keyst }
+        if !fields.tmeLoginType.isEmpty { comm["tmeLoginType"] = fields.tmeLoginType }
+        var payload = bodyObj
+        payload["comm"] = comm
+        return try await rawPostJSON(Self.musicuURL, body: payload, cookie: cookie, timeout: timeout)
+    }
+
+    private func rawPostJSON(_ urlString: String, body: [String: Any], cookie: String = "", timeout: TimeInterval = 10) async throws -> [String: Any] {
+        guard let url = URL(string: urlString) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(Self.referer, forHTTPHeaderField: "Referer")
+        req.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !cookie.isEmpty { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw URLError(.badServerResponse)
+        }
+        return obj
+    }
+
+    private func cleanupSessions() {
+        let cutoff = Date().addingTimeInterval(-300)
+        qrSessions = qrSessions.filter { $0.value.createdAt > cutoff }
+    }
+
+    private static func upgradeHttps(_ raw: String) -> String {
+        let u = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !u.isEmpty, !u.contains(placeholderAlbumMid) else { return "" }
+        if u.hasPrefix("http://") { return "https://" + u.dropFirst(7) }
+        if u.hasPrefix("//") { return "https:" + u }
+        return u
+    }
+
+    private static func albumCover(_ albumMid: String) -> String {
+        let m = albumMid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !m.isEmpty, m != placeholderAlbumMid else { return "" }
+        return "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(m).jpg"
+    }
+
+    private static func parseSong(_ v: [String: Any], fallbackArt: String = "") -> TrackItem? {
+        let mid = ((v["mid"] as? String) ?? (v["songmid"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTitle = (v["name"] as? String) ?? (v["title"] as? String) ?? (v["songname"] as? String) ?? ""
+        let title = NativeLyricsCrypto.decodeEntities(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !mid.isEmpty, !title.isEmpty else { return nil }
+
+        let singers = (v["singer"] as? [[String: Any]]) ?? []
+        let artist = singers.compactMap { s -> String? in
+            let n = NativeLyricsCrypto.decodeEntities((s["name"] as? String) ?? (s["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return n.isEmpty ? nil : n
+        }.joined(separator: " / ")
+
+        let albumObj = v["album"] as? [String: Any]
+        let album = NativeLyricsCrypto.decodeEntities(
+            (albumObj?["name"] as? String) ?? (albumObj?["title"] as? String) ?? (v["albumname"] as? String) ?? ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let albumMid = (albumObj?["mid"] as? String) ?? (albumObj?["pmid"] as? String) ?? (v["albummid"] as? String) ?? (v["albumpmid"] as? String) ?? ""
+        let art = albumCover(albumMid).isEmpty ? upgradeHttps(fallbackArt) : albumCover(albumMid)
+
+        let fileObj = v["file"] as? [String: Any]
+        let mediaMidRaw = (fileObj?["media_mid"] as? String) ?? (v["strMediaMid"] as? String) ?? mid
+        let mediaMid = mediaMidRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? mid : mediaMidRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let numId = (v["id"] ?? v["songid"]).map { "\($0)" }
+        let durSec = round((v["interval"] as? Double) ?? Double((v["interval"] as? Int) ?? 0))
+
+        var traits: [String] = []
+        if ((fileObj?["size_hires"] as? Int) ?? 0) > 0 { traits.append("hi-res") }
+        else if ((fileObj?["size_flac"] as? Int) ?? (v["sizeflac"] as? Int) ?? 0) > 0 { traits.append("lossless") }
+        if (((v["pay"] as? [String: Any])?["pay_play"] as? Int) ?? 0) == 1 { traits.append("vip") }
+
+        return TrackItem(
+            id: "qq:\(mid)",
+            rawId: mid,
+            mediaMid: mediaMid,
+            qqSongId: numId,
+            backend: "qq",
+            title: title,
+            artist: artist.isEmpty ? "未知艺人" : artist,
+            album: album,
+            durationSec: durSec,
+            artworkUrl: art,
+            traits: traits
+        )
+    }
+
+    private static func calcPtQrToken(_ qrsig: String) -> Int32 {
+        var e: Int32 = 0
+        for scalar in qrsig.unicodeScalars {
+            e = e &+ ((e &<< 5) &+ Int32(bitPattern: scalar.value))
+        }
+        return e & 0x7FFF_FFFF
+    }
+
+    private static func calcGtk(_ skey: String) -> Int32 {
+        var hash: Int32 = 5381
+        for scalar in skey.unicodeScalars {
+            hash = hash &+ ((hash &<< 5) &+ Int32(bitPattern: scalar.value))
+        }
+        return hash & 0x7FFF_FFFF
+    }
+
+    private static func extractResponseCookies(_ http: HTTPURLResponse, url: URL) -> [String: String] {
+        var map: [String: String] = [:]
+        if let fields = http.allHeaderFields as? [String: String] {
+            for c in HTTPCookie.cookies(withResponseHeaderFields: fields, for: url) {
+                map[c.name] = c.value
+            }
+        }
+        return map
+    }
+
+    private static func buildCookieFromLoginData(_ data: [String: Any], loginType: String, fallbackUin: String = "") -> String {
+        let musicid = [data["musicid"], data["str_musicid"], data["uin"]]
+            .compactMap { $0.map { "\($0)".trimmingCharacters(in: .whitespacesAndNewlines) } }
+            .first { !$0.isEmpty } ?? fallbackUin
+        let musickey = [data["musickey"], data["qm_keyst"], data["qqmusic_key"]]
+            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? ""
+        guard !musicid.isEmpty, !musickey.isEmpty else { return "" }
+        var parts = [
+            "uin=\(musicid)", "musicid=\(musicid)",
+            "qm_keyst=\(musickey)", "qqmusic_key=\(musickey)",
+            "tmeLoginType=\(loginType)",
+        ]
+        if let e = data["encryptUin"] as? String, !e.isEmpty { parts.append("euin=\(e)") }
+        if let o = data["openid"] as? String, !o.isEmpty { parts.append("wxopenid=\(o)") }
+        if let u = data["unionid"] as? String, !u.isEmpty { parts.append("wxunionid=\(u)") }
+        if let r = data["refresh_key"] as? String, !r.isEmpty { parts.append("qqmusic_refresh_key=\(r)") }
+        return parts.joined(separator: "; ")
+    }
+
+    private static func firstGroupString(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = text as NSString
+        guard let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return ns.substring(with: m.range(at: 1))
+    }
+
+    private static func firstGroupInt(in text: String, pattern: String) -> Int? {
+        firstGroupString(in: text, pattern: pattern).flatMap(Int.init)
+    }
+}

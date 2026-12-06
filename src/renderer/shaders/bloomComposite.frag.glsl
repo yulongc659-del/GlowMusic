@@ -1,26 +1,26 @@
 #version 300 es
-precision highp float;
+precision mediump float;
 
-in vec2 vUv;
+in highp vec2 vUv;
 out vec4 fragColor;
 
-uniform sampler2D uBloomTight;
-uniform sampler2D uBloomWide;
+uniform mediump sampler2D uBloomTight;
+uniform mediump sampler2D uBloomWide;
 uniform float uIntensity;
 uniform vec3 uHighlightColor;
 uniform float uTintMix;
-uniform vec4 uEdgeMask; // (topStart, topSolid, botSolid, botEnd) in top-down normalized Y
+uniform highp vec4 uEdgeMask; // (topStart, topSolid, botSolid, botEnd) in top-down normalized Y
 
 void main() {
   // Unified WebGL2 FBO orientation: vUv.y = 1 at top, 0 at bottom
   vec2 tight = texture(uBloomTight, vUv).rg;
   vec2 wide = texture(uBloomWide, vUv).rg;
-  float veil = tight.r * 0.82 + wide.r * 0.42;
-  float lens = tight.g * 0.93 + wide.g * 0.07;
+  float veil = tight.r * 0.55 + wide.r * 0.40;
+  float lens = tight.g * 0.85 + wide.g * 0.10;
   float energy = (veil + lens) * uIntensity;
 
   // Match vertical header/footer fade mask so bloom vanishes smoothly beneath top header
-  float topDownY = 1.0 - vUv.y;
+  highp float topDownY = 1.0 - vUv.y;
   float topFade = smoothstep(uEdgeMask.x, uEdgeMask.y, topDownY);
   float botFade = 1.0 - smoothstep(uEdgeMask.z, uEdgeMask.w, topDownY);
   energy *= (topFade * botFade);

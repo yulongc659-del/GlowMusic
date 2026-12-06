@@ -2,8 +2,22 @@ import downSrc from './shaders/kawaseDown.frag.glsl?raw';
 import vertSrc from './shaders/fullscreen.vert.glsl?raw';
 import upSrc from './shaders/kawaseUp.frag.glsl?raw';
 
-export const GLYPH_FONT_FAMILY =
+const DEFAULT_FONT_FAMILY =
   "'PingFang SC', -apple-system, 'SF Pro Display', 'Hiragino Sans GB', 'Microsoft YaHei UI', sans-serif";
+const MAC_LYRIC_FONT_FAMILY =
+  "'Avenir Next', 'Hiragino Sans GB', 'PingFang SC', -apple-system, sans-serif";
+
+// iPadOS can report MacIntel in desktop mode.
+const isMacDesktop = typeof navigator !== 'undefined'
+  && navigator.platform.startsWith('Mac')
+  && navigator.maxTouchPoints === 0;
+
+export function getGlyphFont(fontSize: number, fontWeight: number, mobileTypography = false): string {
+  const family = fontWeight < 700 ? DEFAULT_FONT_FAMILY
+    : mobileTypography ? `system-ui, ${DEFAULT_FONT_FAMILY}`
+    : isMacDesktop ? MAC_LYRIC_FONT_FAMILY : DEFAULT_FONT_FAMILY;
+  return `${fontWeight} ${fontSize}px ${family}`;
+}
 
 export interface GlyphMetric {
   key: string;
@@ -16,7 +30,7 @@ export interface GlyphMetric {
   /** Ink bounding box height in CSS px */
   inkHeight: number;
   /** Tight text bounds relative to the pen and baseline, independent of atlas padding. */
-  textBounds?: { left: number; right: number; bottom: number };
+  textBounds?: { left: number; right: number; top: number; bottom: number };
   /** Guaranteed padding around ink inside atlas cell (CSS px) */
   padCss: number;
   /** Tight ink UV rectangle inside atlas [0..1] */
@@ -38,6 +52,35 @@ export interface GlyphRequest {
   char: string;
   fontSize: number;
   fontWeight: number;
+}
+
+function readRasterInkBounds(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number
+): GlyphMetric['textBounds'] {
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const w = Math.ceil(x + width) - x0;
+  const h = Math.ceil(y + height) - y0;
+  const { data } = ctx.getImageData(x0, y0, w, h);
+  let left = w;
+  let top = h;
+  let right = 0;
+  let bottom = 0;
+  for (let row = 0; row < h; row++) {
+    for (let column = 0; column < w; column++) {
+      // Ignore faint antialiasing pixels when measuring the visible ink.
+      if (data[(row * w + column) * 4 + 3] < 32) continue;
+      left = Math.min(left, column);
+      right = Math.max(right, column + 1);
+      top = Math.min(top, row);
+      bottom = row + 1;
+    }
+  }
+  return right > left ? { left: x0 + left, right: x0 + right, top: y0 + top, bottom: y0 + bottom } : undefined;
 }
 
 interface TempFbo {
@@ -118,6 +161,7 @@ export class GlyphAtlasGL {
   ];
   private atlasWidth = 0;
   private atlasHeight = 0;
+  private mobileTypography = false;
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
@@ -150,7 +194,7 @@ export class GlyphAtlasGL {
    * Builds the glyph atlas and pre-bakes 3 GPU DOF blur maps.
    * Called ONLY on track change or viewport font-size change — NEVER per frame.
    */
-  public build(requests: GlyphRequest[]): void {
+  public build(requests: GlyphRequest[], mobileTypography = false): void {
     const gl = this.gl;
 
     // Deduplicate requests
@@ -161,7 +205,14 @@ export class GlyphAtlasGL {
       if (!uniqueMap.has(k)) uniqueMap.set(k, r);
     }
     const items = Array.from(uniqueMap.entries());
-    if (this.textures[0] && this.glyphs.size === items.length + 2 && items.every(([key]) => this.glyphs.has(key))) {
+    // The stage can start before lyrics arrive. Defer the atlas and its blur textures until there is ink.
+    if (items.length === 0) {
+      this.releaseTextures();
+      this.glyphs.clear();
+      return;
+    }
+    if (this.textures[0] && this.mobileTypography === mobileTypography &&
+        this.glyphs.size === items.length + 2 && items.every(([key]) => this.glyphs.has(key))) {
       return;
     }
 
@@ -172,7 +223,8 @@ export class GlyphAtlasGL {
     const measureCanvas = document.createElement('canvas');
     measureCanvas.width = 64;
     measureCanvas.height = 64;
-    const mCtx = measureCanvas.getContext('2d')!;
+    // iOS Simulator WebKit can return transparent glyphs from GPU-backed 2D canvases.
+    const mCtx = measureCanvas.getContext('2d', { willReadFrequently: true })!;
 
     interface MeasuredGlyph {
       key: string;
@@ -218,7 +270,7 @@ export class GlyphAtlasGL {
     });
 
     for (const [key, req] of items) {
-      mCtx.font = `${req.fontWeight} ${req.fontSize}px ${GLYPH_FONT_FAMILY}`;
+      mCtx.font = getGlyphFont(req.fontSize, req.fontWeight, mobileTypography);
       const tm = mCtx.measureText(req.char);
       const left = Math.max(0, Math.ceil(tm.actualBoundingBoxLeft ?? 1)) + 1.5;
       const right = Math.max(tm.width, Math.ceil(tm.actualBoundingBoxRight ?? tm.width)) + 1.5;
@@ -235,6 +287,7 @@ export class GlyphAtlasGL {
         textBounds: {
           left: -(tm.actualBoundingBoxLeft ?? 0),
           right: tm.actualBoundingBoxRight ?? tm.width,
+          top: -(tm.actualBoundingBoxAscent ?? req.fontSize * 0.85),
           bottom: tm.actualBoundingBoxDescent ?? 0,
         },
         cellW: 0,
@@ -243,6 +296,9 @@ export class GlyphAtlasGL {
         y: 0,
       });
     }
+
+    measureCanvas.width = 0;
+    measureCanvas.height = 0;
 
     // Sort tallest first for compact shelf packing
     measured.sort((a, b) => b.inkHeight - a.inkHeight);
@@ -296,7 +352,7 @@ export class GlyphAtlasGL {
     const canvas = document.createElement('canvas');
     canvas.width = chosenW;
     canvas.height = chosenH;
-    const ctx = canvas.getContext('2d')!;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
     ctx.clearRect(0, 0, chosenW, chosenH);
     ctx.textBaseline = 'alphabetic';
 
@@ -325,7 +381,7 @@ export class GlyphAtlasGL {
       } else if (g.req) {
         ctx.save();
         ctx.scale(atlasScale, atlasScale);
-        ctx.font = `${g.req.fontWeight} ${g.req.fontSize}px ${GLYPH_FONT_FAMILY}`;
+        ctx.font = getGlyphFont(g.req.fontSize, g.req.fontWeight, mobileTypography);
         ctx.fillStyle = '#ffffff';
         const drawX = g.x / atlasScale + padCss + g.bearingLeft;
         const drawY = g.y / atlasScale + padCss + g.ascent;
@@ -338,13 +394,30 @@ export class GlyphAtlasGL {
       const inkPxW = g.inkWidth * atlasScale;
       const inkPxH = g.inkHeight * atlasScale;
 
+      let textBounds = g.textBounds;
+      // On mobile WebKit, Han fallback metrics can describe the entire advance.
+      // Measure visible ink once on the atlas so animation can use real side bearings.
+      if (mobileTypography && g.req && g.req.fontWeight >= 700 && /\p{Script=Han}/u.test(g.req.char)) {
+        const raster = readRasterInkBounds(ctx, inkPxX, inkPxY, inkPxW, inkPxH);
+        if (raster) {
+          const penX = inkPxX + g.bearingLeft * atlasScale;
+          const baselineY = inkPxY + g.ascent * atlasScale;
+          textBounds = {
+            left: (raster.left - penX) / atlasScale,
+            right: (raster.right - penX) / atlasScale,
+            top: (raster.top - baselineY) / atlasScale,
+            bottom: (raster.bottom - baselineY) / atlasScale,
+          };
+        }
+      }
+
       this.glyphs.set(g.key, {
         key: g.key,
         bearingLeft: g.bearingLeft,
         ascent: g.ascent,
         inkWidth: g.inkWidth,
         inkHeight: g.inkHeight,
-        textBounds: g.textBounds,
+        textBounds,
         padCss,
         inkU0: inkPxX / chosenW,
         inkV0: inkPxY / chosenH,
@@ -364,7 +437,12 @@ export class GlyphAtlasGL {
     const sharpTex = createLinearTexture(gl, chosenW, chosenH);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    try {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     const offsetScale = atlasScale / 2.5;
     // Roughly 3.5, 7 and 11.5 CSS px of visible spread (two standard deviations).
     const blur1 = this.bakeKawaseBlur(sharpTex, chosenW, chosenH, [1.8], [3.5], offsetScale);
@@ -378,6 +456,7 @@ export class GlyphAtlasGL {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.generateMipmap(gl.TEXTURE_2D);
     this.textures = [sharpTex, blur1, blur2, blur3];
+    this.mobileTypography = mobileTypography;
   }
 
   /**

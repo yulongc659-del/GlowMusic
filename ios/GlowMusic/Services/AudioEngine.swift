@@ -1,0 +1,967 @@
+import AVFoundation
+import Foundation
+import MediaPlayer
+import UIKit
+
+enum PlaybackSourceMode: String {
+    case demoClock
+    case avPlayer
+    case systemAppleMusic
+}
+
+struct SystemMusicSnapshot {
+    var hasSession: Bool
+    var isPlaying: Bool
+    var persistentID: String
+    var title: String
+    var artist: String
+    var album: String
+    var positionSec: Double
+    var durationSec: Double
+    var artwork: UIImage?
+}
+
+/// 统一原生音频层：
+/// 1) AVPlayer：播网易云/QQ 无损流媒体与本地导入音频，强制开启 AVURLAssetPreferPreciseDurationAndTimingKey
+///    并精确观测 timeControlStatus（仅在 .playing 时驱动歌词时钟推进，杜绝缓冲抢跑与 FLAC 跳转错位）
+/// 2) DemoClock：离线 TTML 验收演示高精度时钟
+/// 3) MPMusicPlayerController.systemMusicPlayer：真机直连系统 Apple Music 无损联动与双向播控
+@MainActor
+final class AudioEngine {
+    /// UI 周期性进度回调（pos, dur, userIsPlayingIntent）
+    var onTimeUpdate: ((Double, Double, Bool) -> Void)?
+    /// 歌词权威时钟边沿回调（livePos, dur, isClockAdvancing, discontinuity）
+    var onClockStateChanged: ((Double, Double, Bool, Bool) -> Void)?
+    var onTrackEnded: (() -> Void)?
+    var onRemoteCommand: ((String, Double?) -> Void)?
+    var onSystemAppleMusicSnapshot: ((SystemMusicSnapshot) -> Void)?
+
+    private(set) var mode: PlaybackSourceMode = .demoClock
+    /// 用户播放意图（用于播控按钮展示，短暂缓冲时不闪烁）
+    private(set) var isPlaying: Bool = false
+    /// 真实出声时钟是否在推进（AVPlayer 下严格等于 timeControlStatus == .playing）
+    private(set) var isClockAdvancing: Bool = false
+    private(set) var currentTimeSec: Double = 0
+    private(set) var durationSec: Double = 0
+    private(set) var volume: Float = 0.85
+
+    private var player: AVPlayer?
+    private var timeObserverToken: Any?
+    private var timeControlStatusObserver: NSKeyValueObservation?
+    private var endObserver: NSObjectProtocol?
+    private var stallObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+    private var seekGeneration: Int = 0
+    private var isSeekingAVPlayer: Bool = false
+
+    // 演示时钟状态
+    private var demoTimer: Timer?
+    private var demoAnchorTime: CFTimeInterval = 0
+    private var demoAnchorPos: Double = 0
+
+    // 系统 Apple Music 联动状态（真机）
+    private var appleMusicPollTimer: Timer?
+    private var appleMusicPollInterval: TimeInterval = 0
+    private var systemNowPlayingObserver: NSObjectProtocol?
+    private var systemPlaybackStateObserver: NSObjectProtocol?
+    private var isObservingSystemNotifications: Bool = false
+    private var isAppForeground: Bool = true
+    private var preferHighFreqPolling: Bool = false
+    private(set) var appleMusicAuthorized: Bool = false
+    private(set) var appleMusicSyncEnabled: Bool = false
+    private var lastSystemTrackIdentity: String = ""
+    private var lastSystemArtworkLoaded: Bool = false
+    private var lastSystemArtworkRetryCount: Int = 0
+    private var systemSeekGuardUntil: CFTimeInterval = 0
+    private var systemSeekGuardStart: CFTimeInterval = 0
+    private var systemSeekTargetSec: Double = 0
+    private var systemPlayGuardUntil: CFTimeInterval = 0
+    private var systemPlayGuardTitle: String = ""
+
+    init() {
+        configureAudioSession()
+        configureRemoteCommands()
+        observeInterruptions()
+    }
+
+    deinit {
+        timeControlStatusObserver?.invalidate()
+        if let token = timeObserverToken, let p = player {
+            p.removeTimeObserver(token)
+        }
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        if let stallObserver {
+            NotificationCenter.default.removeObserver(stallObserver)
+        }
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+        if let systemNowPlayingObserver {
+            NotificationCenter.default.removeObserver(systemNowPlayingObserver)
+        }
+        if let systemPlaybackStateObserver {
+            NotificationCenter.default.removeObserver(systemPlaybackStateObserver)
+        }
+        #if !targetEnvironment(simulator)
+        if isObservingSystemNotifications {
+            MPMusicPlayerController.systemMusicPlayer.endGeneratingPlaybackNotifications()
+        }
+        #endif
+    }
+
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
+        try? session.setActive(true)
+    }
+
+    private func ensureAudioSessionActive() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
+        try? session.setActive(true)
+    }
+
+    private func observeInterruptions() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notif in
+            guard let self,
+                  let info = notif.userInfo,
+                  let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+            Task { @MainActor in
+                if type == .began {
+                    if self.mode == .avPlayer || self.mode == .demoClock {
+                        self.pause()
+                    }
+                }
+            }
+        }
+    }
+
+    private func configureRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.isEnabled = true
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onRemoteCommand?("play", nil) }
+            return .success
+        }
+        center.pauseCommand.isEnabled = true
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onRemoteCommand?("pause", nil) }
+            return .success
+        }
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onRemoteCommand?("toggle", nil) }
+            return .success
+        }
+        center.nextTrackCommand.isEnabled = true
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onRemoteCommand?("next", nil) }
+            return .success
+        }
+        center.previousTrackCommand.isEnabled = true
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onRemoteCommand?("prev", nil) }
+            return .success
+        }
+        center.changePlaybackPositionCommand.isEnabled = true
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            Task { @MainActor in self?.onRemoteCommand?("seek", posEvent.positionTime) }
+            return .success
+        }
+    }
+
+    func updateNowPlayingInfo(title: String, artist: String, album: String, duration: Double, elapsed: Double, playing: Bool, artwork: UIImage?) {
+        guard mode != .systemAppleMusic else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: title,
+            MPMediaItemPropertyArtist: artist,
+            MPMediaItemPropertyAlbumTitle: album,
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
+            MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
+        ]
+        if let artwork {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    /// 实时采样当前真实音频播放时间（AVPlayer.currentTime() 底层已对齐硬件音频输出时间，不再重复扣减 outputLatency），
+    /// 并在出声播放态补偿 WKWebView 跨进程 IPC + rAF 帧合成呈现延迟（约 65~85ms），消除逐字轻微偏慢
+    func livePlaybackTimeSec() -> Double {
+        switch mode {
+        case .avPlayer:
+            guard let p = player else { return currentTimeSec }
+            let raw = p.currentTime().seconds
+            guard raw.isFinite, raw >= 0 else { return currentTimeSec }
+            let lead: Double = isClockAdvancing ? 0.065 : 0.0
+            let adjusted = raw + lead
+            return durationSec > 0 ? min(adjusted, durationSec) : adjusted
+        case .demoClock:
+            if isPlaying {
+                let elapsed = CACurrentMediaTime() - demoAnchorTime
+                return min(durationSec, max(0, demoAnchorPos + elapsed))
+            }
+            return currentTimeSec
+        case .systemAppleMusic:
+            #if !targetEnvironment(simulator)
+            let now = CACurrentMediaTime()
+            let t = MPMusicPlayerController.systemMusicPlayer.currentPlaybackTime
+            if now < systemSeekGuardUntil {
+                let elapsed = isClockAdvancing ? max(0, now - systemSeekGuardStart) : 0
+                let expected = min(durationSec > 0 ? durationSec : Double.greatestFiniteMagnitude, systemSeekTargetSec + elapsed)
+                if t.isFinite, t >= 0, abs(t - expected) <= 1.2 {
+                    systemSeekGuardUntil = 0
+                } else {
+                    return expected
+                }
+            }
+            if t.isFinite, t >= 0 {
+                let lead: Double = isClockAdvancing ? 0.085 : 0.0
+                let adjusted = t + lead
+                return durationSec > 0 ? min(adjusted, durationSec) : adjusted
+            }
+            #endif
+            return currentTimeSec
+        }
+    }
+
+    /// 切歌解析流之前立即停掉上一首，防止旧曲目时钟泄漏到新歌歌词舞台；切向非 Apple Music 流时一并关闭联动并暂停系统音乐防叠音
+    func stopForTrackSwitch(pauseSystemMusic: Bool = false) {
+        seekGeneration &+= 1
+        isSeekingAVPlayer = false
+        stopDemoTimer()
+        teardownAVPlayer()
+        if pauseSystemMusic {
+            deactivateAppleMusicSync(pauseSystemMusic: true)
+        }
+        isPlaying = false
+        isClockAdvancing = false
+        currentTimeSec = 0
+    }
+
+    /// 切到网易云/QQ/本地曲目时自动关闭 Apple Music 联动并暂停系统音乐，杜绝后台轮询抢回焦点或叠音
+    func deactivateAppleMusicSync(pauseSystemMusic: Bool) {
+        appleMusicSyncEnabled = false
+        systemPlayGuardUntil = 0
+        systemSeekGuardUntil = 0
+        stopSystemAppleMusicPolling()
+        #if !targetEnvironment(simulator)
+        if pauseSystemMusic {
+            let mp = MPMusicPlayerController.systemMusicPlayer
+            if mp.playbackState == .playing || mode == .systemAppleMusic {
+                mp.pause()
+            }
+        }
+        #endif
+        if mode == .systemAppleMusic {
+            mode = .avPlayer
+        }
+    }
+
+    /// 站内切换 Apple Music 曲目发起异步查询期间先挂起轮询，避免旧曲快照在解析窗口覆盖新曲目
+    func suspendSystemPollingDuringSwitch() {
+        stopSystemAppleMusicPolling()
+    }
+
+    // MARK: - Demo Clock Playback (Offline Simulator / TTML Verification)
+
+    func loadDemoTrack(durationSec: Double, autoPlay: Bool = true) {
+        seekGeneration &+= 1
+        isSeekingAVPlayer = false
+        teardownAVPlayer()
+        mode = .demoClock
+        self.durationSec = max(1.0, durationSec)
+        self.currentTimeSec = 0
+        self.demoAnchorPos = 0
+        self.demoAnchorTime = CACurrentMediaTime()
+        if autoPlay {
+            play()
+        } else {
+            isPlaying = false
+            isClockAdvancing = false
+            onTimeUpdate?(0, self.durationSec, false)
+            onClockStateChanged?(0, self.durationSec, false, true)
+        }
+    }
+
+    // MARK: - AVPlayer Streaming / Local File Playback
+
+    func loadStream(
+        url: URL,
+        fallbackDurationSec: Double,
+        autoPlay: Bool = true,
+        httpHeaders: [String: String] = [:],
+        overrideMIMEType: String? = nil
+    ) {
+        seekGeneration &+= 1
+        isSeekingAVPlayer = false
+        stopDemoTimer()
+        teardownAVPlayer()
+        ensureAudioSessionActive()
+        mode = .avPlayer
+        durationSec = max(1.0, fallbackDurationSec)
+        currentTimeSec = 0
+        isPlaying = autoPlay
+        // 关键：在 AVPlayer 真正进入 timeControlStatus == .playing 之前绝不让歌词时钟抢跑
+        isClockAdvancing = false
+
+        // 关键：开启精确时长与采样表解析，并为直连 CDN 注入 Referer/Cookie 及精准 MIME（修复无损 FLAC 跳转错位）
+        var options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+        if !httpHeaders.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = httpHeaders
+        }
+        if let mime = overrideMIMEType, !mime.isEmpty {
+            options[AVURLAssetOverrideMIMETypeKey] = mime
+        }
+        let asset = AVURLAsset(url: url, options: options)
+        let item = AVPlayerItem(asset: asset)
+        let avPlayer = AVPlayer(playerItem: item)
+        avPlayer.volume = volume
+        avPlayer.automaticallyWaitsToMinimizeStalling = true
+        self.player = avPlayer
+
+        // 实时 KVO 监听真实出声状态（.playing / .waitingToPlayAtSpecifiedRate / .paused）
+        timeControlStatusObserver = avPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] observedPlayer, _ in
+            Task { @MainActor in
+                guard let self, self.mode == .avPlayer, self.player === observedPlayer else { return }
+                if let itemDur = observedPlayer.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 1 {
+                    self.durationSec = itemDur
+                }
+                let advancingNow = (observedPlayer.timeControlStatus == .playing) && !self.isSeekingAVPlayer
+                let changed = (advancingNow != self.isClockAdvancing)
+                self.isClockAdvancing = advancingNow
+                if observedPlayer.timeControlStatus == .paused && !self.isSeekingAVPlayer {
+                    // 系统外部暂停（如耳机摘下/中断）同步回用户播放态
+                    if observedPlayer.rate == 0 && self.isPlaying && observedPlayer.currentItem?.status == .readyToPlay {
+                        self.isPlaying = false
+                    }
+                }
+                if changed {
+                    let live = self.livePlaybackTimeSec()
+                    self.currentTimeSec = live
+                    // 从缓冲进入真正出声瞬间触发 discontinuity=true，零漂移锁相
+                    self.onClockStateChanged?(live, self.durationSec, advancingNow, advancingNow)
+                }
+            }
+        }
+
+        // 0.25s（4Hz）足够让进度条与倒计时平滑更新，逐字推进完全由 WebGL2 内部高精度时钟独立完成，较 0.10s 减少 60% 主线程唤醒
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserverToken = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.mode == .avPlayer, self.player === avPlayer else { return }
+                if let itemDur = avPlayer.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 1 {
+                    self.durationSec = itemDur
+                }
+                guard !self.isSeekingAVPlayer else { return }
+                let live = self.livePlaybackTimeSec()
+                self.currentTimeSec = live
+                let advancingNow = (avPlayer.timeControlStatus == .playing)
+                if advancingNow != self.isClockAdvancing {
+                    self.isClockAdvancing = advancingNow
+                    self.onClockStateChanged?(live, self.durationSec, advancingNow, advancingNow)
+                }
+                self.onTimeUpdate?(live, self.durationSec, self.isPlaying)
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isClockAdvancing = false
+                self.onTrackEnded?()
+            }
+        }
+
+        stallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.mode == .avPlayer else { return }
+                if self.isClockAdvancing {
+                    self.isClockAdvancing = false
+                    let live = self.livePlaybackTimeSec()
+                    self.currentTimeSec = live
+                    self.onClockStateChanged?(live, self.durationSec, false, false)
+                }
+            }
+        }
+
+        // 先把歌词舞台锚定在 0.000s 暂停待命，等 KVO 确认 .playing 再开跑
+        onTimeUpdate?(0, durationSec, isPlaying)
+        onClockStateChanged?(0, durationSec, false, true)
+
+        if autoPlay {
+            avPlayer.play()
+        }
+    }
+
+    // MARK: - Transport Controls
+
+    func play() {
+        switch mode {
+        case .demoClock:
+            demoAnchorPos = currentTimeSec
+            demoAnchorTime = CACurrentMediaTime()
+            isPlaying = true
+            isClockAdvancing = true
+            startDemoTimer()
+            onTimeUpdate?(currentTimeSec, durationSec, true)
+            onClockStateChanged?(currentTimeSec, durationSec, true, true)
+        case .avPlayer:
+            ensureAudioSessionActive()
+            isPlaying = true
+            player?.play()
+            let advancing = (player?.timeControlStatus == .playing) && !isSeekingAVPlayer
+            isClockAdvancing = advancing
+            let live = livePlaybackTimeSec()
+            currentTimeSec = live
+            onTimeUpdate?(live, durationSec, true)
+            onClockStateChanged?(live, durationSec, advancing, advancing)
+        case .systemAppleMusic:
+            #if !targetEnvironment(simulator)
+            MPMusicPlayerController.systemMusicPlayer.play()
+            #endif
+            isPlaying = true
+            isClockAdvancing = true
+            onTimeUpdate?(currentTimeSec, durationSec, true)
+            onClockStateChanged?(currentTimeSec, durationSec, true, false)
+        }
+    }
+
+    func pause() {
+        switch mode {
+        case .demoClock:
+            updateDemoClockNow()
+            stopDemoTimer()
+            isPlaying = false
+            isClockAdvancing = false
+            onTimeUpdate?(currentTimeSec, durationSec, false)
+            onClockStateChanged?(currentTimeSec, durationSec, false, false)
+        case .avPlayer:
+            let live = livePlaybackTimeSec()
+            player?.pause()
+            currentTimeSec = live
+            isPlaying = false
+            isClockAdvancing = false
+            onTimeUpdate?(live, durationSec, false)
+            onClockStateChanged?(live, durationSec, false, false)
+        case .systemAppleMusic:
+            #if !targetEnvironment(simulator)
+            MPMusicPlayerController.systemMusicPlayer.pause()
+            #endif
+            isPlaying = false
+            isClockAdvancing = false
+            onTimeUpdate?(currentTimeSec, durationSec, false)
+            onClockStateChanged?(currentTimeSec, durationSec, false, false)
+        }
+    }
+
+    func seek(to seconds: Double, completion: @escaping (Double) -> Void) {
+        let clamped = max(0, min(durationSec > 0 ? durationSec : seconds, seconds))
+        switch mode {
+        case .demoClock:
+            currentTimeSec = clamped
+            demoAnchorPos = clamped
+            demoAnchorTime = CACurrentMediaTime()
+            isClockAdvancing = isPlaying
+            onTimeUpdate?(clamped, durationSec, isPlaying)
+            onClockStateChanged?(clamped, durationSec, isPlaying, true)
+            completion(clamped)
+        case .avPlayer:
+            seekGeneration &+= 1
+            let gen = seekGeneration
+            isSeekingAVPlayer = true
+            isClockAdvancing = false
+            currentTimeSec = clamped
+
+            // 跳转发起瞬间先让歌词对齐到目标位置并暂停等待音频到位，绝不在跳转缓冲期提前抢跑
+            onTimeUpdate?(clamped, durationSec, isPlaying)
+            onClockStateChanged?(clamped, durationSec, false, true)
+
+            let target = CMTime(seconds: clamped, preferredTimescale: 600)
+            guard let avPlayer = player else {
+                isSeekingAVPlayer = false
+                completion(clamped)
+                return
+            }
+            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                Task { @MainActor in
+                    guard let self, self.mode == .avPlayer, self.player === avPlayer else { return }
+                    // 连续快速点击多句歌词时丢弃被中断的旧 seek 回调
+                    guard gen == self.seekGeneration else { return }
+                    self.isSeekingAVPlayer = false
+                    guard finished else { return }
+
+                    let advancingNow = (avPlayer.timeControlStatus == .playing)
+                    self.isClockAdvancing = advancingNow
+                    let resolved = self.livePlaybackTimeSec()
+                    self.currentTimeSec = resolved
+                    self.onTimeUpdate?(resolved, self.durationSec, self.isPlaying)
+                    // 仅当 AVPlayer 已经真正 .playing 才立即启动歌词时钟；否则保持 paused 等 KVO .playing 回调零延迟触发
+                    self.onClockStateChanged?(resolved, self.durationSec, advancingNow, true)
+                    completion(resolved)
+                }
+            }
+        case .systemAppleMusic:
+            currentTimeSec = clamped
+            let now = CACurrentMediaTime()
+            systemSeekTargetSec = clamped
+            systemSeekGuardStart = now
+            systemSeekGuardUntil = now + 1.35
+            #if !targetEnvironment(simulator)
+            MPMusicPlayerController.systemMusicPlayer.currentPlaybackTime = clamped
+            #endif
+            onTimeUpdate?(clamped, durationSec, isPlaying)
+            onClockStateChanged?(clamped, durationSec, isPlaying, true)
+            completion(clamped)
+        }
+    }
+
+    func setVolume(_ value: Float) {
+        let clamped = max(0, min(1, value))
+        volume = clamped
+        player?.volume = clamped
+    }
+
+    // MARK: - System Apple Music Sync (Real iPhone · 全自动切换)
+
+    /// 检测用户是否在原生系统 Apple Music App 中主动开始了播放：
+    /// 仅在已获系统媒体库授权且 Apple Music 当前处于 `.playing` 态时自动开启联动接管，
+    /// 暂停/停止态绝不打扰 Glow Music 内的网易云/QQ/演示曲目。
+    @discardableResult
+    func probeExternalAppleMusicIfPlaying(onActivated: (() -> Void)? = nil) -> Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        let status = MPMediaLibrary.authorizationStatus()
+        appleMusicAuthorized = (status == .authorized)
+        guard appleMusicAuthorized else { return false }
+
+        let mp = MPMusicPlayerController.systemMusicPlayer
+        guard mp.playbackState == .playing, mp.nowPlayingItem != nil else {
+            return false
+        }
+
+        appleMusicSyncEnabled = true
+        onActivated?()
+        if isAppForeground {
+            startSystemAppleMusicPolling()
+        }
+        return true
+        #endif
+    }
+
+    /// 根据 App 前后台与当前场景动态调节系统 Apple Music 事件通知与低频校时间隔：
+    /// - 退后台 / 未联动：彻底停掉定时器与系统通知，杜绝后台唤醒耗电
+    /// - 切歌与播放/暂停变化：改由系统原生 Notification 0ms 瞬时推送，无需高频轮询
+    /// - 定时校时：歌词沉浸播放态 1.50s（仅校时防漂移），封面播控播放态 1.00s，暂停闲置态 3.00s
+    func updateSystemPollingProfile(isForeground: Bool, highFrequency: Bool) {
+        let wasForeground = isAppForeground
+        isAppForeground = isForeground
+        preferHighFreqPolling = highFrequency
+
+        guard appleMusicSyncEnabled, appleMusicAuthorized else {
+            stopSystemAppleMusicPolling()
+            return
+        }
+        guard isForeground else {
+            stopSystemAppleMusicPolling()
+            return
+        }
+
+        startSystemAppleMusicNotificationsIfNeeded()
+        let targetInterval: TimeInterval = recommendedSystemPollInterval()
+        if appleMusicPollTimer == nil || abs(appleMusicPollInterval - targetInterval) > 0.05 {
+            scheduleSystemAppleMusicTimer(interval: targetInterval)
+        }
+        if !wasForeground {
+            pollSystemAppleMusicOnce()
+        }
+    }
+
+    private func recommendedSystemPollInterval() -> TimeInterval {
+        if preferHighFreqPolling {
+            return 1.50
+        }
+        return isPlaying ? 1.00 : 3.00
+    }
+
+    func skipSystemAppleMusicNext() {
+        #if !targetEnvironment(simulator)
+        MPMusicPlayerController.systemMusicPlayer.skipToNextItem()
+        #endif
+    }
+
+    func skipSystemAppleMusicPrevious() {
+        #if !targetEnvironment(simulator)
+        MPMusicPlayerController.systemMusicPlayer.skipToPreviousItem()
+        #endif
+    }
+
+    func setSystemAppleMusicRepeat(_ repeatMode: RepeatMode) {
+        #if !targetEnvironment(simulator)
+        let mp = MPMusicPlayerController.systemMusicPlayer
+        switch repeatMode {
+        case .off: mp.repeatMode = .none
+        case .all: mp.repeatMode = .all
+        case .one: mp.repeatMode = .one
+        }
+        #endif
+    }
+
+    func setSystemAppleMusicShuffle(_ enabled: Bool) {
+        #if !targetEnvironment(simulator)
+        MPMusicPlayerController.systemMusicPlayer.shuffleMode = enabled ? .songs : .off
+        #endif
+    }
+
+    func adoptSystemAppleMusicControl() {
+        stopDemoTimer()
+        teardownAVPlayer()
+        mode = .systemAppleMusic
+    }
+
+    /// 站内直接唤起系统 Apple Music 无损播放器播放指定曲目（优先本机资料库 MPMediaItem，其次 Apple Music Catalog storeID）
+    func playAppleMusicTrack(
+        storeId: String?,
+        persistentId: String?,
+        title: String,
+        artist: String,
+        durationSec fallbackDuration: Double
+    ) async -> Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        var authStatus = MPMediaLibrary.authorizationStatus()
+        if authStatus == .notDetermined {
+            authStatus = await withCheckedContinuation { cont in
+                MPMediaLibrary.requestAuthorization { status in
+                    cont.resume(returning: status)
+                }
+            }
+        }
+        appleMusicAuthorized = (authStatus == .authorized)
+        guard appleMusicAuthorized else { return false }
+
+        stopDemoTimer()
+        teardownAVPlayer()
+
+        let mp = MPMusicPlayerController.systemMusicPlayer
+        var queued = false
+
+        // 1. 优先尝试匹配用户本机 Apple Music 资料库（最快且不受不同区服 Catalog ID 差异影响）
+        if let matchedItem = findLocalMediaItem(persistentId: persistentId, title: title, artist: artist) {
+            mp.setQueue(with: MPMediaItemCollection(items: [matchedItem]))
+            queued = true
+        } else if let sid = storeId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !sid.isEmpty,
+                  sid.allSatisfy(\.isNumber) {
+            // 2. 直接通过 Apple Music Catalog StoreID 排队起播在线无损流媒体
+            mp.setQueue(with: [sid])
+            queued = true
+        }
+
+        guard queued else { return false }
+
+        // 起播前设置 3.2 秒防回弹保护窗，防止系统切换期间轮询读到上一首旧曲目覆盖 UI
+        systemSeekGuardUntil = 0
+        systemPlayGuardTitle = title
+        systemPlayGuardUntil = CACurrentMediaTime() + 3.2
+
+        do {
+            try await mp.prepareToPlay()
+        } catch {
+            // 部分 iOS 版本对在线 storeID 队列偶发 prepareToPlay 报临时错误，但直接 play() 仍可正常起播；
+            // 若仍无法进入播放/缓冲态再回退跨平台音源
+            mp.play()
+            try? await Task.sleep(for: .milliseconds(450))
+            let state = mp.playbackState
+            let currentTitle = (mp.nowPlayingItem?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchedNow = !currentTitle.isEmpty && (
+                NativeLyricsMatcher.normalize(currentTitle) == NativeLyricsMatcher.normalize(title)
+                    || NativeLyricsMatcher.textSimilarity(currentTitle, title) >= 0.65
+            )
+            guard state == .playing || matchedNow else {
+                systemPlayGuardUntil = 0
+                return false
+            }
+        }
+
+        mp.play()
+        mode = .systemAppleMusic
+        durationSec = max(1, mp.nowPlayingItem?.playbackDuration ?? fallbackDuration)
+        currentTimeSec = 0
+        isPlaying = true
+        isClockAdvancing = true
+        appleMusicSyncEnabled = true
+        if isAppForeground {
+            startSystemAppleMusicNotificationsIfNeeded()
+            scheduleSystemAppleMusicTimer(interval: recommendedSystemPollInterval())
+        }
+        onTimeUpdate?(0, durationSec, true)
+        onClockStateChanged?(0, durationSec, true, true)
+        return true
+        #endif
+    }
+
+    #if !targetEnvironment(simulator)
+    private func findLocalMediaItem(persistentId: String?, title: String, artist: String) -> MPMediaItem? {
+        if let rawPid = persistentId {
+            let pidToken = rawPid.split(separator: "|").first.map(String.init) ?? rawPid
+            if let num = UInt64(pidToken), num != 0 {
+                let query = MPMediaQuery.songs()
+                query.addFilterPredicate(MPMediaPropertyPredicate(
+                    value: NSNumber(value: num),
+                    forProperty: MPMediaItemPropertyPersistentID
+                ))
+                if let hit = query.items?.first {
+                    return hit
+                }
+            }
+        }
+
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return nil }
+        let query = MPMediaQuery.songs()
+        query.addFilterPredicate(MPMediaPropertyPredicate(
+            value: cleanTitle,
+            forProperty: MPMediaItemPropertyTitle,
+            comparisonType: .equalTo
+        ))
+        guard let items = query.items, !items.isEmpty else { return nil }
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanArtist.isEmpty { return items.first }
+        if let exact = items.first(where: { item in
+            let a = (item.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return NativeLyricsMatcher.normalize(a) == NativeLyricsMatcher.normalize(cleanArtist)
+                || NativeLyricsMatcher.textSimilarity(a, cleanArtist) >= 0.55
+        }) {
+            return exact
+        }
+        return nil
+    }
+    #endif
+
+    private func startSystemAppleMusicPolling() {
+        guard isAppForeground else {
+            stopSystemAppleMusicPolling()
+            return
+        }
+        startSystemAppleMusicNotificationsIfNeeded()
+        scheduleSystemAppleMusicTimer(interval: recommendedSystemPollInterval())
+        pollSystemAppleMusicOnce()
+    }
+
+    private func startSystemAppleMusicNotificationsIfNeeded() {
+        #if !targetEnvironment(simulator)
+        guard !isObservingSystemNotifications else { return }
+        isObservingSystemNotifications = true
+        let mp = MPMusicPlayerController.systemMusicPlayer
+        mp.beginGeneratingPlaybackNotifications()
+        let nc = NotificationCenter.default
+        systemNowPlayingObserver = nc.addObserver(
+            forName: .MPMusicPlayerControllerNowPlayingItemDidChange,
+            object: mp,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.appleMusicSyncEnabled, self.isAppForeground else { return }
+                self.pollSystemAppleMusicOnce()
+            }
+        }
+        systemPlaybackStateObserver = nc.addObserver(
+            forName: .MPMusicPlayerControllerPlaybackStateDidChange,
+            object: mp,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.appleMusicSyncEnabled, self.isAppForeground else { return }
+                self.pollSystemAppleMusicOnce()
+            }
+        }
+        #endif
+    }
+
+    private func stopSystemAppleMusicNotificationsIfNeeded() {
+        if let obs = systemNowPlayingObserver {
+            NotificationCenter.default.removeObserver(obs)
+            systemNowPlayingObserver = nil
+        }
+        if let obs = systemPlaybackStateObserver {
+            NotificationCenter.default.removeObserver(obs)
+            systemPlaybackStateObserver = nil
+        }
+        #if !targetEnvironment(simulator)
+        if isObservingSystemNotifications {
+            isObservingSystemNotifications = false
+            MPMusicPlayerController.systemMusicPlayer.endGeneratingPlaybackNotifications()
+        }
+        #endif
+    }
+
+    private func scheduleSystemAppleMusicTimer(interval: TimeInterval) {
+        appleMusicPollTimer?.invalidate()
+        appleMusicPollInterval = interval
+        appleMusicPollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollSystemAppleMusicOnce()
+            }
+        }
+        appleMusicPollTimer?.tolerance = interval * 0.20
+    }
+
+    private func stopSystemAppleMusicPolling() {
+        appleMusicPollTimer?.invalidate()
+        appleMusicPollTimer = nil
+        appleMusicPollInterval = 0
+        stopSystemAppleMusicNotificationsIfNeeded()
+    }
+
+    private func pollSystemAppleMusicOnce() {
+        #if !targetEnvironment(simulator)
+        let mp = MPMusicPlayerController.systemMusicPlayer
+        guard let item = mp.nowPlayingItem else { return }
+        let playing = (mp.playbackState == .playing)
+        let rawTitle = (item.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawArtist = (item.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawAlbum = (item.albumTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle.isEmpty ? "未知歌曲" : rawTitle
+        let artist = rawArtist.isEmpty ? "未知艺人" : rawArtist
+
+        // 站内刚发起 Apple Music 点播切歌后的 3.2s 保护期内，忽略系统尚未切完前残留的上一首旧曲目快照
+        let nowMono = CACurrentMediaTime()
+        if nowMono < systemPlayGuardUntil && !systemPlayGuardTitle.isEmpty {
+            let isTargetTrack = NativeLyricsMatcher.normalize(title) == NativeLyricsMatcher.normalize(systemPlayGuardTitle)
+                || NativeLyricsMatcher.textSimilarity(title, systemPlayGuardTitle) >= 0.65
+            if isTargetTrack {
+                systemPlayGuardUntil = 0
+            } else {
+                return
+            }
+        }
+        var pos = mp.currentPlaybackTime.isFinite ? max(0, mp.currentPlaybackTime) : 0
+        let dur = item.playbackDuration.isFinite ? max(1, item.playbackDuration) : 0
+        // 非资料库 Apple Music 流媒体曲目 persistentID 可能为 0，组合标题/艺人/时长防漏切歌
+        let rawPid = String(item.persistentID)
+        let identity = "\(rawPid)|\(title)|\(artist)|\(Int(round(dur)))"
+        var artImage: UIImage?
+        if identity != lastSystemTrackIdentity {
+            systemSeekGuardUntil = 0
+            lastSystemTrackIdentity = identity
+            lastSystemArtworkLoaded = false
+            lastSystemArtworkRetryCount = 0
+            artImage = item.artwork?.image(at: CGSize(width: 600, height: 600))
+            if artImage != nil {
+                lastSystemArtworkLoaded = true
+            }
+        } else {
+            let now = CACurrentMediaTime()
+            if now < systemSeekGuardUntil {
+                let elapsed = playing ? max(0, now - systemSeekGuardStart) : 0
+                let expected = min(dur > 0 ? dur : Double.greatestFiniteMagnitude, systemSeekTargetSec + elapsed)
+                if abs(pos - expected) <= 1.2 {
+                    systemSeekGuardUntil = 0
+                } else {
+                    pos = expected
+                }
+            }
+            if !lastSystemArtworkLoaded && lastSystemArtworkRetryCount < 6 {
+                lastSystemArtworkRetryCount += 1
+                artImage = item.artwork?.image(at: CGSize(width: 600, height: 600))
+                if artImage != nil {
+                    lastSystemArtworkLoaded = true
+                }
+            }
+        }
+        if mode == .systemAppleMusic {
+            currentTimeSec = pos
+            durationSec = dur
+            isPlaying = playing
+            isClockAdvancing = playing
+        }
+        onSystemAppleMusicSnapshot?(SystemMusicSnapshot(
+            hasSession: true,
+            isPlaying: playing,
+            persistentID: identity,
+            title: title,
+            artist: artist,
+            album: rawAlbum,
+            positionSec: pos,
+            durationSec: dur,
+            artwork: artImage
+        ))
+        #endif
+    }
+
+    // MARK: - Private Helpers
+
+    private func startDemoTimer() {
+        stopDemoTimer()
+        demoTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.updateDemoClockNow()
+            }
+        }
+        demoTimer?.tolerance = 0.04
+    }
+
+    private func stopDemoTimer() {
+        demoTimer?.invalidate()
+        demoTimer = nil
+    }
+
+    private func updateDemoClockNow() {
+        guard mode == .demoClock, isPlaying else { return }
+        let elapsed = CACurrentMediaTime() - demoAnchorTime
+        let nextPos = demoAnchorPos + elapsed
+        if nextPos >= durationSec {
+            currentTimeSec = durationSec
+            isPlaying = false
+            isClockAdvancing = false
+            stopDemoTimer()
+            onTimeUpdate?(currentTimeSec, durationSec, false)
+            onClockStateChanged?(currentTimeSec, durationSec, false, false)
+            onTrackEnded?()
+        } else {
+            currentTimeSec = nextPos
+            onTimeUpdate?(currentTimeSec, durationSec, true)
+        }
+    }
+
+    private func teardownAVPlayer() {
+        timeControlStatusObserver?.invalidate()
+        timeControlStatusObserver = nil
+        if let token = timeObserverToken, let p = player {
+            p.removeTimeObserver(token)
+        }
+        timeObserverToken = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
+        if let stallObserver {
+            NotificationCenter.default.removeObserver(stallObserver)
+        }
+        stallObserver = nil
+        player?.pause()
+        player = nil
+    }
+}

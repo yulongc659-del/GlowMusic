@@ -95,11 +95,16 @@ export async function extractPaletteFromImage(imageUrl: string): Promise<Extract
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return FALLBACK_PALETTE;
-
-  ctx.drawImage(img, 0, 0, size, size);
-  const { data } = ctx.getImageData(0, 0, size, size);
+  let data: Uint8ClampedArray;
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return FALLBACK_PALETTE;
+    ctx.drawImage(img, 0, 0, size, size);
+    data = ctx.getImageData(0, 0, size, size).data;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 
   interface Sample {
     rgb: RGBColor;

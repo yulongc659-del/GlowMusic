@@ -19,6 +19,7 @@ export const LONG_NOTE_MOTION = {
   risePerGlyphSec: 0.12,
   recoveryPerGlyphSec: 0.25,
   edgeExpansionLimitPx: 4.5,
+  depthExpansionPeak: 0.07,
   hanTrackingEm: 0.105,
   englishLongNoteTrackingEm: 0.048,
   englishLongNoteGapPerInkWidth: 0.055,
@@ -59,6 +60,9 @@ export interface EngineConfig {
   longNoteScale: number;
   longNoteRiseSec: number;
   longNoteRecoverySec: number;
+  longNoteExpansionStrength?: number; // multiplier, 0 to 1.5
+  longNoteLiftStrength?: number; // multiplier, 0 to 1.5
+  longNoteShiftStrength?: number; // multiplier, 0 to 1.5
   lensSigma: number; // 0.8 - 3.0 characters
   releaseTailSec: number; // 0.3 - 2.0s
   unitReleaseSec: number; // 0.45 - 0.70s
@@ -106,6 +110,9 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   longNoteScale: 1.12,
   longNoteRiseSec: 1.40,
   longNoteRecoverySec: 2.00,
+  longNoteExpansionStrength: 1,
+  longNoteLiftStrength: 1,
+  longNoteShiftStrength: 1,
   lensSigma: 2.0,
   releaseTailSec: 1.25,
   unitReleaseSec: 0.60,

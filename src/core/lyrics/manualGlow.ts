@@ -126,20 +126,24 @@ function upgradeLineKey(key: string): string {
   }
 }
 
+export function decodeManualGlowMarks(value: unknown): TrackMarks {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).flatMap(([key, entries]) => {
+    if (!Array.isArray(entries)) return [];
+    const marks = new Map<string, ManualGlowMark>();
+    for (const mark of entries) {
+      if (typeof mark?.lineKey !== 'string' || typeof mark?.phrase !== 'string') continue;
+      const lineKey = upgradeLineKey(mark.lineKey);
+      const phrase = normalizeManualGlowText(mark.phrase);
+      marks.set(JSON.stringify([lineKey, phrase]), { lineKey, phrase });
+    }
+    return [[key, [...marks.values()]]];
+  }));
+}
+
 export function readManualGlowMarks(): TrackMarks {
   try {
-    const entries = Object.entries(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') ?? {});
-    return Object.fromEntries(entries.flatMap(([key, value]) => {
-      if (!Array.isArray(value)) return [];
-      const marks = new Map<string, ManualGlowMark>();
-      for (const mark of value) {
-        if (typeof mark?.lineKey !== 'string' || typeof mark?.phrase !== 'string') continue;
-        const lineKey = upgradeLineKey(mark.lineKey);
-        const phrase = normalizeManualGlowText(mark.phrase);
-        marks.set(JSON.stringify([lineKey, phrase]), { lineKey, phrase });
-      }
-      return [[key, [...marks.values()]]];
-    }));
+    return decodeManualGlowMarks(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}'));
   } catch {
     return {};
   }

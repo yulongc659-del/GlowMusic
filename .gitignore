@@ -1,6 +1,23 @@
 node_modules/
 dist/
 .DS_Store
+.env
+.env.*
+
+# iOS / Xcode build artifacts, user data & signing files
+ios/.build/
+ios/dist/
+**/xcuserdata/
+**/DerivedData/
+*.ipa
+*.xcarchive
+*.p12
+*.mobileprovision
+*.cer
+*.pem
+*.key
+
+# Local bridge server runtime state, cookies & caches
 server/.lyrics-cache/
 server/.smtc-cmd.txt
 server/.app-settings.json

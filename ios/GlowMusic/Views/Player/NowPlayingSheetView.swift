@@ -1,0 +1,853 @@
+import AVFoundation
+import SwiftUI
+
+/// 全屏沉浸式播放页（像素级对齐原版 Apple Music 比例与三段录屏动效）：
+/// 1) 色彩：100% 跟随当前专辑封面 6 色动态提取背景与高光
+/// 2) 录屏 1 动效：点击迷你条展开，顶部/封面区跟手下拉缩放变圆角透出背后主页并流体缩回底部迷你条
+/// 3) 录屏 2 动效：单一常驻封面 + 标题实例纯 GPU 缩放平移，居中大封面 ⇄ 左上角 76pt 小封面丝滑切换（零重影、零抽搐）
+/// 4) 录屏 3 动效：歌词模式下播放约 4 秒后自动平滑隐藏底部播控区（歌词下延铺满全屏），轻点屏幕/滑动歌词/暂停立即丝滑唤出；点任意歌词自动跳转并开始播放
+/// 5) 控件：去掉多余圆形白边，还原原版干净图标比例；保留歌词左下原生液态玻璃翻译圆钮，右上角「…」集成手动长音特效编辑器
+struct NowPlayingSheetView: View {
+    @Environment(PlayerStore.self) private var player
+    @Environment(LibraryStore.self) private var library
+
+    let onDismiss: () -> Void
+
+    @State private var isScrubbing: Bool = false
+    @State private var showQueueSheet: Bool = false
+    @State private var showManualGlowSheet: Bool = false
+    @State private var bottomControlsHeight: CGFloat = 290
+    @State private var currentRouteName: String = "iPhone"
+    @State private var currentSafeTop: CGFloat = 59
+    @State private var currentSafeBottom: CGFloat = 34
+
+    // 歌词沉浸模式：播放数秒后自动隐藏底部播控界面
+    @State private var areLyricControlsHidden: Bool = false
+    @State private var autoHideTask: Task<Void, Never>?
+    // 展开入场柔性阻尼落位：承接 Zoom 转场初段，消除展开过快与生硬感
+    @State private var hasSettledEntrance: Bool = false
+
+    private var controlsCurrentlyHidden: Bool {
+        player.showLyrics && areLyricControlsHidden
+    }
+
+    private let compactArtSide: CGFloat = 76
+    private let compactArtLeft: CGFloat = 26
+    private let compactArtTopOffset: CGFloat = 21
+
+    private var compactHeaderInsetBottom: CGFloat {
+        currentSafeTop + compactArtTopOffset + compactArtSide + 4
+    }
+
+    var body: some View {
+        GeometryReader { safeGeo in
+            let safeTop = safeGeo.safeAreaInsets.top
+            let safeBottom = safeGeo.safeAreaInsets.bottom
+
+            Color.clear
+                .ignoresSafeArea()
+                .overlay {
+                    GeometryReader { fullGeo in
+                        let screenW = max(1, fullGeo.size.width)
+                        let screenH = max(1, fullGeo.size.height)
+
+                        // 精确计算封面模式与歌词模式的确定性几何坐标（单一常驻视图纯 GPU 矩阵过渡，杜绝 matchedGeometryEffect 越界抽搐与双标题重影）
+                        let controlsBottomPad = max(12, safeBottom + 4)
+                        let controlsTopY = screenH - controlsBottomPad - bottomControlsHeight
+                        let expandedMetaH: CGFloat = 54
+                        let expandedMetaY = controlsTopY - 18 - expandedMetaH
+                        let expandedMetaCenterY = expandedMetaY + expandedMetaH * 0.5
+
+                        let coverTopLimit = safeTop + 26
+                        let coverBottomLimit = expandedMetaY - 18
+                        let availableCoverH = max(180, coverBottomLimit - coverTopLimit)
+                        let largeArtSide = min(screenW - 52, min(350, availableCoverH - 12))
+                        let largeCenterX = screenW * 0.5
+                        let largeCenterY = coverTopLimit + availableCoverH * 0.5
+
+                        let compactArtY = safeTop + compactArtTopOffset
+                        let compactCenterX = compactArtLeft + compactArtSide * 0.5
+                        let compactCenterY = compactArtY + compactArtSide * 0.5
+                        let compactScale = compactArtSide / max(1, largeArtSide)
+                        let artScale: CGFloat = player.showLyrics ? compactScale : (player.isPlaying ? 1.0 : 0.85)
+                        let artCornerRadius: CGFloat = player.showLyrics ? (11.0 / max(0.1, compactScale)) : 12.0
+
+                        let compactMetaX = compactArtLeft + compactArtSide + 14
+                        let compactMetaW = max(120, screenW - compactMetaX - 20)
+                        let expandedMetaX: CGFloat = 28
+                        let expandedMetaW = max(120, screenW - 56)
+                        let metaW = player.showLyrics ? compactMetaW : expandedMetaW
+                        let metaCenterX = (player.showLyrics ? compactMetaX : expandedMetaX) + metaW * 0.5
+                        let metaCenterY = player.showLyrics ? compactCenterY : expandedMetaCenterY
+                        let topBarHitHeight = compactArtY + compactArtSide + 8
+
+                        ZStack {
+                            // 底层：专辑封面动态取色 6 色流体背景（仅前台封面播放态流动；进入歌词模式/暂停/退后台自动停止重绘，杜绝双流体烧 GPU）
+                            FluidAlbumBackgroundView(
+                                palette: player.albumPalette,
+                                isAnimating: !player.showLyrics && player.isPlaying && player.isAppForeground
+                            )
+
+                            // 中层：原生 Metal 120Hz（默认） / WebGL2 兼容逐字歌词舞台（不透明直通硬件合成，单实例保活零重载；
+                            // 顶部/底部歌词柔化避让直接由着色器内置 edgeMask 零开销完成）
+                            LyricStageWebView(controller: player.stage, backend: player.stageRendererBackend)
+                                .frame(width: screenW, height: screenH)
+                                .opacity(player.showLyrics ? 1.0 : 0.0)
+                                .allowsHitTesting(player.showLyrics)
+                                .animation(.easeInOut(duration: 0.28), value: player.showLyrics)
+
+                            // 前景层：顶部抓手 + 底部固定播控 + 单一常驻封面与抬头几何层
+                            // 下拉收起完全交由 iOS 26 原生 Zoom 转场接管；点击顶部横条可直接平滑收回播放页
+                            ZStack(alignment: .topLeading) {
+                                // 顶部抬头空白区：沉浸隐藏态轻点可唤出播控，向下划直接走系统原生 Zoom 收起
+                                Color.clear
+                                    .frame(width: screenW, height: topBarHitHeight)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if controlsCurrentlyHidden {
+                                            revealControlsAndResetTimer()
+                                        }
+                                    }
+
+                                // 底部固定 chrome：歌词左下翻译玻璃圆钮 / 词源胶囊 + 持久播控面板（切换封面↔歌词时纹丝不动）
+                                VStack(spacing: 0) {
+                                    Spacer(minLength: 0)
+
+                                    // 仅在播控可见时挂载液态玻璃翻译圆钮；自动隐藏后彻底移出视图树，杜绝隐藏态 .glassEffect 继续对 60fps WebGL2 做实时背景回读
+                                    if player.showLyrics && !controlsCurrentlyHidden {
+                                        lyricOverlayChrome
+                                            .offset(y: hasSettledEntrance ? 0 : 24)
+                                            .opacity(hasSettledEntrance ? 1.0 : 0.0)
+                                            .transition(.opacity.combined(with: .offset(y: 22)))
+                                    }
+
+                                    bottomControlsPanel
+                                        .padding(.horizontal, 28)
+                                        .padding(.bottom, controlsBottomPad)
+                                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                                            if abs(h - bottomControlsHeight) >= 2 {
+                                                bottomControlsHeight = h
+                                                syncStageLayoutInsets()
+                                            }
+                                        }
+                                        .offset(y: controlsCurrentlyHidden ? 44 : (hasSettledEntrance ? 0 : 34))
+                                        .opacity(controlsCurrentlyHidden ? 0.0 : (hasSettledEntrance ? 1.0 : 0.0))
+                                        .allowsHitTesting(!controlsCurrentlyHidden)
+                                        .animation(.spring(duration: 0.38, bounce: 0.04), value: controlsCurrentlyHidden)
+                                        .animation(.spring(duration: 0.58, bounce: 0.05), value: hasSettledEntrance)
+                                }
+                                .frame(width: screenW, height: screenH)
+
+                                // 单一常驻专辑封面：居中 350pt ⇄ 左上角 76pt（纯 GPU scale + position 过渡，零重影零抽搐；
+                                // 轻点切换封面/歌词，向下滑动不拦截、直接触发系统原生 Zoom 缩回底部液态玻璃条）
+                                if let track = player.currentTrack {
+                                    ArtworkImageView(
+                                        urlString: track.artworkUrl,
+                                        preloadedImage: player.currentArtworkImage,
+                                        cornerRadius: 0,
+                                        bridgeBaseURL: player.bridgeBaseURL
+                                    )
+                                    .frame(width: largeArtSide, height: largeArtSide)
+                                    .clipShape(RoundedRectangle(cornerRadius: artCornerRadius, style: .continuous))
+                                    // 将阴影挂在底层几何形状上走硬件 shadowPath，避免在 1050×1050 裁剪图上触发高开销离屏阴影光栅化
+                                    .background(
+                                        RoundedRectangle(cornerRadius: artCornerRadius, style: .continuous)
+                                            .fill(Color.black.opacity(0.24))
+                                            .shadow(
+                                                color: Color.black.opacity(player.showLyrics ? 0.28 : (player.isPlaying ? 0.42 : 0.22)),
+                                                radius: player.showLyrics ? 14 : (player.isPlaying ? 22 : 14),
+                                                y: player.showLyrics ? 6 : (player.isPlaying ? 12 : 5)
+                                            )
+                                    )
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        withAnimation(.spring(duration: 0.44, bounce: 0.04)) {
+                                            player.showLyrics.toggle()
+                                        }
+                                    }
+                                    .scaleEffect(artScale * (hasSettledEntrance ? 1.0 : 0.90), anchor: .center)
+                                    .opacity(hasSettledEntrance ? 1.0 : 0.72)
+                                    .position(
+                                        x: player.showLyrics ? compactCenterX : largeCenterX,
+                                        y: (player.showLyrics ? compactCenterY : largeCenterY) + (hasSettledEntrance ? 0 : 28)
+                                    )
+                                    .animation(.spring(duration: 0.44, bounce: 0.04), value: player.showLyrics)
+                                    .animation(.spring(duration: 0.42, bounce: 0.14), value: player.isPlaying)
+                                    .animation(.spring(duration: 0.58, bounce: 0.07), value: hasSettledEntrance)
+
+                                    // 单一常驻歌名 + 歌手 + ★ / … 抬头行（文字使用纯 GPU scale 缩放，杜绝重影与折行抖动）
+                                    HStack(alignment: .center, spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(track.title)
+                                                .font(.system(size: 20, weight: .bold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                            Text(track.artist)
+                                                .font(.system(size: 17))
+                                                .foregroundStyle(.white.opacity(0.70))
+                                                .lineLimit(1)
+                                        }
+                                        .scaleEffect(player.showLyrics ? 0.86 : 1.0, anchor: .leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                        headerAccessoryButtons(track: track)
+                                    }
+                                    .frame(width: metaW, height: expandedMetaH)
+                                    .opacity(hasSettledEntrance ? 1.0 : 0.0)
+                                    .position(x: metaCenterX, y: metaCenterY + (hasSettledEntrance ? 0 : 22))
+                                    .animation(.spring(duration: 0.44, bounce: 0.04), value: player.showLyrics)
+                                    .animation(.spring(duration: 0.56, bounce: 0.05), value: hasSettledEntrance)
+                                }
+                                // 顶部横条抓手置顶最前层，放大命中区（140×28pt）且不受底层手势拦截，轻点即刻平滑收回播放页
+                                topGrabberBar
+                                    .position(x: screenW * 0.5, y: safeTop + 9)
+                                    .zIndex(20)
+                            }
+                            .frame(width: screenW, height: screenH)
+
+                            // 临时轻提示胶囊
+                            if let banner = player.statusBanner {
+                                VStack {
+                                    Text(banner)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .glassEffect(.regular, in: .capsule)
+                                        .padding(.top, safeTop + 44)
+                                    Spacer()
+                                }
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                                .allowsHitTesting(false)
+                            }
+                        }
+                        .frame(width: screenW, height: screenH)
+                    }
+                    .ignoresSafeArea()
+                }
+                .onAppear {
+                    currentSafeTop = safeTop
+                    currentSafeBottom = safeBottom
+                    areLyricControlsHidden = false
+                    hasSettledEntrance = false
+                    wireCanvasTapInteraction()
+                    player.setStageVisualVisible(player.showLyrics)
+                    refreshAutoHideState()
+                    withAnimation(.spring(duration: 0.58, bounce: 0.06)) {
+                        hasSettledEntrance = true
+                    }
+                    // 避免在 Zoom 展开动画第 1 帧查询音频路由引起掉帧
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(180))
+                        guard player.isPlayerExpanded else { return }
+                        updateAudioRouteName()
+                        syncStageLayoutInsets()
+                    }
+                }
+                .onDisappear {
+                    player.setStageVisualVisible(false)
+                    cancelAutoHideTask()
+                    areLyricControlsHidden = false
+                    hasSettledEntrance = false
+                }
+                .onChange(of: safeTop) { _, newTop in
+                    if abs(newTop - currentSafeTop) >= 1 {
+                        currentSafeTop = newTop
+                        syncStageLayoutInsets()
+                    }
+                }
+                .onChange(of: safeBottom) { _, newBot in
+                    if abs(newBot - currentSafeBottom) >= 1 {
+                        currentSafeBottom = newBot
+                        syncStageLayoutInsets()
+                    }
+                }
+                .onChange(of: player.showLyrics) { _, lyricsOn in
+                    player.setStageVisualVisible(lyricsOn)
+                    if !lyricsOn {
+                        cancelAutoHideTask()
+                        areLyricControlsHidden = false
+                    } else {
+                        revealControlsAndResetTimer()
+                    }
+                    syncStageLayoutInsets()
+                }
+                .onChange(of: player.isPlaying) { _, playing in
+                    if !playing {
+                        cancelAutoHideTask()
+                        withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
+                            areLyricControlsHidden = false
+                        }
+                        syncStageLayoutInsets()
+                    } else {
+                        refreshAutoHideState()
+                    }
+                }
+                .onChange(of: player.isBrowsingLyrics) { _, browsing in
+                    if !browsing {
+                        refreshAutoHideState()
+                    }
+                }
+                .onChange(of: showQueueSheet) { _, open in
+                    if open { revealControlsAndPauseAutoHide() } else { refreshAutoHideState() }
+                }
+                .onChange(of: showManualGlowSheet) { _, open in
+                    if open { revealControlsAndPauseAutoHide() } else { refreshAutoHideState() }
+                }
+                .onChange(of: areLyricControlsHidden) { _, _ in
+                    syncStageLayoutInsets()
+                }
+                .sheet(isPresented: $showQueueSheet) {
+                    QueueSheetView()
+                        .preferredColorScheme(.dark)
+                }
+                .sheet(isPresented: $showManualGlowSheet) {
+                    ManualGlowEditorSheet()
+                        .preferredColorScheme(.dark)
+                }
+        }
+        // 在独立 fullScreenCover 内显式锁定暗色，既不影响底层浅色 TabView，又让顶部时间/电量/信号状态栏图标自动呈清晰纯白色
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - 顶部下拉抓手（原版紧贴状态栏下方）
+
+    private var topGrabberBar: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.55)
+            dismissWithFluidAnimation()
+        } label: {
+            Capsule()
+                .fill(Color.white.opacity(0.42))
+                .frame(width: 38, height: 4.5)
+                .frame(width: 140, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(AppleMusicPressScaleStyle())
+        .accessibilityLabel("收回播放页")
+    }
+
+    // MARK: - 歌词区左下角悬浮原生液态玻璃翻译开关（保留原版图 1 液态玻璃圆钮，自动隐藏时同步淡出）
+
+    private var lyricOverlayChrome: some View {
+        VStack(spacing: 8) {
+            if let err = player.stageErrorCode {
+                Text("歌词舞台异常：\(err)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .glassEffect(.regular.tint(.orange.opacity(0.55)), in: .capsule)
+            }
+            HStack {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        player.toggleTranslation()
+                    }
+                    revealControlsAndResetTimer()
+                } label: {
+                    ZStack {
+                        if player.showTranslation {
+                            Circle()
+                                .fill(Color.white.opacity(0.90))
+                        }
+                        Image(systemName: "translate")
+                            .font(.system(size: 16.5, weight: .medium))
+                            .foregroundStyle(player.showTranslation ? Color.black.opacity(0.74) : Color.white)
+                    }
+                    .frame(width: 38, height: 38)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.clear.interactive(), in: .circle)
+                .accessibilityLabel("切换歌词翻译")
+
+                Spacer()
+
+                if !player.lyricSourceLabel.isEmpty {
+                    Text(player.lyricSourceLabel)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.13))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                                )
+                        )
+                }
+            }
+            .padding(.horizontal, 26)
+            .padding(.bottom, 22)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: - 顶部右侧 ☆ 收藏 & … 菜单（干净无圈图标，菜单内置「手动长音特效」）
+
+    private func headerAccessoryButtons(track: TrackItem) -> some View {
+        let fav = library.isFavorite(track)
+        return HStack(spacing: 4) {
+            AppleMusicCleanIconButton(
+                systemImage: fav ? "star.fill" : "star",
+                iconFont: .system(size: 19, weight: .medium),
+                foreground: fav ? .white : .white.opacity(0.86),
+                hitSize: 38
+            ) {
+                library.toggleFavorite(track)
+                revealControlsAndResetTimer()
+            }
+            .accessibilityLabel(fav ? "取消收藏" : "收藏歌曲")
+
+            Menu {
+                Button {
+                    showManualGlowSheet = true
+                } label: {
+                    Label("手动长音特效...", systemImage: "sparkles")
+                }
+
+                Divider()
+
+                Menu("切换词源（当前：\(player.bridgeSettings.lyricSourcePref.shortLabel)）") {
+                    ForEach(LyricSourcePref.allCases) { pref in
+                        Button {
+                            player.bridgeSettings.lyricSourcePref = pref
+                            player.saveLocalLyricPreferences()
+                            Task {
+                                await player.updateBridgeSettings(["lyricSourcePref": pref.rawValue])
+                                player.fetchLyricsForTrack(track, force: true)
+                            }
+                        } label: {
+                            Label(
+                                pref.label,
+                                systemImage: player.bridgeSettings.lyricSourcePref == pref ? "checkmark" : "text.quote"
+                            )
+                        }
+                    }
+                }
+
+                Button {
+                    player.fetchLyricsForTrack(track, force: true)
+                } label: {
+                    Label("重新强制匹配歌词", systemImage: "arrow.clockwise")
+                }
+
+                Button {
+                    player.toggleTranslation()
+                } label: {
+                    Label(player.showTranslation ? "隐藏歌词翻译" : "显示歌词翻译", systemImage: "translate")
+                }
+
+                Divider()
+
+                Button {
+                    dismissWithFluidAnimation()
+                } label: {
+                    Label("收起到主界面", systemImage: "chevron.down")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(width: 38, height: 38)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多选项")
+        }
+    }
+
+    // MARK: - 底部播控区（严格对齐原版比例，去掉多余圆形白边）
+
+    private var bottomControlsPanel: some View {
+        VStack(spacing: 0) {
+            // 1. 独立子视图进度条（像素级对齐原版 Apple Music 纵向比例：进度条居中 ~64% 屏高）
+            NowPlayingProgressScrubber(
+                isScrubbing: $isScrubbing,
+                isVisible: !controlsCurrentlyHidden,
+                onInteractionBegan: { cancelAutoHideTask() },
+                onInteractionEnded: { refreshAutoHideState() }
+            )
+
+            // 2. 上一首 / 播放暂停 / 下一首（原版干净白色大图标，上下留足呼吸间距）
+            HStack(spacing: 52) {
+                AppleMusicCleanIconButton(
+                    systemImage: "backward.fill",
+                    iconFont: .system(size: 29, weight: .semibold),
+                    foreground: .white,
+                    hitSize: 54
+                ) {
+                    player.previousTrack()
+                    revealControlsAndResetTimer()
+                }
+                .accessibilityLabel("上一首")
+
+                AppleMusicCleanIconButton(
+                    systemImage: player.isPlaying ? "pause.fill" : "play.fill",
+                    iconFont: .system(size: 40, weight: .bold),
+                    foreground: .white,
+                    hitSize: 64
+                ) {
+                    player.togglePlayPause()
+                    revealControlsAndResetTimer()
+                }
+                .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+
+                AppleMusicCleanIconButton(
+                    systemImage: "forward.fill",
+                    iconFont: .system(size: 29, weight: .semibold),
+                    foreground: .white,
+                    hitSize: 54
+                ) {
+                    player.nextTrack()
+                    revealControlsAndResetTimer()
+                }
+                .accessibilityLabel("下一首")
+            }
+            .padding(.top, 22)
+
+            // 3. 音量条
+            volumeControlBar
+                .padding(.top, 30)
+
+            // 4. 底部三功能键：歌词开关 / AirPlay / 待播队列（干净无白边，歌词激活态采用原版白底反色圆点）
+            VStack(spacing: 3) {
+                HStack {
+                    AppleMusicCleanIconButton(
+                        systemImage: "quote.bubble.fill",
+                        iconFont: .system(size: 19, weight: .medium),
+                        foreground: .white.opacity(0.82),
+                        hitSize: 44,
+                        isSolidPillActive: player.showLyrics
+                    ) {
+                        withAnimation(.spring(duration: 0.44, bounce: 0.04)) {
+                            player.showLyrics.toggle()
+                        }
+                    }
+                    .accessibilityLabel(player.showLyrics ? "隐藏歌词" : "显示歌词")
+
+                    Spacer()
+
+                    AirPlayCleanButton(hitSize: 44)
+
+                    Spacer()
+
+                    AppleMusicCleanIconButton(
+                        systemImage: "list.bullet",
+                        iconFont: .system(size: 20, weight: .medium),
+                        foreground: .white.opacity(0.84),
+                        hitSize: 44,
+                        badgeImage: player.isShuffled ? "shuffle" : nil
+                    ) {
+                        showQueueSheet = true
+                    }
+                    .accessibilityLabel("待播队列")
+                }
+                .padding(.horizontal, 18)
+
+                Text(currentRouteName)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.56))
+                    .lineLimit(1)
+            }
+            .padding(.top, 16)
+        }
+    }
+
+    private var volumeControlBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "speaker.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.60))
+
+            GeometryReader { volGeo in
+                let w = max(1, volGeo.size.width)
+                let ratio = CGFloat(min(1, max(0, player.volume)))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.24))
+                        .frame(height: 5.5)
+                    Capsule()
+                        .fill(Color.white.opacity(0.86))
+                        .frame(width: w * ratio, height: 5.5)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            cancelAutoHideTask()
+                            let r = Float(min(1, max(0, val.location.x / w)))
+                            player.updateVolume(r)
+                        }
+                        .onEnded { _ in
+                            refreshAutoHideState()
+                        }
+                )
+            }
+            .frame(height: 18)
+
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.60))
+        }
+    }
+
+    // MARK: - 自动隐藏 / 轻触唤出逻辑（还原原版 Apple Music 录屏）
+
+    private func wireCanvasTapInteraction() {
+        player.stage.onCanvasTap = {
+            if controlsCurrentlyHidden {
+                revealControlsAndResetTimer()
+            } else if player.showLyrics && player.isPlaying {
+                // 播控可见时轻点歌词区重置自动隐藏倒计时
+                refreshAutoHideState()
+            }
+        }
+        player.stage.onScrollControlsVisibilityChanged = { shouldHide in
+            guard player.isPlayerExpanded, player.showLyrics else { return }
+            if shouldHide {
+                // 向下翻看后续歌词：平滑隐去底部播控（绝不呼出），对齐原版 Apple Music 录屏
+                cancelAutoHideTask()
+                if !areLyricControlsHidden {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+                        areLyricControlsHidden = true
+                    }
+                    syncStageLayoutInsets()
+                }
+            } else {
+                // 向上回翻前面歌词：呼出底部播控并重置自动隐藏计时
+                revealControlsAndResetTimer()
+            }
+        }
+    }
+
+    private func revealControlsAndResetTimer() {
+        cancelAutoHideTask()
+        if areLyricControlsHidden {
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                areLyricControlsHidden = false
+            }
+            syncStageLayoutInsets()
+        }
+        refreshAutoHideState()
+    }
+
+    private func revealControlsAndPauseAutoHide() {
+        cancelAutoHideTask()
+        if areLyricControlsHidden {
+            withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
+                areLyricControlsHidden = false
+            }
+            syncStageLayoutInsets()
+        }
+    }
+
+    private func refreshAutoHideState() {
+        cancelAutoHideTask()
+        guard player.isPlayerExpanded,
+              player.showLyrics,
+              player.isPlaying,
+              !isScrubbing,
+              !player.isBrowsingLyrics,
+              !showQueueSheet,
+              !showManualGlowSheet else {
+            return
+        }
+
+        autoHideTask = Task {
+            try? await Task.sleep(for: .seconds(4.0))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard player.isPlayerExpanded,
+                      player.showLyrics,
+                      player.isPlaying,
+                      !isScrubbing,
+                      !player.isBrowsingLyrics,
+                      !showQueueSheet,
+                      !showManualGlowSheet else { return }
+                withAnimation(.spring(response: 0.46, dampingFraction: 0.88)) {
+                    areLyricControlsHidden = true
+                }
+                syncStageLayoutInsets()
+            }
+        }
+    }
+
+    private func cancelAutoHideTask() {
+        autoHideTask?.cancel()
+        autoHideTask = nil
+    }
+
+    private func dismissWithFluidAnimation() {
+        cancelAutoHideTask()
+        // 直接交由 iOS 26 原生 .navigationTransition(.zoom) 执行 120Hz 液态玻璃卡片缩回动画
+        onDismiss()
+    }
+
+    private func syncStageLayoutInsets() {
+        // 顶部严格对齐确定性的 76×76 紧凑抬头下缘（永不因模式切换或播控显隐跳变导致歌词锚点乱跳）；
+        // 底部由 Codex WebGL2 着色器内置 uGlyphEdgeMask 零开销裁切：播控显示时避开底部面板 + 翻译圆钮/词源胶囊（+56pt），隐藏后铺满全屏
+        let topInset = max(120, compactHeaderInsetBottom)
+        let bottomInset: CGFloat = controlsCurrentlyHidden
+            ? max(24, currentSafeBottom + 16)
+            : max(290, bottomControlsHeight + 66)
+        player.updateStageInsets(top: topInset, bottom: bottomInset)
+    }
+
+    private func updateAudioRouteName() {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        if let first = outputs.first, !first.portName.isEmpty {
+            currentRouteName = first.portName
+        } else {
+            currentRouteName = "iPhone"
+        }
+    }
+}
+
+/// 独立播放进度条子视图（对齐原版 Apple Music 交互）：
+/// - 仅支持横向相对拖动，彻底去掉单点跳转，避免听歌时误触进度条跳歌；
+/// - 拖动期间实时同步逐字歌词高亮与滚动锚点，松手才真正提交音频 seek；
+/// - 将高频变化的 `player.currentTimeSec` 订阅严格限制在本局部视图内，避免整页重算。
+private struct NowPlayingProgressScrubber: View {
+    @Environment(PlayerStore.self) private var player
+
+    @Binding var isScrubbing: Bool
+    let isVisible: Bool
+    let onInteractionBegan: () -> Void
+    let onInteractionEnded: () -> Void
+
+    @State private var scrubPositionSec: Double = 0
+    @State private var scrubStartSec: Double = 0
+    @State private var scrubStartTranslationX: CGFloat = 0
+    @State private var hasRejectedCurrentDrag: Bool = false
+    @State private var hasHitBoundaryHaptic: Bool = false
+    @State private var frozenTimeSec: Double = 0
+
+    var body: some View {
+        let dur = max(1.0, player.durationSec)
+        let liveSec: Double = isVisible ? player.currentTimeSec : frozenTimeSec
+        let shown = isScrubbing ? scrubPositionSec : liveSec
+        let progress = min(1.0, max(0.0, shown / dur))
+
+        VStack(spacing: 5) {
+            GeometryReader { barGeo in
+                let w = max(1, barGeo.size.width)
+                let barHeight: CGFloat = isScrubbing ? 12.5 : 7.0
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(isScrubbing ? 0.28 : 0.22))
+                        .frame(height: barHeight)
+                    Capsule()
+                        .fill(Color.white.opacity(isScrubbing ? 0.98 : 0.80))
+                        .frame(width: max(0, w * progress), height: barHeight)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 6, coordinateSpace: .local)
+                        .onChanged { val in
+                            if hasRejectedCurrentDrag { return }
+
+                            if !isScrubbing {
+                                let absX = abs(val.translation.width)
+                                let absY = abs(val.translation.height)
+                                // 纵向擦碰直接忽略，只有明确横向拖动才进入进度条拖控
+                                if absY > absX * 1.35 {
+                                    hasRejectedCurrentDrag = true
+                                    return
+                                }
+                                isScrubbing = true
+                                scrubStartSec = liveSec
+                                scrubStartTranslationX = val.translation.width
+                                scrubPositionSec = liveSec
+                                hasHitBoundaryHaptic = false
+                                onInteractionBegan()
+                                player.beginProgressScrubbing(initialSeconds: liveSec)
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.65)
+                            }
+
+                            let deltaX = val.translation.width - scrubStartTranslationX
+                            let rawTarget = scrubStartSec + Double(deltaX / w) * dur
+                            let clamped = min(dur, max(0, rawTarget))
+
+                            // 拖到 0:00 或曲尾边界后自动重锚，反方向回拉零死区并给轻触反馈
+                            if rawTarget <= 0 {
+                                scrubStartSec = 0
+                                scrubStartTranslationX = val.translation.width
+                                if !hasHitBoundaryHaptic {
+                                    hasHitBoundaryHaptic = true
+                                    UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
+                                }
+                            } else if rawTarget >= dur {
+                                scrubStartSec = dur
+                                scrubStartTranslationX = val.translation.width
+                                if !hasHitBoundaryHaptic {
+                                    hasHitBoundaryHaptic = true
+                                    UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
+                                }
+                            } else {
+                                hasHitBoundaryHaptic = false
+                            }
+
+                            scrubPositionSec = clamped
+                            player.previewProgressScrub(to: clamped)
+                        }
+                        .onEnded { val in
+                            if hasRejectedCurrentDrag {
+                                hasRejectedCurrentDrag = false
+                                return
+                            }
+                            guard isScrubbing else { return }
+
+                            let deltaX = val.translation.width - scrubStartTranslationX
+                            let target = min(dur, max(0, scrubStartSec + Double(deltaX / w) * dur))
+                            scrubPositionSec = target
+                            frozenTimeSec = target
+                            isScrubbing = false
+                            hasHitBoundaryHaptic = false
+                            player.endProgressScrubbing(commitSeconds: target)
+                            onInteractionEnded()
+                        }
+                )
+            }
+            .frame(height: 26)
+            .animation(.spring(response: 0.25, dampingFraction: 0.80), value: isScrubbing)
+
+            HStack {
+                Text(formatTimeCode(shown))
+                Spacer()
+                if !player.qualityBadge.isEmpty {
+                    Text(player.qualityBadge)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                }
+                Spacer()
+                Text("-\(formatTimeCode(max(0, dur - shown)))")
+            }
+            .font(.system(size: 12, weight: .medium).monospacedDigit())
+            .foregroundStyle(.white.opacity(isScrubbing ? 0.90 : 0.62))
+            .offset(y: isScrubbing ? 1.5 : 0)
+            .animation(.spring(response: 0.25, dampingFraction: 0.80), value: isScrubbing)
+        }
+        .onChange(of: isVisible) { _, visible in
+            if !visible {
+                frozenTimeSec = player.currentTimeSec
+            }
+        }
+        .onDisappear {
+            hasRejectedCurrentDrag = false
+            hasHitBoundaryHaptic = false
+            if isScrubbing {
+                isScrubbing = false
+                player.endProgressScrubbing(commitSeconds: nil)
+                onInteractionEnded()
+            }
+        }
+    }
+}

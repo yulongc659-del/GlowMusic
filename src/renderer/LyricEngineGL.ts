@@ -1,18 +1,28 @@
 import {
-  ENGLISH_LONG_NOTE_WAVE,
+  DEFAULT_ENGINE_CONFIG,
   LONG_NOTE_MOTION,
   MIN_ENGLISH_LONG_NOTE_DURATION_SEC,
+  ENGLISH_LONG_NOTE_WAVE,
   ORDINARY_LYRIC_LIFT,
   getEnglishLongNoteMotion,
   type EngineConfig,
 } from '../core/config';
 import { FALLBACK_PALETTE } from '../core/colorExtractor';
 import {
+  ENGLISH_DEPTH_LEAD_SEC, englishDepthSettleTime, layoutEnglishDepth,
+  limitEnglishDepth, sampleEnglishDepthFrame, sampleEnglishDepthGlyph,
+  type EnglishDepthFrame, type EnglishDepthLayout,
+} from '../core/engine/englishDepth';
+import { depthForInkGrowth, GLYPH_PERSPECTIVE_PX } from '../core/engine/glyphDepth';
+import {
+  createHanDepth, HAN_DEPTH_LEAD_SEC, HAN_DEPTH_BUDGET_SHARE, layoutHanRowDepth, sampleHanDepth, sampleHanGlow, type HanDepth,
+} from '../core/engine/hanDepth';
+import {
   buildLongNoteLensPath,
   describeLongNoteUnit,
   resolveLineLongNoteUnits,
   sampleDampedLensCursor,
-  sampleEnglishLongNoteGlyph,
+  sampleEnglishLongNoteGlow,
   sampleEnglishLongNoteWave,
   sampleLongNoteExpansion,
   sampleLongNoteGlowEnvelope,
@@ -29,10 +39,11 @@ import {
 import type { CascadeSpringScrollEngine, InterludeScrollFocus, LineSpringState } from '../core/engine/physics';
 import type { ManualGlowGlyphs } from '../core/lyrics/manualGlow';
 import type { ExtractedPalette, LyricLine, LyricSyllable, RGBColor } from '../core/lyrics/types';
-import { GLYPH_FONT_FAMILY, GlyphAtlasGL, type GlyphMetric, type GlyphRequest } from './GlyphAtlasGL';
+import { getGlyphFont, GlyphAtlasGL, type GlyphMetric, type GlyphRequest } from './GlyphAtlasGL';
 
 import fullVertSrc from './shaders/fullscreen.vert.glsl?raw';
 import fluidFragSrc from './shaders/fluid.frag.glsl?raw';
+import fluidCompositeFragSrc from './shaders/fluidComposite.frag.glsl?raw';
 import glyphVertSrc from './shaders/glyph.vert.glsl?raw';
 import glyphFragSrc from './shaders/glyph.frag.glsl?raw';
 import downFragSrc from './shaders/kawaseDown.frag.glsl?raw';
@@ -55,19 +66,25 @@ interface LaidOutChar {
 interface LaidOutLongNote extends LongNoteTiming {
   lensPath: LensKnot[];
   englishWave?: LongNoteUnit['englishWave'];
+  englishDepth?: EnglishDepthLayout;
+  glyphCount: number;
   manual?: boolean;
 }
 
 interface LongNoteLayoutEntry {
   unit: LaidOutLongNote;
   centerTimes: number[];
-  glyphCount: number;
+  englishCenters: number[];
 }
 
 interface LaidOutNoteGlyph extends LongNoteTiming, EnglishLongNoteGlyphFrame {
   unit: LaidOutLongNote;
   index: number;
+  centerX: number;
   inkWidth: number;
+  hanDepth?: HanDepth;
+  frameDepthPx: number;
+  frameShiftX: number;
   frameExtraWidth: number;
   frameContour: number;
 }
@@ -76,7 +93,6 @@ interface LaidOutExpansionRow {
   chars: LaidOutChar[];
   /** Each entry caps the total added ink width across a gap. */
   gapLimits: number[];
-  hasManualNotes: boolean;
 }
 
 interface LaidOutSyllable {
@@ -162,13 +178,103 @@ function groupLyricsForWrap(spans: readonly MeasuredLyricSpan[]): LyricWrapGroup
   return groups;
 }
 
+const CLOSING_PUNCTUATION = /^[,.;:!?%…，。；：！？、）】》」』”’]/u;
+
+const MOBILE_ENGLISH_TRACKING_EM = 0.014;
+const KERNED_PAIR_GROWTH_LIMIT_PX = 2.5;
+
+function measureMobileEnglishWord(
+  items: readonly MeasuredLyricSpan[],
+  ctx: CanvasRenderingContext2D,
+  fontSize: number
+): void {
+  const maxTightening = fontSize * 0.036;
+  const minInkGap = fontSize * 0.026;
+  const tracking = fontSize * MOBILE_ENGLISH_TRACKING_EM;
+  let previous: { glyph: LaidOutChar; metrics: TextMetrics } | undefined;
+
+  // Kerning follows the whole word, including across authored timing spans.
+  for (const item of items) {
+    for (const glyph of item.chars) {
+      const metrics = ctx.measureText(glyph.char);
+      glyph.advance = metrics.width;
+      if (previous) {
+        const naturalAdvance = ctx.measureText(previous.glyph.char + glyph.char).width - metrics.width;
+        const naturalGap = naturalAdvance - previous.metrics.actualBoundingBoxRight - metrics.actualBoundingBoxLeft;
+        const tightening = Math.min(maxTightening, Math.max(0, naturalGap - minInkGap));
+        previous.glyph.advance = Math.max(1, naturalAdvance - tightening) + tracking;
+      }
+      previous = { glyph, metrics };
+    }
+  }
+
+  for (const item of items) {
+    let width = 0;
+    for (const glyph of item.chars) {
+      glyph.offsetX = width;
+      width += glyph.advance;
+    }
+    item.width = width;
+  }
+}
+
+function groupMobileWrapItems(
+  groups: readonly LyricWrapGroup[],
+  ctx: CanvasRenderingContext2D,
+  fontSize: number
+): LyricWrapGroup[] {
+  const result: LyricWrapGroup[] = [];
+  for (const group of groups) {
+    if (group.englishWord) {
+      measureMobileEnglishWord(group.items, ctx, fontSize);
+      result.push({ ...group, items: [...group.items] });
+      continue;
+    }
+
+    for (const span of group.items) {
+      for (let index = 0; index < span.chars.length; index++) {
+        const glyph = sliceMeasuredLyricSpan(span, index, index + 1);
+        const char = glyph.chars[0].char;
+        const previous = result.at(-1);
+        const last = previous?.items.at(-1);
+        if (/^\s$/u.test(char)) {
+          if (last) last.trailSpace += glyph.width + glyph.trailSpace;
+          continue;
+        }
+        if (previous && !last?.trailSpace && CLOSING_PUNCTUATION.test(char)) {
+          previous.items.push(glyph);
+        } else {
+          result.push({ englishWord: false, items: [glyph] });
+        }
+      }
+    }
+  }
+  return result;
+}
+
+function rowUnits(char: LaidOutChar): number {
+  if (/[\p{Mark}\p{Cf}\s]/u.test(char.char)) return 0;
+  return /[\p{Script=Latin}\p{ASCII}]/u.test(char.char) ? 0.5 : 1;
+}
+
+function countRowUnits(spans: readonly MeasuredLyricSpan[]): number {
+  let units = 0;
+  for (const span of spans) {
+    for (const char of span.chars) units += rowUnits(char);
+  }
+  return units;
+}
+
 function wrapLyricRows(
   groups: readonly LyricWrapGroup[],
   maxWidth: number,
-  measureLeadTracking: (previous: MeasuredLyricSpan | undefined, next: MeasuredLyricSpan) => number
+  measureLeadTracking: (previous: MeasuredLyricSpan | undefined, next: MeasuredLyricSpan) => number,
+  maxRowUnits = Infinity
 ): LyricRow[] {
   const rows: LyricRow[] = [];
+  const limitCharacters = Number.isFinite(maxRowUnits);
   let row: LyricRow = { items: [], totalWidth: 0 };
+  let usedUnits = 0;
 
   for (const group of groups) {
     const { items } = group;
@@ -177,16 +283,21 @@ function wrapLyricRows(
       width += items[i - 1].trailSpace + measureLeadTracking(items[i - 1], items[i]) + items[i].width;
     }
 
-    // Only a word wider than a whole row can fall back to character wrapping.
+    // Keep a word whole unless it cannot fit on an empty row.
+    const groupUnits = limitCharacters ? countRowUnits(items) : 0;
     let parts = [items];
-    if (group.englishWord && width > maxWidth) {
+    if ((group.englishWord || limitCharacters) && (width > maxWidth || groupUnits > maxRowUnits)) {
       parts = [];
       for (const span of items) {
         let start = 0;
         while (start < span.chars.length) {
           let end = start + 1;
+          let units = limitCharacters ? rowUnits(span.chars[start]) : 0;
           while (end < span.chars.length &&
                  (span.chars[end + 1]?.offsetX ?? span.width) - span.chars[start].offsetX <= maxWidth) {
+            const nextUnits = limitCharacters ? rowUnits(span.chars[end]) : 0;
+            if (units + nextUnits > maxRowUnits) break;
+            units += nextUnits;
             end++;
           }
           parts.push([sliceMeasuredLyricSpan(span, start, end)]);
@@ -197,11 +308,18 @@ function wrapLyricRows(
 
     for (const part of parts) {
       const partWidth = part === items ? width : part[0].width;
-      const lead = measureLeadTracking(row.items.at(-1), part[0]);
-      if (row.items.length > 0 && row.totalWidth + lead + partWidth > maxWidth) {
+      const previous = row.items.at(-1);
+      const lead = measureLeadTracking(previous, part[0]);
+      const partUnits = part === items ? groupUnits : limitCharacters ? countRowUnits(part) : 0;
+      const spaceUnits = limitCharacters && previous?.trailSpace &&
+        (group.englishWord || rowUnits(previous.chars[previous.chars.length - 1]) === 0.5) ? 0.5 : 0;
+      if (row.items.length > 0 &&
+          (row.totalWidth + lead + partWidth > maxWidth || usedUnits + spaceUnits + partUnits > maxRowUnits)) {
         rows.push(row);
         row = { items: [], totalWidth: 0 };
+        usedUnits = 0;
       }
+      usedUnits += partUnits + (row.items.length ? spaceUnits : 0);
       for (const item of part) {
         const leadTracking = measureLeadTracking(row.items.at(-1), item);
         row.items.push({ ...item, leadTracking });
@@ -265,8 +383,8 @@ function layoutLongNotes(
         manualEntry = undefined;
         const automatic = automaticUnits.get(effect.unit);
         entry = automatic ?? {
-          unit: { startTime: char.startTime, endTime: char.endTime, lensPath: [], englishWave: effect.unit.englishWave },
-          centerTimes: [], glyphCount: 0,
+          unit: { startTime: char.startTime, endTime: char.endTime, lensPath: [], glyphCount: 0, englishWave: effect.unit.englishWave },
+          centerTimes: [], englishCenters: [],
         };
         if (!automatic) {
           automaticUnits.set(effect.unit, entry);
@@ -279,10 +397,10 @@ function layoutLongNotes(
           const timing = { startTime: char.startTime, endTime: char.endTime };
           manualEntry = {
             unit: {
-              ...timing, lensPath: [], manual: true,
+              ...timing, lensPath: [], glyphCount: 0, manual: true,
               englishWave: english ? { ...timing, leadSec: 0, glyphSpans: [] } : undefined,
             },
-            centerTimes: [], glyphCount: 0,
+            centerTimes: [], englishCenters: [],
           };
           units.push(manualEntry);
         }
@@ -294,24 +412,26 @@ function layoutLongNotes(
       const { unit } = entry;
       unit.startTime = Math.min(unit.startTime, char.startTime);
       unit.endTime = Math.max(unit.endTime, char.endTime);
+      const centerX = syllable.x + syllable.sweepOffsetX + char.offsetX + char.advance * 0.5;
       char.longNote = {
-        unit, index: entry.glyphCount++, startTime: char.startTime, endTime: char.endTime,
+        unit, index: unit.glyphCount++, centerX, startTime: char.startTime, endTime: char.endTime,
         inkWidth: 0,
-        frameScale: 1, frameExtraWidth: 0, frameContour: 0, frameLiftY: 0, frameGlow: 0,
+        frameScale: 1, frameDepthPx: 0, frameShiftX: 0, frameExtraWidth: 0, frameContour: 0, frameLiftY: 0, frameGlow: 0,
       };
+      if (unit.englishWave) entry.englishCenters.push(centerX);
       if (unit.englishWave && unit.manual) {
         unit.englishWave.endTime = unit.endTime;
         unit.englishWave.glyphSpans.push({ startTime: char.startTime, endTime: char.endTime });
       } else if (!unit.englishWave) {
         const glyphIndex = syllable.sweepGlyphOffset + char.indexInSyllable;
-        const centerX = syllable.x + syllable.sweepOffsetX + char.offsetX + char.advance * 0.5;
         entry.centerTimes.push(sweepCrossingTime(sweep, glyphIndex, centerX));
       }
     }
     if (syllable.spaceWidth > 0) manualEntry = undefined;
   }
-  for (const { unit, centerTimes } of units) {
-    if (!unit.englishWave) unit.lensPath = buildLongNoteLensPath(unit, centerTimes);
+  for (const { unit, centerTimes, englishCenters } of units) {
+    if (unit.englishWave) unit.englishDepth = layoutEnglishDepth(englishCenters);
+    else unit.lensPath = buildLongNoteLensPath(unit, centerTimes);
   }
 }
 
@@ -319,6 +439,8 @@ interface RowInk {
   char: LaidOutChar;
   left: number;
   right: number;
+  depth?: HanDepth;
+  breakBefore: boolean;
 }
 
 function needsHanTracking(left: LaidOutChar | undefined, rightChar: string, rightHan: boolean): boolean {
@@ -343,7 +465,15 @@ function measureEnglishPairTracking(
   return Math.min(limit, Math.max(0, preferredGap - naturalGap));
 }
 
-function layoutExpansionRows(line: LaidOutLine, atlas: GlyphAtlasGL): LaidOutExpansionRow[] {
+function longNoteLayoutSignature(config: EngineConfig): string {
+  const { zhTriggerMode, zhBaseDurationSec, zhStepDurationSec, enWordDurationSec, longNoteRiseSec, longNoteRecoverySec } = config;
+  return [
+    zhTriggerMode, zhBaseDurationSec.toFixed(3), zhStepDurationSec.toFixed(3), enWordDurationSec.toFixed(3),
+    longNoteRiseSec, longNoteRecoverySec,
+  ].join('|');
+}
+
+function layoutExpansionRows(line: LaidOutLine, atlas: GlyphAtlasGL, config: EngineConfig): LaidOutExpansionRow[] {
   if (!line.syllables.some(({ chars }) => chars.some((char) => char.longNote))) return [];
   const rows: LaidOutExpansionRow[] = [];
   const edgeLimit = LONG_NOTE_MOTION.edgeExpansionLimitPx * 2;
@@ -354,26 +484,78 @@ function layoutExpansionRows(line: LaidOutLine, atlas: GlyphAtlasGL): LaidOutExp
     if (!row.some(({ char }) => char.longNote)) return;
     const gapLimits = [edgeLimit];
     for (let i = 1; i < row.length; i++) {
-      gapLimits.push(2 * Math.max(0, row[i].left - row[i - 1].right));
+      const left = row[i - 1].char.longNote;
+      const right = row[i].char.longNote;
+      const gapLimit = 2 * Math.max(0, row[i].left - row[i - 1].right);
+      gapLimits.push(gapLimit);
+      const leftDepth = left?.unit.englishDepth;
+      const rightDepth = right?.unit.englishDepth;
+      if (leftDepth || rightDepth) {
+        const leftHan = left?.hanDepth;
+        const rightHan = right?.hanDepth;
+        const leftInk = leftDepth || leftHan ? left.inkWidth * (leftHan ? HAN_DEPTH_BUDGET_SHARE : 1) : 0;
+        const rightInk = rightDepth || rightHan ? right.inkWidth * (rightHan ? HAN_DEPTH_BUDGET_SHARE : 1) : 0;
+        const depthInk = leftInk + rightInk;
+        // A kerned Latin pair may already overlap at rest. Preserve its small expansion allowance.
+        const tightPairAllowance = leftDepth && leftDepth === rightDepth ? KERNED_PAIR_GROWTH_LIMIT_PX : 0;
+        const growth = Math.max(gapLimit * 0.9, tightPairAllowance);
+        if (leftDepth) limitEnglishDepth(leftDepth, growth, depthInk);
+        if (rightDepth && rightDepth !== leftDepth) limitEnglishDepth(rightDepth, growth, depthInk);
+        // A mixed pair spends the same measured gap on both projected glyphs.
+        if (leftHan) leftHan.depthPx = Math.min(leftHan.depthPx, depthForInkGrowth(growth, depthInk));
+        if (rightHan) rightHan.depthPx = Math.min(rightHan.depthPx, depthForInkGrowth(growth, depthInk));
+      }
     }
     gapLimits.push(edgeLimit);
-    rows.push({ chars: row.map(({ char }) => char), gapLimits, hasManualNotes: row.some(({ char }) => char.longNote?.unit.manual) });
+    layoutHanRowDepth(row);
+    rows.push({
+      chars: row.map(({ char }) => char),
+      gapLimits,
+    });
   };
 
+  let separated = false;
   for (const syllable of line.syllables) {
     if (syllable.rowY !== rowY) {
       flushRow();
       row = [];
       rowY = syllable.rowY;
+      separated = false;
     }
     for (const ch of syllable.chars) {
       const metric = atlas.get(ch.char, line.fontSize, line.fontWeight);
       const bounds = metric?.textBounds;
-      if (!bounds || bounds.right <= bounds.left) continue;
+      if (!bounds || bounds.right <= bounds.left) {
+        separated ||= /\s/u.test(ch.char);
+        continue;
+      }
       const penX = syllable.x + ch.offsetX;
-      if (ch.longNote) ch.longNote.inkWidth = bounds.right - bounds.left;
-      row.push({ char: ch, left: penX + bounds.left, right: penX + bounds.right });
+      if (ch.longNote) {
+        const note = ch.longNote;
+        note.inkWidth = bounds.right - bounds.left;
+        const englishDepth = note.unit.englishDepth;
+        if (englishDepth || ch.han) {
+          const glyphIndex = syllable.sweepGlyphOffset + ch.indexInSyllable;
+          const centerX = penX + syllable.sweepOffsetX + (bounds.left + bounds.right) * 0.5;
+          // Both scripts take their motion cues from the sweep over the actual ink.
+          const ready = sweepCrossingTime(line.sweep, glyphIndex, centerX - line.sweep.feather * 0.20);
+          if (englishDepth) {
+            englishDepth.sweepReadySec[note.index] = ready;
+            englishDepth.sungSpans[note.index] = { startTime: note.startTime, endTime: note.endTime };
+          } else {
+            const entry = sweepCrossingTime(line.sweep, glyphIndex, centerX - line.sweep.feather * 0.60);
+            note.hanDepth = createHanDepth(note, entry, ready, config);
+          }
+        }
+      }
+      const previous = row.at(-1);
+      row.push({
+        char: ch, left: penX + bounds.left, right: penX + bounds.right, depth: ch.longNote?.hanDepth,
+        breakBefore: separated || Boolean(previous && ch.startTime - previous.char.endTime > 0.36),
+      });
+      separated = false;
     }
+    separated ||= syllable.spaceWidth > 0;
   }
   flushRow();
   return rows;
@@ -388,24 +570,83 @@ function fitExpansionWidth(width: number, limit: number): number {
   return 1 - excess * excess / (4 * knee * width);
 }
 
-function automaticNote(char: LaidOutChar | undefined): LaidOutNoteGlyph | undefined {
-  const note = char?.longNote;
-  return note?.unit.manual ? undefined : note;
+function hasGlyphDepth(note: LaidOutNoteGlyph | undefined): boolean {
+  return Boolean(note?.unit.englishDepth || note?.hanDepth);
 }
 
-function fitManualGap(
-  width: number, neighbour: LaidOutNoteGlyph | undefined, limit: number, englishPeak: number,
-  showExpansion: boolean, showEnglishWave: boolean
-): number {
-  if (!neighbour || !(neighbour.unit.englishWave ? showEnglishWave : showExpansion)) {
-    return fitExpansionWidth(width, limit);
+function fitGlyphExpansion({ chars, gapLimits }: LaidOutExpansionRow): void {
+  let width = chars[0].longNote?.frameExtraWidth ?? 0;
+  let leftFit = fitExpansionWidth(width, gapLimits[0] * 0.9);
+  for (let i = 0; i < chars.length; i++) {
+    const note = chars[i].longNote;
+    const next = chars[i + 1]?.longNote;
+    const nextWidth = next?.frameExtraWidth ?? 0;
+    const englishDepth = note?.unit.englishDepth;
+    // Letter boxes can overlap under kerning, such as T and o in the same word.
+    const kernedPairLimit = englishDepth && englishDepth === next?.unit.englishDepth
+      ? KERNED_PAIR_GROWTH_LIMIT_PX : 0;
+    const rightFit = fitExpansionWidth(width + nextWidth, Math.max(gapLimits[i + 1] * 0.9, kernedPairLimit));
+    if (note) {
+      const fit = Math.min(leftFit, rightFit);
+      note.frameExtraWidth = width * fit;
+      if (hasGlyphDepth(note)) {
+        const apparentScale = 1 + note.frameExtraWidth / note.inkWidth;
+        // Set screen-space growth independently of the camera magnification.
+        note.frameScale = apparentScale * (1 - note.frameDepthPx / GLYPH_PERSPECTIVE_PX);
+      } else if (width > 0) {
+        note.frameScale = 1 + (note.frameScale - 1) * fit;
+        note.frameContour *= fit;
+      }
+    }
+    leftFit = rightFit;
+    width = nextWidth;
   }
-  if (neighbour.unit.manual) {
-    const otherWidth = neighbour.unit.englishWave ? neighbour.inkWidth * englishPeak : neighbour.frameExtraWidth;
-    return fitExpansionWidth(width + otherWidth, limit);
+}
+
+const TAIL_GAP_DRIFT_PX = 0.34;
+
+function fitHanTailSpacing({ chars }: LaidOutExpansionRow, shiftStrength: number): void {
+  if (shiftStrength <= 0) return;
+  for (let i = 1; i < chars.length; i++) {
+    const left = chars[i - 1].longNote;
+    const right = chars[i].longNote;
+    if (!left?.hanDepth || !right?.hanDepth?.isPhraseTail) continue;
+    const shiftLimit = right.hanDepth.shiftPx * shiftStrength;
+
+    // The ink edges move with both the local offset and half of the projected width.
+    const growth = (left.frameExtraWidth + right.frameExtraWidth) * 0.5;
+    const drift = right.frameShiftX - left.frameShiftX - growth;
+    if (drift < -TAIL_GAP_DRIFT_PX) {
+      const correction = -TAIL_GAP_DRIFT_PX - drift;
+      const leftCorrection = Math.min(Math.max(0, left.frameShiftX), correction);
+      left.frameShiftX -= leftCorrection;
+      right.frameShiftX = Math.min(shiftLimit, right.frameShiftX + correction - leftCorrection);
+    } else if (drift > TAIL_GAP_DRIFT_PX) {
+      const correction = drift - TAIL_GAP_DRIFT_PX;
+      const rightCorrection = Math.min(Math.max(0, right.frameShiftX), correction);
+      right.frameShiftX -= rightCorrection;
+      left.frameShiftX += Math.min(Math.max(0, -left.frameShiftX), correction - rightCorrection);
+    }
   }
-  const occupied = (neighbour.frameScale - 1) * neighbour.inkWidth + 2 * neighbour.frameContour;
-  return fitExpansionWidth(width, Math.max(0, limit - occupied));
+}
+
+function fitLocalShifts({ chars, gapLimits }: LaidOutExpansionRow): void {
+  for (let i = 1; i < chars.length; i++) {
+    const left = chars[i - 1].longNote;
+    const right = chars[i].longNote;
+    const leftToward = Math.max(0, left?.frameShiftX ?? 0);
+    const rightToward = Math.max(0, -(right?.frameShiftX ?? 0));
+    if (leftToward + rightToward <= 0) continue;
+    const reserved = ((left?.frameExtraWidth ?? 0) + (right?.frameExtraWidth ?? 0)) * 0.5;
+    const remaining = Math.max(0, gapLimits[i] * 0.5 - reserved) * 0.9;
+    const fit = fitExpansionWidth(leftToward + rightToward, remaining);
+    if (left && leftToward > 0) left.frameShiftX *= fit;
+    if (right && rightToward > 0) right.frameShiftX *= fit;
+  }
+}
+
+function motionMultiplier(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1.5, value)) : 1;
 }
 
 function sampleExpansionRows(
@@ -414,82 +655,77 @@ function sampleExpansionRows(
   config: EngineConfig,
   englishMotion: ReturnType<typeof getEnglishLongNoteMotion>,
   englishFrame: EnglishLongNoteWaveFrame,
+  depthFrame: EnglishDepthFrame,
   showExpansion: boolean,
-  showEnglishWave: boolean
+  showEnglishWave: boolean,
+  mobileExpansion: boolean,
+  settledLiftPx: number,
 ): void {
   const {
     maxScale, contourLeadSec, contourLiftPx, contourMaxRadiusPx, contourWidthShare,
-    hanContourWidthShare, hanContourLiftPx,
   } = LONG_NOTE_MOTION;
   const scaleDelta = Math.max(1, Math.min(config.longNoteScale, maxScale)) - 1;
   const amplitude = scaleDelta / (maxScale - 1);
   const { longNoteRiseSec, longNoteRecoverySec } = config;
+  const englishDepthStrength = englishMotion.scaleDelta / ENGLISH_LONG_NOTE_WAVE.scaleDelta;
+  const hanDepthStrength = scaleDelta / (DEFAULT_ENGINE_CONFIG.longNoteScale - 1);
+  const expansionStrength = motionMultiplier(config.longNoteExpansionStrength);
+  const depthExpansionPeak = expansionStrength * LONG_NOTE_MOTION.depthExpansionPeak;
+  const liftStrength = motionMultiplier(config.longNoteLiftStrength);
+  const shiftStrength = motionMultiplier(config.longNoteShiftStrength);
   let currentEnglishWave: LongNoteUnit['englishWave'];
-  for (const { chars, gapLimits, hasManualNotes } of rows) {
+  for (const row of rows) {
+    const { chars } = row;
     for (const char of chars) {
       const note = char.longNote;
       if (!note) continue;
+      note.frameShiftX = 0;
+      note.frameExtraWidth = 0;
       const wave = note.unit.englishWave;
       if (wave) {
         if (!showEnglishWave) continue;
         if (wave !== currentEnglishWave) {
           currentEnglishWave = wave;
           sampleEnglishLongNoteWave(wave, nowSec, englishMotion.riseSec, englishMotion.tailSec, englishFrame);
+          if (note.unit.englishDepth) {
+            sampleEnglishDepthFrame(note.unit.englishDepth, nowSec, wave.startTime, wave.endTime,
+              englishMotion.riseSec, englishMotion.tailSec, depthFrame);
+          }
         }
-        sampleEnglishLongNoteGlyph(wave, englishFrame, note, note.index, nowSec,
-          englishMotion.tailSec, englishMotion.scaleDelta, note);
+        note.frameGlow = sampleEnglishLongNoteGlow(wave, englishFrame, note, note.index, nowSec, englishMotion.tailSec);
+        if (note.unit.englishDepth) {
+          const amount = sampleEnglishDepthGlyph(
+            note.unit.englishDepth, depthFrame, note.centerX, englishDepthStrength, note, note.index,
+            settledLiftPx, liftStrength,
+          );
+          note.frameShiftX *= shiftStrength;
+          note.frameExtraWidth = note.inkWidth * depthExpansionPeak * amount;
+        }
         continue;
       }
       if (!showExpansion) continue;
-      const widthShare = char.han ? hanContourWidthShare : contourWidthShare;
-      const liftPx = char.han ? hanContourLiftPx : contourLiftPx;
-      const peakWidth = note.inkWidth * scaleDelta;
+      if (note.hanDepth) {
+        const amount = sampleHanDepth(note.hanDepth, nowSec, hanDepthStrength, note, settledLiftPx, liftStrength);
+        note.frameShiftX *= shiftStrength;
+        note.frameExtraWidth = note.inkWidth * depthExpansionPeak * amount;
+        continue;
+      }
+      const peakWidth = note.inkWidth * scaleDelta * expansionStrength;
       const shape = sampleLongNoteExpansion(note, nowSec, longNoteRiseSec, longNoteRecoverySec);
       const edge = sampleLongNoteExpansion(note, nowSec + contourLeadSec, longNoteRiseSec, longNoteRecoverySec);
-      const peakContour = Math.min(contourMaxRadiusPx, peakWidth * widthShare);
-      const bodyWidth = (peakWidth - 2 * peakContour) * shape;
+      const peakContour = Math.min(contourMaxRadiusPx, peakWidth * contourWidthShare);
+      const bodyWidth = (mobileExpansion ? peakWidth : peakWidth - 2 * peakContour) * shape;
       note.frameScale = 1 + bodyWidth / note.inkWidth;
       note.frameContour = peakContour * edge;
-      note.frameLiftY = -liftPx * edge * amplitude;
+      const peakLiftPx = Math.max(contourLiftPx * amplitude, settledLiftPx);
+      note.frameLiftY = -peakLiftPx * sampleLongNoteExpansion(
+        note, nowSec + contourLeadSec, longNoteRiseSec, longNoteRecoverySec, settledLiftPx / peakLiftPx,
+      );
       note.frameExtraWidth = bodyWidth + 2 * note.frameContour;
     }
-    // Each fixed-center glyph spends half its added width in either gap.
-    const first = automaticNote(chars[0]);
-    const englishPeak = englishMotion.scaleDelta * 1.05;
-    const firstWidth = first?.unit.englishWave ? first.inkWidth * englishPeak : first?.frameExtraWidth ?? 0;
-    let leftFit = fitExpansionWidth(firstWidth, gapLimits[0]);
-    for (let i = 0; i < chars.length; i++) {
-      const note = automaticNote(chars[i]);
-      const right = automaticNote(chars[i + 1]);
-      const leftEnglish = Boolean(note?.unit.englishWave);
-      const rightEnglish = Boolean(right?.unit.englishWave);
-      const mixedEffectGap = Boolean(note && right) && leftEnglish !== rightEnglish;
-      // Keep the existing width budget between English and non-English effects.
-      const width = leftEnglish || rightEnglish
-        ? ((note?.inkWidth ?? 0) + (right?.inkWidth ?? 0)) * (mixedEffectGap ? scaleDelta : englishPeak)
-        : (note?.frameExtraWidth ?? 0) + (right?.frameExtraWidth ?? 0);
-      const rightFit = fitExpansionWidth(width, gapLimits[i + 1]);
-      if (note && (leftEnglish ? showEnglishWave : showExpansion)) {
-        const fit = Math.min(leftFit, rightFit);
-        note.frameScale = 1 + (note.frameScale - 1) * fit;
-        note.frameContour *= fit;
-      }
-      leftFit = rightFit;
-    }
-    // Manual highlights use the space left by automatic expansion.
-    if (!hasManualNotes) continue;
-    for (let i = 0; i < chars.length; i++) {
-      const note = chars[i].longNote;
-      if (!note?.unit.manual) continue;
-      const english = Boolean(note.unit.englishWave);
-      if (!(english ? showEnglishWave : showExpansion)) continue;
-      const width = english ? note.inkWidth * englishPeak : note.frameExtraWidth;
-      const left = fitManualGap(width, chars[i - 1]?.longNote, gapLimits[i], englishPeak, showExpansion, showEnglishWave);
-      const right = fitManualGap(width, chars[i + 1]?.longNote, gapLimits[i + 1], englishPeak, showExpansion, showEnglishWave);
-      const fit = Math.min(left, right);
-      note.frameScale = 1 + (note.frameScale - 1) * fit;
-      note.frameContour *= fit;
-    }
+    fitGlyphExpansion(row);
+    fitHanTailSpacing(row, shiftStrength);
+    fitLocalShifts(row);
   }
 }
 
@@ -534,11 +770,13 @@ export interface LyricStageLayout {
   edgeBotEnd?: number;
   /** Whether to render translation subtitles (default: true) */
   showTranslation?: boolean;
+  /** Use the iOS stage's typography and line wrapping. */
+  mobileTypography?: boolean;
   /** Widescreen dual-pane typography: larger airy font sizes & generous line gaps */
   widescreen?: boolean;
 }
 
-const FLOATS_PER_INSTANCE = 16; // aRect(4) + aUvRect(4) + aAnim(4) + aSweep(4)
+const FLOATS_PER_INSTANCE = 19; // aRect(4) + aUvRect(4) + aAnim(4) + aSweep(4) + aPerspective(3)
 const MAX_INSTANCES = 4096;
 const DOF_PX_PER_LEVEL = 2.4;
 const EDGE_BLUR_MARGIN = 0.08;
@@ -600,20 +838,36 @@ function createLinearTex(gl: WebGL2RenderingContext, w: number, h: number): WebG
   return tex;
 }
 
+function createTarget(gl: WebGL2RenderingContext, width: number, height: number): MipTarget {
+  const tex = createLinearTex(gl, width, height);
+  const fbo = gl.createFramebuffer()!;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { fbo, tex, width, height };
+}
+
+const MOBILE_FLUID_INTERVAL = 1 / 30;
+const BLOOM_EMISSIVE_SCALE = 0.6;
+const MOBILE_BLOOM_NEAR_SCALE = 0.9;
+
 /**
  * Unified Single-Canvas WebGL2 Renderer:
  *  - Fluid Mesh Background + Instanced GPU Glyph Atlas + Pre-baked 3-Level DOF Blur
- *    + Direct GPU Emissive FBO -> 4-Level Dual-Kawase Optical Bloom -> Additive Composite.
+ *    + Direct GPU Emissive FBO -> Dual-Kawase Optical Bloom -> Additive Composite.
  *  - ZERO ctx.fillText() and ZERO texImage2D(canvas) during requestAnimationFrame!
  *  - 100% floating-point glyph geometry eliminates DirectWrite sub-pixel hinting jitter.
  */
 export class LyricEngineGL {
   private gl: WebGL2RenderingContext;
+  private readonly mobileGpu: boolean;
+  private readonly bloomLevels: number;
   private atlas: GlyphAtlasGL;
   private measureCtx: CanvasRenderingContext2D;
 
   // Programs
   private fluidProg: WebGLProgram;
+  private fluidCompositeProg: WebGLProgram;
   private glyphProg: WebGLProgram;
   private downProg: WebGLProgram;
   private upProg: WebGLProgram;
@@ -636,6 +890,7 @@ export class LyricEngineGL {
   private uFluidScrim: WebGLUniformLocation | null;
   private uFluidSaturation: WebGLUniformLocation | null;
   private uFluidContrast: WebGLUniformLocation | null;
+  private uFluidBackground: WebGLUniformLocation | null;
 
   // Uniforms: Glyph
   private uGlyphViewport: WebGLUniformLocation | null;
@@ -661,6 +916,13 @@ export class LyricEngineGL {
   private uCompTintMix: WebGLUniformLocation | null;
   private uCompEdgeMask: WebGLUniformLocation | null;
 
+  private fluidTarget: MipTarget | null = null;
+  private fluidDirty = true;
+  private lastFluidTime = -Infinity;
+  private lastFluidScrim = NaN;
+  private lastFluidSaturation = NaN;
+  private lastFluidContrast = NaN;
+
   // GPU Bloom FBO chain (runs strictly GPU-to-GPU)
   private emissiveTarget: MipTarget | null = null;
   private downMips: MipTarget[] = [];
@@ -684,6 +946,7 @@ export class LyricEngineGL {
   private contentWidthPx = this.cssWidth;
 
   private get paddingX(): number {
+    if (this.stageLayout?.mobileTypography) return Math.min(32, this.contentWidthPx * 0.08);
     return Math.min(Math.max(22, this.contentWidthPx * 0.072), this.contentWidthPx * 0.25);
   }
 
@@ -700,15 +963,22 @@ export class LyricEngineGL {
   private cachedLongNoteSig = '';
   private cachedManualGlowGlyphs?: ManualGlowGlyphs;
   private readonly dampedLensCursor: DampedLensCursor = { near: 0, middle: 0, far: 0 };
+  private readonly englishDepthFrame: EnglishDepthFrame = {
+    elapsedSec: 0, timeSec: 0, riseSec: 1, spreadSec: 0, fallSec: 1,
+  };
   private readonly englishWaveFrame: EnglishLongNoteWaveFrame = { cursor: 0, attack: 0, release: 0, collectiveLift: 0 };
 
   constructor(canvas: HTMLCanvasElement) {
+    this.mobileGpu = canvas.hasAttribute('data-ios-lyric-stage') ||
+      /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    this.bloomLevels = this.mobileGpu ? 3 : 4;
     const gl = canvas.getContext('webgl2', {
       alpha: false,
       antialias: false,
       depth: false,
       stencil: false,
-      powerPreference: 'high-performance',
+      powerPreference: this.mobileGpu ? 'default' : 'high-performance',
     });
     if (!gl) throw new Error('WebGL2 context unavailable');
     this.gl = gl;
@@ -716,11 +986,12 @@ export class LyricEngineGL {
     const scratch = document.createElement('canvas');
     scratch.width = 16;
     scratch.height = 16;
-    this.measureCtx = scratch.getContext('2d')!;
+    this.measureCtx = scratch.getContext('2d', { willReadFrequently: true })!;
 
     this.atlas = new GlyphAtlasGL(gl);
 
     this.fluidProg = compileProgram(gl, fullVertSrc, fluidFragSrc);
+    this.fluidCompositeProg = compileProgram(gl, fullVertSrc, fluidCompositeFragSrc);
     this.glyphProg = compileProgram(gl, glyphVertSrc, glyphFragSrc);
     this.downProg = compileProgram(gl, fullVertSrc, downFragSrc);
     this.upProg = compileProgram(gl, fullVertSrc, upFragSrc);
@@ -750,6 +1021,9 @@ export class LyricEngineGL {
       gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, stride, (loc - 1) * 16);
       gl.vertexAttribDivisor(loc, 1);
     }
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribPointer(5, 3, gl.FLOAT, false, stride, 16 * 4);
+    gl.vertexAttribDivisor(5, 1);
 
     gl.bindVertexArray(null);
 
@@ -760,7 +1034,10 @@ export class LyricEngineGL {
     this.uFluidScrim = gl.getUniformLocation(this.fluidProg, 'uScrimStrength');
     this.uFluidSaturation = gl.getUniformLocation(this.fluidProg, 'uBgSaturation');
     this.uFluidContrast = gl.getUniformLocation(this.fluidProg, 'uBgContrast');
+    this.uFluidBackground = gl.getUniformLocation(this.fluidCompositeProg, 'uBackground');
 
+    gl.useProgram(this.glyphProg);
+    gl.uniform1f(gl.getUniformLocation(this.glyphProg, 'uPerspectiveDistance'), GLYPH_PERSPECTIVE_PX);
     this.uGlyphViewport = gl.getUniformLocation(this.glyphProg, 'uViewport');
     this.uGlyphAtlas0 = gl.getUniformLocation(this.glyphProg, 'uAtlas0');
     this.uGlyphAtlas1 = gl.getUniformLocation(this.glyphProg, 'uAtlas1');
@@ -785,6 +1062,7 @@ export class LyricEngineGL {
   }
 
   public setPalette(palette: ExtractedPalette, immediate = false): void {
+    this.fluidDirty = true;
     this.targetColors = palette.colors.map((c) => [...c]);
     this.targetHighlight = [...palette.highlightColor];
     if (immediate) {
@@ -854,6 +1132,7 @@ export class LyricEngineGL {
     const prevLeft = this.contentLeftPx;
     const prevWidth = this.contentWidthPx;
     const prevWidescreen = this.stageLayout?.widescreen ?? false;
+    const prevMobileTypography = this.stageLayout?.mobileTypography ?? false;
     const prevShowTranslation = this.stageLayout?.showTranslation ?? true;
 
     this.stageLayout = layout ? { ...layout } : null;
@@ -861,6 +1140,7 @@ export class LyricEngineGL {
     const changed =
       prevLeft !== this.contentLeftPx || prevWidth !== this.contentWidthPx ||
       prevWidescreen !== (layout?.widescreen ?? false) ||
+      prevMobileTypography !== (layout?.mobileTypography ?? false) ||
       prevShowTranslation !== (layout?.showTranslation ?? true);
     if (changed) this.relayout(config);
     return changed;
@@ -898,7 +1178,8 @@ export class LyricEngineGL {
     gl.canvas.height = fbH;
 
     if (fbChanged) {
-      this.rebuildBloomTargets(Math.max(4, Math.round(w * 0.6)), Math.max(4, Math.round(h * 0.6)));
+      this.resizeFluidTarget();
+      this.rebuildBloomTargets(Math.max(4, Math.round(w * BLOOM_EMISSIVE_SCALE)), Math.max(4, Math.round(h * BLOOM_EMISSIVE_SCALE)));
     }
 
     if (layoutChanged && this.lines.length > 0) {
@@ -908,38 +1189,99 @@ export class LyricEngineGL {
     return layoutChanged || fbChanged;
   }
 
+  private resizeFluidTarget(): void {
+    const shortEdge = Math.min(this.fbWidth, this.fbHeight);
+    const longEdge = Math.max(this.fbWidth, this.fbHeight);
+    const scale = Math.min(1, (this.mobileGpu ? 152 : 384) / shortEdge, (this.mobileGpu ? 320 : 768) / longEdge);
+    const width = Math.max(2, Math.round(this.fbWidth * scale));
+    const height = Math.max(2, Math.round(this.fbHeight * scale));
+    this.fluidDirty = true;
+    if (this.fluidTarget?.width === width && this.fluidTarget.height === height) return;
+    this.destroyFluidTarget();
+    this.fluidTarget = createTarget(this.gl, width, height);
+  }
+
+  private destroyFluidTarget(): void {
+    if (!this.fluidTarget) return;
+    this.gl.deleteFramebuffer(this.fluidTarget.fbo);
+    this.gl.deleteTexture(this.fluidTarget.tex);
+    this.fluidTarget = null;
+  }
+
+  private drawFluidBackground(timeSec: number, config: EngineConfig): void {
+    if (!this.fluidTarget) this.resizeFluidTarget();
+    const target = this.fluidTarget!;
+    const gl = this.gl;
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(this.fullscreenVao);
+
+    if (!this.mobileGpu || this.fluidDirty || timeSec < this.lastFluidTime ||
+        timeSec - this.lastFluidTime >= MOBILE_FLUID_INTERVAL - 0.0001 ||
+        config.scrimStrength !== this.lastFluidScrim ||
+        config.bgSaturation !== this.lastFluidSaturation ||
+        config.bgDepthContrast !== this.lastFluidContrast) {
+      for (let i = 0; i < this.currentColors.length; i++) {
+        for (let c = 0; c < 3; c++) {
+          this.colorUniformBuf[i * 3 + c] = Math.pow(Math.max(0.001, this.currentColors[i][c]), 2.2);
+        }
+      }
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+      gl.viewport(0, 0, target.width, target.height);
+      gl.useProgram(this.fluidProg);
+      gl.uniform1f(this.uFluidTime, timeSec);
+      // Use the presentation aspect ratio even when the cache's dimensions have been rounded.
+      gl.uniform2f(this.uFluidRes, this.fbWidth, this.fbHeight);
+      gl.uniform3fv(this.uFluidColors, this.colorUniformBuf);
+      gl.uniform1f(this.uFluidScrim, config.scrimStrength);
+      gl.uniform1f(this.uFluidSaturation, config.bgSaturation);
+      gl.uniform1f(this.uFluidContrast, config.bgDepthContrast);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      this.fluidDirty = false;
+      this.lastFluidTime = timeSec;
+      this.lastFluidScrim = config.scrimStrength;
+      this.lastFluidSaturation = config.bgSaturation;
+      this.lastFluidContrast = config.bgDepthContrast;
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.fbWidth, this.fbHeight);
+    gl.useProgram(this.fluidCompositeProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, target.tex);
+    gl.uniform1i(this.uFluidBackground, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
   private rebuildBloomTargets(emW: number, emH: number): void {
     const gl = this.gl;
     this.destroyBloomTargets();
 
-    const make = (w: number, h: number): MipTarget => {
-      const tex = createLinearTex(gl, w, h);
-      const fbo = gl.createFramebuffer()!;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      return { fbo, tex, width: w, height: h };
-    };
-
-    this.emissiveTarget = make(emW, emH);
+    this.emissiveTarget = createTarget(gl, emW, emH);
 
     let w = emW;
     let h = emH;
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < this.bloomLevels; i++) {
       w = Math.max(2, Math.floor(w * 0.5));
       h = Math.max(2, Math.floor(h * 0.5));
-      this.downMips.push(make(w, h));
+      // The near glow is sampled directly by the composite, so give it a finer grid on phones.
+      const near = i === 0 && this.mobileGpu;
+      this.downMips.push(createTarget(gl,
+        near ? Math.max(w, Math.round(emW * MOBILE_BLOOM_NEAR_SCALE)) : w,
+        near ? Math.max(h, Math.round(emH * MOBILE_BLOOM_NEAR_SCALE)) : h,
+      ));
     }
 
-    const upSizes: [number, number][] = [
-      [this.downMips[2].width, this.downMips[2].height],
-      [this.downMips[1].width, this.downMips[1].height],
-      [this.downMips[0].width, this.downMips[0].height],
-      [emW, emH],
-    ];
-    for (const [uw, uh] of upSizes) {
-      this.upMips.push(make(uw, uh));
+    for (let i = this.bloomLevels - 2; i >= 0; i--) {
+      const mip = this.downMips[i];
+      // Preserve the original upsample sizes even when the near texture is larger.
+      this.upMips.push(createTarget(gl,
+        i === 0 ? Math.max(2, Math.floor(emW * 0.5)) : mip.width,
+        i === 0 ? Math.max(2, Math.floor(emH * 0.5)) : mip.height,
+      ));
     }
+    this.upMips.push(createTarget(gl, emW, emH));
   }
 
   private destroyBloomTargets(): void {
@@ -964,7 +1306,7 @@ export class LyricEngineGL {
   }
 
   public syncLongNoteConfig(config: EngineConfig, manualGlowGlyphs?: ManualGlowGlyphs): boolean {
-    const sig = `${config.zhTriggerMode}|${config.zhBaseDurationSec.toFixed(3)}|${config.zhStepDurationSec.toFixed(3)}|${config.enWordDurationSec.toFixed(3)}`;
+    const sig = longNoteLayoutSignature(config);
     if (sig === this.cachedLongNoteSig && manualGlowGlyphs === this.cachedManualGlowGlyphs) return false;
     this.cachedLongNoteSig = sig;
     this.cachedManualGlowGlyphs = manualGlowGlyphs;
@@ -972,7 +1314,7 @@ export class LyricEngineGL {
       const resolved = resolveLineLongNoteUnits(item.line, config);
       layoutLongNotes(item.syllables, resolved.map, item.sweep, manualGlowGlyphs);
       item.unitList = resolved.list;
-      item.expansionRows = layoutExpansionRows(item, this.atlas);
+      item.expansionRows = layoutExpansionRows(item, this.atlas, config);
     }
     return true;
   }
@@ -989,18 +1331,19 @@ export class LyricEngineGL {
     const backingX = this.contentLeftPx + contentWidth - paddingX;
     const maxLineWidth = contentWidth - paddingX * 2;
     const widescreen = this.stageLayout?.widescreen ?? false;
+    const mobileTypography = this.stageLayout?.mobileTypography ?? false;
     const showTranslation = this.stageLayout?.showTranslation ?? true;
 
     const leadFontSize = widescreen
       ? Math.round(Math.min(44, Math.max(34, contentWidth * 0.058)))
-      : contentWidth < 360 ? 28 : 33;
+      : mobileTypography ? (contentWidth < 360 ? 30 : 34) : (contentWidth < 360 ? 28 : 33);
     const backingFontSize = widescreen
       ? Math.round(leadFontSize * 0.68)
-      : contentWidth < 360 ? 19 : 22;
+      : mobileTypography ? Math.round(leadFontSize * 0.67) : (contentWidth < 360 ? 19 : 22);
     const transFontSize = widescreen ? Math.round(Math.min(20, Math.max(16, leadFontSize * 0.46))) : 16;
     const transLineHeight = widescreen ? Math.ceil(transFontSize * 1.3) : 21;
 
-    this.cachedLongNoteSig = `${config.zhTriggerMode}|${config.zhBaseDurationSec.toFixed(3)}|${config.zhStepDurationSec.toFixed(3)}|${config.enWordDurationSec.toFixed(3)}`;
+    this.cachedLongNoteSig = longNoteLayoutSignature(config);
 
     const glyphRequests: GlyphRequest[] = [];
     const results: LaidOutLine[] = [];
@@ -1014,18 +1357,21 @@ export class LyricEngineGL {
       const isRightAligned = line.alignment ? line.alignment === 'right' : isBacking;
       const fontSize = isBacking ? backingFontSize : leadFontSize;
       const fontWeight = 700;
-      const lineHeight = fontSize * (isBacking ? 1.24 : 1.18);
-      const maxWidthForLine = isBacking ? maxLineWidth * 0.86 : maxLineWidth;
+      const lineHeight = fontSize * (isBacking ? 1.24 : mobileTypography ? 1.25 : 1.18);
+      // Leave a small inner margin on phones so the last syllable has room at the wrap edge.
+      const maxWidthForLine = isBacking ? maxLineWidth * 0.86 : mobileTypography ? maxLineWidth - 6 : maxLineWidth;
       const resolved = resolveLineLongNoteUnits(line, config);
       // Reserve space for words that can trigger at any supported threshold.
       // Adjusting the threshold during playback then leaves the layout in place.
-      const englishTrackingGlyphs = config.enWordDurationSec <= MIN_ENGLISH_LONG_NOTE_DURATION_SEC
-        ? resolved.map
-        : resolveLineLongNoteUnits(line, { ...config, enWordDurationSec: MIN_ENGLISH_LONG_NOTE_DURATION_SEC }).map;
+      const englishTrackingGlyphs = mobileTypography ? undefined
+        : config.enWordDurationSec <= MIN_ENGLISH_LONG_NOTE_DURATION_SEC
+          ? resolved.map
+          : resolveLineLongNoteUnits(line, { ...config, enWordDurationSec: MIN_ENGLISH_LONG_NOTE_DURATION_SEC }).map;
 
-      ctx.font = `${fontWeight} ${fontSize}px ${GLYPH_FONT_FAMILY}`;
+      ctx.font = getGlyphFont(fontSize, fontWeight, mobileTypography);
       const spaceWidth = ctx.measureText(' ').width;
-      const hanTracking = fontSize * LONG_NOTE_MOTION.hanTrackingEm;
+      const hanTracking = mobileTypography ? 0 : fontSize * 0.015;
+      const mixedHanTracking = fontSize * (mobileTypography ? 0.075 : LONG_NOTE_MOTION.hanTrackingEm);
       const englishTrackingLimit = fontSize * LONG_NOTE_MOTION.englishLongNoteTrackingEm;
 
       const spans: MeasuredLyricSpan[] = [];
@@ -1038,7 +1384,7 @@ export class LyricEngineGL {
         const graphemes = Array.from(syl.text);
         const chars: LaidOutChar[] = [];
         const sylDur = Math.max(0.04, syl.endTime - syl.startTime);
-        const trackingGlyphs = englishTrackingGlyphs.get(syl.id);
+        const trackingGlyphs = englishTrackingGlyphs?.get(syl.id);
 
         let innerTracking = 0;
         for (let k = 0; k < graphemes.length; k++) {
@@ -1056,7 +1402,7 @@ export class LyricEngineGL {
               : ctx.measureText(graphemes.slice(0, k + 1).join('')).width;
           const advance = Math.max(1, nextPrefixW - prefixW);
           if (needsHanTracking(previousChar, ch, han)) {
-            innerTracking += hanTracking;
+            innerTracking += previousChar?.han && han ? hanTracking : mixedHanTracking;
           } else if (previousChar && word?.lang === 'en' && word === trackingGlyphs?.[k - 1]?.unit) {
             const naturalAdvance = prefixW - (previousChar.offsetX - innerTracking);
             innerTracking += measureEnglishPairTracking(ctx, previousChar.char, ch, naturalAdvance, englishTrackingLimit);
@@ -1080,19 +1426,23 @@ export class LyricEngineGL {
         if (chars.length) spans.push({ syl, width: wordW + innerTracking, trailSpace: trail, chars });
       }
 
-      const rows = wrapLyricRows(groupLyricsForWrap(spans), maxWidthForLine, (last, next) => {
+      const groups = groupLyricsForWrap(spans);
+      const wrapGroups = mobileTypography ? groupMobileWrapItems(groups, ctx, fontSize) : groups;
+      const rows = wrapLyricRows(wrapGroups, maxWidthForLine, (last, next) => {
         // Geometry within a timed span already includes its kerning and tracking.
         if (!last || last.syl === next.syl || last.trailSpace > 0) return 0;
         const lastChar = last.chars[last.chars.length - 1];
         const firstChar = next.chars[0];
-        if (needsHanTracking(lastChar, firstChar.char, firstChar.han)) return hanTracking;
-        const firstWord = englishTrackingGlyphs.get(next.syl.id)?.[firstChar.indexInSyllable]?.unit;
-        const previousWord = englishTrackingGlyphs.get(last.syl.id)?.[lastChar.indexInSyllable]?.unit;
+        if (needsHanTracking(lastChar, firstChar.char, firstChar.han)) {
+          return lastChar.han && firstChar.han ? hanTracking : mixedHanTracking;
+        }
+        const firstWord = englishTrackingGlyphs?.get(next.syl.id)?.[firstChar.indexInSyllable]?.unit;
+        const previousWord = englishTrackingGlyphs?.get(last.syl.id)?.[lastChar.indexInSyllable]?.unit;
         return firstWord?.lang === 'en' && firstWord === previousWord
           ? measureEnglishPairTracking(
             ctx, lastChar.char, firstChar.char, last.width - lastChar.offsetX + firstChar.offsetX, englishTrackingLimit)
           : 0;
-      });
+      }, mobileTypography ? 10 : Infinity);
 
       const syllables: LaidOutSyllable[] = [];
       const sweepSpans: SweepSpan[] = [];
@@ -1136,7 +1486,7 @@ export class LyricEngineGL {
       // Lay out translation subtitle character-by-character with exact prefix kerning
       const transChars: LaidOutTransChar[] = [];
       if (showTranslation && line.translation) {
-        ctx.font = `600 ${transFontSize}px ${GLYPH_FONT_FAMILY}`;
+        ctx.font = getGlyphFont(transFontSize, 600);
         const wrappedTrans = this.wrapPlainText(ctx, line.translation, maxWidthForLine);
         const transStartY = lineTotalHeight + 6 + transFontSize * 0.85;
 
@@ -1192,7 +1542,7 @@ export class LyricEngineGL {
       });
       docYs.push(cursorY);
 
-      const gapAfter = isBacking ? (widescreen ? 26 : 22) : (widescreen ? 42 : 34);
+      const gapAfter = isBacking ? (widescreen ? 26 : 22) : (widescreen ? 42 : mobileTypography ? 28 : 34);
       cursorY += lineTotalHeight + gapAfter;
     }
 
@@ -1204,8 +1554,8 @@ export class LyricEngineGL {
     this.totalContentHeight = cursorY + this.cssHeight * 0.55;
 
     // Build static High-DPI GPU Glyph Atlas + pre-baked 3-level DOF blur textures ONCE
-    this.atlas.build(glyphRequests);
-    for (const item of this.laidOut) item.expansionRows = layoutExpansionRows(item, this.atlas);
+    this.atlas.build(glyphRequests, mobileTypography);
+    for (const item of this.laidOut) item.expansionRows = layoutExpansionRows(item, this.atlas, config);
   }
 
   private wrapPlainText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
@@ -1301,7 +1651,10 @@ export class LyricEngineGL {
     sweepDistanceLeft: number,
     sweepDistanceRight: number,
     feather: number,
-    flags: number
+    flags: number,
+    projectionX = 0,
+    projectionY = 0,
+    depthPx = 0
   ): number {
     if (count >= MAX_INSTANCES) return count;
     const o = count * FLOATS_PER_INSTANCE;
@@ -1321,6 +1674,9 @@ export class LyricEngineGL {
     buf[o + 13] = sweepDistanceRight;
     buf[o + 14] = feather;
     buf[o + 15] = flags;
+    buf[o + 16] = projectionX;
+    buf[o + 17] = projectionY;
+    buf[o + 18] = depthPx;
     return count + 1;
   }
 
@@ -1344,7 +1700,10 @@ export class LyricEngineGL {
     feather: number,
     flags: number,
     sweepOffsetX = 0,
-    contourPx = 0
+    contourPx = 0,
+    glowStrength = 0,
+    depthPx = 0,
+    shiftX = 0
   ): number {
     // Each blend needs the complete footprint of its wider atlas, even at a small blend weight.
     const expandCss = dofLevel <= 0.002 ? 1.5 : dofLevel <= 1 ? 10 : dofLevel <= 2 ? 18 : g.padCss;
@@ -1354,10 +1713,12 @@ export class LyricEngineGL {
     const rawW = g.inkWidth + expandCss * 2;
     const rawH = g.inkHeight + expandCss * 2;
 
-    let x0 = scalePivotX + (rawX - scalePivotX) * glyphScale;
+    let x0 = scalePivotX + (rawX - scalePivotX) * glyphScale + shiftX;
     let y0 = scalePivotY + (rawY - scalePivotY) * glyphScale + liftY;
     let w = rawW * glyphScale;
     let h = rawH * glyphScale;
+    let projectionX = scalePivotX + shiftX;
+    let projectionY = scalePivotY + liftY;
 
     // Apply per-line scale around line pivot
     if (Math.abs(lineScale - 1.0) > 0.0005) {
@@ -1365,6 +1726,8 @@ export class LyricEngineGL {
       y0 = linePivotY + (y0 - linePivotY) * lineScale;
       w *= lineScale;
       h *= lineScale;
+      projectionX = linePivotX + (projectionX - linePivotX) * lineScale;
+      projectionY = linePivotY + (projectionY - linePivotY) * lineScale;
     }
 
     const u0 = Math.max(g.cellU0, g.inkU0 - expandCss * g.uvPerCssX);
@@ -1386,7 +1749,7 @@ export class LyricEngineGL {
       v0,
       u1,
       v1,
-      sweepFrontX === null ? 0 : 1,
+      sweepFrontX === null ? 0 : 1 + glowStrength,
       baseAlpha,
       hiAlpha,
       dofLevel,
@@ -1394,7 +1757,10 @@ export class LyricEngineGL {
       sweepDistanceLeft + rawW,
       feather,
       // Integer flags identify the pass; the fractional part carries a subpixel contour radius.
-      flags + Math.min(0.45, contourPx * lineScale * 0.5)
+      flags + Math.min(0.45, contourPx * lineScale * 0.5),
+      projectionX,
+      projectionY,
+      depthPx
     );
   }
 
@@ -1418,7 +1784,6 @@ export class LyricEngineGL {
     for (let i = 0; i < 6; i++) {
       for (let c = 0; c < 3; c++) {
         this.currentColors[i][c] += (this.targetColors[i][c] - this.currentColors[i][c]) * palAlpha;
-        this.colorUniformBuf[i * 3 + c] = this.currentColors[i][c];
       }
     }
     for (let c = 0; c < 3; c++) {
@@ -1460,9 +1825,10 @@ export class LyricEngineGL {
     const { heightEm, maxHeightPx, baseRiseSec, syllableDurationWeight, maxShortNoteRiseSec } = ORDINARY_LYRIC_LIFT;
     const maxExpansionTime = LONG_NOTE_MOTION.deformationDelaySec
       + LONG_NOTE_MOTION.maxRiseSec + LONG_NOTE_MOTION.maxRecoverySec;
-    const contourPreRoll = Math.max(0, LONG_NOTE_MOTION.contourLeadSec - LONG_NOTE_MOTION.deformationDelaySec);
+    const expansionPreRoll = Math.max(HAN_DEPTH_LEAD_SEC, LONG_NOTE_MOTION.contourLeadSec - LONG_NOTE_MOTION.deformationDelaySec);
     const englishMotion = getEnglishLongNoteMotion(config);
-    const englishSettleTime = englishMotion.tailSec * 2.6;
+    const mobileExpansion = this.stageLayout?.mobileTypography ?? false;
+    const englishSettleTime = Math.max(englishMotion.tailSec * 2.6, englishDepthSettleTime(englishMotion.tailSec));
 
     for (let i = 0; i < lineCount; i++) {
       const item = this.laidOut[i];
@@ -1495,13 +1861,14 @@ export class LyricEngineGL {
       const lineScale = st.scale + (1 - st.scale) * vocalFocus;
       const showGlow = bloomEnabled && (isLineNearPlayback || isBrowsing || st.blur < DOF_PX_PER_LEVEL * 0.25);
       const showExpansion = item.expansionRows.length > 0 &&
-        nowSec >= item.vocalStartSec - contourPreRoll && nowSec < item.vocalEndSec + maxExpansionTime;
+        nowSec >= item.vocalStartSec - expansionPreRoll && nowSec < item.vocalEndSec + maxExpansionTime;
       const showEnglishWave = item.expansionRows.length > 0 &&
-        nowSec >= item.vocalStartSec - ENGLISH_LONG_NOTE_WAVE.leadSec && nowSec < item.vocalEndSec + englishSettleTime;
-      if (showExpansion || showEnglishWave) {
-        sampleExpansionRows(item.expansionRows, nowSec, config, englishMotion, this.englishWaveFrame, showExpansion, showEnglishWave);
-      }
+        nowSec >= item.vocalStartSec - ENGLISH_DEPTH_LEAD_SEC && nowSec < item.vocalEndSec + englishSettleTime;
       const ordinaryLiftPx = Math.min(item.fontSize * heightEm, maxHeightPx);
+      if (showExpansion || showEnglishWave) {
+        sampleExpansionRows(item.expansionRows, nowSec, config, englishMotion, this.englishWaveFrame, this.englishDepthFrame,
+          showExpansion, showEnglishWave, mobileExpansion, ordinaryLiftPx);
+      }
 
       // The dim part of a glyph follows the continuous focus animation across the
       // sweep handoff. Keep the previous endpoints for pending and fully focused text.
@@ -1513,7 +1880,6 @@ export class LyricEngineGL {
       if (showSweep) updateLyricSweep(item.sweep, nowSec);
       const hiAlpha = baseAlpha + (0.99 * lineAlpha - baseAlpha) * sweepWeight;
       let currentUnit: LaidOutLongNote | undefined;
-      let glowEnvelope = 0;
       for (const s of item.syllables) {
         const baseBaselineY = st.y + s.rowY;
 
@@ -1522,7 +1888,6 @@ export class LyricEngineGL {
           if (!g) continue;
 
           const charPenX = s.x + ch.offsetX;
-          const cx = charPenX + ch.advance * 0.5;
           const sweepRun = item.sweep.runs[item.sweep.glyphRuns[s.sweepGlyphOffset + ch.indexInSyllable]];
           const runFrontX = sweepRun.frontX;
 
@@ -1533,42 +1898,53 @@ export class LyricEngineGL {
           const english = Boolean(effect?.unit.englishWave);
           const expansion = (english ? showEnglishWave : showExpansion) ? effect : undefined;
           const glyphScale = expansion?.frameScale ?? 1;
+          const depthPx = expansion?.frameDepthPx ?? 0;
+          const shiftX = expansion?.frameShiftX ?? 0;
           const contourPx = expansion?.frameContour ?? 0;
-          let liftY = expansion?.frameLiftY ?? 0;
           const bounds = expansion ? g.textBounds : undefined;
-          const anchorX = bounds ? charPenX + (bounds.left + bounds.right) * 0.5 : cx;
-          const anchorY = expansion && english
-            ? baseBaselineY - item.fontSize * 0.34
-            : bounds ? baseBaselineY + bounds.bottom : baseBaselineY;
-          if (showGlow && sweepFrontX !== null && effect) {
-            const inkStartX = charPenX - g.bearingLeft + s.sweepOffsetX;
-            if (english) {
-              if (expansion && runFrontX > sweepRun.anchors[0].x && inkStartX < sweepFrontX + item.sweep.feather) {
-                const glow = expansion.frameGlow * lineAlpha;
-                baseEmission = 0.28 * glow;
-                peakEmission = 0.68 * sweepWeight * glow;
-              }
-            } else {
-              if (effect.unit !== currentUnit) {
-                currentUnit = effect.unit;
-                glowEnvelope = sampleLongNoteGlowEnvelope(currentUnit, nowSec, config.unitReleaseSec);
-                if (glowEnvelope > 0) sampleDampedLensCursor(currentUnit.lensPath, nowSec, this.dampedLensCursor);
-              }
-              if (glowEnvelope > 0 && runFrontX > sweepRun.anchors[0].x &&
-                  inkStartX < sweepFrontX + item.sweep.feather) {
-                const weight = sampleLongNoteLensWeight(effect.index, this.dampedLensCursor, gaussianFalloff);
-                const glow = glowEnvelope * lineAlpha;
-                baseEmission = LONG_NOTE_MOTION.baseGlow * glow;
-                peakEmission = LONG_NOTE_MOTION.lensGlow * weight * glow;
-              }
-            }
-          } else if (!effect && nowSec >= ch.startTime) {
-            // Fast syllables keep easing upward after their highlight passes.
+          // Cancel the part of perspective growth that would push the lower edge down.
+          // The remaining lift is a real gap above the glyph's resting ink baseline.
+          const hasPerspective = hasGlyphDepth(expansion);
+          const lowerGrowth = hasPerspective && bounds && expansion && expansion.inkWidth > 0
+            ? (bounds.bottom - bounds.top) * 0.5 * expansion.frameExtraWidth / expansion.inkWidth
+            : 0;
+          let liftY = (expansion?.frameLiftY ?? 0) - lowerGrowth;
+          if (!expansion && nowSec >= ch.startTime) {
+            // This also holds the settled height after a long-note animation ends.
             const duration = ch.endTime - ch.startTime;
             const riseSec = Math.max(duration, Math.min(maxShortNoteRiseSec, baseRiseSec + duration * syllableDurationWeight));
             liftY = -ordinaryLiftPx * smoothstep01((nowSec - ch.startTime) / riseSec);
           }
+          const anchorX = charPenX + (bounds ? (bounds.left + bounds.right) * 0.5 : ch.advance * 0.5);
+          const anchorY = bounds
+            ? baseBaselineY + (hasPerspective ? (bounds.top + bounds.bottom) * 0.5 : bounds.bottom)
+            : baseBaselineY;
+          if (showGlow && sweepFrontX !== null && effect) {
+            const inkStartX = charPenX - g.bearingLeft + s.sweepOffsetX;
+            if (english) {
+              if (showEnglishWave && runFrontX > sweepRun.anchors[0].x && inkStartX < sweepFrontX + item.sweep.feather) {
+                const glow = effect.frameGlow * lineAlpha;
+                baseEmission = 0.28 * glow;
+                peakEmission = 0.68 * sweepWeight * glow;
+              }
+            } else if (runFrontX > sweepRun.anchors[0].x && inkStartX < sweepFrontX + item.sweep.feather) {
+              const envelope = sampleLongNoteGlowEnvelope(effect.unit, nowSec, config.unitReleaseSec);
+              const hanEnvelope = effect.hanDepth ? sampleHanGlow(effect.hanDepth, nowSec, config.unitReleaseSec) : 0;
+              if (envelope > 0 || hanEnvelope > 0) {
+                if (effect.unit !== currentUnit) {
+                  currentUnit = effect.unit;
+                  sampleDampedLensCursor(currentUnit.lensPath, nowSec, this.dampedLensCursor);
+                }
+                const weight = sampleLongNoteLensWeight(effect.index, this.dampedLensCursor, gaussianFalloff);
+                // Keep the moving lens and add a soft per-glyph tail inside the same bloom pass.
+                baseEmission = (LONG_NOTE_MOTION.baseGlow * envelope + 0.115 * hanEnvelope) * lineAlpha;
+                peakEmission = (LONG_NOTE_MOTION.lensGlow * weight * envelope +
+                  (0.105 + 0.085 * weight) * hanEnvelope * sweepWeight) * lineAlpha;
+              }
+            }
+          }
 
+          const glowStrength = clamp01((baseEmission + peakEmission) * 1.6);
           mainCount = this.emitGlyphQuad(
             this.mainInstances,
             mainCount,
@@ -1589,7 +1965,10 @@ export class LyricEngineGL {
             item.sweep.feather,
             0.0,
             s.sweepOffsetX,
-            contourPx
+            contourPx,
+            glowStrength,
+            depthPx,
+            shiftX
           );
 
           // Pack the veil and tighter lens highlight into the same emissive batch.
@@ -1614,7 +1993,10 @@ export class LyricEngineGL {
               item.sweep.feather,
               1.0,
               s.sweepOffsetX,
-              contourPx
+              0,
+              0,
+              depthPx,
+              shiftX
             );
           }
         }
@@ -1660,8 +2042,9 @@ export class LyricEngineGL {
     // PASS 1 (Optional — Skipped completely when emissiveCount === 0!):
     // Direct GPU Emissive FBO + 4-Level Dual-Kawase Pyramid
     // =========================================================================
-    const bloomSkipped = emissiveCount === 0 || !bloomEnabled || !this.emissiveTarget;
-    if (!bloomSkipped && this.emissiveTarget && this.downMips.length === 4) {
+    const bloomSkipped = emissiveCount === 0 || !bloomEnabled || !this.emissiveTarget ||
+      this.downMips.length !== this.bloomLevels || this.upMips.length !== this.bloomLevels;
+    if (!bloomSkipped && this.emissiveTarget) {
       // 1a. Render glowing characters directly into half-res emissive FBO
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.emissiveTarget.fbo);
       gl.viewport(0, 0, this.emissiveTarget.width, this.emissiveTarget.height);
@@ -1680,7 +2063,7 @@ export class LyricEngineGL {
         edgeBotEnd
       );
 
-      // 1b. 4-Level Dual-Kawase Downsample (GPU-to-GPU)
+      // 1b. Dual-Kawase Downsample (GPU-to-GPU)
       gl.disable(gl.BLEND);
       gl.bindVertexArray(this.fullscreenVao);
       gl.useProgram(this.downProg);
@@ -1701,11 +2084,12 @@ export class LyricEngineGL {
         gl.uniform1f(this.uDownOffset, baseOffset * (0.9 + i * 0.16));
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         prevTex = dst.tex;
-        prevW = dst.width;
-        prevH = dst.height;
+        // Preserve the original screen-space tap distance through the wider blur chain.
+        prevW = Math.max(2, Math.floor(prevW * 0.5));
+        prevH = Math.max(2, Math.floor(prevH * 0.5));
       }
 
-      // 1c. 4-Level Dual-Kawase Upsample (GPU-to-GPU)
+      // 1c. Dual-Kawase Upsample (GPU-to-GPU)
       gl.useProgram(this.upProg);
       gl.uniform1i(this.uUpTex, 0);
       for (let i = 0; i < this.upMips.length; i++) {
@@ -1714,7 +2098,12 @@ export class LyricEngineGL {
         gl.viewport(0, 0, dst.width, dst.height);
         gl.bindTexture(gl.TEXTURE_2D, prevTex);
         gl.uniform2f(this.uUpHalfPixel, 0.5 / prevW, 0.5 / prevH);
-        gl.uniform1f(this.uUpOffset, baseOffset * (1.05 - i * 0.08));
+        const upLevel = i + (4 - this.bloomLevels);
+        // A wider first tent replaces the dropped deepest down/up pair on mobile.
+        const offset = this.mobileGpu && i === 0
+          ? Math.hypot(1.4, baseOffset * 2.7)
+          : baseOffset * (1.05 - upLevel * 0.08);
+        gl.uniform1f(this.uUpOffset, offset);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         prevTex = dst.tex;
         prevW = dst.width;
@@ -1725,23 +2114,11 @@ export class LyricEngineGL {
     // =========================================================================
     // PASS 2: Single Synchronized Main Screen Composition
     // =========================================================================
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, this.fbWidth, this.fbHeight);
-
-    // 2a. WebGL2 Fluid Mesh Background
-    gl.disable(gl.BLEND);
-    gl.useProgram(this.fluidProg);
-    gl.bindVertexArray(this.fullscreenVao);
-    gl.uniform1f(this.uFluidTime, elapsedPerfSec);
-    gl.uniform2f(this.uFluidRes, this.fbWidth, this.fbHeight);
-    gl.uniform3fv(this.uFluidColors, this.colorUniformBuf);
-    gl.uniform1f(this.uFluidScrim, config.scrimStrength);
-    gl.uniform1f(this.uFluidSaturation, config.bgSaturation);
-    gl.uniform1f(this.uFluidContrast, config.bgDepthContrast);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // 2a. Composite the cached fluid mesh before layering bloom and lyrics.
+    this.drawFluidBackground(elapsedPerfSec, config);
 
     // 2b. Additive Optical Bloom Composite (frame-locked to lyrics, zero stutter!)
-    if (!bloomSkipped && this.downMips.length === 4 && this.upMips.length === 4) {
+    if (!bloomSkipped) {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE);
       gl.useProgram(this.bloomCompProg);
@@ -1918,8 +2295,12 @@ export class LyricEngineGL {
   public destroy(): void {
     const gl = this.gl;
     this.destroyBloomTargets();
+    this.destroyFluidTarget();
     this.atlas.destroy();
+    this.measureCtx.canvas.width = 0;
+    this.measureCtx.canvas.height = 0;
     gl.deleteProgram(this.fluidProg);
+    gl.deleteProgram(this.fluidCompositeProg);
     gl.deleteProgram(this.glyphProg);
     gl.deleteProgram(this.downProg);
     gl.deleteProgram(this.upProg);

@@ -1,16 +1,16 @@
 #version 300 es
-precision highp float;
+precision mediump float;
 
-in vec2 vUv;
+in highp vec2 vUv;
 out vec4 fragColor;
 
-uniform sampler2D uTexture;
-uniform vec2 uHalfPixel;
+uniform mediump sampler2D uTexture;
+uniform highp vec2 uHalfPixel;
 uniform float uOffset;
 
 // Dual-Kawase 5-tap Downsample in premultiplied RGB space
 void main() {
-  vec2 o = uHalfPixel * uOffset;
+  highp vec2 o = uHalfPixel * uOffset;
   vec4 sum = texture(uTexture, vUv) * 4.0;
   sum += texture(uTexture, vUv - o.xy);
   sum += texture(uTexture, vUv + o.xy);

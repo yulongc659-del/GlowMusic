@@ -51,6 +51,7 @@ export class CascadeSpringScrollEngine {
   private browsing = false;
   private browseOffsetY = 0;
   private browseVelocityY = 0;
+  private directBrowseOriginY: number | undefined;
   private lastInteractionPerfSec = 0;
   private totalContentHeight = 0;
   private interludeGapPx = 0;
@@ -63,7 +64,12 @@ export class CascadeSpringScrollEngine {
     }
   }
 
-  public reset(lineLayoutYs: number[], viewportHeight: number, totalContentHeight: number): void {
+  public reset(
+    lineLayoutYs: number[],
+    viewportHeight: number,
+    totalContentHeight: number,
+    anchorDocY = lineLayoutYs[0],
+  ): void {
     this.viewportHeight = viewportHeight;
     this.totalContentHeight = totalContentHeight;
     this.interludeGapPx = 0;
@@ -72,9 +78,10 @@ export class CascadeSpringScrollEngine {
     this.focusInitialized = false;
     this.browsing = false;
     this.browseVelocityY = 0;
+    this.directBrowseOriginY = undefined;
 
     const anchorY = viewportHeight * this.anchorYRatio;
-    const baseScroll = lineLayoutYs.length > 0 ? lineLayoutYs[0] - anchorY : 0;
+    const baseScroll = anchorDocY === undefined ? 0 : anchorDocY - anchorY;
     this.browseOffsetY = baseScroll;
 
     this.states = lineLayoutYs.map((ly) => {
@@ -108,21 +115,31 @@ export class CascadeSpringScrollEngine {
     return this.browsing;
   }
 
-  public applyUserScroll(deltaY: number, nowPerfSec: number): void {
+  private clampBrowseOffset(offsetY: number): number {
+    // The playback anchor can start outside the usual browse bounds, especially at the first line.
+    const minScroll = Math.min(-this.viewportHeight * 0.22, this.directBrowseOriginY ?? Infinity);
+    const maxScroll = Math.max(
+      minScroll, this.totalContentHeight + this.interludeGapPx - this.viewportHeight * 0.45,
+      this.directBrowseOriginY ?? -Infinity,
+    );
+    return Math.max(minScroll, Math.min(maxScroll, offsetY));
+  }
+
+  public applyUserScroll(deltaY: number, nowPerfSec: number, direct = false): void {
     if (!this.browsing) {
       this.browsing = true;
       this.browseVelocityY = 0;
     }
     this.lastInteractionPerfSec = nowPerfSec;
-    const minScroll = -this.viewportHeight * 0.22;
-    const maxScroll = Math.max(minScroll, this.totalContentHeight + this.interludeGapPx - this.viewportHeight * 0.45);
-    this.browseOffsetY = Math.max(minScroll, Math.min(maxScroll, this.browseOffsetY + deltaY));
-    this.browseVelocityY = deltaY * 5.2;
+    this.directBrowseOriginY = direct ? this.directBrowseOriginY ?? this.browseOffsetY : undefined;
+    this.browseOffsetY = this.clampBrowseOffset(this.browseOffsetY + deltaY);
+    this.browseVelocityY = direct ? 0 : deltaY * 5.2;
   }
 
   public exitBrowsing(targetLineIdx?: number): void {
     this.browsing = false;
     this.browseVelocityY = 0;
+    this.directBrowseOriginY = undefined;
     if (targetLineIdx !== undefined) {
       this.lastAnchorLineIndex = -1;
       this.activeLineIndex = targetLineIdx;
@@ -150,8 +167,10 @@ export class CascadeSpringScrollEngine {
 
     if (this.browsing && nowPerfSec - this.lastInteractionPerfSec > 4.2) {
       this.browsing = false;
+      this.directBrowseOriginY = undefined;
       this.lastAnchorLineIndex = -1;
     }
+    const directBrowsing = this.directBrowseOriginY !== undefined;
 
     const safeActive = Math.max(0, Math.min(lineLayoutYs.length - 1, activeLineIndex));
     const anchorChanged = safeActive !== this.lastAnchorLineIndex;
@@ -162,13 +181,8 @@ export class CascadeSpringScrollEngine {
     if (!this.browsing) {
       this.browseOffsetY = focusedScrollY;
     } else if (Math.abs(this.browseVelocityY) > 0.25 || previousGapPx !== this.interludeGapPx) {
-      const minScroll = -this.viewportHeight * 0.22;
-      const maxScroll = Math.max(minScroll, this.totalContentHeight + this.interludeGapPx - this.viewportHeight * 0.45);
       const inertia = Math.abs(this.browseVelocityY) > 0.25 ? this.browseVelocityY * clampedDt : 0;
-      this.browseOffsetY = Math.max(
-        minScroll,
-        Math.min(maxScroll, this.browseOffsetY + inertia)
-      );
+      this.browseOffsetY = this.clampBrowseOffset(this.browseOffsetY + inertia);
       this.browseVelocityY *= Math.exp(-9.0 * clampedDt);
     }
 
@@ -182,6 +196,8 @@ export class CascadeSpringScrollEngine {
         ? lineLayoutYs[i] - this.browseOffsetY
         : lineLayoutYs[i] - focusedScrollY;
 
+      // Move the glyphs with each direct delta. The spring only resolves residual motion.
+      if (directBrowsing) st.y += desiredY - st.targetY;
       st.targetY = desiredY;
 
       if (this.browsing) {
@@ -205,7 +221,7 @@ export class CascadeSpringScrollEngine {
     const subSteps = Math.max(1, Math.ceil(clampedDt / maxStep));
     const h = clampedDt / subSteps;
 
-    const browseK = Math.max(k * 1.6, 280);
+    const browseK = directBrowsing ? Math.max(k * 10, 1800) : Math.max(k * 1.6, 280);
     const browseC = 2 * Math.sqrt(browseK) * 1.02;
 
     for (let i = 0; i < this.states.length; i++) {

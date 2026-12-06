@@ -1,0 +1,1815 @@
+import Foundation
+import Observation
+import SwiftUI
+import UIKit
+
+/// Glow Music 全局核心状态协调器：
+/// 统筹播放队列、AVPlayer/演示时钟/Apple Music 联动、Codex 歌词舞台同步、专辑封面取色、调参与手动特效、Bridge 曲库与设置
+@Observable
+@MainActor
+final class PlayerStore {
+    let library: LibraryStore
+    let audio = AudioEngine()
+    let stage = LyricStageController()
+
+    // MARK: - Playback State
+    var currentTrack: TrackItem?
+    var queue: [TrackItem] = []
+    var queueIndex: Int = 0
+    var isPlaying: Bool = false {
+        didSet {
+            if isPlaying != oldValue {
+                refreshIdleTimerState()
+            }
+        }
+    }
+    var currentTimeSec: Double = 0
+    var durationSec: Double = 0
+    var volume: Float = 0.85
+    var isShuffled: Bool = false
+    var repeatMode: RepeatMode = .off
+    var qualityBadge: String = "无损"
+
+    // MARK: - UI & Sheet Presentation
+    var isPlayerExpanded: Bool = false {
+        didSet {
+            if isPlayerExpanded != oldValue {
+                refreshIdleTimerState()
+            }
+        }
+    }
+    var showLyrics: Bool = false {
+        didSet {
+            if showLyrics != oldValue {
+                refreshIdleTimerState()
+            }
+        }
+    }
+    var showTranslation: Bool = true
+    var isBrowsingLyrics: Bool = false
+    var lyricStatusText: String = "等待歌词"
+    var lyricSourceLabel: String = ""
+    var stageErrorCode: String? = nil
+    var stageReady: Bool = false
+    var statusBanner: String? = nil
+
+    // MARK: - Dynamic Album Artwork & Colors
+    var currentArtworkImage: UIImage?
+    var currentCoverDataUrl: String?
+    var albumPalette: AlbumPalette = .defaultDarkVelvet {
+        didSet {
+            stage.updatePalette(albumPalette)
+        }
+    }
+
+    // MARK: - Lyric Engine Config & Manual Glow
+    var engineConfig: EngineConfig = .default
+    var lyricOffsetSec: Double = 0.0
+    var manualGlowBackup: [String: [ManualGlowMark]] = [:]
+
+    // MARK: - Bridge & Settings
+    var bridgeBaseURL: String
+    var bridgeOnline: Bool = false
+    var bridgeSettings: BridgeAppSettings = .default
+    var accounts: AccountsState = .empty
+    var appleMusicSyncEnabled: Bool = false
+    var lyricEngineMode: LyricEngineMode = .auto
+    var stageRendererBackend: StageRendererBackend = .metal
+    var stageRenderProfile: StageRenderProfile = .balanced
+    var keepScreenAwakeOnLyrics: Bool = true
+
+    // MARK: - Catalog & Official Charts Cache
+    var homeShelves: [CatalogShelf] = []
+    var officialCharts: [CatalogCard] = []
+    var catalogBackend: String = "netease"
+    var isLoadingCatalog: Bool = false
+    var searchHistory: [String] = []
+
+    // MARK: - Monotonic Clock Calibration for Codex Stage
+    private var timelineSeq: Int = 0
+    private var lastCalibrationSentAt: CFTimeInterval = 0
+    private var lastSystemSnapshotAt: CFTimeInterval = 0
+    private var lastStageVisualPaused: Bool = true
+    private(set) var isAppForeground: Bool = true
+    private var lastObservedSystemTrackId: String = ""
+    private var playbackSessionId: Int = 0
+    private var isSwitchingTrack: Bool = false
+    private var isPlayingAppQueue: Bool = false
+    @ObservationIgnored private(set) var isUserScrubbing: Bool = false
+    @ObservationIgnored private var lastScrubPreviewSentAt: CFTimeInterval = 0
+    @ObservationIgnored private var lastScrubPreviewSec: Double = -1
+    @ObservationIgnored private var suppressSystemClockUntil: CFTimeInterval = 0
+    private var lastSentInsets: (top: CGFloat, bottom: CGFloat) = (0, 0)
+    private var activeLyricTask: Task<Void, Never>?
+    private var activeArtworkTask: Task<Void, Never>?
+    private var currentLyricFormat: LyricFormat = .ttml
+    private var currentLyricContent: String = ""
+    private var currentTranslationLrc: String?
+
+    private let defaults = UserDefaults.standard
+    private let configKey = "glowmusic.engineConfig.v1"
+    private let bridgeUrlKey = "glowmusic.bridgeURL.v1"
+    private let offsetKey = "glowmusic.lyricOffset.v1"
+    private let translationKey = "glowmusic.showTranslation.v1"
+    private let manualGlowKey = "glowmusic.manualGlowBackup.v1"
+    private let searchHistoryKey = "glowmusic.searchHistory.v1"
+    private let lyricEngineModeKey = "glowmusic.lyricEngineMode.v1"
+    private let stageRendererBackendKey = "glowmusic.stageRendererBackend.v1"
+    private let stageRenderProfileKey = "glowmusic.stageRenderProfile.v1"
+    private let keepScreenAwakeKey = "glowmusic.keepScreenAwakeOnLyrics.v1"
+    private let localStorefrontKey = "glowmusic.localStorefront.v1"
+    private let localLyricSourceKey = "glowmusic.localLyricSource.v1"
+    private let localAutoBackfillKey = "glowmusic.localAutoBackfill.v1"
+    private let localNeQualityKey = "glowmusic.localNeQuality.v1"
+    private let localQqQualityKey = "glowmusic.localQqQuality.v1"
+
+    var api: BridgeAPIClient {
+        BridgeAPIClient(baseURLString: bridgeBaseURL)
+    }
+
+    init(library: LibraryStore) {
+        self.library = library
+        self.bridgeBaseURL = UserDefaults.standard.string(forKey: "glowmusic.bridgeURL.v1") ?? BridgeAPIClient.defaultBaseURL
+        loadPersistedPreferences()
+        wireAudioCallbacks()
+        wireStageCallbacks()
+
+        // 默认预载首支内置 TTML 验收演示曲（暂停状态），方便打开即展示 MiniPlayerPill 与体验动画
+        if let firstDemo = BuiltInDemoTracks.all.first {
+            self.queue = BuiltInDemoTracks.all
+            self.queueIndex = 0
+            prepareDemoTrackWithoutAutoplay(firstDemo)
+        }
+
+        // 启动时若原生 Apple Music 正在播放，自动接管无损联动；若未播放则保持静默，不影响网易云/QQ 点播
+        probeExternalAppleMusicIfNeeded()
+    }
+
+    // MARK: - Startup & Bridge / Native Refresh
+
+    func bootstrap() async {
+        // 并发检测 Bridge、加载曲库并静默修复历史缺失/失效的 Apple Music 收藏封面
+        async let healthTask: Void = refreshBridgeHealthAndSettings()
+        async let catalogTask: Void = loadCatalogAndCharts()
+        async let repairTask: Void = repairMissingLibraryArtworks()
+        _ = await (healthTask, catalogTask, repairTask)
+    }
+
+    /// 自动修复收藏夹与最近播放中缺失或旧沙盒失效的专辑封面（特别是历史 Apple Music 收藏）
+    func repairMissingLibraryArtworks() async {
+        let sf = bridgeSettings.storefront
+        var candidates: [TrackItem] = []
+        var seen: Set<String> = []
+        let allItems = library.favorites + Array(library.recent.prefix(30))
+        for item in allItems {
+            let key = item.canonicalKey
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            guard item.backend != "local" else { continue }
+
+            let art = item.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if art.isEmpty {
+                candidates.append(item)
+            } else if art.hasPrefix("file://") || art.hasPrefix("local-art://") {
+                if let migrated = ArtworkCacheActor.migratedLocalArtworkSchemeIfPresent(for: art) {
+                    if migrated != art {
+                        library.updateArtwork(for: item, artworkUrl: migrated)
+                    }
+                } else {
+                    // 本地缓存文件已不存在，需要从远端补图
+                    candidates.append(item)
+                }
+            }
+        }
+        guard !candidates.isEmpty else { return }
+
+        for item in candidates.prefix(25) {
+            if let remoteArt = await NativeMusicHub.shared.lookupItunesArtworkUrl(
+                title: item.title,
+                artist: item.artist,
+                storefront: sf
+            ) {
+                library.updateArtwork(for: item, artworkUrl: remoteArt)
+                if currentTrack?.canonicalKey == item.canonicalKey {
+                    currentTrack?.artworkUrl = remoteArt
+                    if currentArtworkImage == nil {
+                        loadArtworkAndPalette(for: currentTrack ?? item)
+                    }
+                }
+            }
+        }
+    }
+
+    func refreshBridgeHealthAndSettings() async {
+        // 先并发校验手机本地已保存的原生网易云 / QQ 账号，确保离线 4G 也能立即可见登录态
+        async let nativeNeTask = NativeNeteaseService.shared.verifyAccount()
+        async let nativeQqTask = NativeQqService.shared.verifyAccount()
+        async let healthTask = api.checkHealth()
+
+        let health = await healthTask
+        bridgeOnline = (health?.ok == true)
+
+        let nativeNe = await nativeNeTask
+        let nativeQq = await nativeQqTask
+
+        if bridgeOnline, let status = try? await api.fetchAccountStatus() {
+            if let s = status.settings {
+                bridgeSettings = s
+                saveLocalLyricPreferences()
+            }
+            if let a = status.accounts {
+                accounts = AccountsState(
+                    netease: nativeNe.loggedIn ? nativeNe : a.netease,
+                    qq: nativeQq.loggedIn ? nativeQq : a.qq
+                )
+                return
+            }
+        }
+        accounts = AccountsState(netease: nativeNe, qq: nativeQq)
+    }
+
+    func loadCatalogAndCharts() async {
+        isLoadingCatalog = true
+        defer { isLoadingCatalog = false }
+
+        var ne: [CatalogShelf] = []
+        var qq: [CatalogShelf] = []
+
+        if bridgeOnline {
+            async let neBridge = try? api.fetchCatalogHome(backend: "netease")
+            async let qqBridge = try? api.fetchCatalogHome(backend: "qq")
+            ne = (await neBridge) ?? []
+            qq = (await qqBridge) ?? []
+        }
+
+        // Bridge 离线或拉取失败时，零等待无缝走手机纯 Swift 原生直连
+        if ne.isEmpty || qq.isEmpty {
+            let existingNe = ne
+            let existingQq = qq
+            async let neNative: [CatalogShelf] = existingNe.isEmpty ? NativeNeteaseService.shared.fetchHome() : existingNe
+            async let qqNative: [CatalogShelf] = existingQq.isEmpty ? NativeQqService.shared.fetchHome() : existingQq
+            ne = await neNative
+            qq = await qqNative
+        }
+
+        // 把官方排行榜集中归入搜索页，主页保留精选歌单/新歌推荐
+        var charts: [CatalogCard] = []
+        var filteredHome: [CatalogShelf] = []
+
+        for shelf in ne {
+            if shelf.id == "ne-toplists" {
+                charts.append(contentsOf: shelf.items ?? [])
+            } else if catalogBackend == "netease" {
+                filteredHome.append(shelf)
+            }
+        }
+        for shelf in qq {
+            if shelf.id == "qq-toplists" {
+                charts.append(contentsOf: shelf.items ?? [])
+            } else if catalogBackend == "qq" {
+                filteredHome.append(shelf)
+            }
+        }
+
+        self.homeShelves = filteredHome
+        self.officialCharts = charts
+    }
+
+    func switchHomeCatalogBackend(_ backend: String) {
+        catalogBackend = backend
+        Task { await loadCatalogAndCharts() }
+    }
+
+    // MARK: - Unified Catalog Search, Detail & Native Account APIs (Bridge Optional)
+
+    func searchCatalog(backend: SearchSourceFilter, query: String, storefront: StorefrontCode) async throws -> CatalogSearchResult {
+        if bridgeOnline {
+            if let res = try? await api.searchCatalog(backend: backend, query: query, storefront: storefront),
+               (!res.songs.isEmpty || !res.playlists.isEmpty || !res.albums.isEmpty || !res.artists.isEmpty) {
+                return res
+            }
+        }
+        return await NativeMusicHub.shared.searchCatalog(backend: backend, query: query, storefront: storefront)
+    }
+
+    func fetchCatalogDetail(backend: String, kind: String, id: String, title: String = "") async throws -> CatalogDetail {
+        if bridgeOnline {
+            if let detail = try? await api.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title),
+               !detail.tracks.isEmpty {
+                return detail
+            }
+        }
+        return try await NativeMusicHub.shared.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title)
+    }
+
+    func startNeteaseQR() async throws -> QRStartResponse {
+        try await NativeNeteaseService.shared.startQRLogin()
+    }
+
+    func pollNeteaseQR(key: String) async throws -> QRPollResponse {
+        let res = try await NativeNeteaseService.shared.pollQRLogin(key: key)
+        if res.loggedIn == true {
+            let cookie = await NativeNeteaseService.shared.savedCookie()
+            if bridgeOnline && !cookie.isEmpty {
+                _ = try? await api.saveNeteaseCookie(cookie)
+            }
+            await refreshBridgeHealthAndSettings()
+        }
+        return res
+    }
+
+    func saveNeteaseCookie(_ cookie: String) async -> NetEaseAccountInfo {
+        let norm = await NativeNeteaseService.shared.saveCookie(cookie)
+        if bridgeOnline && !norm.isEmpty {
+            _ = try? await api.saveNeteaseCookie(norm)
+        }
+        let info = await NativeNeteaseService.shared.verifyAccount(rawCookie: norm)
+        accounts.netease = info
+        return info
+    }
+
+    func logoutNetease() async {
+        await NativeNeteaseService.shared.clearCookie()
+        if bridgeOnline {
+            try? await api.logoutNetease()
+        }
+        accounts.netease = .empty
+    }
+
+    func startQqQR(mode: String) async throws -> QRStartResponse {
+        try await NativeQqService.shared.startQRLogin(mode: mode)
+    }
+
+    func pollQqQR(key: String) async throws -> QRPollResponse {
+        let res = try await NativeQqService.shared.pollQRLogin(key: key)
+        if res.loggedIn == true {
+            let cookie = await NativeQqService.shared.savedCookie()
+            if bridgeOnline && !cookie.isEmpty {
+                _ = try? await api.saveQqCookie(cookie)
+            }
+            await refreshBridgeHealthAndSettings()
+        }
+        return res
+    }
+
+    func saveQqCookie(_ cookie: String) async -> QQAccountInfo {
+        let saved = await NativeQqService.shared.saveCookie(cookie)
+        if bridgeOnline && !saved.isEmpty {
+            _ = try? await api.saveQqCookie(saved)
+        }
+        let info = await NativeQqService.shared.verifyAccount(rawCookie: saved)
+        accounts.qq = info
+        return info
+    }
+
+    func logoutQq() async {
+        await NativeQqService.shared.clearCookie()
+        if bridgeOnline {
+            try? await api.logoutQq()
+        }
+        accounts.qq = .empty
+    }
+
+    // MARK: - Track Playback Entrypoints
+
+    func playTrack(_ track: TrackItem, inQueue list: [TrackItem]? = nil, openFullPlayer: Bool = false) {
+        playbackSessionId &+= 1
+        let sessionId = playbackSessionId
+        isSwitchingTrack = true
+        isUserScrubbing = false
+        stage.setScrubbing(false)
+
+        if let list, !list.isEmpty {
+            self.queue = list
+            self.queueIndex = list.firstIndex(where: { $0.canonicalKey == track.canonicalKey }) ?? 0
+        } else if !queue.contains(where: { $0.canonicalKey == track.canonicalKey }) {
+            self.queue.insert(track, at: 0)
+            self.queueIndex = 0
+        } else if let idx = queue.firstIndex(where: { $0.canonicalKey == track.canonicalKey }) {
+            self.queueIndex = idx
+        }
+        isPlayingAppQueue = (self.queue.count > 1)
+
+        currentTrack = track
+        currentTimeSec = 0
+        durationSec = max(1, track.durationSec)
+        isPlaying = true
+        stageErrorCode = nil
+        currentArtworkImage = nil
+        currentCoverDataUrl = nil
+        currentLyricContent = ""
+        currentTranslationLrc = nil
+        lyricSourceLabel = ""
+        library.recordRecent(track)
+
+        if openFullPlayer {
+            isPlayerExpanded = true
+        }
+
+        let isAppleMusicTrack = (track.backend == "apple_music" || track.backend == "itunes" || track.backend == "smtc")
+
+        // 自动切换 Apple Music 联动策略：
+        // - 点播网易云 / QQ / 本地曲目：立即关闭 Apple Music 联动、停轮询、暂停系统音乐，彻底杜绝抢焦点与叠音
+        // - 点播 Apple Music 曲目：先暂停上一首内部播放源并挂起旧轮询，待新曲目起播成功后自动开启联动
+        if !isAppleMusicTrack {
+            appleMusicSyncEnabled = false
+            audio.stopForTrackSwitch(pauseSystemMusic: true)
+        } else {
+            audio.stopForTrackSwitch(pauseSystemMusic: false)
+            audio.suspendSystemPollingDuringSwitch()
+        }
+
+        // 1. 立即清空上一首歌词并占位新曲目（遵守 Codex 协议）
+        pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: nil)
+
+        // 2. 加载专辑封面并提取 6 色动态封面色
+        loadArtworkAndPalette(for: track)
+
+        // 3. 依据音源类型起播
+        if track.backend == "local", let content = track.inlineLyricContent {
+            let fmt = track.inlineLyricFormat ?? .ttml
+            qualityBadge = "TTML 演示"
+            lyricStatusText = "内置逐字验收歌词"
+            lyricSourceLabel = "内置 TTML"
+            currentLyricFormat = fmt
+            currentLyricContent = content
+            currentTranslationLrc = track.inlineTranslationLrc
+            pushTrackToStage(track: track, format: fmt, content: content, translation: track.inlineTranslationLrc, coverDataUrl: currentCoverDataUrl)
+            audio.loadDemoTrack(durationSec: track.durationSec > 0 ? track.durationSec : 36, autoPlay: true)
+            isSwitchingTrack = false
+            return
+        }
+
+        // 在线曲目：并发拉取多源逐字歌词 v5 + 原生起播 / 无损流解析
+        qualityBadge = isAppleMusicTrack ? "Apple Music 连接中..." : "解析中..."
+        lyricStatusText = "匹配逐字歌词中..."
+        fetchLyricsForTrack(track, force: false)
+
+        let neQuality = bridgeSettings.neteaseQuality
+        let qqQuality = bridgeSettings.qqQuality
+        let storefront = bridgeSettings.storefront
+        let preferBridge = bridgeOnline && (lyricEngineMode != .nativeFirst)
+
+        Task {
+            defer {
+                if sessionId == self.playbackSessionId {
+                    self.isSwitchingTrack = false
+                }
+            }
+
+            // 3a. Apple Music / iTunes 曲目：自动开启系统 Apple Music 无损联动并在站内起播
+            if isAppleMusicTrack {
+                var storeId = Self.extractAppleMusicStoreId(from: track)
+                var resolvedArtwork = track.artworkUrl
+
+                // 来自历史收藏/联动的 Apple Music 曲目若无 storeID 或缺封面，先精准查询一次 iTunes Catalog
+                if storeId == nil || resolvedArtwork.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if let hit = await NativeMusicHub.shared.lookupItunesTrack(
+                        title: track.title,
+                        artist: track.artist,
+                        album: track.album,
+                        durationSec: track.durationSec,
+                        storefront: storefront
+                    ) {
+                        if storeId == nil {
+                            storeId = Self.extractAppleMusicStoreId(from: hit)
+                        }
+                        if resolvedArtwork.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hit.artworkUrl.isEmpty {
+                            resolvedArtwork = hit.artworkUrl
+                            library.updateArtwork(for: track, artworkUrl: hit.artworkUrl)
+                            if sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey {
+                                currentTrack?.artworkUrl = hit.artworkUrl
+                                if currentArtworkImage == nil {
+                                    loadArtworkAndPalette(for: currentTrack ?? track)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+                let persistentIdHint = track.backend == "apple_music" ? track.rawId : nil
+                let startedNativeAM = await audio.playAppleMusicTrack(
+                    storeId: storeId,
+                    persistentId: persistentIdHint,
+                    title: track.title,
+                    artist: track.artist,
+                    durationSec: track.durationSec > 0 ? track.durationSec : 210
+                )
+                guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+                if startedNativeAM {
+                    qualityBadge = "Apple Music 无损"
+                    appleMusicSyncEnabled = true
+                    isSwitchingTrack = false
+                    lastSystemSnapshotAt = CACurrentMediaTime()
+                    refreshSystemPollingProfile()
+                    return
+                } else {
+                    // Apple Music 站内起播失败时自动关闭联动，平滑回退至网易云/QQ 跨源音源
+                    appleMusicSyncEnabled = false
+                    audio.deactivateAppleMusicSync(pauseSystemMusic: false)
+                }
+            }
+
+            // 3b. 网易云 / QQ 曲目（或 Apple Music 站内起播失败时自动跨源兜底）
+            if preferBridge,
+               let resolved = try? await api.resolveTrackStream(track: track, allowFallback: true),
+               resolved.ok, let audioPath = resolved.audioUrl, let url = api.resolveAbsoluteURL(audioPath) {
+                guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+                qualityBadge = resolved.qualityLabel ?? "高品"
+                if resolved.fallbackUsed == true, let reason = resolved.fallbackReason, !reason.isEmpty {
+                    showTransientBanner(reason)
+                }
+                let mime = resolved.ext.flatMap { NativeMusicHub.mimeType(for: $0) }
+                audio.loadStream(
+                    url: url,
+                    fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
+                    autoPlay: true,
+                    overrideMIMEType: mime
+                )
+                return
+            }
+
+            // 手机纯 Swift 原生直连解析无损/高品 CDN 音频流（自带 Referer/Cookie 与精准 MIME 覆盖）
+            if let direct = await NativeMusicHub.shared.resolveTrackStream(
+                track: track,
+                neteaseQuality: neQuality,
+                qqQuality: qqQuality,
+                allowFallback: true
+            ) {
+                guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+                qualityBadge = direct.qualityLabel
+                if direct.fallbackUsed, let reason = direct.fallbackReason, !reason.isEmpty {
+                    showTransientBanner(reason)
+                }
+                audio.loadStream(
+                    url: direct.url,
+                    fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
+                    autoPlay: true,
+                    httpHeaders: direct.headers,
+                    overrideMIMEType: direct.mimeType
+                )
+                return
+            }
+
+            guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+            if let preview = track.previewUrl, let previewURL = URL(string: preview) {
+                qualityBadge = "试听预览"
+                audio.loadStream(url: previewURL, fallbackDurationSec: 30, autoPlay: true)
+            } else {
+                qualityBadge = "演示时钟"
+                audio.loadDemoTrack(durationSec: track.durationSec > 0 ? track.durationSec : 210, autoPlay: true)
+                showTransientBanner(isAppleMusicTrack
+                    ? "Apple Music 未能起播该曲目，请检查系统媒体库权限与账号地区"
+                    : "该曲目受版权/VIP限制，可在设置扫码登录解锁完整音频")
+            }
+        }
+    }
+
+    private static func extractAppleMusicStoreId(from track: TrackItem) -> String? {
+        let raw = track.rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty && raw.allSatisfy(\.isNumber) && raw != "0" {
+            return raw
+        }
+        if track.id.hasPrefix("itunes:") {
+            let tail = String(track.id.dropFirst("itunes:".count))
+            if !tail.isEmpty && tail.allSatisfy(\.isNumber) && tail != "0" {
+                return tail
+            }
+        }
+        for candidate in [track.appleMusicUrl, track.trackViewUrl] {
+            guard let str = candidate, let url = URL(string: str),
+                  let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { continue }
+            if let iVal = comps.queryItems?.first(where: { $0.name == "i" })?.value,
+               !iVal.isEmpty, iVal.allSatisfy(\.isNumber) {
+                return iVal
+            }
+        }
+        return nil
+    }
+
+    private func prepareDemoTrackWithoutAutoplay(_ track: TrackItem) {
+        currentTrack = track
+        durationSec = track.durationSec
+        currentTimeSec = 0
+        isPlaying = false
+        qualityBadge = "TTML 演示"
+        lyricStatusText = "内置逐字验收歌词"
+        lyricSourceLabel = "内置 TTML"
+        currentLyricFormat = track.inlineLyricFormat ?? .ttml
+        currentLyricContent = track.inlineLyricContent ?? ""
+        currentTranslationLrc = track.inlineTranslationLrc
+        audio.loadDemoTrack(durationSec: track.durationSec, autoPlay: false)
+        loadArtworkAndPalette(for: track)
+        pushTrackToStage(
+            track: track,
+            format: currentLyricFormat,
+            content: currentLyricContent,
+            translation: currentTranslationLrc,
+            coverDataUrl: currentCoverDataUrl
+        )
+        sendClockSnapshotToStage(discontinuity: true)
+    }
+
+    func fetchLyricsForTrack(_ track: TrackItem, force: Bool) {
+        activeLyricTask?.cancel()
+        let mode = lyricEngineMode
+        let useNativeDirectly = (mode == .nativeFirst) || (mode == .auto && !bridgeOnline)
+        lyricStatusText = useNativeDirectly ? "原生直连匹配歌词中..." : "匹配逐字歌词中..."
+
+        let pref = bridgeSettings.lyricSourcePref
+        let sf = bridgeSettings.storefront
+        let backfill = bridgeSettings.autoBackfillTranslation
+
+        activeLyricTask = Task {
+            var resolved: AutoLyricsResponse?
+            var bridgeFailed = false
+
+            if useNativeDirectly {
+                resolved = await NativeLyricsService.shared.resolveAutoLyrics(
+                    track: track,
+                    sourcePref: pref,
+                    storefront: sf,
+                    autoBackfillTranslation: backfill,
+                    force: force
+                )
+            } else {
+                do {
+                    let bridgeRes = try await api.fetchAutoLyrics(
+                        track: track,
+                        sourcePref: pref,
+                        storefront: sf,
+                        autoBackfillTranslation: backfill,
+                        force: force
+                    )
+                    resolved = bridgeRes
+                } catch {
+                    bridgeFailed = true
+                    if mode == .auto {
+                        bridgeOnline = false
+                    }
+                }
+
+                // 智能路由：Bridge 断开、报错或未命中时，自动无感降级到手机端纯 Swift 原生多源直连引擎
+                let shouldFallbackNative = (mode == .auto) && (bridgeFailed || resolved?.found != true)
+                if shouldFallbackNative, !Task.isCancelled {
+                    lyricStatusText = "原生直连匹配歌词中..."
+                    let nativeRes = await NativeLyricsService.shared.resolveAutoLyrics(
+                        track: track,
+                        sourcePref: pref,
+                        storefront: sf,
+                        autoBackfillTranslation: backfill,
+                        force: force
+                    )
+                    if nativeRes.found || resolved == nil {
+                        resolved = nativeRes
+                    }
+                }
+            }
+
+            guard !Task.isCancelled, currentTrack?.canonicalKey == track.canonicalKey else { return }
+            guard let res = resolved else {
+                lyricStatusText = "歌词服务未连接"
+                return
+            }
+
+            if res.found, let content = res.content, !content.isEmpty {
+                let fmt = res.format ?? .lrc
+                currentLyricFormat = fmt
+                currentLyricContent = content
+                currentTranslationLrc = res.translationLrc
+                lyricSourceLabel = res.source ?? fmt.rawValue.uppercased()
+                lyricStatusText = res.syllableSynced == true ? "逐字同步 · \(lyricSourceLabel)" : "逐行同步 · \(lyricSourceLabel)"
+                pushTrackToStage(track: track, format: fmt, content: content, translation: res.translationLrc, coverDataUrl: currentCoverDataUrl)
+                // 歌词就绪瞬间用实时真实音频时钟（及真实出声状态）硬锁相，避免歌词晚到或音频尚在缓冲时错拍
+                sendClockSnapshotToStage(discontinuity: true)
+            } else if res.instrumental == true {
+                lyricStatusText = "纯音乐，请欣赏"
+                lyricSourceLabel = "纯音乐"
+            } else {
+                lyricStatusText = "暂未找到匹配歌词"
+                lyricSourceLabel = ""
+            }
+        }
+    }
+
+    private func loadArtworkAndPalette(for track: TrackItem) {
+        activeArtworkTask?.cancel()
+        let urlStr = track.artworkUrl
+        let base = bridgeBaseURL
+        let trackKey = track.canonicalKey
+
+        activeArtworkTask = Task {
+            let result = await ArtworkCacheActor.shared.loadArtwork(urlString: urlStr, bridgeBaseURL: base)
+            guard !Task.isCancelled, currentTrack?.canonicalKey == trackKey else { return }
+            withAnimation(.easeInOut(duration: 0.55)) {
+                self.currentArtworkImage = result.image
+                self.albumPalette = result.palette
+            }
+            self.currentCoverDataUrl = result.dataUrl
+            // 同步把高清封面 dataUrl 补发给 Codex 舞台（保留播放时钟）
+            if let current = self.currentTrack {
+                self.pushTrackToStage(
+                    track: current,
+                    format: self.currentLyricFormat,
+                    content: self.currentLyricContent,
+                    translation: self.currentTranslationLrc,
+                    coverDataUrl: result.dataUrl
+                )
+            }
+            self.syncNowPlayingMetadata()
+        }
+    }
+
+    // MARK: - Transport Actions
+
+    func togglePlayPause() {
+        guard currentTrack != nil else {
+            if let first = BuiltInDemoTracks.all.first {
+                playTrack(first, inQueue: BuiltInDemoTracks.all, openFullPlayer: false)
+            }
+            return
+        }
+        if isPlaying {
+            isPlaying = false
+            audio.pause()
+        } else {
+            isPlaying = true
+            audio.play()
+        }
+        syncNowPlayingMetadata()
+    }
+
+    func seek(to seconds: Double, autoPlayIfPaused: Bool = false) {
+        let clamped = max(0, min(durationSec > 0 ? durationSec : seconds, seconds))
+        currentTimeSec = clamped
+        let now = CACurrentMediaTime()
+        lastSystemSnapshotAt = now
+        // Apple Music 系统播放模式下提交 seek 后 0.45s 内屏蔽滞后的旧进度快照，杜绝松手回跳
+        suppressSystemClockUntil = now + 0.45
+        let shouldStartPlaying = autoPlayIfPaused && !isPlaying
+        audio.seek(to: clamped) { [weak self] confirmed in
+            guard let self else { return }
+            self.currentTimeSec = confirmed
+            self.lastSystemSnapshotAt = CACurrentMediaTime()
+            if shouldStartPlaying {
+                self.isPlaying = true
+                self.audio.play()
+            }
+            self.syncNowPlayingMetadata()
+        }
+    }
+
+    /// 进度条开始横向拖动：冻结舞台自动走时并切换为刚性平滑跟随模式，准备 120Hz 1:1 实时预览逐字歌词进度
+    func beginProgressScrubbing(initialSeconds: Double) {
+        let clamped = max(0, min(durationSec > 0 ? durationSec : initialSeconds, initialSeconds))
+        isUserScrubbing = true
+        lastScrubPreviewSentAt = CACurrentMediaTime()
+        lastScrubPreviewSec = clamped
+        stage.notifyManualSeekStarted()
+        stage.setScrubbing(true)
+        guard !lastStageVisualPaused else { return }
+        // 仅在起拖首帧带 discontinuity: true 退出歌词浏览态并唤醒暂停低帧率
+        sendClockSnapshotToStage(
+            discontinuity: true,
+            explicitPos: clamped,
+            explicitAdvancing: false,
+            wakeInteractiveFrameRate: true
+        )
+    }
+
+    /// 进度条拖动中实时同步逐字歌词进度与当前句滚动位置（不触发底层音频 seek，原生 Metal 120Hz 实时逐字预览）
+    func previewProgressScrub(to seconds: Double) {
+        guard isUserScrubbing else { return }
+        let clamped = max(0, min(durationSec > 0 ? durationSec : seconds, seconds))
+        guard !lastStageVisualPaused else { return }
+
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastScrubPreviewSentAt
+        let delta = abs(clamped - lastScrubPreviewSec)
+        let isMetal = (stage.backend == .metal)
+        let minInterval = isMetal ? 0.008 : 0.016
+        let minDelta = isMetal ? 0.004 : 0.012
+        guard elapsed >= minInterval || delta >= 0.06 else { return }
+        guard delta >= minDelta || elapsed >= 0.06 else { return }
+
+        lastScrubPreviewSentAt = now
+        lastScrubPreviewSec = clamped
+        sendClockSnapshotToStage(
+            discontinuity: false,
+            explicitPos: clamped,
+            explicitAdvancing: false,
+            wakeInteractiveFrameRate: true
+        )
+    }
+
+    /// 进度条松手或手势取消：退出拖动刚性模式、提交最终目标时间到音频引擎并恢复正常时钟同步
+    func endProgressScrubbing(commitSeconds: Double?) {
+        let wasScrubbing = isUserScrubbing
+        isUserScrubbing = false
+        lastScrubPreviewSentAt = 0
+        lastScrubPreviewSec = -1
+        stage.setScrubbing(false)
+        guard wasScrubbing else { return }
+
+        if let target = commitSeconds {
+            seek(to: target)
+        } else {
+            sendClockSnapshotToStage(discontinuity: true)
+        }
+    }
+
+    func nextTrack() {
+        if audio.mode == .systemAppleMusic && !isPlayingAppQueue {
+            audio.skipSystemAppleMusicNext()
+            return
+        }
+        guard !queue.isEmpty else { return }
+        if isShuffled && queue.count > 1 {
+            var nextIdx = Int.random(in: 0..<queue.count)
+            if nextIdx == queueIndex { nextIdx = (queueIndex + 1) % queue.count }
+            queueIndex = nextIdx
+        } else {
+            queueIndex = (queueIndex + 1) % queue.count
+        }
+        playTrack(queue[queueIndex], inQueue: queue, openFullPlayer: false)
+    }
+
+    func previousTrack() {
+        if audio.mode == .systemAppleMusic && !isPlayingAppQueue {
+            audio.skipSystemAppleMusicPrevious()
+            return
+        }
+        if currentTimeSec > 3.5 {
+            seek(to: 0)
+            return
+        }
+        guard !queue.isEmpty else { return }
+        queueIndex = (queueIndex - 1 + queue.count) % queue.count
+        playTrack(queue[queueIndex], inQueue: queue, openFullPlayer: false)
+    }
+
+    func updateVolume(_ val: Float) {
+        volume = max(0, min(1, val))
+        audio.setVolume(volume)
+    }
+
+    func toggleShuffle() {
+        isShuffled.toggle()
+        if audio.mode == .systemAppleMusic {
+            audio.setSystemAppleMusicShuffle(isShuffled)
+        }
+    }
+
+    func cycleRepeatMode() {
+        repeatMode = repeatMode.next
+        if audio.mode == .systemAppleMusic {
+            audio.setSystemAppleMusicRepeat(repeatMode)
+        }
+    }
+
+    func setLyricEngineMode(_ mode: LyricEngineMode) {
+        lyricEngineMode = mode
+        defaults.set(mode.rawValue, forKey: lyricEngineModeKey)
+    }
+
+    func setStageRendererBackend(_ backend: StageRendererBackend) {
+        stageRendererBackend = backend
+        defaults.set(backend.rawValue, forKey: stageRendererBackendKey)
+        stage.setBackend(backend)
+    }
+
+    func setStageRenderProfile(_ profile: StageRenderProfile) {
+        stageRenderProfile = profile
+        defaults.set(profile.rawValue, forKey: stageRenderProfileKey)
+        stage.applyRenderProfile(profile)
+    }
+
+    func setKeepScreenAwakeOnLyrics(_ enabled: Bool) {
+        keepScreenAwakeOnLyrics = enabled
+        defaults.set(enabled, forKey: keepScreenAwakeKey)
+        refreshIdleTimerState()
+    }
+
+    func setAppForeground(_ foreground: Bool) {
+        isAppForeground = foreground
+        refreshIdleTimerState()
+        if foreground {
+            probeExternalAppleMusicIfNeeded()
+        } else {
+            refreshSystemPollingProfile()
+        }
+    }
+
+    /// 零开销防息屏控制（仅修改系统 isIdleTimerDisabled 标志，无定时器/无 CPU/GPU 额外开销）：
+    /// 严格仅在「前台 + 展开播放页 + 正在看歌词 + 正在播放」时禁止自动变暗息屏，
+    /// 一旦暂停、切回封面、收起播控页、曲目播完或退后台即刻恢复系统自动息屏。
+    private func refreshIdleTimerState() {
+        let shouldKeepAwake = keepScreenAwakeOnLyrics
+            && isAppForeground
+            && isPlayerExpanded
+            && showLyrics
+            && isPlaying
+        if UIApplication.shared.isIdleTimerDisabled != shouldKeepAwake {
+            UIApplication.shared.isIdleTimerDisabled = shouldKeepAwake
+        }
+    }
+
+    /// 回到前台或启动时检测用户是否在原生 Apple Music App 中主动开始了播放：
+    /// 若 Glow Music 当前未在播网易云/QQ/演示曲目，则自动开启联动接管，无需任何手动开关。
+    private func probeExternalAppleMusicIfNeeded() {
+        guard !isSwitchingTrack else { return }
+        if (audio.mode == .avPlayer || audio.mode == .demoClock) && isPlaying {
+            refreshSystemPollingProfile()
+            return
+        }
+        if appleMusicSyncEnabled {
+            refreshSystemPollingProfile()
+            return
+        }
+        let activated = audio.probeExternalAppleMusicIfPlaying { [weak self] in
+            self?.appleMusicSyncEnabled = true
+        }
+        if activated {
+            refreshSystemPollingProfile()
+        }
+    }
+
+    private func refreshSystemPollingProfile() {
+        let highFreq = isAppForeground && !lastStageVisualPaused && isPlaying
+        audio.updateSystemPollingProfile(isForeground: isAppForeground, highFrequency: highFreq)
+    }
+
+    func saveLocalLyricPreferences() {
+        defaults.set(bridgeSettings.storefront.rawValue, forKey: localStorefrontKey)
+        defaults.set(bridgeSettings.lyricSourcePref.rawValue, forKey: localLyricSourceKey)
+        defaults.set(bridgeSettings.autoBackfillTranslation, forKey: localAutoBackfillKey)
+        defaults.set(bridgeSettings.neteaseQuality.rawValue, forKey: localNeQualityKey)
+        defaults.set(bridgeSettings.qqQuality.rawValue, forKey: localQqQualityKey)
+    }
+
+    // MARK: - Stage Visual Lifecycle & Options
+
+    func setStageVisualVisible(_ visible: Bool) {
+        let shouldPause = !visible
+        guard shouldPause != lastStageVisualPaused else { return }
+        lastStageVisualPaused = shouldPause
+        refreshSystemPollingProfile()
+        if !shouldPause {
+            // 遵守 Codex 协议：恢复显示前先发送权威时钟，再解除暂停
+            sendClockSnapshotToStage(discontinuity: true)
+        }
+        stage.updateOptions(["pausedVisual": shouldPause])
+    }
+
+    func updateStageInsets(top: CGFloat, bottom: CGFloat) {
+        let roundedTop = round(top)
+        let roundedBot = round(bottom)
+        guard abs(roundedTop - lastSentInsets.top) >= 1 || abs(roundedBot - lastSentInsets.bottom) >= 1 else {
+            return
+        }
+        lastSentInsets = (roundedTop, roundedBot)
+        stage.updateOptions([
+            "topInsetPx": Double(roundedTop),
+            "bottomInsetPx": Double(roundedBot),
+            "leftInsetPx": 0.0,
+            "rightInsetPx": 0.0,
+        ])
+    }
+
+    func applyEngineConfig() {
+        persistEngineConfig()
+        stage.updateEngineConfig(engineConfig)
+        stage.updateOptions(["config": engineConfig.toBridgeDictionary()])
+    }
+
+    func resetEngineConfig() {
+        engineConfig = .default
+        lyricOffsetSec = 0.0
+        persistEngineConfig()
+        defaults.set(0.0, forKey: offsetKey)
+        stage.updateEngineConfig(engineConfig)
+        stage.updateOptions([
+            "config": engineConfig.toBridgeDictionary(),
+            "lyricOffsetSec": 0.0,
+        ])
+    }
+
+    func applyVelvetPreset(_ preset: FluidVelvetPreset) {
+        engineConfig.scrimStrength = preset.scrimStrength
+        engineConfig.bgSaturation = preset.bgSaturation
+        engineConfig.bgDepthContrast = preset.bgDepthContrast
+        applyEngineConfig()
+    }
+
+    func setLyricOffset(_ offset: Double) {
+        lyricOffsetSec = (offset * 100).rounded() / 100
+        defaults.set(lyricOffsetSec, forKey: offsetKey)
+        stage.updateOptions(["lyricOffsetSec": lyricOffsetSec])
+    }
+
+    func toggleTranslation() {
+        showTranslation.toggle()
+        defaults.set(showTranslation, forKey: translationKey)
+        stage.updateOptions(["showTranslation": showTranslation])
+    }
+
+    func setBridgeBaseURL(_ newUrl: String) {
+        let cleaned = newUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !cleaned.isEmpty else { return }
+        bridgeBaseURL = cleaned
+        defaults.set(cleaned, forKey: bridgeUrlKey)
+        Task { await bootstrap() }
+    }
+
+    func updateBridgeSettings(_ patch: [String: Any]) async {
+        saveLocalLyricPreferences()
+        if let updated = try? await api.updateSettings(patch) {
+            bridgeSettings = updated
+            saveLocalLyricPreferences()
+        }
+    }
+
+    // MARK: - Search History (Persisted Locally)
+
+    func recordSearchHistory(_ rawQuery: String) {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        searchHistory.removeAll { $0.localizedCaseInsensitiveCompare(trimmed) == .orderedSame }
+        searchHistory.insert(trimmed, at: 0)
+        if searchHistory.count > 20 {
+            searchHistory = Array(searchHistory.prefix(20))
+        }
+        defaults.set(searchHistory, forKey: searchHistoryKey)
+    }
+
+    func removeSearchHistory(_ keyword: String) {
+        searchHistory.removeAll { $0 == keyword }
+        defaults.set(searchHistory, forKey: searchHistoryKey)
+    }
+
+    func clearSearchHistory() {
+        searchHistory.removeAll()
+        defaults.removeObject(forKey: searchHistoryKey)
+    }
+
+    // MARK: - Manual Glow Backup (Windows localStorage 1:1 Compatible)
+
+    /// 1:1 对齐 src/core/lyrics/manualGlow.ts 的 normalizeManualGlowText：
+    /// 折叠多余空白并去掉汉字与汉字之间的空格（如「天青色等烟雨 而我在等你」->「天青色等烟雨而我在等你」），
+    /// 保留英文词间及中英混排处的单个空格。
+    static func normalizeManualGlowText(_ text: String) -> String {
+        let collapsed = text
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return "" }
+        return collapsed.replacingOccurrences(
+            of: #"(?<=\p{Han}) (?=\p{Han})"#,
+            with: "",
+            options: .regularExpression
+        )
+    }
+
+    /// 规范化任意行文本或已有 text: 键，确保与 Codex getManualGlowLines 的 Map 键 100% 一致
+    static func makeManualGlowLineKey(_ raw: String) -> String {
+        let stripped = raw.hasPrefix("text:") ? String(raw.dropFirst(5)) : raw
+        let normalized = normalizeManualGlowText(stripped)
+        return normalized.isEmpty ? "" : "text:\(normalized)"
+    }
+
+    private static func normalizeManualGlowMark(_ mark: ManualGlowMark) -> ManualGlowMark? {
+        let key: String
+        if mark.lineKey.hasPrefix("text:") {
+            key = makeManualGlowLineKey(mark.lineKey)
+        } else if mark.lineKey.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[") {
+            // 保留旧版 JSON 数组键，交由 Codex decodeManualGlowMarks 升级
+            key = mark.lineKey
+        } else {
+            key = makeManualGlowLineKey(mark.lineKey)
+        }
+        guard !key.isEmpty else { return nil }
+        return ManualGlowMark(lineKey: key, phrase: normalizeManualGlowText(mark.phrase))
+    }
+
+    func importManualGlowJSON(_ data: Data) throws -> Int {
+        let rawObj = try JSONSerialization.jsonObject(with: data)
+        guard let dict = rawObj as? [String: Any] else {
+            throw NSError(domain: "GlowMusic", code: 1, userInfo: [NSLocalizedDescriptionKey: "JSON 格式需为曲目键到标记数组的字典"])
+        }
+        var parsed: [String: [ManualGlowMark]] = manualGlowBackup
+        var count = 0
+        for (trackKey, val) in dict {
+            guard let arr = val as? [[String: Any]] else { continue }
+            var list = parsed[trackKey] ?? []
+            for item in arr {
+                let rawKey = (item["lineKey"] as? String) ?? ""
+                let rawPhrase = (item["phrase"] as? String) ?? ""
+                guard let mark = Self.normalizeManualGlowMark(ManualGlowMark(lineKey: rawKey, phrase: rawPhrase)) else {
+                    continue
+                }
+                if !list.contains(mark) {
+                    list.append(mark)
+                    count += 1
+                }
+            }
+            parsed[trackKey] = list
+        }
+        manualGlowBackup = parsed
+        persistManualGlowBackup()
+        pushManualGlowBackupToStage()
+        return count
+    }
+
+    func addManualGlowMark(trackKey: String, lineText: String, phrase: String) {
+        let lineKey = Self.makeManualGlowLineKey(lineText)
+        guard !lineKey.isEmpty, !trackKey.isEmpty else { return }
+        let normalizedPhrase = Self.normalizeManualGlowText(phrase)
+        let mark = ManualGlowMark(lineKey: lineKey, phrase: normalizedPhrase)
+        var list = manualGlowBackup[trackKey] ?? []
+        if !list.contains(mark) {
+            list.append(mark)
+            manualGlowBackup[trackKey] = list
+            persistManualGlowBackup()
+            pushManualGlowBackupToStage()
+        }
+    }
+
+    func removeManualGlowMark(trackKey: String, mark: ManualGlowMark) {
+        var list = manualGlowBackup[trackKey] ?? []
+        let targetNorm = Self.normalizeManualGlowMark(mark)
+        list.removeAll { item in
+            item == mark || (targetNorm != nil && Self.normalizeManualGlowMark(item) == targetNorm)
+        }
+        if list.isEmpty {
+            manualGlowBackup.removeValue(forKey: trackKey)
+        } else {
+            manualGlowBackup[trackKey] = list
+        }
+        persistManualGlowBackup()
+        pushManualGlowBackupToStage()
+    }
+
+    func exportManualGlowData() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(manualGlowBackup)
+    }
+
+    var currentManualGlowKey: String {
+        guard let track = currentTrack else { return "" }
+        if let custom = track.manualGlowTrackKey, !custom.isEmpty { return custom }
+        return track.id
+    }
+
+    struct ManualGlowLineChoice: Identifiable, Hashable {
+        let lineKey: String
+        let displayText: String
+        let count: Int
+        var id: String { lineKey }
+    }
+
+    /// 提取当前歌曲去重后的歌词行（键 1:1 对齐 Codex getManualGlowLines，展示文本保留原句阅读空格）
+    func currentParsedLyricLineGroups() -> [ManualGlowLineChoice] {
+        let raw = currentLyricContent
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+
+        var extracted: [String] = []
+        let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isTTML = currentLyricFormat == .ttml || trimmedRaw.hasPrefix("<?xml") || trimmedRaw.contains("<tt ") || raw.contains("<p ")
+        let isYRC = !isTTML && (currentLyricFormat == .yrc || raw.range(of: #"(?m)^\[\d+,\d+\]\(\d+,\d+,\d+\)"#, options: .regularExpression) != nil)
+
+        if isTTML {
+            // 与 parseTTML 一致：分离主唱 <p> 与嵌套和声 <span ttm:role="x-bg">，跳过翻译与罗马音
+            let pPattern = #"<p\b[^>]*>([\s\S]*?)</p>"#
+            if let pRegex = try? NSRegularExpression(pattern: pPattern, options: [.caseInsensitive]),
+               let bgRegex = try? NSRegularExpression(pattern: #"<span\b[^>]*role="[^"]*x-bg[^"]*"[^>]*>([\s\S]*?)</span>"#, options: [.caseInsensitive]) {
+                let ns = raw as NSString
+                let matches = pRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+                for m in matches {
+                    var inner = ns.substring(with: m.range(at: 1))
+                    // 提取嵌套 x-bg 和声行
+                    let innerNS = inner as NSString
+                    let bgMatches = bgRegex.matches(in: inner, range: NSRange(location: 0, length: innerNS.length))
+                    var bgTexts: [String] = []
+                    for bm in bgMatches {
+                        let bgClean = stripTTMLNonLyricSpans(innerNS.substring(with: bm.range(at: 1)))
+                        if !bgClean.isEmpty { bgTexts.append(bgClean) }
+                    }
+                    // 从主唱行中移除 x-bg 后提取主唱歌词
+                    inner = bgRegex.stringByReplacingMatches(
+                        in: inner,
+                        range: NSRange(location: 0, length: innerNS.length),
+                        withTemplate: ""
+                    )
+                    let leadClean = stripTTMLNonLyricSpans(inner)
+                    if !leadClean.isEmpty { extracted.append(leadClean) }
+                    extracted.append(contentsOf: bgTexts)
+                }
+            }
+        } else if isYRC {
+            let lineRegex = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
+            let tokenRegex = try? NSRegularExpression(pattern: #"\(\d+,\d+,\d+\)([^(]*)"#)
+            let creditRegex = try? NSRegularExpression(pattern: #"^(作词|作曲|编曲|制作人|混音|母带|和声|吉他|贝斯|鼓|录音|出品|统筹|监制|词|曲)\s*[:：]"#)
+
+            for line in raw.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed.hasPrefix("{") { continue }
+                let ns = trimmed as NSString
+                guard let lm = lineRegex?.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) else { continue }
+                let lineStartSec = (Double(ns.substring(with: lm.range(at: 1))) ?? 0) * 0.001
+                let body = ns.substring(with: lm.range(at: 3))
+                let bodyNS = body as NSString
+                let tokens = tokenRegex?.matches(in: body, range: NSRange(location: 0, length: bodyNS.length)) ?? []
+                var pieces: [String] = []
+                for tm in tokens {
+                    pieces.append(bodyNS.substring(with: tm.range(at: 1)))
+                }
+                let joined = collapseSpaces(pieces.joined())
+                guard !joined.isEmpty else { continue }
+                let compactNoSpace = joined.replacingOccurrences(of: " ", with: "")
+                if lineStartSec < 12,
+                   creditRegex?.firstMatch(in: compactNoSpace, range: NSRange(location: 0, length: (compactNoSpace as NSString).length)) != nil {
+                    continue
+                }
+                extracted.append(joined)
+            }
+        } else {
+            // LRC / Enhanced LRC：与 parseLRC 对齐，按时间排序并跳过同时间戳的第二行翻译
+            let tagRegex = try? NSRegularExpression(pattern: #"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]"#)
+            var entries: [(time: Double, content: String)] = []
+            for line in raw.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed.hasPrefix("{") { continue }
+                let ns = trimmed as NSString
+                let matches = tagRegex?.matches(in: trimmed, range: NSRange(location: 0, length: ns.length)) ?? []
+                guard !matches.isEmpty else { continue }
+                var times: [Double] = []
+                var lastEnd = 0
+                for m in matches {
+                    let min = Double(ns.substring(with: m.range(at: 1))) ?? 0
+                    let sec = Double(ns.substring(with: m.range(at: 2))) ?? 0
+                    let fracStr = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : "0"
+                    let padded = fracStr.padding(toLength: 3, withPad: "0", startingAt: 0)
+                    let frac = (Double(padded) ?? 0) * 0.001
+                    times.append(min * 60 + sec + frac)
+                    lastEnd = m.range.location + m.range.length
+                }
+                var content = ns.substring(from: lastEnd)
+                content = content.replacingOccurrences(of: #"<\d{1,2}:\d{2}(?:\.\d{1,3})?>"#, with: "", options: .regularExpression)
+                let cleaned = collapseSpaces(content)
+                guard !cleaned.isEmpty else { continue }
+                for t in times { entries.append((t, cleaned)) }
+            }
+            entries.sort { $0.time < $1.time }
+            var lastTime: Double? = nil
+            var lastHadTrans = false
+            for e in entries {
+                if let prev = lastTime, abs(prev - e.time) < 0.02, !lastHadTrans {
+                    lastHadTrans = true
+                    continue
+                }
+                lastTime = e.time
+                lastHadTrans = false
+                extracted.append(e.content)
+            }
+        }
+
+        var order: [String] = []
+        var displayByKey: [String: String] = [:]
+        var counts: [String: Int] = [:]
+        for line in extracted {
+            let key = Self.makeManualGlowLineKey(line)
+            guard !key.isEmpty else { continue }
+            if counts[key] == nil {
+                order.append(key)
+                displayByKey[key] = line
+                counts[key] = 1
+            } else {
+                counts[key, default: 0] += 1
+            }
+        }
+        return order.map { key in
+            ManualGlowLineChoice(
+                lineKey: key,
+                displayText: displayByKey[key] ?? String(key.dropFirst(5)),
+                count: counts[key] ?? 1
+            )
+        }
+    }
+
+    private func stripTTMLNonLyricSpans(_ rawInner: String) -> String {
+        var inner = rawInner
+        inner = inner.replacingOccurrences(
+            of: #"<span\b[^>]*role="[^"]*(?:x-translation|x-roman)[^"]*"[^>]*>[\s\S]*?</span>"#,
+            with: "",
+            options: .regularExpression
+        )
+        inner = inner.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        inner = decodeBasicXMLEntities(inner)
+        return collapseSpaces(inner)
+    }
+
+    private func collapseSpaces(_ s: String) -> String {
+        s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func decodeBasicXMLEntities(_ s: String) -> String {
+        s.replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+    }
+
+    // MARK: - Private Wiring
+
+    private func wireAudioCallbacks() {
+        audio.onClockStateChanged = { [weak self] pos, dur, advancing, discontinuity in
+            guard let self else { return }
+            self.currentTimeSec = pos
+            if dur > 0 { self.durationSec = dur }
+            if !self.isUserScrubbing {
+                self.sendClockSnapshotToStage(
+                    discontinuity: discontinuity,
+                    explicitPos: pos,
+                    explicitAdvancing: advancing
+                )
+            }
+            self.syncNowPlayingMetadata()
+        }
+
+        audio.onTimeUpdate = { [weak self] pos, dur, playing in
+            guard let self else { return }
+            self.currentTimeSec = pos
+            if dur > 0 { self.durationSec = dur }
+            let playingChanged = (self.isPlaying != playing)
+            self.isPlaying = playing
+            if playingChanged {
+                self.refreshSystemPollingProfile()
+            }
+
+            let now = CACurrentMediaTime()
+            // 仅当歌词舞台可见且用户未在拖动进度条时才做周期校准，避免收起/封面态唤醒 WKWebView 或拖动时抢回歌词进度
+            if !self.lastStageVisualPaused && !self.isUserScrubbing && self.audio.isClockAdvancing && now - self.lastCalibrationSentAt >= 1.5 {
+                self.sendClockSnapshotToStage(discontinuity: false)
+            }
+        }
+
+        audio.onTrackEnded = { [weak self] in
+            guard let self else { return }
+            if self.repeatMode == .one {
+                self.seek(to: 0)
+                self.audio.play()
+                self.isPlaying = true
+                self.sendClockSnapshotToStage(discontinuity: true)
+            } else if self.queue.count > 1 || self.repeatMode == .all {
+                self.nextTrack()
+            } else {
+                self.isPlaying = false
+                self.sendClockSnapshotToStage(discontinuity: false)
+            }
+        }
+
+        audio.onRemoteCommand = { [weak self] cmd, value in
+            guard let self else { return }
+            switch cmd {
+            case "play": if !self.isPlaying { self.togglePlayPause() }
+            case "pause": if self.isPlaying { self.togglePlayPause() }
+            case "toggle": self.togglePlayPause()
+            case "next": self.nextTrack()
+            case "prev": self.previousTrack()
+            case "seek": if let sec = value { self.seek(to: sec) }
+            default: break
+            }
+        }
+
+        audio.onSystemAppleMusicSnapshot = { [weak self] snap in
+            guard let self, self.appleMusicSyncEnabled, !self.isSwitchingTrack, snap.hasSession else { return }
+            let sysId = "apple_music:\(snap.persistentID)"
+            let systemTrackChangedExternally = (sysId != self.lastObservedSystemTrackId)
+            self.lastObservedSystemTrackId = sysId
+
+            // 判断当前是否已经在播同一首歌（兼容站内点播 itunes:<storeId> 平滑过渡到系统 apple_music:<pid> 进度接管，不重置歌词与封面）
+            let isSameSong: Bool = {
+                guard let cur = self.currentTrack else { return false }
+                if cur.id == sysId { return true }
+                if self.audio.mode == .systemAppleMusic {
+                    let tMatch = NativeLyricsMatcher.normalize(cur.title) == NativeLyricsMatcher.normalize(snap.title)
+                        || NativeLyricsMatcher.textSimilarity(cur.title, snap.title) >= 0.78
+                    let aMatch = cur.artist.isEmpty || snap.artist.isEmpty
+                        || NativeLyricsMatcher.normalize(cur.artist) == NativeLyricsMatcher.normalize(snap.artist)
+                        || NativeLyricsMatcher.textSimilarity(cur.artist, snap.artist) >= 0.45
+                    return tMatch && aMatch
+                }
+                return false
+            }()
+
+            // 若当前正在 Glow Music 内播放网易云/QQ 音频流，且系统 Apple Music 仅处于静态暂停，绝不抢回焦点
+            if !isSameSong && self.audio.mode == .avPlayer && !snap.isPlaying && !systemTrackChangedExternally {
+                return
+            }
+
+            if !isSameSong {
+                self.isPlayingAppQueue = false
+                self.audio.adoptSystemAppleMusicControl()
+                // 切歌瞬间清空上一首封面与背景数据，防止 MiniPlayer 残留旧曲（如 GLOW）封面
+                self.currentArtworkImage = nil
+                self.currentCoverDataUrl = nil
+                self.albumPalette = .defaultDarkVelvet
+                self.currentLyricContent = ""
+                self.currentTranslationLrc = nil
+
+                let track = TrackItem(
+                    id: sysId,
+                    rawId: snap.persistentID,
+                    backend: "apple_music",
+                    title: snap.title,
+                    artist: snap.artist,
+                    album: snap.album,
+                    durationSec: snap.durationSec,
+                    artworkUrl: ""
+                )
+                self.currentTrack = track
+                self.durationSec = max(1, snap.durationSec)
+                self.currentTimeSec = snap.positionSec
+                self.isPlaying = snap.isPlaying
+                self.qualityBadge = "Apple Music 无损"
+                self.library.recordRecent(track)
+                self.pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: nil)
+
+                if let art = snap.artwork {
+                    Task {
+                        let registered = await ArtworkCacheActor.shared.registerNativeImage(art, key: sysId)
+                        guard self.currentTrack?.id == sysId else { return }
+                        if let localSchemeUrl = registered.fileUrl {
+                            self.currentTrack?.artworkUrl = localSchemeUrl
+                            self.library.updateArtwork(for: track, artworkUrl: localSchemeUrl)
+                        }
+                        withAnimation(.easeInOut(duration: 0.5)) {
+                            self.currentArtworkImage = art
+                            self.albumPalette = registered.palette
+                        }
+                        self.currentCoverDataUrl = registered.dataUrl
+                        self.pushTrackToStage(track: self.currentTrack ?? track, format: self.currentLyricFormat, content: self.currentLyricContent, translation: self.currentTranslationLrc, coverDataUrl: registered.dataUrl)
+                    }
+                } else {
+                    // 非资料库流媒体首帧系统未返回封面时，并发用 iTunes 补高清专辑封面 URL
+                    let sf = self.bridgeSettings.storefront
+                    let base = self.bridgeBaseURL
+                    Task {
+                        if let remoteArt = await NativeMusicHub.shared.lookupItunesArtworkUrl(
+                            title: snap.title,
+                            artist: snap.artist,
+                            storefront: sf
+                        ) {
+                            self.library.updateArtwork(for: track, artworkUrl: remoteArt)
+                            guard self.currentTrack?.id == sysId, self.currentArtworkImage == nil else { return }
+                            self.currentTrack?.artworkUrl = remoteArt
+                            let loaded = await ArtworkCacheActor.shared.loadArtwork(urlString: remoteArt, bridgeBaseURL: base)
+                            guard self.currentTrack?.id == sysId, self.currentArtworkImage == nil, let img = loaded.image else { return }
+                            withAnimation(.easeInOut(duration: 0.5)) {
+                                self.currentArtworkImage = img
+                                self.albumPalette = loaded.palette
+                            }
+                            self.currentCoverDataUrl = loaded.dataUrl
+                            self.pushTrackToStage(track: self.currentTrack ?? track, format: self.currentLyricFormat, content: self.currentLyricContent, translation: self.currentTranslationLrc, coverDataUrl: loaded.dataUrl)
+                        }
+                    }
+                }
+                self.lastSystemSnapshotAt = CACurrentMediaTime()
+                self.fetchLyricsForTrack(track, force: false)
+                self.sendClockSnapshotToStage(discontinuity: true)
+            } else if self.audio.mode == .systemAppleMusic {
+                if let art = snap.artwork, let current = self.currentTrack {
+                    let currentKey = current.canonicalKey
+                    Task {
+                        let registered = await ArtworkCacheActor.shared.registerNativeImage(art, key: sysId)
+                        guard self.currentTrack?.canonicalKey == currentKey else { return }
+                        if let localSchemeUrl = registered.fileUrl {
+                            // 若当前曲目尚未保存有效远程/本地封面，写入永久 local-art:// 路径供收藏与最近播放持久使用
+                            let curArt = self.currentTrack?.artworkUrl ?? ""
+                            if curArt.isEmpty || curArt.hasPrefix("file://") {
+                                self.currentTrack?.artworkUrl = localSchemeUrl
+                                self.library.updateArtwork(for: current, artworkUrl: localSchemeUrl)
+                            }
+                        }
+                        if self.currentArtworkImage == nil {
+                            withAnimation(.easeInOut(duration: 0.5)) {
+                                self.currentArtworkImage = art
+                                self.albumPalette = registered.palette
+                            }
+                            self.currentCoverDataUrl = registered.dataUrl
+                            self.pushTrackToStage(track: self.currentTrack ?? current, format: self.currentLyricFormat, content: self.currentLyricContent, translation: self.currentTranslationLrc, coverDataUrl: registered.dataUrl)
+                        }
+                    }
+                }
+                let now = CACurrentMediaTime()
+                let inSeekGrace = now < self.suppressSystemClockUntil
+                let stateFlipped = self.isPlaying != snap.isPlaying
+                let expectedPos: Double = {
+                    guard self.isPlaying, self.lastSystemSnapshotAt > 0 else { return self.currentTimeSec }
+                    let elapsed = max(0, now - self.lastSystemSnapshotAt)
+                    return min(max(1, snap.durationSec), self.currentTimeSec + elapsed)
+                }()
+                // 按真实时钟漂移判断是否外部拖动进度，避免 1.5s 省电校时把正常前进误判为 jumped，导致滑词 1.5s 就被强行拉回
+                let drift = abs(snap.positionSec - expectedPos)
+                let jumpThreshold = self.isBrowsingLyrics ? 2.5 : 1.35
+                let jumped = !stateFlipped && !inSeekGrace && drift > jumpThreshold
+                self.lastSystemSnapshotAt = now
+                if !inSeekGrace {
+                    self.currentTimeSec = snap.positionSec
+                }
+                self.durationSec = max(1, snap.durationSec)
+                self.isPlaying = snap.isPlaying
+                if stateFlipped {
+                    self.refreshSystemPollingProfile()
+                }
+                if !self.isUserScrubbing && !inSeekGrace && (stateFlipped || jumped || (!self.lastStageVisualPaused && snap.isPlaying && now - self.lastCalibrationSentAt >= 1.2)) {
+                    self.sendClockSnapshotToStage(discontinuity: jumped)
+                }
+            }
+        }
+    }
+
+    private func wireStageCallbacks() {
+        stage.onReady = { [weak self] in
+            guard let self else { return }
+            self.stageReady = true
+            self.stageErrorCode = nil
+            self.stage.updateOptions([
+                "showTranslation": self.showTranslation,
+                "lyricOffsetSec": self.lyricOffsetSec,
+                "config": self.engineConfig.toBridgeDictionary(),
+                "pausedVisual": !(self.isPlayerExpanded && self.showLyrics),
+                "manualGlowBackup": self.serializedManualGlowDictionary(),
+            ])
+            self.lastStageVisualPaused = !(self.isPlayerExpanded && self.showLyrics)
+        }
+
+        stage.onSeek = { [weak self] pos, trackKey in
+            guard let self, let track = self.currentTrack, track.id == trackKey else { return }
+            // 立即停掉残留滑词惯性并静默 320ms 尾随 wheel，防止把刚退出的浏览态重新锁死
+            self.stage.notifyManualSeekStarted()
+            // 还原原版 Apple Music 交互：点任意一句歌词不仅跳转进度，暂停时还会自动开始播放
+            self.seek(to: pos, autoPlayIfPaused: true)
+        }
+
+        stage.onPalette = { [weak self] highlightHex, hexColors in
+            guard let self else { return }
+            // 已有高清专辑图时保留 Swift 端提取的通透封面色，避免被舞台较暗的 0.06..0.40 调色板回写压暗封面页背景
+            guard self.currentArtworkImage == nil else { return }
+            withAnimation(.easeInOut(duration: 0.6)) {
+                self.albumPalette = AlbumPalette.fromHexes(highlightHex: highlightHex, colors: hexColors)
+            }
+        }
+
+        stage.onBrowsingChanged = { [weak self] browsing in
+            guard let self else { return }
+            self.isBrowsingLyrics = browsing
+        }
+
+        stage.onUserScrollStateChanged = { [weak self] _ in
+            // Codex physics.ts 已原生实现 direct 1:1 触屏紧贴与临界阻尼，不再临时覆写用户弹簧参数
+            _ = self
+        }
+
+        stage.onError = { [weak self] code in
+            self?.stageErrorCode = code
+        }
+    }
+
+    private func pushTrackToStage(
+        track: TrackItem,
+        format: LyricFormat,
+        content: String,
+        translation: String?,
+        coverDataUrl: String?
+    ) {
+        stage.loadTrack(
+            id: track.id,
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            durationSec: max(1, track.durationSec),
+            coverDataUrl: coverDataUrl,
+            lyricFormat: format,
+            lyricContent: content,
+            translationLrc: translation,
+            manualGlowTrackKey: track.manualGlowTrackKey
+        )
+    }
+
+    func sendClockSnapshotToStage(
+        discontinuity: Bool,
+        explicitPos: Double? = nil,
+        explicitAdvancing: Bool? = nil,
+        wakeInteractiveFrameRate: Bool = false
+    ) {
+        guard let track = currentTrack else { return }
+        let livePos = explicitPos ?? audio.livePlaybackTimeSec()
+        let advancing = explicitAdvancing ?? audio.isClockAdvancing
+        let dur = max(1, audio.durationSec > 0 ? audio.durationSec : durationSec)
+        timelineSeq += 1
+        lastCalibrationSentAt = CACurrentMediaTime()
+        stage.syncClock(
+            trackKey: track.id,
+            positionSec: livePos,
+            durationSec: dur,
+            isPlaying: advancing,
+            timelineSeq: timelineSeq,
+            positionCalibrated: true,
+            discontinuity: discontinuity,
+            wakeInteractiveFrameRate: wakeInteractiveFrameRate
+        )
+    }
+
+    private func syncNowPlayingMetadata() {
+        guard let track = currentTrack else { return }
+        audio.updateNowPlayingInfo(
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            duration: durationSec,
+            elapsed: currentTimeSec,
+            playing: isPlaying,
+            artwork: currentArtworkImage
+        )
+    }
+
+    func showTransientBanner(_ text: String) {
+        statusBanner = text
+        Task {
+            try? await Task.sleep(for: .seconds(3.2))
+            if self.statusBanner == text {
+                withAnimation { self.statusBanner = nil }
+            }
+        }
+    }
+
+    private func serializedManualGlowDictionary() -> [String: [[String: String]]] {
+        var out: [String: [[String: String]]] = [:]
+        for (k, marks) in manualGlowBackup {
+            var deduped: [ManualGlowMark] = []
+            for raw in marks {
+                guard let normalized = Self.normalizeManualGlowMark(raw) else { continue }
+                if !deduped.contains(normalized) {
+                    deduped.append(normalized)
+                }
+            }
+            out[k] = deduped.map { ["lineKey": $0.lineKey, "phrase": $0.phrase] }
+        }
+        return out
+    }
+
+    private func pushManualGlowBackupToStage() {
+        stage.updateManualGlowMarks(manualGlowBackup)
+        stage.updateOptions(["manualGlowBackup": serializedManualGlowDictionary()])
+    }
+
+    private func loadPersistedPreferences() {
+        if let data = defaults.data(forKey: configKey),
+           let decoded = try? JSONDecoder().decode(EngineConfig.self, from: data) {
+            engineConfig = decoded
+            // v2.0 一次性自动迁移：若本地保留的是 v1 旧版偏暗背景默认值，自动升级为原版 Apple Music 通透流光默认参数
+            let bgV2Key = "glowmusic.bgPresetMigratedV2.v1"
+            if !defaults.bool(forKey: bgV2Key) {
+                defaults.set(true, forKey: bgV2Key)
+                let isLegacyDarkDefault = abs(engineConfig.scrimStrength - 0.54) < 0.04
+                    && abs(engineConfig.bgSaturation - 0.72) < 0.05
+                    && abs(engineConfig.bgDepthContrast - 1.06) < 0.05
+                if isLegacyDarkDefault {
+                    engineConfig.scrimStrength = EngineConfig.default.scrimStrength
+                    engineConfig.bgSaturation = EngineConfig.default.bgSaturation
+                    engineConfig.bgDepthContrast = EngineConfig.default.bgDepthContrast
+                    persistEngineConfig()
+                }
+            }
+            // v3.0 一次性自动迁移：对齐 Apple iOS 26.1 整词弹簧与 5pt 轮廓外光参数刻度，保留背景/滚屏/中英文阈值配置
+            let appleEffectV3Key = "glowmusic.appleEffectEngineMigratedV3.v1"
+            if !defaults.bool(forKey: appleEffectV3Key) {
+                defaults.set(true, forKey: appleEffectV3Key)
+                let d = EngineConfig.default
+                engineConfig.longNoteScale = d.longNoteScale
+                engineConfig.longNoteRiseSec = d.longNoteRiseSec
+                engineConfig.longNoteRecoverySec = d.longNoteRecoverySec
+                engineConfig.longNoteExpansionStrength = d.longNoteExpansionStrength
+                engineConfig.longNoteLiftStrength = d.longNoteLiftStrength
+                engineConfig.longNoteShiftStrength = d.longNoteShiftStrength
+                engineConfig.lensSigma = d.lensSigma
+                engineConfig.unitReleaseSec = d.unitReleaseSec
+                engineConfig.bloomIntensity = d.bloomIntensity
+                engineConfig.bloomRadius = d.bloomRadius
+                engineConfig.bloomTintMix = d.bloomTintMix
+                persistEngineConfig()
+            }
+            // v3.1 一次性升级：若仍为 v3.0 初始默认 0.40，自动升级到方案 A 通透高光默认值 0.65（保留手动调过的自定义值）
+            let glowPlanAKey = "glowmusic.appleGlowPlanAMigratedV31.v1"
+            if !defaults.bool(forKey: glowPlanAKey) {
+                defaults.set(true, forKey: glowPlanAKey)
+                if abs(engineConfig.bloomIntensity - 0.40) < 0.005 {
+                    engineConfig.bloomIntensity = EngineConfig.default.bloomIntensity
+                    persistEngineConfig()
+                }
+            }
+            // v3.2 一次性升级：若仍为旧版过亮过艳默认值 (0.04 / 1.22 / 0.84)，自动校准至原版暗丝绒深邃默认参数 (0.22 / 1.00 / 1.04)
+            let bgV32Key = "glowmusic.bgAppleVelvetMigratedV32.v1"
+            if !defaults.bool(forKey: bgV32Key) {
+                defaults.set(true, forKey: bgV32Key)
+                let isLegacyBrightDefault = abs(engineConfig.scrimStrength - 0.04) < 0.03
+                    && abs(engineConfig.bgSaturation - 1.22) < 0.05
+                    && abs(engineConfig.bgDepthContrast - 0.84) < 0.05
+                if isLegacyBrightDefault {
+                    engineConfig.scrimStrength = EngineConfig.default.scrimStrength
+                    engineConfig.bgSaturation = EngineConfig.default.bgSaturation
+                    engineConfig.bgDepthContrast = EngineConfig.default.bgDepthContrast
+                    persistEngineConfig()
+                }
+            }
+        }
+        lyricOffsetSec = defaults.double(forKey: offsetKey)
+        if defaults.object(forKey: translationKey) != nil {
+            showTranslation = defaults.bool(forKey: translationKey)
+        }
+        if let savedHistory = defaults.stringArray(forKey: searchHistoryKey) {
+            searchHistory = savedHistory
+        }
+        if let rawMode = defaults.string(forKey: lyricEngineModeKey),
+           let mode = LyricEngineMode(rawValue: rawMode) {
+            lyricEngineMode = mode
+        }
+        if let rawBackend = defaults.string(forKey: stageRendererBackendKey),
+           let backend = StageRendererBackend(rawValue: rawBackend) {
+            stageRendererBackend = backend
+        }
+        stage.setBackend(stageRendererBackend)
+        if let rawProfile = defaults.string(forKey: stageRenderProfileKey),
+           let profile = StageRenderProfile(rawValue: rawProfile) {
+            stageRenderProfile = profile
+        }
+        stage.applyRenderProfile(stageRenderProfile)
+        stage.updateEngineConfig(engineConfig)
+        if defaults.object(forKey: keepScreenAwakeKey) != nil {
+            keepScreenAwakeOnLyrics = defaults.bool(forKey: keepScreenAwakeKey)
+        }
+        if let rawSf = defaults.string(forKey: localStorefrontKey),
+           let sf = StorefrontCode(rawValue: rawSf) {
+            bridgeSettings.storefront = sf
+        }
+        if let rawPref = defaults.string(forKey: localLyricSourceKey),
+           let pref = LyricSourcePref(rawValue: rawPref) {
+            bridgeSettings.lyricSourcePref = pref
+        }
+        if defaults.object(forKey: localAutoBackfillKey) != nil {
+            bridgeSettings.autoBackfillTranslation = defaults.bool(forKey: localAutoBackfillKey)
+        }
+        if let rawNeQ = defaults.string(forKey: localNeQualityKey),
+           let neQ = NetEaseQuality(rawValue: rawNeQ) {
+            bridgeSettings.neteaseQuality = neQ
+        }
+        if let rawQqQ = defaults.string(forKey: localQqQualityKey),
+           let qqQ = QQQuality(rawValue: rawQqQ) {
+            bridgeSettings.qqQuality = qqQ
+        }
+        if let mgData = defaults.data(forKey: manualGlowKey),
+           let decoded = try? JSONDecoder().decode([String: [ManualGlowMark]].self, from: mgData) {
+            // 自动迁移并规范化旧版未去汉字间空格的 text: 键
+            var migrated: [String: [ManualGlowMark]] = [:]
+            var didChange = false
+            for (k, marks) in decoded {
+                var list: [ManualGlowMark] = []
+                for raw in marks {
+                    guard let norm = Self.normalizeManualGlowMark(raw) else {
+                        didChange = true
+                        continue
+                    }
+                    if norm != raw { didChange = true }
+                    if !list.contains(norm) {
+                        list.append(norm)
+                    } else {
+                        didChange = true
+                    }
+                }
+                if !list.isEmpty { migrated[k] = list }
+            }
+            manualGlowBackup = migrated
+            stage.updateManualGlowMarks(manualGlowBackup)
+            if didChange { persistManualGlowBackup() }
+        }
+    }
+
+    private func persistEngineConfig() {
+        if let data = try? JSONEncoder().encode(engineConfig) {
+            defaults.set(data, forKey: configKey)
+        }
+    }
+
+    private func persistManualGlowBackup() {
+        if let data = try? JSONEncoder().encode(manualGlowBackup) {
+            defaults.set(data, forKey: manualGlowKey)
+        }
+    }
+}

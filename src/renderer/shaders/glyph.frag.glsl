@@ -3,7 +3,7 @@ precision highp float;
 
 in vec2 vUv;
 in vec2 vScreenNorm;
-in vec4 vAnim; // (sweepEnabled, baseAlpha, highlightAlpha, dofLevel)
+in vec4 vAnim; // (sweepEnabled + glowStrength, baseAlpha, highlightAlpha, dofLevel)
 in float vSweepDistance;
 flat in vec2 vSweepParams; // (feather radius, flags: 0=lyric, 1=emissive, 2=solidNoMask)
 flat in vec2 vContourUv;
@@ -32,6 +32,8 @@ float sampleGlyphMask(vec2 uv, float dof) {
 
 void main() {
   float flags = vSweepParams.y;
+  bool emissive = flags > 0.5 && flags < 1.5;
+  float glowStrength = clamp(vAnim.x - 1.0, 0.0, 1.0);
   float mask = sampleGlyphMask(vUv, vAnim.w);
   if (vContourUv.x > 0.0 && vAnim.w < 0.65) {
     // Extend the same silhouette from nearby ink. Max-compositing preserves one solid fill.
@@ -39,7 +41,7 @@ void main() {
     vec2 dy = vec2(0.0, vContourUv.y);
     float side = max(texture(uAtlas0, vUv - dx).a, texture(uAtlas0, vUv + dx).a);
     float vertical = max(texture(uAtlas0, vUv + dy).a, texture(uAtlas0, vUv - 0.48 * dy).a);
-    float edgeStrength = 0.70 * (1.0 - smoothstep(0.0, 0.65, vAnim.w));
+    float edgeStrength = mix(0.70, 0.42, glowStrength) * (1.0 - smoothstep(0.0, 0.65, vAnim.w));
     mask = max(mask, max(side, vertical) * edgeStrength);
   }
   if (mask <= 0.001) discard;
@@ -54,20 +56,26 @@ void main() {
   }
 
   float wipe = 0.0;
+  float movingLight = 0.0;
   if (vAnim.x > 0.5) {
-    float feather = vSweepParams.x;
-    wipe = 1.0 - smoothstep(-feather, feather, vSweepDistance);
+    float distance = vSweepDistance / max(vSweepParams.x, 0.001);
+    wipe = 1.0 - smoothstep(-1.0, 1.0, distance);
+    if (emissive || glowStrength > 0.0) {
+      movingLight = smoothstep(-2.1, -0.55, distance) * (1.0 - smoothstep(-0.55, 0.85, distance));
+    }
   }
 
-  if (flags > 0.5 && flags < 1.5) {
+  if (emissive) {
     float covered = mask * edgeFade * wipe;
-    // Separate veil and lens energy in R/G for the existing blur pyramid.
-    vec2 emission = vAnim.yz * covered;
+    // The broad veil lingers while the tighter light follows the moving sweep.
+    vec2 emission = vAnim.yz * covered * mix(vec2(0.86, 0.64), vec2(1.0), movingLight);
     fragColor = vec4(emission, 0.0, emission.x + emission.y);
     return;
   }
 
-  float finalAlpha = mix(vAnim.y, vAnim.z, wipe);
+  // Retain a bright ink edge over the soft bloom.
+  float litWipe = wipe * (1.0 - glowStrength * mix(0.065, 0.018, movingLight));
+  float finalAlpha = mix(vAnim.y, vAnim.z, litWipe);
   float a = clamp(mask * finalAlpha * edgeFade, 0.0, 1.0);
   // Output strictly premultiplied white (RGB = a, A = a) for artifact-free GL_ONE, GL_ONE_MINUS_SRC_ALPHA
   fragColor = vec4(a, a, a, a);
