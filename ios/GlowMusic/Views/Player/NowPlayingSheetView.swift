@@ -21,14 +21,28 @@ struct NowPlayingSheetView: View {
     @State private var currentSafeTop: CGFloat = 59
     @State private var currentSafeBottom: CGFloat = 34
 
-    // 歌词沉浸模式：播放数秒后自动隐藏底部播控界面
+    // 歌词沉浸模式：播放 4.0s 后自动平滑隐藏底部播控界面（1:1 对齐 Apple Music iOS 26.1 双弹簧与四层视差）
     @State private var areLyricControlsHidden: Bool = false
     @State private var autoHideTask: Task<Void, Never>?
+    // 歌词浮层（翻译玻璃圆钮 / 词源胶囊）独立显隐与延迟卸载：收起立刻 Spring B 淡出并卸载 .glassEffect，展开延迟 0.15s Spring A 淡入
+    @State private var isLyricOverlayMounted: Bool = true
+    @State private var lyricOverlayAlpha: Double = 1.0
+    @State private var overlayUnmountTask: Task<Void, Never>?
     // 展开入场柔性阻尼落位：承接 Zoom 转场初段，消除展开过快与生硬感
     @State private var hasSettledEntrance: Bool = false
 
+    /// 原版 Apple Music Spring A（0x1001bb8c0 / 0x10029acc0）：位移、展开淡入、布局重排（mass=1, stiffness=300, damping=40，过阻尼零回弹）
+    private static let appleControlsSpringA = Animation.interpolatingSpring(mass: 1.0, stiffness: 300.0, damping: 40.0)
+    /// 原版 Apple Music Spring B（0x1001bb900 / 0x10029ad04）：收起快速淡出（mass=1, stiffness=986, damping=62，临界阻尼干净消隐）
+    private static let appleControlsSpringB = Animation.interpolatingSpring(mass: 1.0, stiffness: 986.0, damping: 62.0)
+
     private var controlsCurrentlyHidden: Bool {
         player.showLyrics && areLyricControlsHidden
+    }
+
+    /// 原版 `d8 = mainContainerView.safeArea.maxY - timeControl.frame.maxY`（进度条底边至底部安全区距离）
+    private var controlsCollapseTravelY: CGFloat {
+        max(140, bottomControlsHeight - 40)
     }
 
     private let compactArtSide: CGFloat = 76
@@ -113,12 +127,14 @@ struct NowPlayingSheetView: View {
                                 VStack(spacing: 0) {
                                     Spacer(minLength: 0)
 
-                                    // 仅在播控可见时挂载液态玻璃翻译圆钮；自动隐藏后彻底移出视图树，杜绝隐藏态 .glassEffect 继续对 60fps WebGL2 做实时背景回读
-                                    if player.showLyrics && !controlsCurrentlyHidden {
+                                    // 仅在挂载期渲染液态玻璃翻译圆钮；收起时 0.0s Spring B (986/62) 极速淡出并卸载 .glassEffect，
+                                    // 展开时延迟 0.15s Spring A (300/40) 柔和淡入（精确对齐 0x10029ac48）
+                                    if player.showLyrics && isLyricOverlayMounted {
                                         lyricOverlayChrome
                                             .offset(y: hasSettledEntrance ? 0 : 24)
-                                            .opacity(hasSettledEntrance ? 1.0 : 0.0)
-                                            .transition(.opacity.combined(with: .offset(y: 22)))
+                                            .opacity(hasSettledEntrance ? lyricOverlayAlpha : 0.0)
+                                            .allowsHitTesting(!controlsCurrentlyHidden)
+                                            .animation(.spring(duration: 0.56, bounce: 0.05), value: hasSettledEntrance)
                                     }
 
                                     bottomControlsPanel
@@ -130,10 +146,9 @@ struct NowPlayingSheetView: View {
                                                 syncStageLayoutInsets()
                                             }
                                         }
-                                        .offset(y: controlsCurrentlyHidden ? 44 : (hasSettledEntrance ? 0 : 34))
-                                        .opacity(controlsCurrentlyHidden ? 0.0 : (hasSettledEntrance ? 1.0 : 0.0))
+                                        .offset(y: hasSettledEntrance ? 0 : 34)
+                                        .opacity(hasSettledEntrance ? 1.0 : 0.0)
                                         .allowsHitTesting(!controlsCurrentlyHidden)
-                                        .animation(.spring(duration: 0.38, bounce: 0.04), value: controlsCurrentlyHidden)
                                         .animation(.spring(duration: 0.58, bounce: 0.05), value: hasSettledEntrance)
                                 }
                                 .frame(width: screenW, height: screenH)
@@ -229,9 +244,12 @@ struct NowPlayingSheetView: View {
                     currentSafeTop = safeTop
                     currentSafeBottom = safeBottom
                     areLyricControlsHidden = false
+                    isLyricOverlayMounted = true
+                    lyricOverlayAlpha = 1.0
                     hasSettledEntrance = false
                     wireCanvasTapInteraction()
                     player.setStageVisualVisible(player.showLyrics)
+                    syncStageLayoutInsets()
                     refreshAutoHideState()
                     withAnimation(.spring(duration: 0.58, bounce: 0.06)) {
                         hasSettledEntrance = true
@@ -247,7 +265,11 @@ struct NowPlayingSheetView: View {
                 .onDisappear {
                     player.setStageVisualVisible(false)
                     cancelAutoHideTask()
+                    overlayUnmountTask?.cancel()
+                    overlayUnmountTask = nil
                     areLyricControlsHidden = false
+                    isLyricOverlayMounted = true
+                    lyricOverlayAlpha = 1.0
                     hasSettledEntrance = false
                 }
                 .onChange(of: safeTop) { _, newTop in
@@ -266,7 +288,11 @@ struct NowPlayingSheetView: View {
                     player.setStageVisualVisible(lyricsOn)
                     if !lyricsOn {
                         cancelAutoHideTask()
+                        overlayUnmountTask?.cancel()
+                        overlayUnmountTask = nil
                         areLyricControlsHidden = false
+                        isLyricOverlayMounted = true
+                        lyricOverlayAlpha = 1.0
                     } else {
                         revealControlsAndResetTimer()
                     }
@@ -274,11 +300,8 @@ struct NowPlayingSheetView: View {
                 }
                 .onChange(of: player.isPlaying) { _, playing in
                     if !playing {
-                        cancelAutoHideTask()
-                        withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
-                            areLyricControlsHidden = false
-                        }
-                        syncStageLayoutInsets()
+                        // 原版暂停立即唤出播控并取消收起计时器（0x1005c47fc）
+                        revealControlsAndPauseAutoHide()
                     } else {
                         refreshAutoHideState()
                     }
@@ -296,6 +319,14 @@ struct NowPlayingSheetView: View {
                 }
                 .onChange(of: areLyricControlsHidden) { _, _ in
                     syncStageLayoutInsets()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in
+                    // 原版 VoiceOver 守卫（0x1005c5388）：旁白开启时永不隐藏播控
+                    if UIAccessibility.isVoiceOverRunning {
+                        revealControlsAndPauseAutoHide()
+                    } else {
+                        refreshAutoHideState()
+                    }
                 }
                 .sheet(isPresented: $showQueueSheet) {
                     QueueSheetView()
@@ -459,19 +490,27 @@ struct NowPlayingSheetView: View {
         }
     }
 
-    // MARK: - 底部播控区（严格对齐原版比例，去掉多余圆形白边）
+    // MARK: - 底部播控区（严格对齐原版比例与 4 层视差瀑布显隐动画：1.0× / 0.6× / 0.4× / 0.2×）
 
     private var bottomControlsPanel: some View {
-        VStack(spacing: 0) {
-            // 1. 独立子视图进度条（像素级对齐原版 Apple Music 纵向比例：进度条居中 ~64% 屏高）
+        let hidden = controlsCurrentlyHidden
+        let travelY = controlsCollapseTravelY
+        let alphaSpring = hidden ? Self.appleControlsSpringB : Self.appleControlsSpringA
+
+        return VStack(spacing: 0) {
+            // Tier 1 (1.0× ΔY): 独立子视图进度条（像素级对齐原版 Apple Music 纵向比例：进度条居中 ~64% 屏高）
             NowPlayingProgressScrubber(
                 isScrubbing: $isScrubbing,
-                isVisible: !controlsCurrentlyHidden,
+                isVisible: !hidden,
                 onInteractionBegan: { cancelAutoHideTask() },
                 onInteractionEnded: { refreshAutoHideState() }
             )
+            .offset(y: hidden ? travelY * 1.0 : 0)
+            .animation(Self.appleControlsSpringA, value: hidden)
+            .opacity(hidden ? 0.0 : 1.0)
+            .animation(alphaSpring, value: hidden)
 
-            // 2. 上一首 / 播放暂停 / 下一首（原版干净白色大图标，上下留足呼吸间距）
+            // Tier 2 (0.6× ΔY): 上一首 / 播放暂停 / 下一首（原版干净白色大图标，上下留足呼吸间距）
             HStack(spacing: 52) {
                 AppleMusicCleanIconButton(
                     systemImage: "backward.fill",
@@ -507,12 +546,20 @@ struct NowPlayingSheetView: View {
                 .accessibilityLabel("下一首")
             }
             .padding(.top, 22)
+            .offset(y: hidden ? travelY * 0.6 : 0)
+            .animation(Self.appleControlsSpringA, value: hidden)
+            .opacity(hidden ? 0.0 : 1.0)
+            .animation(alphaSpring, value: hidden)
 
-            // 3. 音量条
+            // Tier 3 (0.4× ΔY): 音量条
             volumeControlBar
                 .padding(.top, 30)
+                .offset(y: hidden ? travelY * 0.4 : 0)
+                .animation(Self.appleControlsSpringA, value: hidden)
+                .opacity(hidden ? 0.0 : 1.0)
+                .animation(alphaSpring, value: hidden)
 
-            // 4. 底部三功能键：歌词开关 / AirPlay / 待播队列（干净无白边，歌词激活态采用原版白底反色圆点）
+            // Tier 4 (0.2× ΔY): 底部三功能键：歌词开关 / AirPlay / 待播队列（干净无白边，歌词激活态采用原版白底反色圆点）
             VStack(spacing: 3) {
                 HStack {
                     AppleMusicCleanIconButton(
@@ -553,6 +600,10 @@ struct NowPlayingSheetView: View {
                     .lineLimit(1)
             }
             .padding(.top, 16)
+            .offset(y: hidden ? travelY * 0.2 : 0)
+            .animation(Self.appleControlsSpringA, value: hidden)
+            .opacity(hidden ? 0.0 : 1.0)
+            .animation(alphaSpring, value: hidden)
         }
     }
 
@@ -595,54 +646,91 @@ struct NowPlayingSheetView: View {
         }
     }
 
-    // MARK: - 自动隐藏 / 轻触唤出逻辑（还原原版 Apple Music 录屏）
+    // MARK: - 自动隐藏 / 全屏底部热区唤出 / 松手速度显隐（1:1 复刻 Apple Music iOS 26.1）
 
     private func wireCanvasTapInteraction() {
+        // WebGL2 兼容回调（Metal 模式下优先走下方的 onBottomTapRevealControls 与 onWindowInteraction）
         player.stage.onCanvasTap = {
             if controlsCurrentlyHidden {
                 revealControlsAndResetTimer()
             } else if player.showLyrics && player.isPlaying {
-                // 播控可见时轻点歌词区重置自动隐藏倒计时
                 refreshAutoHideState()
             }
         }
+        // 原版全屏底部播控原占位热区轻点（0x9819cc）：仅唤出播控并重启 4.0s 倒计时，绝不误触底下歌词
+        player.stage.onBottomTapRevealControls = {
+            revealControlsAndResetTimer()
+        }
+        // 原版全局窗口触屏顺延（WindowDidReceiveEvent 0x1005d5950）：仅在播控可见态顺延 4.0s 倒计时
+        player.stage.onWindowInteraction = {
+            if player.showLyrics && !controlsCurrentlyHidden && player.isPlaying {
+                refreshAutoHideState()
+            }
+        }
+        // 原版松手滚动速度触发显隐（scrollViewWillEndDragging 0x997d28）：上滑收起 / 下滑唤出 / 慢拖停稳不变
         player.stage.onScrollControlsVisibilityChanged = { shouldHide in
             guard player.isPlayerExpanded, player.showLyrics else { return }
             if shouldHide {
-                // 向下翻看后续歌词：平滑隐去底部播控（绝不呼出），对齐原版 Apple Music 录屏
-                cancelAutoHideTask()
-                if !areLyricControlsHidden {
-                    withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
-                        areLyricControlsHidden = true
-                    }
-                    syncStageLayoutInsets()
-                }
+                hideControlsForLyrics()
             } else {
-                // 向上回翻前面歌词：呼出底部播控并重置自动隐藏计时
                 revealControlsAndResetTimer()
             }
         }
     }
 
+    private func setLyricControlsHidden(_ hidden: Bool) {
+        if hidden && UIAccessibility.isVoiceOverRunning { return }
+        guard areLyricControlsHidden != hidden else { return }
+
+        overlayUnmountTask?.cancel()
+        overlayUnmountTask = nil
+
+        areLyricControlsHidden = hidden
+        if hidden {
+            // 收起时翻译玻璃圆钮与词源胶囊 0.0s 沿 Spring B (986/62) 极速淡出，220ms 后卸载视图停止 .glassEffect 背景回读
+            withAnimation(Self.appleControlsSpringB) {
+                lyricOverlayAlpha = 0.0
+            }
+            overlayUnmountTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(220))
+                guard !Task.isCancelled, areLyricControlsHidden else { return }
+                isLyricOverlayMounted = false
+            }
+        } else {
+            // 展开时先挂载于 alpha=0，再严格延迟 0.15s 沿 Spring A (300/40) 柔和淡入（0x10029ad74），避免同帧合批跳过淡入
+            if !isLyricOverlayMounted {
+                lyricOverlayAlpha = 0.0
+                isLyricOverlayMounted = true
+                overlayUnmountTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled, !areLyricControlsHidden else { return }
+                    withAnimation(Self.appleControlsSpringA) {
+                        lyricOverlayAlpha = 1.0
+                    }
+                }
+            } else {
+                withAnimation(Self.appleControlsSpringA.delay(0.15)) {
+                    lyricOverlayAlpha = 1.0
+                }
+            }
+        }
+        syncStageLayoutInsets()
+    }
+
+    private func hideControlsForLyrics() {
+        cancelAutoHideTask()
+        setLyricControlsHidden(true)
+    }
+
     private func revealControlsAndResetTimer() {
         cancelAutoHideTask()
-        if areLyricControlsHidden {
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                areLyricControlsHidden = false
-            }
-            syncStageLayoutInsets()
-        }
+        setLyricControlsHidden(false)
         refreshAutoHideState()
     }
 
     private func revealControlsAndPauseAutoHide() {
         cancelAutoHideTask()
-        if areLyricControlsHidden {
-            withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
-                areLyricControlsHidden = false
-            }
-            syncStageLayoutInsets()
-        }
+        setLyricControlsHidden(false)
     }
 
     private func refreshAutoHideState() {
@@ -653,7 +741,8 @@ struct NowPlayingSheetView: View {
               !isScrubbing,
               !player.isBrowsingLyrics,
               !showQueueSheet,
-              !showManualGlowSheet else {
+              !showManualGlowSheet,
+              !UIAccessibility.isVoiceOverRunning else {
             return
         }
 
@@ -667,11 +756,9 @@ struct NowPlayingSheetView: View {
                       !isScrubbing,
                       !player.isBrowsingLyrics,
                       !showQueueSheet,
-                      !showManualGlowSheet else { return }
-                withAnimation(.spring(response: 0.46, dampingFraction: 0.88)) {
-                    areLyricControlsHidden = true
-                }
-                syncStageLayoutInsets()
+                      !showManualGlowSheet,
+                      !UIAccessibility.isVoiceOverRunning else { return }
+                setLyricControlsHidden(true)
             }
         }
     }
@@ -683,18 +770,26 @@ struct NowPlayingSheetView: View {
 
     private func dismissWithFluidAnimation() {
         cancelAutoHideTask()
+        overlayUnmountTask?.cancel()
+        overlayUnmountTask = nil
         // 直接交由 iOS 26 原生 .navigationTransition(.zoom) 执行 120Hz 液态玻璃卡片缩回动画
         onDismiss()
     }
 
     private func syncStageLayoutInsets() {
         // 顶部严格对齐确定性的 76×76 紧凑抬头下缘（永不因模式切换或播控显隐跳变导致歌词锚点乱跳）；
-        // 底部由 Codex WebGL2 着色器内置 uGlyphEdgeMask 零开销裁切：播控显示时避开底部面板 + 翻译圆钮/词源胶囊（+56pt），隐藏后铺满全屏
+        // 底部边罩在 Metal 侧沿 Spring A (300/40) 120Hz 平滑过渡（收起延迟 0.10s / 展开 0.0s）
         let topInset = max(120, compactHeaderInsetBottom)
+        let controlsPad = max(12, currentSafeBottom + 4)
         let bottomInset: CGFloat = controlsCurrentlyHidden
             ? max(24, currentSafeBottom + 16)
             : max(290, bottomControlsHeight + 66)
         player.updateStageInsets(top: topInset, bottom: bottomInset)
+        // 同步原版底部唤出热区高度 = 播控区总占位高度（0x1005d40e8）
+        player.stage.updateFullscreenControlsState(
+            isHidden: controlsCurrentlyHidden,
+            bottomTapAreaHeight: Double(bottomControlsHeight + controlsPad)
+        )
     }
 
     private func updateAudioRouteName() {

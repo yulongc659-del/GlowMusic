@@ -77,6 +77,7 @@ final class AudioEngine {
     private var systemSeekTargetSec: Double = 0
     private var systemPlayGuardUntil: CFTimeInterval = 0
     private var systemPlayGuardTitle: String = ""
+    private let systemMusicXPCQueue = DispatchQueue(label: "com.glowmusic.systemMusicXPC", qos: .userInteractive)
 
     init() {
         configureAudioSession()
@@ -437,7 +438,9 @@ final class AudioEngine {
             onClockStateChanged?(live, durationSec, advancing, advancing)
         case .systemAppleMusic:
             #if !targetEnvironment(simulator)
-            MPMusicPlayerController.systemMusicPlayer.play()
+            systemMusicXPCQueue.async {
+                MPMusicPlayerController.systemMusicPlayer.play()
+            }
             #endif
             isPlaying = true
             isClockAdvancing = true
@@ -465,7 +468,9 @@ final class AudioEngine {
             onClockStateChanged?(live, durationSec, false, false)
         case .systemAppleMusic:
             #if !targetEnvironment(simulator)
-            MPMusicPlayerController.systemMusicPlayer.pause()
+            systemMusicXPCQueue.async {
+                MPMusicPlayerController.systemMusicPlayer.pause()
+            }
             #endif
             isPlaying = false
             isClockAdvancing = false
@@ -502,7 +507,8 @@ final class AudioEngine {
                 completion(clamped)
                 return
             }
-            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            let seekTolerance = CMTime(seconds: 0.04, preferredTimescale: 600)
+            avPlayer.seek(to: target, toleranceBefore: seekTolerance, toleranceAfter: seekTolerance) { [weak self] finished in
                 Task { @MainActor in
                     guard let self, self.mode == .avPlayer, self.player === avPlayer else { return }
                     // 连续快速点击多句歌词时丢弃被中断的旧 seek 回调
@@ -527,7 +533,10 @@ final class AudioEngine {
             systemSeekGuardStart = now
             systemSeekGuardUntil = now + 1.35
             #if !targetEnvironment(simulator)
-            MPMusicPlayerController.systemMusicPlayer.currentPlaybackTime = clamped
+            // 将 MPMusicPlayerController XPC 写操作派发至专用高优串行队列，彻底消除点按歌词时主线程 50~200ms 阻塞
+            systemMusicXPCQueue.async {
+                MPMusicPlayerController.systemMusicPlayer.currentPlaybackTime = clamped
+            }
             #endif
             onTimeUpdate?(clamped, durationSec, isPlaying)
             onClockStateChanged?(clamped, durationSec, isPlaying, true)

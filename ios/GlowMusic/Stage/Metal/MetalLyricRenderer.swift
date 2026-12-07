@@ -479,6 +479,14 @@ final class MetalLyricRenderer {
         return changed
     }
 
+    /// 零重排更新上下柔化边罩（供 120Hz 播控显隐弹簧动画逐帧平滑延展/收缩底部歌词区域）
+    func updateEdgeMask(edgeTopStart: Double?, edgeTopSolid: Double?, edgeBotSolid: Double?, edgeBotEnd: Double?) {
+        stageLayout.edgeTopStart = edgeTopStart
+        stageLayout.edgeTopSolid = edgeTopSolid
+        stageLayout.edgeBotSolid = edgeBotSolid
+        stageLayout.edgeBotEnd = edgeBotEnd
+    }
+
     private func updateContentBounds() {
         let left = stageLayout.contentLeftPx
         let width = stageLayout.contentWidthPx
@@ -1383,6 +1391,17 @@ final class MetalLyricRenderer {
         return -1
     }
 
+    /// 原版点按跳转逐字扫光瞬时复位（0x982190..0x982474）：将目标行扫光前沿与普通字抬升弹簧立刻清回行首，杜绝旧进度闪影
+    func resetLineProgressForTap(at index: Int) {
+        guard index >= 0 && index < laidOut.count else { return }
+        let item = laidOut[index]
+        item.sweep.update(nowSec: item.line.startTime - 0.001)
+        for uIdx in item.ordinaryLiftUnits.indices {
+            item.ordinaryLiftUnits[uIdx].spring.reset()
+        }
+        item.hasActiveOrdinaryLift = false
+    }
+
     // MARK: - 逐帧长音膨胀与防撞约束
 
     @inline(__always)
@@ -1427,6 +1446,9 @@ final class MetalLyricRenderer {
         linePivotX: Double,
         linePivotY: Double,
         lineScale: Double,
+        pressPivotX: Double = 0,
+        pressPivotY: Double = 0,
+        pressScale: Double = 1.0,
         sweepFrontX: Double?,
         baseAlpha: Double,
         hiAlpha: Double,
@@ -1459,6 +1481,15 @@ final class MetalLyricRenderer {
             h *= lineScale
             projectionX = linePivotX + (projectionX - linePivotX) * lineScale
             projectionY = linePivotY + (projectionY - linePivotY) * lineScale
+        }
+
+        if abs(pressScale - 1.0) > 0.0005 {
+            x0 = pressPivotX + (x0 - pressPivotX) * pressScale
+            y0 = pressPivotY + (y0 - pressPivotY) * pressScale
+            w *= pressScale
+            h *= pressScale
+            projectionX = pressPivotX + (projectionX - pressPivotX) * pressScale
+            projectionY = pressPivotY + (projectionY - pressPivotY) * pressScale
         }
 
         let u0 = max(g.cellU0, g.inkU0 - expandCss * g.uvPerCssX)
@@ -1657,6 +1688,32 @@ final class MetalLyricRenderer {
 
             let linePivotX = item.isRightAligned ? backingX : leadX
             let lineCenterY = st.y + item.height * 0.5
+            let pressScale = st.pressScale
+            let pressFade = st.pressFade
+            // 原版 Apple Music highlightView：左右外扩 16pt（与屏幕边缘留约 16pt），上下外扩 12pt，圆角 16pt，白底 8%
+            let bgMarginX = min(16.0, max(6.0, padX - 12.0))
+            let bgRawLeft = max(contentLeftPx + 8.0, leadX - bgMarginX)
+            let bgRawRight = min(contentLeftPx + contentWidthPx - 8.0, backingX + bgMarginX)
+            let bgRawW = max(16.0, bgRawRight - bgRawLeft)
+            let bgRawH = item.height + 24.0
+            let pressPivotX = bgRawLeft + bgRawW * 0.5
+            let pressPivotY = lineCenterY
+
+            if pressFade > 0.002 {
+                let scaledW = bgRawW * pressScale
+                let scaledH = bgRawH * pressScale
+                let bgX = pressPivotX - scaledW * 0.5
+                let bgY = pressPivotY - scaledH * 0.5
+                let bgAlpha = 0.08 * pressFade
+                mainCount = pushInstance(
+                    ptr: mainPtr, count: mainCount,
+                    x: bgX, y: bgY, w: scaledW, h: scaledH,
+                    u0: -scaledW * 0.5, v0: -scaledH * 0.5, u1: scaledW * 0.5, v1: scaledH * 0.5,
+                    sweepEnabled: 0, baseAlpha: bgAlpha, hiAlpha: bgAlpha, dofLevel: 0,
+                    sweepDistLeft: 0, sweepDistRight: 0, feather: 16.0 * pressScale, flags: 3.0
+                )
+            }
+
             let vocalFocus = smoothstep01(1.0 + (nowSec - item.vocalStartSec) / Self.vocalFocusLeadSec)
                 * (1.0 - smoothstep01((nowSec - item.vocalEndSec) / Self.vocalFocusReleaseSec))
 
@@ -1668,13 +1725,16 @@ final class MetalLyricRenderer {
                 let edge = max(top, bottom)
                 edgeBlurPx = edge * edge * (3.0 - 2.0 * edge) * maxEdgeBlurPx
             }
-            let effectiveBlur = max(st.blur, edgeBlurPx) * (1.0 - vocalFocus)
+            // 原版按下高亮临时去模糊（0x96ba80）：按下时模糊平滑归零，松手恢复原景深模糊
+            let effectiveBlur = max(st.blur, edgeBlurPx) * (1.0 - vocalFocus) * (1.0 - pressFade)
             let dofLevel = max(0.0, min(3.0, effectiveBlur / Self.dofPxPerLevel))
 
             let releaseWindow = max(1.8, config.releaseTailSec * 2.4)
             let isLineNearPlayback = (i == activeLineIndex)
                 || (nowSec >= item.vocalStartSec - 0.3 && nowSec <= item.vocalEndSec + releaseWindow)
-            let lineAlpha = st.opacity + (1.0 - st.opacity) * vocalFocus
+            // 原版 highlightLabelAlpha = 0.85：按下时文本透明度平滑降至 85%
+            let pressAlphaMult = 1.0 - 0.15 * pressFade
+            let lineAlpha = (st.opacity + (1.0 - st.opacity) * vocalFocus) * pressAlphaMult
             let lineScale = st.scale + (1.0 - st.scale) * vocalFocus
             let showGlow = bloomEnabled && (isLineNearPlayback || isBrowsing || st.blur < Self.dofPxPerLevel * 0.25)
 
@@ -1741,6 +1801,7 @@ final class MetalLyricRenderer {
                         scalePivotX: anchorX, scalePivotY: anchorY,
                         glyphScale: glyphScale, liftY: liftY,
                         linePivotX: linePivotX, linePivotY: lineCenterY, lineScale: lineScale,
+                        pressPivotX: pressPivotX, pressPivotY: pressPivotY, pressScale: pressScale,
                         sweepFrontX: sweepFrontX, baseAlpha: baseAlpha, hiAlpha: hiAlpha, dofLevel: dofLevel,
                         feather: item.sweep.feather, flags: 0.0,
                         sweepOffsetX: s.sweepOffsetX, shiftX: shiftX
@@ -1754,6 +1815,7 @@ final class MetalLyricRenderer {
                             scalePivotX: anchorX, scalePivotY: anchorY,
                             glyphScale: glyphScale, liftY: liftY,
                             linePivotX: linePivotX, linePivotY: lineCenterY, lineScale: lineScale,
+                            pressPivotX: pressPivotX, pressPivotY: pressPivotY, pressScale: pressScale,
                             sweepFrontX: sweepFrontX, baseAlpha: baseAlpha * glow, hiAlpha: hiAlpha * glow, dofLevel: 0.0,
                             feather: item.sweep.feather, flags: 1.0,
                             sweepOffsetX: s.sweepOffsetX, shiftX: shiftX
@@ -1774,6 +1836,7 @@ final class MetalLyricRenderer {
                         scalePivotX: tc.x + g.inkWidth * 0.5, scalePivotY: ty - 5.0,
                         glyphScale: 1.0, liftY: 0,
                         linePivotX: linePivotX, linePivotY: lineCenterY, lineScale: lineScale,
+                        pressPivotX: pressPivotX, pressPivotY: pressPivotY, pressScale: pressScale,
                         sweepFrontX: nil, baseAlpha: transAlpha, hiAlpha: transAlpha, dofLevel: dofLevel,
                         feather: 0, flags: 0.0
                     )

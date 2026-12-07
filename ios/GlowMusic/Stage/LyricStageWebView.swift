@@ -52,9 +52,17 @@ final class LyricStageController {
     var onError: ((String) -> Void)? {
         didSet { metalStage.onError = onError }
     }
-    /// 用户轻点歌词舞台任意位置时触发（不拦截歌词点击跳转与滚动手势），用于唤出自动隐藏的播控区
+    /// 用户轻点歌词舞台任意位置时触发（WebGL2 兼容回调）
     var onCanvasTap: (() -> Void)? {
         didSet { metalStage.onCanvasTap = onCanvasTap }
+    }
+    /// 全屏隐藏态轻点底部播控原占位热区唤出播控（仅唤出播控，不触发该位置歌词跳句）
+    var onBottomTapRevealControls: (() -> Void)? {
+        didSet { metalStage.onBottomTapRevealControls = onBottomTapRevealControls }
+    }
+    /// 播控可见态触摸/交互顺延 4.0s 自动隐藏倒计时（对齐 Apple Music WindowDidReceiveEvent）
+    var onWindowInteraction: (() -> Void)? {
+        didSet { metalStage.onWindowInteraction = onWindowInteraction }
     }
     /// 歌词滑动方向触发播控显隐：true = 向下翻词（隐藏/不呼出），false = 向上回翻（呼出播控）
     var onScrollControlsVisibilityChanged: ((Bool) -> Void)? {
@@ -70,7 +78,14 @@ final class LyricStageController {
         m.onBrowsingChanged = onBrowsingChanged
         m.onError = onError
         m.onCanvasTap = onCanvasTap
+        m.onBottomTapRevealControls = onBottomTapRevealControls
+        m.onWindowInteraction = onWindowInteraction
         m.onScrollControlsVisibilityChanged = onScrollControlsVisibilityChanged
+    }
+
+    /// 同步全屏播控隐藏状态与底部唤出热区高度到原生 Metal 歌词舞台
+    func updateFullscreenControlsState(isHidden: Bool, bottomTapAreaHeight: Double) {
+        metalStage.updateFullscreenControlsState(isHidden: isHidden, bottomTapAreaHeight: bottomTapAreaHeight)
     }
 
     func setBackend(_ newBackend: StageRendererBackend) {

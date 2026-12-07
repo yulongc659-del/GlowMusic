@@ -745,8 +745,8 @@ final class PlayerStore {
         currentTimeSec = clamped
         let now = CACurrentMediaTime()
         lastSystemSnapshotAt = now
-        // Apple Music 系统播放模式下提交 seek 后 0.45s 内屏蔽滞后的旧进度快照，杜绝松手回跳
-        suppressSystemClockUntil = now + 0.45
+        // 对齐原版 Apple Music lastTapDate 1.0 秒防回跳守卫（0x97d4f8）：提交 seek 后 1.0s 内屏蔽滞后的旧进度快照
+        suppressSystemClockUntil = now + 1.0
         let shouldStartPlaying = autoPlayIfPaused && !isPlaying
         audio.seek(to: clamped) { [weak self] confirmed in
             guard let self else { return }

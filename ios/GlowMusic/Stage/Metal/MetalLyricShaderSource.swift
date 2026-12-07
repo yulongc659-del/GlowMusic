@@ -298,7 +298,11 @@ vertex GlyphOut glyphVertex(
     float flags = floor(inst.sweep.w + 0.5);
     float contourPx = (inst.sweep.w - flags) * 2.0;
     out.sweepParams = float2(inst.sweep.z, flags);
-    out.contourUv = contourPx * (inst.uvRect.zw - inst.uvRect.xy) / max(inst.rect.zw, float2(1.0e-6));
+    if (flags > 2.5) {
+        out.contourUv = inst.rect.zw * 0.5;
+    } else {
+        out.contourUv = contourPx * (inst.uvRect.zw - inst.uvRect.xy) / max(inst.rect.zw, float2(1.0e-6));
+    }
     return out;
 }
 
@@ -336,6 +340,19 @@ fragment float4 glyphFragment(
     constant GlyphUniforms &u [[buffer(0)]]
 ) {
     float flags = in.sweepParams.y;
+    if (flags > 2.5) {
+        float2 halfSize = max(in.contourUv, float2(1.0));
+        float r = min(in.sweepParams.x, min(halfSize.x, halfSize.y));
+        float2 q = abs(in.uv) - (halfSize - float2(r));
+        float dist = length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+        float aa = max(0.5, fwidth(dist));
+        float pillMask = 1.0 - smoothstep(-aa, aa, dist);
+        if (pillMask <= 0.001) discard_fragment();
+        float topFade = smoothstep(u.edgeMask.x, u.edgeMask.y, in.screenNorm.y);
+        float botFade = 1.0 - smoothstep(u.edgeMask.z, u.edgeMask.w, in.screenNorm.y);
+        float a = clamp(pillMask * in.anim.y * topFade * botFade, 0.0, 1.0);
+        return float4(a, a, a, a);
+    }
     bool emissive = (flags > 0.5 && flags < 1.5);
     float glowStrength = clamp(in.anim.x - 1.0, 0.0, 1.0);
 

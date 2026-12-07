@@ -4,6 +4,69 @@ import MetalKit
 import QuartzCore
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
+
+// MARK: - 原生零延迟按压高亮手势识别器（不阻塞 Pan 与 Tap，实现 0ms 按下 0.95× 压缩 + 10pt 拖拽取消）
+
+private final class MetalPressHighlightGestureRecognizer: UIGestureRecognizer {
+    var onTouchDown: ((CGPoint) -> Void)?
+    var onTouchUp: (() -> Void)?
+    var onTouchCancel: (() -> Void)?
+
+    private var beganPoint: CGPoint?
+    private var reportedDown: Bool = false
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard touches.count == 1, let touch = touches.first, let view else {
+            cancelIfNeeded()
+            state = .failed
+            return
+        }
+        let pt = touch.location(in: view)
+        beganPoint = pt
+        reportedDown = true
+        onTouchDown?(pt)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard reportedDown, let began = beganPoint, let touch = touches.first, let view else { return }
+        let pt = touch.location(in: view)
+        if hypot(pt.x - began.x, pt.y - began.y) > 10.0 {
+            cancelIfNeeded()
+            state = .failed
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        if reportedDown {
+            reportedDown = false
+            onTouchUp?()
+        }
+        state = .failed
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        cancelIfNeeded()
+        state = .cancelled
+    }
+
+    override func reset() {
+        super.reset()
+        beganPoint = nil
+        reportedDown = false
+    }
+
+    private func cancelIfNeeded() {
+        if reportedDown {
+            reportedDown = false
+            onTouchCancel?()
+        }
+    }
+}
 
 // MARK: - 原生 Metal 120Hz 歌词舞台控制器与 MTKView 宿主
 
@@ -15,18 +78,24 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     var onBrowsingChanged: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
     var onCanvasTap: (() -> Void)?
-    /// 歌词滚动方向变化：true 表示向下翻看后续歌词（原版隐藏/不呼出播控），false 表示向上回翻（呼出播控）
+    /// 原版全屏底部热区轻点唤出播控（0x9819cc）：仅唤出播控，不误触该位置歌词跳转
+    var onBottomTapRevealControls: (() -> Void)?
+    /// 窗口触摸事件通知（对齐 Apple Music `WindowDidReceiveEvent` 0x1005d5950）：播控可见时顺延 4.0s 自动隐藏倒计时
+    var onWindowInteraction: (() -> Void)?
+    /// 歌词松手滚动速度触发播控显隐（对齐 Apple Music `scrollViewWillEndDragging` 0x997d28）：true=上滑隐藏，false=下滑唤出
     var onScrollControlsVisibilityChanged: ((Bool) -> Void)?
 
     private var renderer: MetalLyricRenderer?
     private let clock = MetalPlaybackClock()
     private let scroll = MetalCascadeSpringScrollEngine()
+    private let tapFeedbackGenerator = UISelectionFeedbackGenerator()
 
     // 强引用常驻单实例 MTKView，收起播放页后零销毁重建，确保流体配色与字体图集 100% 持久保活
     private var mtkView: MTKView?
     private var currentPalette: MetalExtractedPalette?
     private weak var panGesture: UIPanGestureRecognizer?
     private weak var tapGesture: UITapGestureRecognizer?
+    private weak var pressHighlightGesture: MetalPressHighlightGestureRecognizer?
 
     // 曲目与状态
     private var currentTrackId: String = ""
@@ -42,10 +111,20 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     private var renderProfile: StageRenderProfile = .balanced
     private var showTranslation: Bool = true
     private var topInsetPx: Double = 138
-    private var bottomInsetPx: Double = 248
+    private var targetBottomInsetPx: Double = 248
+    private var displayedBottomInsetPx: Double = 248
+    private var bottomInsetVelocity: Double = 0
+    private var bottomInsetActivateAtSec: Double = 0
+    private var hasInitializedBottomInset: Bool = false
     private var leftInsetPx: Double = 0
     private var rightInsetPx: Double = 0
     private var pausedVisual: Bool = true
+
+    // 原版全屏与底部唤出热区状态（对齐 SyncedLyricsViewController.isFullScreen / bottomTapAreaHeight / mode）
+    private var isControlsHidden: Bool = false
+    private var bottomTapAreaHeight: Double = 0
+    private var isScrollingDownMode: Bool = false
+    private var lastObservedActiveLine: Int = -1
 
     private var timelineSeq: Int = -1
     private var needsClockAnchor: Bool = true
@@ -55,17 +134,20 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     // 渲染时间与 120Hz 动态节能调度
     private var lastFramePerfSec: Double?
     private var interactiveBoostUntil: Double = 0
-    private var pendingTap: (lineIndex: Int, expiresAt: Double)?
+    private var pendingTap: (lineIndex: Int, targetSec: Double, expiresAt: Double)?
     private var isTouchingPan: Bool = false
     private var panLastY: CGFloat = 0
-    private var panDirectionAccumulator: Double = 0
-    private var lastReportedHideControls: Bool? = nil
     private var inertiaVelocityPtPerSec: Double = 0
     private var suppressScrollUntil: Double = 0
     private var lastScrollMotionPerfSec: Double = -10
     private var scrollIndicatorAlpha: Double = 0
     private var currentViewWidth: Double = 402
     private var currentViewHeight: Double = 874
+
+    // 原版 Apple Music Spring A（mass=1, stiffness=300, damping=40）用于底部歌词边罩 120Hz 顺滑过渡
+    private static let bottomInsetSpringStiffness: Double = 300.0
+    private static let bottomInsetSpringDamping: Double = 40.0
+    private static let bottomInsetHideDelaySec: Double = 0.10
 
     // MARK: - MTKView 持久化挂载（单实例保活，切回封面或收起播放页零销毁重载）
 
@@ -104,6 +186,23 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         tap.delegate = self
         view.addGestureRecognizer(tap)
         self.tapGesture = tap
+
+        let press = MetalPressHighlightGestureRecognizer()
+        press.cancelsTouchesInView = false
+        press.delaysTouchesBegan = false
+        press.delaysTouchesEnded = false
+        press.delegate = self
+        press.onTouchDown = { [weak self] pt in
+            self?.handlePressDown(at: pt)
+        }
+        press.onTouchUp = { [weak self] in
+            self?.handlePressRelease(immediate: false)
+        }
+        press.onTouchCancel = { [weak self] in
+            self?.handlePressRelease(immediate: true)
+        }
+        view.addGestureRecognizer(press)
+        self.pressHighlightGesture = press
 
         self.mtkView = view
 
@@ -185,12 +284,17 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             view.isPaused = false
         }
 
+        let isBottomInsetAnimating = abs(targetBottomInsetPx - displayedBottomInsetPx) > 0.25
+            || abs(bottomInsetVelocity) > 0.5
+            || nowPerfSec < bottomInsetActivateAtSec
+
         let interacting = isTouchingPan
             || scroll.isScrubbing
             || abs(inertiaVelocityPtPerSec) > 12
             || scrollIndicatorAlpha > 0.005
             || nowPerfSec < interactiveBoostUntil
             || scroll.hasActiveMotion
+            || isBottomInsetAnimating
             || (renderer?.isPaletteTransitioning ?? false)
 
         let desiredFps: Int
@@ -292,6 +396,39 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         let pos = max(0, min(dur, positionSec))
         let isInitialAnchor = needsClockAnchor
 
+        // 原版 1.0 秒点按防回跳守卫（0x97d4f8）：
+        // 1) 若是本次点按 seek 自身回传的确认快照（含 discontinuity 握手与完成回执）：只平滑校时，绝不销毁 pendingTap 或重打断正在飞行的点按弹簧
+        // 2) 若是非 discontinuity 的滞后旧进度快照：直接忽略防回跳
+        // 3) 仅当收到跳往其他位置的全新外部 discontinuity（如拖动进度条/锁屏切段）时，才解除 pendingTap 接管
+        if !isInitialAnchor, let tap = pendingTap {
+            let now = CACurrentMediaTime()
+            if now < tap.expiresAt {
+                if abs(pos - tap.targetSec) <= 0.65 {
+                    self.timelineSeq = seq
+                    if discontinuity {
+                        clock.loadExternal(durationSec: dur, initialPositionSec: pos, isPlaying: isPlaying)
+                    }
+                    clock.syncExternal(
+                        positionSec: pos,
+                        isPlaying: isPlaying,
+                        durationSec: dur,
+                        timelineSeq: seq,
+                        positionCalibrated: positionCalibrated,
+                        trackKey: trackKey
+                    )
+                    if wakeInteractiveFrameRate || discontinuity {
+                        wakeInteractive(duration: 1.6)
+                    } else {
+                        updatePreferredFrameRate(nowPerfSec: now)
+                    }
+                    return
+                } else if !discontinuity {
+                    self.timelineSeq = seq
+                    return
+                }
+            }
+        }
+
         if isInitialAnchor || discontinuity {
             clock.loadExternal(durationSec: dur, initialPositionSec: pos, isPlaying: isPlaying)
             needsClockAnchor = false
@@ -310,8 +447,9 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             resetScroll()
         } else if discontinuity {
             pendingTap = nil
+            isScrollingDownMode = false
             if let active = renderer?.findActiveLineIndex(nowSec: pos) {
-                scroll.exitBrowsing(targetLineIdx: active)
+                scroll.exitBrowsing(targetLineIdx: active, isTap: false)
             } else {
                 scroll.exitBrowsing()
             }
@@ -370,9 +508,21 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             self.topInsetPx = t
             layoutDirty = true
         }
-        if let b = bottomInsetPx, abs(b - self.bottomInsetPx) > 0.5 {
-            self.bottomInsetPx = b
-            layoutDirty = true
+        if let b = bottomInsetPx, abs(b - self.targetBottomInsetPx) > 0.5 {
+            if !hasInitializedBottomInset || self.pausedVisual {
+                self.targetBottomInsetPx = b
+                self.displayedBottomInsetPx = b
+                self.bottomInsetVelocity = 0
+                self.bottomInsetActivateAtSec = 0
+                self.hasInitializedBottomInset = true
+                layoutDirty = true
+            } else {
+                // 对齐原版 0x1001bb928：收起播控（歌词底边下延）延迟 0.10s 后沿 Spring A (300/40) 展开；唤出播控 0.0s 立刻收紧
+                let isCollapsing = b < self.targetBottomInsetPx
+                self.targetBottomInsetPx = b
+                self.bottomInsetActivateAtSec = CACurrentMediaTime() + (isCollapsing ? Self.bottomInsetHideDelaySec : 0.0)
+                wakeInteractive(duration: 1.0)
+            }
         }
         if let l = leftInsetPx, abs(l - self.leftInsetPx) > 0.5 {
             self.leftInsetPx = l
@@ -384,6 +534,15 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         }
         if layoutDirty {
             applyLayoutAndResizeIfReady()
+        }
+    }
+
+    /// 同步原版全屏隐藏态与底部唤出热区高度（精确等于原播控区占据高度）
+    func updateFullscreenControlsState(isHidden: Bool, bottomTapAreaHeight: Double) {
+        self.isControlsHidden = isHidden
+        self.bottomTapAreaHeight = max(0, bottomTapAreaHeight)
+        if !isHidden {
+            self.isScrollingDownMode = false
         }
     }
 
@@ -442,7 +601,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         let left = min(w * 0.4, max(0, leftInsetPx))
         let right = min(w * 0.4, max(0, rightInsetPx))
         let top = min(0.55, max(0, topInsetPx / h))
-        let bottom = min(0.86 - top, max(0, bottomInsetPx / h))
+        let bottom = min(0.86 - top, max(0, displayedBottomInsetPx / h))
         scroll.setAnchorYRatio(max(0.25, top + 0.08))
 
         r.resize(cssWidth: w, cssHeight: h, drawableWidth: fbW, drawableHeight: fbH, config: config)
@@ -467,6 +626,38 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         )
     }
 
+    private func stepBottomInsetSpring(nowPerfSec: Double, dtSec: Double, renderer: MetalLyricRenderer) {
+        let diff = targetBottomInsetPx - displayedBottomInsetPx
+        guard abs(diff) > 0.1 || abs(bottomInsetVelocity) > 0.2 else { return }
+        guard nowPerfSec >= bottomInsetActivateAtSec else { return }
+
+        let subSteps = max(1, Int(ceil(dtSec / (1.0 / 240.0))))
+        let h = dtSec / Double(subSteps)
+        var y = displayedBottomInsetPx
+        var v = bottomInsetVelocity
+        for _ in 0..<subSteps {
+            let acc = Self.bottomInsetSpringStiffness * (targetBottomInsetPx - y) - Self.bottomInsetSpringDamping * v
+            v += acc * h
+            y += v * h
+        }
+        if abs(targetBottomInsetPx - y) < 0.15 && abs(v) < 0.3 {
+            y = targetBottomInsetPx
+            v = 0
+        }
+        displayedBottomInsetPx = y
+        bottomInsetVelocity = v
+
+        let hView = max(320.0, currentViewHeight)
+        let top = min(0.55, max(0, topInsetPx / hView))
+        let bottom = min(0.86 - top, max(0, displayedBottomInsetPx / hView))
+        renderer.updateEdgeMask(
+            edgeTopStart: top > 0 ? top : nil,
+            edgeTopSolid: top > 0 ? (top + 0.06) : nil,
+            edgeBotSolid: bottom > 0 ? (1.0 - bottom - 0.06) : nil,
+            edgeBotEnd: bottom > 0 ? (1.0 - bottom) : nil
+        )
+    }
+
     private func decodeImageFromDataUrl(_ dataUrl: String) -> UIImage? {
         guard let comma = dataUrl.firstIndex(of: ",") else { return nil }
         let b64 = String(dataUrl[dataUrl.index(after: comma)...])
@@ -485,6 +676,14 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         let nowPerfSec = CACurrentMediaTime()
         let dtSec = min(0.05, max(0.0005, nowPerfSec - (lastFramePerfSec ?? (nowPerfSec - (1.0 / 120.0)))))
         lastFramePerfSec = nowPerfSec
+
+        // 手指按住拖动期间保持刷新交互时间，确保原版 3.0s 恢复倒计时从松手后算起
+        if isTouchingPan {
+            scroll.touchBrowsingInteraction(nowPerfSec: nowPerfSec)
+        }
+
+        // 推进 120Hz 原版 Spring A 底部柔化边罩动画（收起延迟 0.10s / 展开 0.0s）
+        stepBottomInsetSpring(nowPerfSec: nowPerfSec, dtSec: dtSec, renderer: r)
 
         // 120Hz 锁帧原生惯性减速（与渲染帧完美同步，零抖动）
         if !isTouchingPan && abs(inertiaVelocityPtPerSec) > 12 {
@@ -515,18 +714,31 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
         let nowSec = clock.getTime(nowSec: nowPerfSec)
         let activeLineIndex = r.findActiveLineIndex(nowSec: nowSec)
-        if let tap = pendingTap, nowPerfSec >= tap.expiresAt {
-            pendingTap = nil
+        if let tap = pendingTap {
+            let tappedFinished = tap.lineIndex < lines.count
+                && activeLineIndex > tap.lineIndex
+                && nowSec >= lines[tap.lineIndex].endTime
+            if nowPerfSec >= tap.expiresAt || tappedFinished {
+                pendingTap = nil
+            }
+        }
+        let effectiveActiveLine = pendingTap?.lineIndex ?? activeLineIndex
+        if !scroll.isBrowsing && effectiveActiveLine != lastObservedActiveLine {
+            lastObservedActiveLine = effectiveActiveLine
+            // 对齐原版 0x98ef38：自动换行滚动后重置下翻浏览态，使全屏底部唤出热区恢复生效
+            isScrollingDownMode = false
         }
 
         let layout: MetalLyricRenderer.PlaybackLyricLayout? = pendingTap != nil ? nil : r.getPlaybackLayout(nowSec: nowSec)
         scroll.step(
             dtSec: dtSec,
             nowPerfSec: nowPerfSec,
-            activeLineIndex: pendingTap?.lineIndex ?? activeLineIndex,
+            activeLineIndex: effectiveActiveLine,
             lineLayoutYs: layout?.lineYs ?? r.lineDocYs,
             config: config,
-            interludeFocus: layout?.focus
+            interludeFocus: layout?.focus,
+            visibleTopY: topInsetPx,
+            visibleBottomY: max(topInsetPx + 80.0, currentViewHeight - displayedBottomInsetPx)
         )
 
         r.renderFrame(
@@ -534,7 +746,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             nowSec: nowSec,
             elapsedPerfSec: nowPerfSec,
             dtSec: dtSec,
-            activeLineIndex: activeLineIndex,
+            activeLineIndex: effectiveActiveLine,
             scrollEngine: scroll,
             config: config,
             scrollIndicatorAlpha: scrollIndicatorAlpha
@@ -550,6 +762,36 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         isTouchingPan = false
     }
 
+    private func isInBottomRevealArea(_ pt: CGPoint) -> Bool {
+        guard isControlsHidden, !isScrollingDownMode, bottomTapAreaHeight > 0 else { return false }
+        return Double(pt.y) > currentViewHeight - bottomTapAreaHeight
+    }
+
+    private func handlePressDown(at pt: CGPoint) {
+        let now = CACurrentMediaTime()
+        if !isControlsHidden {
+            onWindowInteraction?()
+        }
+        guard let r = renderer, !lines.isEmpty, !currentTrackId.isEmpty else { return }
+        if Double(pt.y) < max(120.0, topInsetPx - 8.0) { return }
+        // 全屏态点底部唤出热区不显示歌词行按压高亮，明确区分「唤出播控」与「点选歌词」
+        if isInBottomRevealArea(pt) { return }
+        // 非全屏态且落在底部播控区之内不触发歌词按压
+        if !isControlsHidden && Double(pt.y) > currentViewHeight - max(0, targetBottomInsetPx - 20.0) { return }
+
+        let hitIndex = r.hitTestLine(y: Double(pt.y), x: Double(pt.x), springStates: scroll.states)
+        guard hitIndex >= 0, hitIndex < lines.count else { return }
+        tapFeedbackGenerator.prepare()
+        scroll.setPressedLine(hitIndex, nowPerfSec: now, immediateRelease: false)
+        wakeInteractive(duration: 1.0)
+    }
+
+    private func handlePressRelease(immediate: Bool) {
+        let now = CACurrentMediaTime()
+        scroll.setPressedLine(nil, nowPerfSec: now, immediateRelease: immediate)
+        wakeInteractive(duration: 0.9)
+    }
+
     @objc private func handlePan(_ gr: UIPanGestureRecognizer) {
         guard let view = gr.view else { return }
         let now = CACurrentMediaTime()
@@ -558,11 +800,13 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         switch gr.state {
         case .began:
             stopInertia()
+            scroll.setPressedLine(nil, nowPerfSec: now, immediateRelease: true)
             isTouchingPan = true
             panLastY = pt.y
-            panDirectionAccumulator = 0
-            lastReportedHideControls = nil
             lastScrollMotionPerfSec = now
+            if !isControlsHidden {
+                onWindowInteraction?()
+            }
             wakeInteractive(duration: 2.0)
         case .changed:
             let delta = Double(pt.y - panLastY)
@@ -573,36 +817,31 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                 scroll.applyUserScroll(deltaY: scrollStep, nowPerfSec: now, direct: true)
                 lastScrollMotionPerfSec = now
                 publishBrowsing()
-
-                // 对齐原版 Apple Music 播控显隐逻辑：
-                // - 仅在大范围向下翻看后续歌词（累计下滑 >= 110pt）时才隐藏播控，轻滑微调绝不误收起；
-                // - 向上回翻前面歌词（累计上滑 >= 32pt）则自然唤出播控。
-                if (panDirectionAccumulator > 0 && scrollStep < 0) || (panDirectionAccumulator < 0 && scrollStep > 0) {
-                    panDirectionAccumulator = scrollStep
-                } else {
-                    panDirectionAccumulator += scrollStep
-                }
-                if panDirectionAccumulator >= 110.0 && lastReportedHideControls != true {
-                    lastReportedHideControls = true
-                    onScrollControlsVisibilityChanged?(true)
-                } else if panDirectionAccumulator <= -32.0 && lastReportedHideControls != false {
-                    lastReportedHideControls = false
-                    onScrollControlsVisibilityChanged?(false)
-                }
             }
             wakeInteractive(duration: 2.0)
         case .ended, .cancelled, .failed:
             isTouchingPan = false
             let vy = Double(gr.velocity(in: view).y)
-            let clamped = max(-4200.0, min(4200.0, -vy))
+            let scrollVelY = -vy // 与 UIScrollView velocity.y 同向：>0 向下翻后续歌词，<0 向上回翻前面歌词
+            let clamped = max(-4200.0, min(4200.0, scrollVelY))
             if abs(clamped) > 60 && now >= suppressScrollUntil {
                 inertiaVelocityPtPerSec = clamped
-                // 松手时若存在明确的大幅度向下快甩（速度 >= 520pt/s 且本次已向下拖过 44pt），也顺滑收起播控
-                if clamped >= 520.0 && panDirectionAccumulator >= 44.0 && lastReportedHideControls != true {
-                    lastReportedHideControls = true
-                    onScrollControlsVisibilityChanged?(true)
-                }
                 wakeInteractive(duration: 2.2)
+            }
+            // 对齐原版 Apple Music `scrollViewWillEndDragging(_:withVelocity:targetContentOffset:)` (0x997d28)：
+            // - 松手向上扫（scrollVelY > 45pt/s）：进入下翻态并收起播控
+            // - 松手向下扫（scrollVelY < -45pt/s）：退出下翻态并唤出播控
+            // - 慢拖停稳松手（|scrollVelY| <= 45pt/s）：保持播控当前状态不变，绝不误触发
+            if gr.state == .ended && now >= suppressScrollUntil {
+                if scrollVelY > 45.0 {
+                    if !isScrollingDownMode {
+                        isScrollingDownMode = true
+                        onScrollControlsVisibilityChanged?(true)
+                    }
+                } else if scrollVelY < -45.0 {
+                    isScrollingDownMode = false
+                    onScrollControlsVisibilityChanged?(false)
+                }
             }
         default:
             break
@@ -611,18 +850,42 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
     @objc private func handleTap(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended, let view = gr.view else { return }
-        onCanvasTap?()
-        guard let r = renderer, !lines.isEmpty, !currentTrackId.isEmpty else { return }
         let pt = gr.location(in: view)
+        let now = CACurrentMediaTime()
+
+        // 1. 全屏隐藏态点击底部播控原占位热区（0x9819cc）：只唤出播控，绝不误触底下歌词跳句
+        if isInBottomRevealArea(pt) {
+            scroll.setPressedLine(nil, nowPerfSec: now, immediateRelease: true)
+            if let reveal = onBottomTapRevealControls {
+                reveal()
+            } else {
+                onCanvasTap?()
+            }
+            return
+        }
+
+        // 2. 播控可见态任意轻点顺延 4.0s 自动收起倒计时（对齐 WindowDidReceiveEvent）；
+        //    全屏隐藏态点击热区之上的歌词行不弹出播控，保持原版沉浸体验
+        if !isControlsHidden {
+            onWindowInteraction?()
+        }
+
+        guard let r = renderer, !lines.isEmpty, !currentTrackId.isEmpty else { return }
         // 顶部抬头区域不触发歌词点选跳转
-        if pt.y < 130 { return }
+        if Double(pt.y) < max(120.0, topInsetPx - 8.0) { return }
         let hitIndex = r.hitTestLine(y: Double(pt.y), x: Double(pt.x), springStates: scroll.states)
         guard hitIndex >= 0, hitIndex < lines.count else { return }
 
+        // 原版点按跳转完整序列（0x981f84..0x9828fc）：
+        // 触觉反馈 -> 解除 3s 滑词锁 -> 逐字扫光复位 -> 乐观即时起滚 + 1.0s 防回跳 -> 通知播放器 seek
+        tapFeedbackGenerator.selectionChanged()
+        isScrollingDownMode = false
         stopInertia()
         let line = lines[hitIndex]
-        pendingTap = (hitIndex, CACurrentMediaTime() + 1.0)
-        scroll.exitBrowsing(targetLineIdx: hitIndex)
+        r.resetLineProgressForTap(at: hitIndex)
+        clock.loadExternal(durationSec: currentTrackDuration, initialPositionSec: line.startTime, isPlaying: true)
+        pendingTap = (hitIndex, line.startTime, now + 1.0)
+        scroll.exitBrowsing(targetLineIdx: hitIndex, isTap: true)
         publishBrowsing()
         wakeInteractive(duration: 2.0)
         onSeek?(line.startTime, currentTrackId)
@@ -644,6 +907,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === panGesture,
            otherGestureRecognizer !== tapGesture,
+           otherGestureRecognizer !== pressHighlightGesture,
            otherGestureRecognizer is UIPanGestureRecognizer {
             return true
         }
@@ -651,6 +915,9 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === pressHighlightGesture || otherGestureRecognizer === pressHighlightGesture {
+            return true
+        }
         if gestureRecognizer === tapGesture && otherGestureRecognizer !== panGesture {
             return true
         }
