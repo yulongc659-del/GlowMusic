@@ -20,7 +20,7 @@ enum MetalLangTag: String, Equatable, Hashable {
 
 final class MetalLyricSyllable {
     let id: String
-    let text: String
+    var text: String
     let startTime: Double
     let endTime: Double
     let lang: MetalLangTag

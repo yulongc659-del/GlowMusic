@@ -20,13 +20,18 @@ enum MetalLyricShaderLibrary {
 using namespace metal;
 
 struct FluidUniforms {
-    float4 colors[6];
+    float4 fallbackColors[4];
     float2 resolution;
     float time;
+    float transitionMix;
     float scrimStrength;
     float bgSaturation;
     float bgContrast;
-    float2 _pad;
+    float hasArtwork;
+    float lyricsMode;
+    float _pad0;
+    float _pad1;
+    float _pad2;
 };
 
 struct GlyphUniforms {
@@ -76,108 +81,152 @@ vertex FullscreenOut fullscreenVertex(uint vid [[vertex_id]]) {
     return out;
 }
 
-static inline float3 mod289_3(float3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-static inline float2 mod289_2(float2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-static inline float3 permute3(float3 x) { return mod289_3(((x * 34.0) + 1.0) * x); }
-
-static inline float snoise2d(float2 v) {
-    const float4 C = float4(
-        0.211324865405187,
-        0.366025403784439,
-        -0.577350269189626,
-        0.024390243902439
-    );
-    float2 i = floor(v + dot(v, C.yy));
-    float2 x0 = v - i + dot(i, C.xx);
-    float2 i1 = (x0.x > x0.y) ? float2(1.0, 0.0) : float2(0.0, 1.0);
-    float4 x12 = x0.xyxy + C.xxzz;
-    x12.xy -= i1;
-    i = mod289_2(i);
-    float3 p = permute3(permute3(i.y + float3(0.0, i1.y, 1.0)) + i.x + float3(0.0, i1.x, 1.0));
-    float3 m = max(0.5 - float3(dot(x0, x0), dot(x12.xy, x12.xy), dot(x12.zw, x12.zw)), 0.0);
-    m = m * m;
-    m = m * m;
-    float3 x = 2.0 * fract(p * C.www) - 1.0;
-    float3 h = abs(x) - 0.5;
-    float3 ox = floor(x + 0.5);
-    float3 a0 = x - ox;
-    m *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);
-    float3 g;
-    g.x = a0.x * x0.x + h.x * x0.y;
-    g.yz = a0.yz * x12.xz + h.yz * x12.yw;
-    return 130.0 * dot(m, g);
+static inline float2 rot2d(float2 v, float angle) {
+    float c = cos(angle);
+    float s = sin(angle);
+    return float2(v.x * c - v.y * s, v.x * s + v.y * c);
 }
 
-static inline float anchorWeight(float distanceSquared) {
-    float q = distanceSquared + 0.17;
-    float inv = 1.0 / q;
-    float z = max(-0.82, (1.0 - q) / (1.0 + q));
-    float correction = 0.99994 + z * (0.30085 + z * (0.04463 + z * (0.08869 + z * (0.04416 + z * 0.12553))));
-    return inv * inv * correction;
+static inline float3 sampleBlendedArtwork(
+    texture2d<float> srcTex,
+    texture2d<float> dstTex,
+    sampler samp,
+    float2 uv,
+    float mixVal
+) {
+    float2 safeUv = clamp(uv, float2(0.03), float2(0.97));
+    if (mixVal >= 0.999) {
+        return dstTex.sample(samp, safeUv).rgb;
+    }
+    if (mixVal <= 0.001) {
+        return srcTex.sample(samp, safeUv).rgb;
+    }
+    float3 a = srcTex.sample(samp, safeUv).rgb;
+    float3 b = dstTex.sample(samp, safeUv).rgb;
+    return mix(a, b, mixVal);
 }
 
 fragment float4 fluidFragment(
     FullscreenOut in [[stage_in]],
+    texture2d<float> sourceArtTex [[texture(0)]],
+    texture2d<float> destArtTex [[texture(1)]],
+    sampler linearSampler [[sampler(0)]],
     constant FluidUniforms &u [[buffer(0)]]
 ) {
     float aspect = u.resolution.x / max(1.0, u.resolution.y);
-    float2 p = float2((in.uv.x - 0.5) * aspect, (1.0 - in.uv.y) - 0.5);
+    float2 p = float2((in.uv.x - 0.5) * aspect, in.uv.y - 0.5);
+    float t = u.time;
 
-    float t = u.time * 0.14;
-
-    float n1 = snoise2d(p * 1.35 + float2(t * 0.65, -t * 0.42));
-    float n2 = snoise2d(p * 2.45 + float2(-t * 0.38, t * 0.55) + n1 * 0.45);
-    float2 warped = p + float2(n1 * 0.24 + n2 * 0.09, n2 * 0.22 - n1 * 0.10);
-
-    float2 anchors[6] = {
-        float2(sin(t * 0.82) * 0.34, cos(t * 0.61) * 0.42),
-        float2(cos(t * 0.71 + 1.4) * 0.38, sin(t * 0.53 + 0.7) * 0.44),
-        float2(sin(t * 0.58 + 2.8) * 0.32, cos(t * 0.77 + 2.1) * 0.38),
-        float2(cos(t * 0.64 + 4.1) * 0.40, sin(t * 0.69 + 3.2) * 0.46),
-        float2(sin(t * 0.49 + 5.2) * 0.28, cos(t * 0.46 + 4.5) * 0.36),
-        float2(cos(t * 0.37 + 0.9) * 0.22, sin(t * 0.41 + 1.8) * 0.28)
-    };
-
-    float3 colLinear = float3(0.0);
-    float totalW = 0.0;
-    for (int i = 0; i < 6; i++) {
-        float2 delta = warped - anchors[i];
-        float w = anchorWeight(dot(delta, delta));
-        colLinear += u.colors[i].xyz * w;
-        totalW += w;
+    if (u.hasArtwork < 0.5) {
+        float2 q = rot2d(p, t * 0.06);
+        float wTop = smoothstep(0.55, -0.55, q.y);
+        float wSide = smoothstep(-0.45, 0.45, q.x);
+        float3 cTop = mix(u.fallbackColors[0].xyz, u.fallbackColors[1].xyz, wSide);
+        float3 cBot = mix(u.fallbackColors[2].xyz, u.fallbackColors[3].xyz, 1.0 - wSide);
+        return float4(mix(cBot, cTop, wTop), 1.0);
     }
-    colLinear /= max(totalW, 0.0001);
 
-    float edgeVignette = smoothstep(1.24, 0.10, length(p * float2(1.06, 0.88)));
-    colLinear *= mix(0.56, 1.06, edgeVignette);
+    float tMix = clamp(u.transitionMix, 0.0, 1.0);
 
-    float contrast = clamp(u.bgContrast, 0.45, 1.65);
-    float pivot = 0.065;
-    colLinear = pivot * pow(max(colLinear / pivot, float3(0.0001)), float3(contrast));
+    float2 uv0 = rot2d(p * 0.72, t * 0.065) + 0.5;
+    float3 col = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv0, tMix);
 
-    float lumSat = dot(colLinear, float3(0.2126, 0.7152, 0.0722));
-    colLinear = max(mix(float3(lumSat), colLinear, clamp(u.bgSaturation, 0.0, 1.6)), float3(0.0));
+    float2 c1 = float2(sin(t * 0.11 + 0.4) * 0.18, cos(t * 0.09 + 1.1) * 0.24);
+    float2 d1 = p - c1;
+    float2 uv1 = rot2d(d1 * 1.06, -t * 0.095 + 0.9) + 0.5;
+    float w1 = 0.64 * smoothstep(0.92, 0.10, length(d1));
+    float3 s1 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv1, tMix);
+    col = mix(col, s1, w1);
 
-    float scrim = clamp(u.scrimStrength, 0.0, 0.92);
-    float lum = dot(colLinear, float3(0.2126, 0.7152, 0.0722));
-    float maxAllowedLum = mix(0.24, 0.025, scrim);
-    float softLum = maxAllowedLum * (1.0 - exp(-lum / max(maxAllowedLum, 0.001)));
-    colLinear *= softLum / max(lum, 0.0001);
+    float2 c2 = float2(cos(t * 0.14 + 2.1) * 0.25, sin(t * 0.12 + 0.7) * 0.30 - 0.06);
+    float2 d2 = p - c2;
+    float2 uv2 = rot2d(d2 * 1.42, t * 0.13 + 2.4) + 0.5;
+    float w2 = 0.56 * smoothstep(0.70, 0.06, length(d2));
+    float3 s2 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv2, tMix);
+    col = mix(col, s2, w2);
 
-    colLinear *= mix(1.00, 0.24, scrim);
+    float2 c3 = float2(sin(t * 0.16 + 3.9) * 0.23, cos(t * 0.13 + 2.7) * 0.28 + 0.10);
+    float2 d3 = p - c3;
+    float2 uv3 = rot2d(d3 * 1.82, -t * 0.17 + 4.2) + 0.5;
+    float w3 = 0.45 * smoothstep(0.56, 0.04, length(d3));
+    float3 s3 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv3, tMix);
+    col = mix(col, s3, w3);
 
-    float3 srgb = pow(max(colLinear, float3(0.0)), float3(1.0 / 2.2));
-    return float4(clamp(srgb, 0.0, 1.0), 1.0);
+    return float4(clamp(col, 0.0, 1.0), 1.0);
+}
+
+static inline float2 applyPinchSwirl(float2 p, float2 center, float radius, float twistRad, float pull) {
+    float2 disp = p - center;
+    float dist = length(disp);
+    if (dist < radius && dist > 1e-4) {
+        float ratio = (radius - dist) / radius;
+        float smoothR = ratio * ratio;
+        float angle = smoothR * twistRad;
+        float2 twisted = rot2d(disp, angle);
+        twisted *= (1.0 - smoothR * pull);
+        return center + twisted;
+    }
+    return p;
 }
 
 fragment float4 fluidCompositeFragment(
     FullscreenOut in [[stage_in]],
     texture2d<float> bgTex [[texture(0)]],
-    sampler linearSampler [[sampler(0)]]
+    sampler linearSampler [[sampler(0)]],
+    constant FluidUniforms &u [[buffer(0)]]
 ) {
-    float3 srgb = bgTex.sample(linearSampler, in.uv).rgb;
+    float aspect = u.resolution.x / max(1.0, u.resolution.y);
+    float2 p = float2((in.uv.x - 0.5) * aspect, in.uv.y - 0.5);
+    float t = u.time;
+
+    float2 pCenter1 = float2(sin(t * 0.15) * 0.18, cos(t * 0.12 + 0.8) * 0.26);
+    float2 pCenter2 = float2(cos(t * 0.13 + 2.6) * 0.20, sin(t * 0.16 + 1.9) * 0.28);
+    float2 pw = applyPinchSwirl(p, pCenter1, 0.68, sin(t * 0.18) * 0.42, 0.07);
+    pw = applyPinchSwirl(pw, pCenter2, 0.62, cos(t * 0.15 + 1.4) * 0.36, -0.05);
+    float2 warpedUv = float2(pw.x / max(0.001, aspect) + 0.5, pw.y + 0.5);
+    warpedUv = clamp(warpedUv, float2(0.015), float2(0.985));
+
+    float3 c = bgTex.sample(linearSampler, warpedUv).rgb;
+
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float maxC = max(c.r, max(c.g, c.b));
+    float minC = min(c.r, min(c.g, c.b));
+    float chroma = maxC - minC;
+    float lowGate = smoothstep(0.015, 0.095, chroma);
+    float highCalm = 1.0 - smoothstep(0.45, 0.88, chroma);
+    float baseSatBoost = mix(1.04, mix(1.10, 1.72, highCalm), lowGate);
+    float satFactor = clamp(u.bgSaturation, 0.15, 1.80) * baseSatBoost;
+    c = clamp(mix(float3(luma), c, satFactor), 0.0, 1.0);
+
+    float excessR = max(0.0, c.r - max(c.g, c.b));
+    float redPull = excessR * excessR * 0.30;
+    c.r -= redPull;
+    c.gb += redPull * 0.20;
+
+    float excessB = max(0.0, c.b - max(c.r, c.g));
+    float bluePull = excessB * excessB * 0.28;
+    c.b -= bluePull;
+    c.rg += bluePull * 0.16;
+    c = clamp(c, 0.0, 1.0);
+
+    float l2 = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float contrast = clamp(u.bgContrast, 0.50, 1.55);
+    float lCentered = clamp((l2 - 0.38) * contrast + 0.38, 0.0, 1.0);
+    float lScale = (l2 > 0.005) ? (lCentered / l2) : 1.0;
+    c = clamp(c * mix(1.0, lScale, 0.72), 0.0, 1.0);
+
+    float l3 = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float userScrim = clamp(u.scrimStrength, 0.0, 0.85);
+    float baseScrim = clamp(userScrim * 0.90 + 0.13, 0.04, 0.86);
+    float brightGuard = smoothstep(0.45, 0.95, l3) * mix(0.10, 0.17, clamp(u.lyricsMode, 0.0, 1.0));
+    float totalBlackScrim = clamp(baseScrim + brightGuard + 0.02 * clamp(u.lyricsMode, 0.0, 1.0), 0.04, 0.88);
+    c *= (1.0 - totalBlackScrim);
+
+    float bottomShade = smoothstep(0.70, 1.0, in.uv.y) * 0.08;
+    c *= (1.0 - bottomShade);
+
     float dither = fract(52.9829189 * fract(dot(in.position.xy, float2(0.06711056, 0.00583715)))) - 0.5;
-    return float4(srgb + dither / 255.0, 1.0);
+    return float4(clamp(c + dither / 255.0, 0.0, 1.0), 1.0);
 }
 
 fragment float4 kawaseDownFragment(
@@ -317,15 +366,15 @@ static inline float sampleGlyphMask(
     sampler blurSampler
 ) {
     if (dof <= 0.002) {
-        return atlas0.sample(sharpSampler, uv).a;
+        return atlas0.sample(sharpSampler, uv).r;
     }
     float d = clamp(dof, 0.0, 3.0);
     if (d < 1.0) {
-        return mix(atlas0.sample(sharpSampler, uv).a, atlas1.sample(blurSampler, uv).a, d);
+        return mix(atlas0.sample(sharpSampler, uv).r, atlas1.sample(blurSampler, uv).r, d);
     } else if (d < 2.0) {
-        return mix(atlas1.sample(blurSampler, uv).a, atlas2.sample(blurSampler, uv).a, d - 1.0);
+        return mix(atlas1.sample(blurSampler, uv).r, atlas2.sample(blurSampler, uv).r, d - 1.0);
     } else {
-        return mix(atlas2.sample(blurSampler, uv).a, atlas3.sample(blurSampler, uv).a, d - 2.0);
+        return mix(atlas2.sample(blurSampler, uv).r, atlas3.sample(blurSampler, uv).r, d - 2.0);
     }
 }
 
@@ -360,8 +409,8 @@ fragment float4 glyphFragment(
     if (in.contourUv.x > 0.0 && in.anim.w < 0.65) {
         float2 dx = float2(in.contourUv.x, 0.0);
         float2 dy = float2(0.0, in.contourUv.y);
-        float side = max(atlas0.sample(sharpSampler, in.uv - dx).a, atlas0.sample(sharpSampler, in.uv + dx).a);
-        float vertical = max(atlas0.sample(sharpSampler, in.uv + dy).a, atlas0.sample(sharpSampler, in.uv - 0.48 * dy).a);
+        float side = max(atlas0.sample(sharpSampler, in.uv - dx).r, atlas0.sample(sharpSampler, in.uv + dx).r);
+        float vertical = max(atlas0.sample(sharpSampler, in.uv + dy).r, atlas0.sample(sharpSampler, in.uv - 0.48 * dy).r);
         float edgeStrength = mix(0.70, 0.42, glowStrength) * (1.0 - smoothstep(0.0, 0.65, in.anim.w));
         mask = max(mask, max(side, vertical) * edgeStrength);
     }

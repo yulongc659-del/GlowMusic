@@ -393,11 +393,17 @@ actor ArtworkCacheActor {
 
     private nonisolated static func gradeVelvetRGB(r: Double, g: Double, b: Double) -> (r: Double, g: Double, b: Double) {
         let hsl = rgbToHsl(r: r, g: g, b: b)
-        // 对齐原版 Apple Music 暗丝绒色彩分级：
-        // 1) 保留深暗区下潜空间 (l 低至 0.10)，呈现类似原版的深邃暗流明暗对比；
-        // 2) 约束最高饱和度 <= 0.62，杜绝纯红/纯蓝封面过艳刺眼与通道裁切。
-        let s = hsl.s < 0.06 ? hsl.s * 0.95 : min(0.62, max(0.16, hsl.s * 0.80))
-        let l = min(0.42, max(0.10, hsl.l * 0.64 + 0.055))
+        // 对齐原版 Apple Music 色彩分级原则：
+        // 1) 严格保护低彩度中性色（纯白/米白/浅灰封面不强拉饱和度，彻底杜绝发绿变泥巴）；
+        // 2) 中高饱和度温和收敛，避免纯红/纯蓝刺眼溢色；
+        // 3) 保留宽广亮度层次 (0.14..0.54)，亮封面保持清透感而非硬压成一坨暗色。
+        let s: Double
+        if hsl.s < 0.10 {
+            s = hsl.s * 0.90
+        } else {
+            s = min(0.68, hsl.s * 0.88)
+        }
+        let l = min(0.54, max(0.14, hsl.l * 0.62 + 0.04))
         return hslToRgb(h: hsl.h, s: s, l: l)
     }
 

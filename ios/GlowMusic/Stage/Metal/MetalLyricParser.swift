@@ -607,6 +607,47 @@ enum MetalLyricParser {
         }
         return lines
     }
+
+    /// 整行上下文繁简转换并按字位 1:1 回填逐字音节（保留 TTML/QRC/KRC 全部时间戳与 ObjectIdentifier，自动避开日文原文汉字）
+    static func applyChineseScript(to lines: [MetalLyricLine], mode: ChineseScriptMode) {
+        guard mode != .original, !lines.isEmpty else { return }
+
+        // 若整首原词含日文假名，视为日文歌曲：保护全部日文原文汉字，仅转换中文翻译行
+        let songHasKana = lines.contains { line in
+            line.syllables.contains { NativeLyricsCrypto.containsJapaneseKana($0.text) }
+        }
+
+        for line in lines {
+            if !songHasKana {
+                let lineHasKana = line.syllables.contains { NativeLyricsCrypto.containsJapaneseKana($0.text) }
+                if !lineHasKana && !line.syllables.isEmpty {
+                    // 整行拼接后按上下文语义一次转换（准确处理「头发/出发」「后面/皇后」等一简多繁），再精确切回各逐字音节
+                    let joined = line.syllables.map(\.text).joined()
+                    let converted = NativeLyricsCrypto.convertChineseScript(joined, mode: mode, protectJapanese: false)
+                    let srcChars = Array(joined)
+                    let dstChars = Array(converted)
+                    if dstChars.count == srcChars.count {
+                        var cursor = 0
+                        for syl in line.syllables {
+                            let len = syl.text.count
+                            if cursor + len <= dstChars.count {
+                                syl.text = String(dstChars[cursor..<(cursor + len)])
+                            }
+                            cursor += len
+                        }
+                    } else {
+                        for syl in line.syllables {
+                            syl.text = NativeLyricsCrypto.convertChineseScript(syl.text, mode: mode, protectJapanese: false)
+                        }
+                    }
+                }
+            }
+
+            if let trans = line.translation, !trans.isEmpty {
+                line.translation = NativeLyricsCrypto.convertChineseScript(trans, mode: mode, protectJapanese: true)
+            }
+        }
+    }
 }
 
 // MARK: - 手动高光匹配（1:1 翻译自 src/core/lyrics/manualGlow.ts）

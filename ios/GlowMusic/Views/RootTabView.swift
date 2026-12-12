@@ -62,11 +62,12 @@ struct RootTabView: View {
                 )
             }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase) { oldPhase, phase in
             if phase == .active {
+                let returnedFromBackground = (oldPhase == .background)
                 player.setAppForeground(true)
-                player.sendClockSnapshotToStage(discontinuity: true)
-                player.setStageVisualVisible(player.isPlayerExpanded && player.showLyrics)
+                player.sendClockSnapshotToStage(discontinuity: returnedFromBackground)
+                player.setStageVisualVisible(player.shouldStageVisualBeActive)
             } else if phase == .background {
                 player.setAppForeground(false)
                 player.setStageVisualVisible(false)

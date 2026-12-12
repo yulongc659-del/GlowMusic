@@ -2,10 +2,11 @@ import CoreGraphics
 import CoreText
 import Foundation
 import Metal
+import MetalPerformanceShaders
 import UIKit
 import simd
 
-// MARK: - CoreText 排版度量 + Metal 高清字形图集与 GPU 预烘焙 3 级景深模糊（1:1 翻译自 GlyphAtlasGL.ts）
+// MARK: - CoreText 排版度量 + Metal 高清字形图集与全分辨率 MPS 精确高斯 3 级景深模糊
 
 struct MetalGlyphTextBounds {
     let left: Double
@@ -105,7 +106,13 @@ final class MetalGlyphAtlas {
     private(set) var textures: [MTLTexture?] = [nil, nil, nil, nil]
     private var atlasWidth: Int = 0
     private var atlasHeight: Int = 0
+    private var atlasScale: Double = 2.5
     private var mobileTypography: Bool = true
+    /// 景深 3 级模糊纹理与 Mipmap 延迟到前台渲染帧的同一 CommandBuffer 内烘焙，
+    /// 彻底杜绝后台切歌/退后台瞬间触发 MTLCommandBufferError.notPermitted 导致模糊行变成未初始化显存马赛克
+    private(set) var needsBlurBake: Bool = false
+    /// 缓存不同 sigma 的 MPSImageGaussianBlur 内核，避免切歌重复编译
+    private var gaussianKernelCache: [Int: MPSImageGaussianBlur] = [:]
 
     init(
         device: MTLDevice,
@@ -272,12 +279,13 @@ final class MetalGlyphAtlas {
         glyphs.removeAll(keepingCapacity: true)
         atlasWidth = chosenW
         atlasHeight = chosenH
+        self.atlasScale = atlasScale
 
-        // 创建预乘 RGBA8 离屏位图上下文（原始内存 row 0 即图像顶部，与 Metal 纹理 v=0 完全对齐）
-        let bytesPerRow = chosenW * 4
+        // 创建单通道 8-bit 灰度离屏位图上下文（显存较 RGBA8 降低 75%，row 0 即图像顶部，与 Metal 纹理 v=0 完全对齐）
+        let bytesPerRow = chosenW
         var pixelBuffer = [UInt8](repeating: 0, count: bytesPerRow * chosenH)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        let bitmapInfo = CGImageAlphaInfo.none.rawValue
 
         pixelBuffer.withUnsafeMutableBytes { rawBuf in
             guard let baseAddress = rawBuf.baseAddress,
@@ -297,7 +305,7 @@ final class MetalGlyphAtlas {
             ctx.setShouldSmoothFonts(true)
             ctx.setAllowsFontSubpixelPositioning(true)
             ctx.setShouldSubpixelPositionFonts(true)
-            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.setFillColor(CGColor(gray: 1.0, alpha: 1.0))
 
             let padPx = padCss * atlasScale
 
@@ -324,7 +332,7 @@ final class MetalGlyphAtlas {
                         string: req.char,
                         attributes: [
                             .font: scaledFont,
-                            .foregroundColor: UIColor.white,
+                            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 1.0, alpha: 1.0),
                         ]
                     )
                     let ctLine = CTLineCreateWithAttributedString(attr)
@@ -394,10 +402,10 @@ final class MetalGlyphAtlas {
             )
         }
 
-        // 创建锐利主图集纹理（带 Mipmap，供近距/缩小时三线性抗锯齿）
+        // 创建锐利单通道 R8 主图集纹理（带 Mipmap，显存降低 75%，并供全分辨率 MPS 精确高斯直接采样）
         let mipCount = Int(floor(log2(Double(max(chosenW, chosenH))))) + 1
         let sharpDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
+            pixelFormat: .r8Unorm,
             width: chosenW,
             height: chosenH,
             mipmapped: true
@@ -413,40 +421,75 @@ final class MetalGlyphAtlas {
             bytesPerRow: bytesPerRow
         )
 
-        // 先基于未生成 mip 的基础清晰纹理在单次 CommandBuffer 内完成 3 级 Dual-Kawase 景深模糊预烘焙，再生成 Mipmap
-        guard let cmd = commandQueue.makeCommandBuffer() else {
+        // 仅在 CPU 端上传 .shared 清晰主图集纹理（任何前后台状态 100% 安全，不触发后台 GPU 提交）；
+        // 3 级全分辨率 MPS 精确高斯模糊与 Mipmap 生成统一延迟至前台活动渲染帧内编码，并校验 CommandBuffer 完成状态
+        textures = [sharpTex, sharpTex, sharpTex, sharpTex]
+        needsBlurBake = true
+        self.mobileTypography = mobileTypography
+    }
+
+    /// 回到前台时强制标记重新烘焙景深模糊纹理，防止后台期间系统回收或异常状态污染 .private 模糊切片
+    func invalidateBlurTextures() {
+        guard let sharpTex = textures[0] else { return }
+        textures = [sharpTex, sharpTex, sharpTex, sharpTex]
+        needsBlurBake = true
+    }
+
+    /// 若后台切换边界导致 CommandBuffer 未正常完成，回退清晰图集并在下一前台活动帧自动重试烘焙
+    func markBlurBakeFailed() {
+        guard let sharpTex = textures[0] else { return }
+        textures = [sharpTex, sharpTex, sharpTex, sharpTex]
+        needsBlurBake = true
+    }
+
+    private func gaussianKernel(sigmaPx: Float) -> MPSImageGaussianBlur {
+        let clamped = max(0.5, sigmaPx)
+        let key = Int(round(clamped * 20.0))
+        if let cached = gaussianKernelCache[key] {
+            return cached
+        }
+        let kernel = MPSImageGaussianBlur(device: device, sigma: clamped)
+        kernel.edgeMode = .zero
+        gaussianKernelCache[key] = kernel
+        return kernel
+    }
+
+    /// 在前台活动渲染帧的同一 MTLCommandBuffer 内，使用 Apple 硬件级 MPSImageGaussianBlur
+    /// 全分辨率级联烘焙 3 级精确连续高斯景深图集（1:1 对齐原版 CoreAnimation gaussianBlur，零降采样马赛克/网格重影）
+    @discardableResult
+    func encodeBlurBakeIfNeeded(cmd: MTLCommandBuffer) -> Bool {
+        guard needsBlurBake, let sharpTex = textures[0], atlasWidth > 0, atlasHeight > 0 else {
+            return false
+        }
+        guard let b1 = makeBlurTexture(width: atlasWidth, height: atlasHeight),
+              let b2 = makeBlurTexture(width: atlasWidth, height: atlasHeight),
+              let b3 = makeBlurTexture(width: atlasWidth, height: atlasHeight) else {
             textures = [sharpTex, sharpTex, sharpTex, sharpTex]
-            self.mobileTypography = mobileTypography
-            return
+            needsBlurBake = true
+            return false
         }
 
-        let offsetScale = Float(atlasScale / 2.5)
-        let blur1 = bakeKawaseBlur(
-            cmd: cmd, srcTex: sharpTex, fullW: chosenW, fullH: chosenH,
-            downOffsets: [1.8], upOffsets: [3.5], offsetScale: offsetScale
-        )
-        let blur2 = bakeKawaseBlur(
-            cmd: cmd, srcTex: sharpTex, fullW: chosenW, fullH: chosenH,
-            downOffsets: [1.8, 2.0], upOffsets: [3.3, 2.5], offsetScale: offsetScale
-        )
-        let blur3: MTLTexture? = atlasScale >= 2.0
-            ? bakeKawaseBlur(
-                cmd: cmd, srcTex: sharpTex, fullW: chosenW, fullH: chosenH,
-                downOffsets: [1.8, 2.0, 1.8], upOffsets: [2.6, 1.9, 1.7], offsetScale: offsetScale
-            )
-            : bakeKawaseBlur(
-                cmd: cmd, srcTex: sharpTex, fullW: chosenW, fullH: chosenH,
-                downOffsets: [1.8, 2.0], upOffsets: [5.5, 3.6], offsetScale: offsetScale
-            )
+        // 目标逻辑 pt 高斯标准差（3σ_max = 17.4pt < padCss 24pt，100% 零串字）：
+        // Level 1: 1.75pt（紧邻行丝滑柔焦）
+        // Level 2: 3.60pt（中距行奶油散景，级联增量 sqrt(3.60^2 - 1.75^2) ≈ 3.146pt）
+        // Level 3: 5.80pt（远景行柔和云雾，级联增量 sqrt(5.80^2 - 3.60^2) ≈ 4.548pt）
+        let scale = Float(atlasScale)
+        let k1 = gaussianKernel(sigmaPx: 1.75 * scale)
+        let k2 = gaussianKernel(sigmaPx: 3.146 * scale)
+        let k3 = gaussianKernel(sigmaPx: 4.548 * scale)
+
+        k1.encode(commandBuffer: cmd, sourceTexture: sharpTex, destinationTexture: b1)
+        k2.encode(commandBuffer: cmd, sourceTexture: b1, destinationTexture: b2)
+        k3.encode(commandBuffer: cmd, sourceTexture: b2, destinationTexture: b3)
 
         if let blit = cmd.makeBlitCommandEncoder() {
             blit.generateMipmaps(for: sharpTex)
             blit.endEncoding()
         }
-        cmd.commit()
 
-        textures = [sharpTex, blur1 ?? sharpTex, blur2 ?? sharpTex, blur3 ?? sharpTex]
-        self.mobileTypography = mobileTypography
+        textures = [sharpTex, b1, b2, b3]
+        needsBlurBake = false
+        return true
     }
 
     private func readRasterInkBounds(
@@ -470,9 +513,9 @@ final class MetalGlyphAtlas {
         var bottom = y0
 
         for row in y0..<y1 {
-            let rowOffset = row * texW * 4
+            let rowOffset = row * texW
             for col in x0..<x1 {
-                if pixels[rowOffset + col * 4 + 3] < 32 { continue }
+                if pixels[rowOffset + col] < 32 { continue }
                 if col < left { left = col }
                 if col + 1 > right { right = col + 1 }
                 if row < top { top = row }
@@ -488,107 +531,20 @@ final class MetalGlyphAtlas {
         )
     }
 
-    private func makeRenderTargetTexture(width: Int, height: Int) -> MTLTexture? {
+    private func makeBlurTexture(width: Int, height: Int) -> MTLTexture? {
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
+            pixelFormat: .r8Unorm,
             width: max(2, width),
             height: max(2, height),
             mipmapped: false
         )
-        desc.usage = [.shaderRead, .renderTarget]
+        desc.usage = [.shaderRead, .shaderWrite]
         desc.storageMode = .private
         return device.makeTexture(descriptor: desc)
     }
 
-    private func bakeKawaseBlur(
-        cmd: MTLCommandBuffer,
-        srcTex: MTLTexture,
-        fullW: Int,
-        fullH: Int,
-        downOffsets: [Float],
-        upOffsets: [Float],
-        offsetScale: Float
-    ) -> MTLTexture? {
-        var downChain: [MTLTexture] = []
-        var w = fullW
-        var h = fullH
-        for _ in downOffsets {
-            w = max(4, w / 2)
-            h = max(4, h / 2)
-            guard let t = makeRenderTargetTexture(width: w, height: h) else { return nil }
-            downChain.append(t)
-        }
-
-        var upChain: [MTLTexture] = []
-        for i in 0..<upOffsets.count {
-            let level = downChain[max(0, downChain.count - 2 - i)]
-            guard let t = makeRenderTargetTexture(width: level.width, height: level.height) else { return nil }
-            upChain.append(t)
-        }
-        guard let finalTarget = upChain.last else { return nil }
-
-        // Downsample passes
-        var prevTex = srcTex
-        var prevW = fullW
-        var prevH = fullH
-        for i in 0..<downChain.count {
-            let dst = downChain[i]
-            encodeFullscreenBlurPass(
-                cmd: cmd,
-                pipeline: downPipeline,
-                src: prevTex,
-                dst: dst,
-                halfPixel: SIMD2<Float>(0.5 / Float(prevW), 0.5 / Float(prevH)),
-                offset: downOffsets[i] * offsetScale
-            )
-            prevTex = dst
-            prevW = dst.width
-            prevH = dst.height
-        }
-
-        // Upsample passes
-        for i in 0..<upChain.count {
-            let dst = upChain[i]
-            encodeFullscreenBlurPass(
-                cmd: cmd,
-                pipeline: upPipeline,
-                src: prevTex,
-                dst: dst,
-                halfPixel: SIMD2<Float>(0.5 / Float(prevW), 0.5 / Float(prevH)),
-                offset: upOffsets[i] * offsetScale
-            )
-            prevTex = dst
-            prevW = dst.width
-            prevH = dst.height
-        }
-
-        return finalTarget
-    }
-
-    private func encodeFullscreenBlurPass(
-        cmd: MTLCommandBuffer,
-        pipeline: MTLRenderPipelineState,
-        src: MTLTexture,
-        dst: MTLTexture,
-        halfPixel: SIMD2<Float>,
-        offset: Float
-    ) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = dst
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
-
-        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
-        enc.setRenderPipelineState(pipeline)
-        enc.setFragmentTexture(src, index: 0)
-        enc.setFragmentSamplerState(linearSampler, index: 0)
-        var uniforms = MetalKawaseUniforms(halfPixel: halfPixel, offset: offset)
-        enc.setFragmentBytes(&uniforms, length: MemoryLayout<MetalKawaseUniforms>.stride, index: 0)
-        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        enc.endEncoding()
-    }
-
     func releaseTextures() {
         textures = [nil, nil, nil, nil]
+        needsBlurBake = false
     }
 }

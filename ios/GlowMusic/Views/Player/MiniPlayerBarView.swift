@@ -43,11 +43,11 @@ struct MiniPlayerBarView: View {
                         .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
 
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(track.title)
+                            Text(player.displayTitle(for: track))
                                 .font(.system(size: isInlineCompact ? 13 : 14, weight: .semibold))
                                 .foregroundStyle(primaryInk)
                                 .lineLimit(1)
-                            Text(track.artist)
+                            Text(player.displayArtist(for: track))
                                 .font(.system(size: isInlineCompact ? 11 : 12))
                                 .foregroundStyle(secondaryInk)
                                 .lineLimit(1)

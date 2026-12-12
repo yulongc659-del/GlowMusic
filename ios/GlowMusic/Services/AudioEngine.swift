@@ -197,17 +197,15 @@ final class AudioEngine {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
-    /// 实时采样当前真实音频播放时间（AVPlayer.currentTime() 底层已对齐硬件音频输出时间，不再重复扣减 outputLatency），
-    /// 并在出声播放态补偿 WKWebView 跨进程 IPC + rAF 帧合成呈现延迟（约 65~85ms），消除逐字轻微偏慢
+    /// 实时采样当前真实音频播放时间（AVPlayer.currentTime() 底层已对齐硬件音频输出时间；
+    /// 逐字歌词的原版 +0.10s 视觉提前量统一在歌词时钟层叠加，保持进度条、锁屏时间与跳转锚点严格忠于真实音频秒数）
     func livePlaybackTimeSec() -> Double {
         switch mode {
         case .avPlayer:
             guard let p = player else { return currentTimeSec }
             let raw = p.currentTime().seconds
             guard raw.isFinite, raw >= 0 else { return currentTimeSec }
-            let lead: Double = isClockAdvancing ? 0.065 : 0.0
-            let adjusted = raw + lead
-            return durationSec > 0 ? min(adjusted, durationSec) : adjusted
+            return durationSec > 0 ? min(raw, durationSec) : raw
         case .demoClock:
             if isPlaying {
                 let elapsed = CACurrentMediaTime() - demoAnchorTime
@@ -228,8 +226,9 @@ final class AudioEngine {
                 }
             }
             if t.isFinite, t >= 0 {
-                let lead: Double = isClockAdvancing ? 0.085 : 0.0
-                let adjusted = t + lead
+                // 仅补偿 MPMusicPlayerController XPC 跨进程读取微小延迟（~20ms）
+                let xpcComp: Double = isClockAdvancing ? 0.020 : 0.0
+                let adjusted = t + xpcComp
                 return durationSec > 0 ? min(adjusted, durationSec) : adjusted
             }
             #endif
@@ -353,6 +352,22 @@ final class AudioEngine {
                     self.currentTimeSec = live
                     // 从缓冲进入真正出声瞬间触发 discontinuity=true，零漂移锁相
                     self.onClockStateChanged?(live, self.durationSec, advancingNow, advancingNow)
+                    // 起播后 0.35s 音频硬件渲染管线（含 AirPods 蓝牙路由）彻底稳态后再做一次静默精确校时
+                    if advancingNow {
+                        let gen = self.seekGeneration
+                        Task { @MainActor [weak self, weak observedPlayer] in
+                            try? await Task.sleep(for: .milliseconds(350))
+                            guard let self,
+                                  self.mode == .avPlayer,
+                                  self.player === observedPlayer,
+                                  self.seekGeneration == gen,
+                                  self.isClockAdvancing,
+                                  !self.isSeekingAVPlayer else { return }
+                            let settled = self.livePlaybackTimeSec()
+                            self.currentTimeSec = settled
+                            self.onClockStateChanged?(settled, self.durationSec, true, false)
+                        }
+                    }
                 }
             }
         }
@@ -444,8 +459,11 @@ final class AudioEngine {
             #endif
             isPlaying = true
             isClockAdvancing = true
-            onTimeUpdate?(currentTimeSec, durationSec, true)
-            onClockStateChanged?(currentTimeSec, durationSec, true, false)
+            let live = livePlaybackTimeSec()
+            currentTimeSec = live
+            onTimeUpdate?(live, durationSec, true)
+            onClockStateChanged?(live, durationSec, true, true)
+            scheduleSystemPostStartReconcile()
         }
     }
 
@@ -608,7 +626,7 @@ final class AudioEngine {
 
     private func recommendedSystemPollInterval() -> TimeInterval {
         if preferHighFreqPolling {
-            return 1.50
+            return 0.75
         }
         return isPlaying ? 1.00 : 3.00
     }
@@ -642,10 +660,36 @@ final class AudioEngine {
         #endif
     }
 
-    func adoptSystemAppleMusicControl() {
+    func adoptSystemAppleMusicControl(snapshot: SystemMusicSnapshot? = nil) {
         stopDemoTimer()
         teardownAVPlayer()
         mode = .systemAppleMusic
+        if let snap = snapshot {
+            currentTimeSec = snap.positionSec
+            if snap.durationSec > 0 {
+                durationSec = snap.durationSec
+            }
+            isPlaying = snap.isPlaying
+            isClockAdvancing = snap.isPlaying
+        }
+    }
+
+    /// 系统 Apple Music 起播/恢复播放后在 +0.35s 与 +0.95s 做两次轻量确认校时，消除起播缓冲导致的初始慢拍
+    private func scheduleSystemPostStartReconcile() {
+        #if !targetEnvironment(simulator)
+        let gen = seekGeneration
+        for delayMs in [350, 950] {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard let self,
+                      self.mode == .systemAppleMusic,
+                      self.appleMusicSyncEnabled,
+                      self.isAppForeground,
+                      self.seekGeneration == gen else { return }
+                self.pollSystemAppleMusicOnce()
+            }
+        }
+        #endif
     }
 
     /// 站内直接唤起系统 Apple Music 无损播放器播放指定曲目（优先本机资料库 MPMediaItem，其次 Apple Music Catalog storeID）
@@ -727,6 +771,7 @@ final class AudioEngine {
         }
         onTimeUpdate?(0, durationSec, true)
         onClockStateChanged?(0, durationSec, true, true)
+        scheduleSystemPostStartReconcile()
         return true
         #endif
     }

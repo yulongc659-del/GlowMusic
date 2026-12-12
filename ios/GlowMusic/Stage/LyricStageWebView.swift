@@ -31,9 +31,12 @@ final class LyricStageController {
         lyricFormat: LyricFormat,
         lyricContent: String,
         translationLrc: String?,
-        manualGlowTrackKey: String?
+        manualGlowTrackKey: String?,
+        chineseScriptMode: ChineseScriptMode
     )?
     private var lastAlbumPalette: AlbumPalette = .defaultDarkVelvet
+    private var lastArtworkImage: UIImage?
+    private var lastShowLyricsLayer: Bool = false
     private var lastEngineConfig: EngineConfig = .default
     private var lastManualGlowMarks: [String: [ManualGlowMark]] = [:]
 
@@ -104,7 +107,7 @@ final class LyricStageController {
             _ = reusableWebView()
             if isReady {
                 if !pendingOptionsPayload.isEmpty {
-                    sendJS(method: "updateOptions", payload: pendingOptionsPayload)
+                    sendJS(method: "updateOptions", payload: jsAdjustedOptions(pendingOptionsPayload))
                 }
                 if let track = pendingTrackPayload {
                     sendJS(method: "loadTrack", payload: track)
@@ -121,6 +124,8 @@ final class LyricStageController {
         metalStage.updateConfig(lastEngineConfig)
         metalStage.updateManualGlowMarks(lastManualGlowMarks)
         metalStage.updatePalette(lastAlbumPalette, immediate: true)
+        metalStage.updateArtwork(lastArtworkImage, immediate: true)
+        metalStage.setLyricsLayerVisible(lastShowLyricsLayer)
         applyPendingOptionsToMetal(pendingOptionsPayload)
         if let meta = lastLoadedTrackMeta {
             metalStage.loadTrack(
@@ -131,7 +136,8 @@ final class LyricStageController {
                 lyricContent: meta.lyricContent,
                 translationLrc: meta.translationLrc,
                 manualGlowTrackKey: meta.manualGlowTrackKey,
-                albumPalette: lastAlbumPalette
+                albumPalette: lastAlbumPalette,
+                chineseScriptMode: meta.chineseScriptMode
             )
         }
         if let clock = pendingClockPayload,
@@ -416,6 +422,20 @@ final class LyricStageController {
         }
     }
 
+    func updateArtwork(_ image: UIImage?, immediate: Bool = false) {
+        lastArtworkImage = image
+        if backend == .metal {
+            metalStage.updateArtwork(image, immediate: immediate)
+        }
+    }
+
+    func setLyricsLayerVisible(_ visible: Bool) {
+        lastShowLyricsLayer = visible
+        if backend == .metal {
+            metalStage.setLyricsLayerVisible(visible)
+        }
+    }
+
     func updateEngineConfig(_ config: EngineConfig) {
         lastEngineConfig = config
         if backend == .metal {
@@ -455,7 +475,8 @@ final class LyricStageController {
         lyricFormat: LyricFormat,
         lyricContent: String,
         translationLrc: String?,
-        manualGlowTrackKey: String?
+        manualGlowTrackKey: String?,
+        chineseScriptMode: ChineseScriptMode = .original
     ) {
         lastLoadedTrackMeta = (
             id: id,
@@ -464,8 +485,21 @@ final class LyricStageController {
             lyricFormat: lyricFormat,
             lyricContent: lyricContent,
             translationLrc: translationLrc,
-            manualGlowTrackKey: manualGlowTrackKey
+            manualGlowTrackKey: manualGlowTrackKey,
+            chineseScriptMode: chineseScriptMode
         )
+
+        let jsContent: String
+        if chineseScriptMode == .original {
+            jsContent = lyricContent
+        } else if lyricFormat == .ttml || lyricContent.contains("<p") {
+            jsContent = NativeLyricsCrypto.convertTtmlTextNodes(lyricContent, mode: chineseScriptMode)
+        } else {
+            jsContent = NativeLyricsCrypto.convertChineseScript(lyricContent, mode: chineseScriptMode, protectJapanese: true)
+        }
+        let jsTranslation = translationLrc.map {
+            NativeLyricsCrypto.convertChineseScript($0, mode: chineseScriptMode, protectJapanese: true)
+        }
 
         var payload: [String: Any] = [
             "id": id,
@@ -474,13 +508,13 @@ final class LyricStageController {
             "album": album,
             "durationSec": durationSec,
             "lyricFormat": lyricFormat.rawValue,
-            "lyricContent": lyricContent,
+            "lyricContent": jsContent,
         ]
         if let coverDataUrl, !coverDataUrl.isEmpty {
             payload["coverDataUrl"] = coverDataUrl
         }
-        if let translationLrc, !translationLrc.isEmpty {
-            payload["translationLrc"] = translationLrc
+        if let jsTranslation, !jsTranslation.isEmpty {
+            payload["translationLrc"] = jsTranslation
         }
         if let manualGlowTrackKey, !manualGlowTrackKey.isEmpty {
             payload["manualGlowTrackKey"] = manualGlowTrackKey
@@ -496,7 +530,8 @@ final class LyricStageController {
                 lyricContent: lyricContent,
                 translationLrc: translationLrc,
                 manualGlowTrackKey: manualGlowTrackKey,
-                albumPalette: lastAlbumPalette
+                albumPalette: lastAlbumPalette,
+                chineseScriptMode: chineseScriptMode
             )
         } else if isReady {
             sendJS(method: "loadTrack", payload: payload)
@@ -553,8 +588,16 @@ final class LyricStageController {
         if backend == .metal {
             applyPendingOptionsToMetal(patch)
         } else if isReady {
-            sendJS(method: "updateOptions", payload: patch)
+            sendJS(method: "updateOptions", payload: jsAdjustedOptions(patch))
         }
+    }
+
+    private func jsAdjustedOptions(_ patch: [String: Any]) -> [String: Any] {
+        var adjusted = patch
+        if let rawOffset = patch["lyricOffsetSec"] as? Double {
+            adjusted["lyricOffsetSec"] = rawOffset + MetalPlaybackClock.nativeLyricLeadSec
+        }
+        return adjusted
     }
 
     private func applyPendingOptionsToMetal(_ patch: [String: Any]) {

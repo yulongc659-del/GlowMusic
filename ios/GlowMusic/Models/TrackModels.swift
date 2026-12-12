@@ -132,6 +132,31 @@ enum LyricEngineMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 单曲繁简字体显示模式（按曲目独立记忆，作用于歌词、翻译与歌名/歌手展示，不破坏 TTML 时间轴与搜词元数据）
+enum ChineseScriptMode: String, Codable, CaseIterable, Identifiable {
+    case original
+    case simplified
+    case traditional
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .original: return "保持原样"
+        case .simplified: return "转为简体中文"
+        case .traditional: return "转为繁体中文"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .original: return "原样"
+        case .simplified: return "简体"
+        case .traditional: return "繁体"
+        }
+    }
+}
+
 /// 歌词舞台渲染后端：默认原生 Swift + Metal 120Hz（ProMotion 满帧、零 WebKit 进程发热），保留 WebGL2 作同曲 A/B 对比
 enum StageRendererBackend: String, Codable, CaseIterable, Identifiable {
     case metal

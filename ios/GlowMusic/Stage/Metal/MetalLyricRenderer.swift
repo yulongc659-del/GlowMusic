@@ -3,22 +3,32 @@ import Metal
 import MetalKit
 import QuartzCore
 import simd
+import UIKit
 
-// MARK: - 原生 Metal 120Hz 歌词渲染引擎（1:1 翻译自 src/renderer/LyricEngineGL.ts）
+// MARK: - 原生 Metal 120Hz 歌词渲染引擎（1:1 翻译自 src/renderer/LyricEngineGL.ts + Apple Music 真实封面流体背景）
 
 private struct MetalFluidUniforms {
-    var c0: SIMD4<Float>
-    var c1: SIMD4<Float>
-    var c2: SIMD4<Float>
-    var c3: SIMD4<Float>
-    var c4: SIMD4<Float>
-    var c5: SIMD4<Float>
+    var fb0: SIMD4<Float>
+    var fb1: SIMD4<Float>
+    var fb2: SIMD4<Float>
+    var fb3: SIMD4<Float>
     var resolution: SIMD2<Float>
     var time: Float
+    var transitionMix: Float
     var scrimStrength: Float
     var bgSaturation: Float
     var bgContrast: Float
-    var pad: SIMD2<Float> = .zero
+    var hasArtwork: Float
+    var lyricsMode: Float
+    var pad0: Float = 0
+    var pad1: Float = 0
+    var pad2: Float = 0
+}
+
+private struct MetalBackdropKawaseUniforms {
+    var halfPixel: SIMD2<Float>
+    var offset: Float
+    var pad: Float = 0
 }
 
 private struct MetalGlyphUniforms {
@@ -289,13 +299,28 @@ final class MetalLyricRenderer {
     private var bufferRingIndex: Int = 0
     private let inflightSemaphore = DispatchSemaphore(value: 3)
 
-    // 离屏纹理：流光缓存 + Dual-Kawase 光学辉光金字塔
+    // 离屏纹理：原版 Apple Music 风格真实封面流光缓存 + 4 级 Dual-Kawase 重度模糊金字塔 + 光学辉光
     private var fluidTarget: MTLTexture?
+    private var fluidBlurPyr: [MTLTexture] = []
     private var fluidDirty: Bool = true
     private var lastFluidTime: Double = -.infinity
+    private var lastFluidMix: Float = -1.0
     private var lastFluidScrim: Double = .nan
     private var lastFluidSaturation: Double = .nan
     private var lastFluidContrast: Double = .nan
+
+    // 真实专辑封面共享纹理与切歌 crossfade 状态（CPU 写入 .shared 零后台 GPU 提交）
+    private let fallbackArtTex: MTLTexture
+    private var sourceArtworkTex: MTLTexture?
+    private var destArtworkTex: MTLTexture?
+    private var artworkTransitionMix: Float = 1.0
+    private var hasArtworkTexture: Bool = false
+    private var lastArtworkImageRef: ObjectIdentifier?
+
+    // 背景时间推进与封面⇄歌词平滑淡入状态
+    private var backdropTimeSec: Double = 0.0
+    private var lyricsLayerAlpha: Float = 0.0
+    private var targetLyricsLayerVisible: Bool = false
 
     private var emissiveTarget: MTLTexture?
     private var glowBlurTempTarget: MTLTexture?
@@ -437,6 +462,24 @@ final class MetalLyricRenderer {
             mainInstanceBuffers.append(mBuf)
             emissiveInstanceBuffers.append(eBuf)
         }
+
+        let fbArtDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: 2,
+            height: 2,
+            mipmapped: false
+        )
+        fbArtDesc.usage = [.shaderRead]
+        fbArtDesc.storageMode = .shared
+        guard let fbArt = device.makeTexture(descriptor: fbArtDesc) else {
+            throw NSError(domain: "MetalLyricRenderer", code: -5)
+        }
+        var fbPixels: [UInt8] = [
+            24, 30, 48, 255,  32, 42, 66, 255,
+            18, 22, 38, 255,  28, 26, 52, 255,
+        ]
+        fbArt.replace(region: MTLRegionMake2D(0, 0, 2, 2), mipmapLevel: 0, withBytes: &fbPixels, bytesPerRow: 8)
+        self.fallbackArtTex = fbArt
     }
 
     // MARK: - 公开状态更新接口
@@ -451,11 +494,102 @@ final class MetalLyricRenderer {
         }
     }
 
+    /// 更新真实专辑封面纹理（切歌时自动执行原版同款平滑 crossfade；仅 CPU 写入 .shared 内存，退后台 100% 安全）
+    func setArtworkImage(_ image: UIImage?, immediate: Bool = false) {
+        guard let image else {
+            if hasArtworkTexture {
+                hasArtworkTexture = false
+                sourceArtworkTex = nil
+                destArtworkTex = nil
+                artworkTransitionMix = 1.0
+                lastArtworkImageRef = nil
+                fluidDirty = true
+            }
+            return
+        }
+        let imgRef = ObjectIdentifier(image)
+        if lastArtworkImageRef == imgRef && hasArtworkTexture {
+            return
+        }
+        guard let newTex = makeArtworkTexture(from: image) else { return }
+        lastArtworkImageRef = imgRef
+        if immediate || !hasArtworkTexture || destArtworkTex == nil {
+            sourceArtworkTex = newTex
+            destArtworkTex = newTex
+            artworkTransitionMix = 1.0
+        } else {
+            sourceArtworkTex = destArtworkTex
+            destArtworkTex = newTex
+            artworkTransitionMix = 0.0
+        }
+        hasArtworkTexture = true
+        fluidDirty = true
+    }
+
+    private func makeArtworkTexture(from image: UIImage) -> MTLTexture? {
+        let side = 128
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: side,
+            height: side,
+            bitsPerComponent: 8,
+            bytesPerRow: side * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .medium
+        let rect = CGRect(x: 0, y: 0, width: side, height: side)
+        if let cg = image.cgImage {
+            // CoreGraphics CGContext 默认左下原点，翻转 Y 以对齐 Metal Top-Left UV 坐标系
+            ctx.translateBy(x: 0, y: CGFloat(side))
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(cg, in: rect)
+        } else {
+            UIGraphicsPushContext(ctx)
+            image.draw(in: rect)
+            UIGraphicsPopContext()
+        }
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: side,
+            height: side,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        tex.replace(
+            region: MTLRegionMake2D(0, 0, side, side),
+            mipmapLevel: 0,
+            withBytes: pixels,
+            bytesPerRow: side * 4
+        )
+        return tex
+    }
+
+    /// 回到前台时失效所有 GPU 离线预烘焙/缓存目标（3 级景深模糊 + 流光缓存），在首个前台活动渲染帧重新烘焙，杜绝后台花屏
+    func handleForegroundResume() {
+        atlas.invalidateBlurTextures()
+        fluidDirty = true
+    }
+
     var isPaletteTransitioning: Bool {
+        if artworkTransitionMix < 0.998 { return true }
+        let targetLyricA: Float = targetLyricsLayerVisible ? 1.0 : 0.0
+        if abs(lyricsLayerAlpha - targetLyricA) > 0.004 { return true }
         for i in 0..<6 {
             if simd_length_squared(targetColors[i] - currentColors[i]) > 1e-6 { return true }
         }
         return simd_length_squared(targetHighlight - currentHighlight) > 1e-6
+    }
+
+    var isShowingLyricsContent: Bool {
+        targetLyricsLayerVisible || lyricsLayerAlpha > 0.003
     }
 
     func setStageLayout(_ layout: MetalStageLayout, config: EngineConfigModel) -> Bool {
@@ -562,12 +696,23 @@ final class MetalLyricRenderer {
     private func resizeFluidTarget() {
         let shortEdge = Double(min(fbWidth, fbHeight))
         let longEdge = Double(max(fbWidth, fbHeight))
-        let scale = min(1.0, min(152.0 / max(1, shortEdge), 320.0 / max(1, longEdge)))
-        let w = max(2, Int(round(Double(fbWidth) * scale)))
-        let h = max(2, Int(round(Double(fbHeight) * scale)))
+        let scale = min(1.0, min(168.0 / max(1, shortEdge), 336.0 / max(1, longEdge)))
+        let w = max(16, Int(round(Double(fbWidth) * scale)))
+        let h = max(16, Int(round(Double(fbHeight) * scale)))
         fluidDirty = true
-        if fluidTarget?.width == w && fluidTarget?.height == h { return }
+        if fluidTarget?.width == w && fluidTarget?.height == h && fluidBlurPyr.count == 4 { return }
         fluidTarget = makeRenderTexture(width: w, height: h)
+        var pyr: [MTLTexture] = []
+        var pw = w
+        var ph = h
+        for _ in 0..<4 {
+            pw = max(4, pw / 2)
+            ph = max(4, ph / 2)
+            if let tex = makeRenderTexture(width: pw, height: ph) {
+                pyr.append(tex)
+            }
+        }
+        fluidBlurPyr = pyr
     }
 
     private func rebuildBloomTargets(emW: Int, emH: Int) {
@@ -1517,7 +1662,8 @@ final class MetalLyricRenderer {
         count: Int,
         nowSec: Double,
         interlude: Interlude,
-        states: [MetalLineSpringState]
+        states: [MetalLineSpringState],
+        layerAlpha: Double = 1.0
     ) -> Int {
         guard let dot = atlas.getSpecial("__DOT__"),
               interlude.nextLineIndex >= 0,
@@ -1541,7 +1687,7 @@ final class MetalLyricRenderer {
             if fadeIn <= 0.005 { continue }
             let lit = smoothstep01((progress - Double(d) / 3.0) * 4.4)
             let size = 11.2 * (0.79 + 0.21 * fadeIn) * (0.90 + 0.10 * fadeOut)
-            let alpha = (0.24 + 0.70 * lit) * fadeIn * fadeOut
+            let alpha = (0.24 + 0.70 * lit) * fadeIn * fadeOut * layerAlpha
             let x = startX + Double(d) * 21.0 + (11.2 - size) * 0.5
             c = pushInstance(
                 ptr: ptr, count: c,
@@ -1601,7 +1747,9 @@ final class MetalLyricRenderer {
         activeLineIndex: Int,
         scrollEngine: MetalCascadeSpringScrollEngine,
         config: EngineConfigModel,
-        scrollIndicatorAlpha: Double = 0
+        scrollIndicatorAlpha: Double = 0,
+        showLyricsLayer: Bool = true,
+        isPlayingBackdrop: Bool = true
     ) {
         guard let drawable = view.currentDrawable,
               let screenPassDesc = view.currentRenderPassDescriptor else { return }
@@ -1614,264 +1762,290 @@ final class MetalLyricRenderer {
             inflightSemaphore.signal()
             return
         }
-        cmd.addCompletedHandler { [weak self] _ in
+
+        // 0. 推进封面模式⇄歌词模式平滑透明度、切歌封面 crossfade 与背景呼吸时间
+        let safeDt = min(0.05, max(0.001, dtSec))
+        targetLyricsLayerVisible = showLyricsLayer
+        let targetLyricA: Float = showLyricsLayer ? 1.0 : 0.0
+        let lyricFadeRate: Double = showLyricsLayer ? 12.5 : 14.0
+        let lyricStep = Float(1.0 - exp(-lyricFadeRate * safeDt))
+        lyricsLayerAlpha += (targetLyricA - lyricsLayerAlpha) * lyricStep
+        if abs(lyricsLayerAlpha - targetLyricA) < 0.002 {
+            lyricsLayerAlpha = targetLyricA
+        }
+
+        if artworkTransitionMix < 1.0 {
+            // 约 0.72s 平滑 crossfade（对齐原版切歌纹理混合质感）
+            artworkTransitionMix = min(1.0, artworkTransitionMix + Float(safeDt / 0.72))
+            fluidDirty = true
+        }
+        // 播放时 1.0× 丝绸流淌；暂停时 0.22× 极轻柔呼吸，不会生硬定格
+        backdropTimeSec += safeDt * (isPlayingBackdrop ? 1.0 : 0.22)
+
+        let drawLyrics = lyricsLayerAlpha > 0.002
+        // 仅在需要绘制歌词层时才在前台活动帧烘焙字形景深模糊，封面模式零字形 GPU 开销
+        let bakedAtlasBlur = drawLyrics ? atlas.encodeBlurBakeIfNeeded(cmd: cmd) : false
+        cmd.addCompletedHandler { [weak self] completedBuffer in
+            if bakedAtlasBlur && completedBuffer.status != .completed {
+                DispatchQueue.main.async {
+                    self?.atlas.markBlurBakeFailed()
+                }
+            }
             self?.inflightSemaphore.signal()
         }
 
-        // 1. 调色板平滑交叉渐变
-        let palAlpha = Float(1.0 - exp(-3.4 * min(0.05, max(0.001, dtSec))))
+        // 1. 调色板平滑交叉渐变（供无封面回退背景与长音染色高光使用）
+        let palAlpha = Float(1.0 - exp(-3.4 * safeDt))
         for i in 0..<6 {
             currentColors[i] += (targetColors[i] - currentColors[i]) * palAlpha
         }
         currentHighlight += (targetHighlight - currentHighlight) * palAlpha
 
-        // 2. 构建当前帧实例数据（直接写入零拷贝 MTLBuffer，零 GC 分配）
+        // 2. 构建当前帧实例数据（封面模式完全跳过，零 CPU/GPU 冗余开销）
         let mainBuf = mainInstanceBuffers[ringIdx]
         let emissiveBuf = emissiveInstanceBuffers[ringIdx]
-        let mainPtr = mainBuf.contents().bindMemory(to: MetalGlyphInstance.self, capacity: Self.maxInstances)
-        let emissivePtr = emissiveBuf.contents().bindMemory(to: MetalGlyphInstance.self, capacity: Self.maxInstances)
-
-        let states = scrollEngine.states
-        let isBrowsing = scrollEngine.isBrowsing
-
         let edgeTopStart = min(1.0 - Self.minEdgeFadeSpan, clamp01(stageLayout.edgeTopStart ?? min(0.13, 92.0 / cssHeight)))
         let edgeTopSolid = max(edgeTopStart + Self.minEdgeFadeSpan, clamp01(stageLayout.edgeTopSolid ?? min(0.22, 158.0 / cssHeight)))
         let edgeBotEnd = max(Self.minEdgeFadeSpan, clamp01(stageLayout.edgeBotEnd ?? max(0.93, 1.0 - 50.0 / cssHeight)))
         let edgeBotSolid = min(edgeBotEnd - Self.minEdgeFadeSpan, clamp01(stageLayout.edgeBotSolid ?? max(0.79, 1.0 - 146.0 / cssHeight)))
-        let topBlurStart = edgeTopSolid + Self.edgeBlurMargin
-        let botBlurStart = edgeBotSolid - Self.edgeBlurMargin
-        let maxEdgeBlurPx = max(config.maxDofBlurPx * 1.15, 7.5)
-
-        let lineCount = contentWidthPx > 0 ? min(laidOut.count, states.count) : 0
-        let padX = paddingX
-        let leadX = contentLeftPx + padX
-        let backingX = contentLeftPx + contentWidthPx - padX
-        let transOpacity = stageLayout.widescreen ? 0.64 : 0.58
 
         var mainCount = 0
         var emissiveCount = 0
-
-        let playbackLayout = getPlaybackLayout(nowSec: nowSec)
-        if let interlude = playbackLayout.interlude {
-            mainCount = appendInterludeDots(ptr: mainPtr, count: mainCount, nowSec: nowSec, interlude: interlude, states: states)
-        }
-
-        let bloomEnabled = config.bloomIntensity > 0.005
+        let bloomEnabled = drawLyrics && config.bloomIntensity > 0.005
         let wordSpringTuning = MetalWordSpring.Tuning(config: config)
+        let layerAlphaScale = Double(lyricsLayerAlpha)
 
-        for i in 0..<lineCount {
-            let item = laidOut[i]
-            let st = states[i]
-            let isInterludePastLine = (playbackLayout.interlude?.previousLineIndex == i)
-            let isLineSelectedForLift = !isInterludePastLine && (
-                i == activeLineIndex
-                || (nowSec >= item.vocalStartSec && nowSec <= item.vocalEndSec)
-            )
-            let isOffscreen = (st.y + item.height < -90 || st.y > cssHeight + 100)
+        if drawLyrics {
+            let mainPtr = mainBuf.contents().bindMemory(to: MetalGlyphInstance.self, capacity: Self.maxInstances)
+            let emissivePtr = emissiveBuf.contents().bindMemory(to: MetalGlyphInstance.self, capacity: Self.maxInstances)
 
-            // 推进 Apple 原版物理弹簧（mass=1, stiffness=14, damping=7）：
-            // - 选中行唱到音节时平滑抬起 -2.0pt（与音节时长解耦）
-            // - 切行失焦、进入间奏或进度条回退至 startTime 前时，沿同一物理弹簧平滑回落至 0pt
-            if isLineSelectedForLift || item.hasActiveOrdinaryLift {
-                var anyActive = false
-                for uIdx in item.ordinaryLiftUnits.indices {
-                    let target = (isLineSelectedForLift && nowSec >= item.ordinaryLiftUnits[uIdx].startTime) ? 1.0 : 0.0
-                    let moving = item.ordinaryLiftUnits[uIdx].spring.step(target: target, dt: dtSec)
-                    if moving || item.ordinaryLiftUnits[uIdx].spring.value > 1e-4 {
-                        anyActive = true
-                    }
-                }
-                item.hasActiveOrdinaryLift = anyActive
-            }
+            let states = scrollEngine.states
+            let isBrowsing = scrollEngine.isBrowsing
+            let topBlurStart = edgeTopSolid + Self.edgeBlurMargin
+            let botBlurStart = edgeBotSolid - Self.edgeBlurMargin
+            let maxEdgeBlurPx = max(config.maxDofBlurPx * 1.15, 7.5)
 
-            if isOffscreen { continue }
+            let lineCount = contentWidthPx > 0 ? min(laidOut.count, states.count) : 0
+            let padX = paddingX
+            let leadX = contentLeftPx + padX
+            let backingX = contentLeftPx + contentWidthPx - padX
+            let transOpacity = stageLayout.widescreen ? 0.64 : 0.58
 
-            let linePivotX = item.isRightAligned ? backingX : leadX
-            let lineCenterY = st.y + item.height * 0.5
-            let pressScale = st.pressScale
-            let pressFade = st.pressFade
-            // 原版 Apple Music highlightView：左右外扩 16pt（与屏幕边缘留约 16pt），上下外扩 12pt，圆角 16pt，白底 8%
-            let bgMarginX = min(16.0, max(6.0, padX - 12.0))
-            let bgRawLeft = max(contentLeftPx + 8.0, leadX - bgMarginX)
-            let bgRawRight = min(contentLeftPx + contentWidthPx - 8.0, backingX + bgMarginX)
-            let bgRawW = max(16.0, bgRawRight - bgRawLeft)
-            let bgRawH = item.height + 24.0
-            let pressPivotX = bgRawLeft + bgRawW * 0.5
-            let pressPivotY = lineCenterY
-
-            if pressFade > 0.002 {
-                let scaledW = bgRawW * pressScale
-                let scaledH = bgRawH * pressScale
-                let bgX = pressPivotX - scaledW * 0.5
-                let bgY = pressPivotY - scaledH * 0.5
-                let bgAlpha = 0.08 * pressFade
-                mainCount = pushInstance(
-                    ptr: mainPtr, count: mainCount,
-                    x: bgX, y: bgY, w: scaledW, h: scaledH,
-                    u0: -scaledW * 0.5, v0: -scaledH * 0.5, u1: scaledW * 0.5, v1: scaledH * 0.5,
-                    sweepEnabled: 0, baseAlpha: bgAlpha, hiAlpha: bgAlpha, dofLevel: 0,
-                    sweepDistLeft: 0, sweepDistRight: 0, feather: 16.0 * pressScale, flags: 3.0
+            let playbackLayout = getPlaybackLayout(nowSec: nowSec)
+            if let interlude = playbackLayout.interlude {
+                mainCount = appendInterludeDots(
+                    ptr: mainPtr, count: mainCount, nowSec: nowSec,
+                    interlude: interlude, states: states, layerAlpha: layerAlphaScale
                 )
             }
 
-            let vocalFocus = smoothstep01(1.0 + (nowSec - item.vocalStartSec) / Self.vocalFocusLeadSec)
-                * (1.0 - smoothstep01((nowSec - item.vocalEndSec) / Self.vocalFocusReleaseSec))
+            for i in 0..<lineCount {
+                let item = laidOut[i]
+                let st = states[i]
+                let isInterludePastLine = (playbackLayout.interlude?.previousLineIndex == i)
+                let isLineSelectedForLift = !isInterludePastLine && (
+                    i == activeLineIndex
+                    || (nowSec >= item.vocalStartSec && nowSec <= item.vocalEndSec)
+                )
+                let isOffscreen = (st.y + item.height < -90 || st.y > cssHeight + 100)
 
-            var edgeBlurPx = 0.0
-            if !isBrowsing && i != activeLineIndex {
-                let yNorm = lineCenterY / max(1.0, cssHeight)
-                let top = clamp01((topBlurStart - yNorm) / max(1e-5, topBlurStart - edgeTopStart))
-                let bottom = clamp01((yNorm - botBlurStart) / max(1e-5, edgeBotEnd - botBlurStart))
-                let edge = max(top, bottom)
-                edgeBlurPx = edge * edge * (3.0 - 2.0 * edge) * maxEdgeBlurPx
-            }
-            // 原版按下高亮临时去模糊（0x96ba80）：按下时模糊平滑归零，松手恢复原景深模糊
-            let effectiveBlur = max(st.blur, edgeBlurPx) * (1.0 - vocalFocus) * (1.0 - pressFade)
-            let dofLevel = max(0.0, min(3.0, effectiveBlur / Self.dofPxPerLevel))
+                if isLineSelectedForLift || item.hasActiveOrdinaryLift {
+                    var anyActive = false
+                    for uIdx in item.ordinaryLiftUnits.indices {
+                        let target = (isLineSelectedForLift && nowSec >= item.ordinaryLiftUnits[uIdx].startTime) ? 1.0 : 0.0
+                        let moving = item.ordinaryLiftUnits[uIdx].spring.step(target: target, dt: dtSec)
+                        if moving || item.ordinaryLiftUnits[uIdx].spring.value > 1e-4 {
+                            anyActive = true
+                        }
+                    }
+                    item.hasActiveOrdinaryLift = anyActive
+                }
 
-            let releaseWindow = max(1.8, config.releaseTailSec * 2.4)
-            let isLineNearPlayback = (i == activeLineIndex)
-                || (nowSec >= item.vocalStartSec - 0.3 && nowSec <= item.vocalEndSec + releaseWindow)
-            // 原版 highlightLabelAlpha = 0.85：按下时文本透明度平滑降至 85%
-            let pressAlphaMult = 1.0 - 0.15 * pressFade
-            let lineAlpha = (st.opacity + (1.0 - st.opacity) * vocalFocus) * pressAlphaMult
-            let lineScale = st.scale + (1.0 - st.scale) * vocalFocus
-            let showGlow = bloomEnabled && (isLineNearPlayback || isBrowsing || st.blur < Self.dofPxPerLevel * 0.25)
+                if isOffscreen { continue }
 
-            // 对齐 Apple Music 正常对比度明暗阶梯：选中未唱 0.35 / 已唱 1.00 / 失焦自然衰减至 0.175
-            let baseAlpha = min(0.52 * lineAlpha, 0.175 + 0.175 * lineAlpha)
-            let releaseFade = smoothstep01((nowSec - item.vocalEndSec) / releaseWindow)
-            let focusHold = clamp01((lineAlpha - 0.76) / 0.24)
-            let sweepWeight = 1.0 - releaseFade * (1.0 - focusHold)
-            let showSweep = nowSec >= item.sweep.startTime && sweepWeight > 0
-            if showSweep { item.sweep.update(nowSec: nowSec) }
-            let hiAlpha = baseAlpha + (1.0 * lineAlpha - baseAlpha) * sweepWeight
+                let linePivotX = item.isRightAligned ? backingX : leadX
+                let lineCenterY = st.y + item.height * 0.5
+                let pressScale = st.pressScale
+                let pressFade = st.pressFade
+                let bgMarginX = min(16.0, max(6.0, padX - 12.0))
+                let bgRawLeft = max(contentLeftPx + 8.0, leadX - bgMarginX)
+                let bgRawRight = min(contentLeftPx + contentWidthPx - 8.0, backingX + bgMarginX)
+                let bgRawW = max(16.0, bgRawRight - bgRawLeft)
+                let bgRawH = item.height + 24.0
+                let pressPivotX = bgRawLeft + bgRawW * 0.5
+                let pressPivotY = lineCenterY
 
-            for s in item.syllables {
-                let baseBaselineY = st.y + s.rowY
-                for ch in s.chars {
-                    guard let g = atlas.get(char: ch.char, fontSize: item.fontSize, fontWeight: item.fontWeight) else { continue }
-                    let charPenX = s.x + ch.offsetX
-                    let runIdx = item.sweep.glyphRuns[s.sweepGlyphOffset + ch.indexInSyllable]
-                    let sweepRun = item.sweep.runs[runIdx]
-                    let runFrontX = sweepRun.frontX
-                    // 未到该视觉行/停顿后新句段起唱时间时彻底关闭扫光，避免散景模糊 pad 误触发边缘亮边
-                    let sweepFrontX: Double? = (showSweep && nowSec >= sweepRun.startTime) ? runFrontX : nil
+                if pressFade > 0.002 {
+                    let scaledW = bgRawW * pressScale
+                    let scaledH = bgRawH * pressScale
+                    let bgX = pressPivotX - scaledW * 0.5
+                    let bgY = pressPivotY - scaledH * 0.5
+                    let bgAlpha = 0.08 * pressFade * layerAlphaScale
+                    mainCount = pushInstance(
+                        ptr: mainPtr, count: mainCount,
+                        x: bgX, y: bgY, w: scaledW, h: scaledH,
+                        u0: -scaledW * 0.5, v0: -scaledH * 0.5, u1: scaledW * 0.5, v1: scaledH * 0.5,
+                        sweepEnabled: 0, baseAlpha: bgAlpha, hiAlpha: bgAlpha, dofLevel: 0,
+                        sweepDistLeft: 0, sweepDistRight: 0, feather: 16.0 * pressScale, flags: 3.0
+                    )
+                }
 
-                    var glyphScale = 1.0
-                    var shiftX = 0.0
-                    var liftY = 0.0
-                    var glow = 0.0
-                    if let effect = ch.longNote {
-                        let age = nowSec - effect.startTime
-                        let pose = MetalWordSpring.sampleGlyph(
-                            timing: effect.timing,
-                            age: age,
-                            index: effect.index,
-                            tuning: wordSpringTuning,
-                            emphasisFactor: effect.emphasisFactor
-                        )
-                        glyphScale += wordSpringTuning.scaleGain * pose.expansion
-                        shiftX = effect.stretchOffset * wordSpringTuning.shiftGain * pose.expansion
-                        liftY = pose.liftY
-                        if showGlow {
-                            glow = MetalWordSpring.sampleGlow(
+                let vocalFocus = smoothstep01(1.0 + (nowSec - item.vocalStartSec) / Self.vocalFocusLeadSec)
+                    * (1.0 - smoothstep01((nowSec - item.vocalEndSec) / Self.vocalFocusReleaseSec))
+
+                var edgeBlurPx = 0.0
+                if !isBrowsing && i != activeLineIndex {
+                    let yNorm = lineCenterY / max(1.0, cssHeight)
+                    let top = clamp01((topBlurStart - yNorm) / max(1e-5, topBlurStart - edgeTopStart))
+                    let bottom = clamp01((yNorm - botBlurStart) / max(1e-5, edgeBotEnd - botBlurStart))
+                    let edge = max(top, bottom)
+                    edgeBlurPx = edge * edge * (3.0 - 2.0 * edge) * maxEdgeBlurPx
+                }
+                let effectiveBlur = max(st.blur, edgeBlurPx) * (1.0 - vocalFocus) * (1.0 - pressFade)
+                let dofLevel = max(0.0, min(3.0, effectiveBlur / Self.dofPxPerLevel))
+
+                let releaseWindow = max(1.8, config.releaseTailSec * 2.4)
+                let isLineNearPlayback = (i == activeLineIndex)
+                    || (nowSec >= item.vocalStartSec - 0.3 && nowSec <= item.vocalEndSec + releaseWindow)
+                let pressAlphaMult = 1.0 - 0.15 * pressFade
+                let lineAlpha = (st.opacity + (1.0 - st.opacity) * vocalFocus) * pressAlphaMult
+                let lineScale = st.scale + (1.0 - st.scale) * vocalFocus
+                let showGlow = bloomEnabled && (isLineNearPlayback || isBrowsing || st.blur < Self.dofPxPerLevel * 0.25)
+
+                let baseAlpha = min(0.52 * lineAlpha, 0.175 + 0.175 * lineAlpha) * layerAlphaScale
+                let releaseFade = smoothstep01((nowSec - item.vocalEndSec) / releaseWindow)
+                let focusHold = clamp01((lineAlpha - 0.76) / 0.24)
+                let sweepWeight = 1.0 - releaseFade * (1.0 - focusHold)
+                let showSweep = nowSec >= item.sweep.startTime && sweepWeight > 0
+                if showSweep { item.sweep.update(nowSec: nowSec) }
+                let hiAlpha = (baseAlpha + (1.0 * lineAlpha * layerAlphaScale - baseAlpha) * sweepWeight)
+
+                for s in item.syllables {
+                    let baseBaselineY = st.y + s.rowY
+                    for ch in s.chars {
+                        guard let g = atlas.get(char: ch.char, fontSize: item.fontSize, fontWeight: item.fontWeight) else { continue }
+                        let charPenX = s.x + ch.offsetX
+                        let runIdx = item.sweep.glyphRuns[s.sweepGlyphOffset + ch.indexInSyllable]
+                        let sweepRun = item.sweep.runs[runIdx]
+                        let runFrontX = sweepRun.frontX
+                        let sweepFrontX: Double? = (showSweep && nowSec >= sweepRun.startTime) ? runFrontX : nil
+
+                        var glyphScale = 1.0
+                        var shiftX = 0.0
+                        var liftY = 0.0
+                        var glow = 0.0
+                        if let effect = ch.longNote {
+                            let age = nowSec - effect.startTime
+                            let pose = MetalWordSpring.sampleGlyph(
                                 timing: effect.timing,
                                 age: age,
+                                index: effect.index,
                                 tuning: wordSpringTuning,
                                 emphasisFactor: effect.emphasisFactor
                             )
-                        }
-                    } else {
-                        let uIdx = ch.ordinaryLiftUnitIndex
-                        if uIdx >= 0 && uIdx < item.ordinaryLiftUnits.count {
-                            let liftProgress = item.ordinaryLiftUnits[uIdx].spring.value
-                            if liftProgress > 1e-4 {
-                                liftY = -MetalWordSpring.settledLiftPx * liftProgress
+                            glyphScale += wordSpringTuning.scaleGain * pose.expansion
+                            shiftX = effect.stretchOffset * wordSpringTuning.shiftGain * pose.expansion
+                            liftY = pose.liftY
+                            if showGlow {
+                                glow = MetalWordSpring.sampleGlow(
+                                    timing: effect.timing,
+                                    age: age,
+                                    tuning: wordSpringTuning,
+                                    emphasisFactor: effect.emphasisFactor
+                                )
+                            }
+                        } else {
+                            let uIdx = ch.ordinaryLiftUnitIndex
+                            if uIdx >= 0 && uIdx < item.ordinaryLiftUnits.count {
+                                let liftProgress = item.ordinaryLiftUnits[uIdx].spring.value
+                                if liftProgress > 1e-4 {
+                                    liftY = -MetalWordSpring.settledLiftPx * liftProgress
+                                }
                             }
                         }
-                    }
 
-                    let bounds = g.textBounds
-                    let anchorX = charPenX + (bounds.map { ($0.left + $0.right) * 0.5 } ?? (ch.advance * 0.5))
-                    let anchorY = baseBaselineY + (bounds?.bottom ?? 0.0)
-                    mainCount = emitGlyphQuad(
-                        ptr: mainPtr, count: mainCount, g: g,
-                        penX: charPenX, baselineY: baseBaselineY,
-                        scalePivotX: anchorX, scalePivotY: anchorY,
-                        glyphScale: glyphScale, liftY: liftY,
-                        linePivotX: linePivotX, linePivotY: lineCenterY, lineScale: lineScale,
-                        pressPivotX: pressPivotX, pressPivotY: pressPivotY, pressScale: pressScale,
-                        sweepFrontX: sweepFrontX, baseAlpha: baseAlpha, hiAlpha: hiAlpha, dofLevel: dofLevel,
-                        feather: item.sweep.feather, flags: 0.0,
-                        sweepOffsetX: s.sweepOffsetX, shiftX: shiftX
-                    )
-
-                    if glow > 0.002 {
-                        // 对齐 Apple lineView.maskView × gradientView：外光跟随扫光亮度自然明暗过渡
-                        emissiveCount = emitGlyphQuad(
-                            ptr: emissivePtr, count: emissiveCount, g: g,
+                        let bounds = g.textBounds
+                        let anchorX = charPenX + (bounds.map { ($0.left + $0.right) * 0.5 } ?? (ch.advance * 0.5))
+                        let anchorY = baseBaselineY + (bounds?.bottom ?? 0.0)
+                        mainCount = emitGlyphQuad(
+                            ptr: mainPtr, count: mainCount, g: g,
                             penX: charPenX, baselineY: baseBaselineY,
                             scalePivotX: anchorX, scalePivotY: anchorY,
                             glyphScale: glyphScale, liftY: liftY,
                             linePivotX: linePivotX, linePivotY: lineCenterY, lineScale: lineScale,
                             pressPivotX: pressPivotX, pressPivotY: pressPivotY, pressScale: pressScale,
-                            sweepFrontX: sweepFrontX, baseAlpha: baseAlpha * glow, hiAlpha: hiAlpha * glow, dofLevel: 0.0,
-                            feather: item.sweep.feather, flags: 1.0,
+                            sweepFrontX: sweepFrontX, baseAlpha: baseAlpha, hiAlpha: hiAlpha, dofLevel: dofLevel,
+                            feather: item.sweep.feather, flags: 0.0,
                             sweepOffsetX: s.sweepOffsetX, shiftX: shiftX
+                        )
+
+                        if glow > 0.002 {
+                            emissiveCount = emitGlyphQuad(
+                                ptr: emissivePtr, count: emissiveCount, g: g,
+                                penX: charPenX, baselineY: baseBaselineY,
+                                scalePivotX: anchorX, scalePivotY: anchorY,
+                                glyphScale: glyphScale, liftY: liftY,
+                                linePivotX: linePivotX, linePivotY: lineCenterY, lineScale: lineScale,
+                                pressPivotX: pressPivotX, pressPivotY: pressPivotY, pressScale: pressScale,
+                                sweepFrontX: sweepFrontX, baseAlpha: baseAlpha * glow, hiAlpha: hiAlpha * glow, dofLevel: 0.0,
+                                feather: item.sweep.feather, flags: 1.0,
+                                sweepOffsetX: s.sweepOffsetX, shiftX: shiftX
+                            )
+                        }
+                    }
+                }
+
+                if !item.transChars.isEmpty {
+                    let transAlpha = transOpacity * lineAlpha * layerAlphaScale
+                    for tc in item.transChars {
+                        guard let g = atlas.get(char: tc.char, fontSize: item.transFontSize, fontWeight: 700) else { continue }
+                        let ty = st.y + tc.y
+                        mainCount = emitGlyphQuad(
+                            ptr: mainPtr, count: mainCount, g: g,
+                            penX: tc.x, baselineY: ty,
+                            scalePivotX: tc.x + g.inkWidth * 0.5, scalePivotY: ty - 5.0,
+                            glyphScale: 1.0, liftY: 0,
+                            linePivotX: linePivotX, linePivotY: lineCenterY, lineScale: lineScale,
+                            pressPivotX: pressPivotX, pressPivotY: pressPivotY, pressScale: pressScale,
+                            sweepFrontX: nil, baseAlpha: transAlpha, hiAlpha: transAlpha, dofLevel: dofLevel,
+                            feather: 0, flags: 0.0
                         )
                     }
                 }
             }
 
-            // 翻译副标题
-            if !item.transChars.isEmpty {
-                let transAlpha = transOpacity * lineAlpha
-                for tc in item.transChars {
-                    guard let g = atlas.get(char: tc.char, fontSize: item.transFontSize, fontWeight: 700) else { continue }
-                    let ty = st.y + tc.y
-                    mainCount = emitGlyphQuad(
-                        ptr: mainPtr, count: mainCount, g: g,
-                        penX: tc.x, baselineY: ty,
-                        scalePivotX: tc.x + g.inkWidth * 0.5, scalePivotY: ty - 5.0,
-                        glyphScale: 1.0, liftY: 0,
-                        linePivotX: linePivotX, linePivotY: lineCenterY, lineScale: lineScale,
-                        pressPivotX: pressPivotX, pressPivotY: pressPivotY, pressScale: pressScale,
-                        sweepFrontX: nil, baseAlpha: transAlpha, hiAlpha: transAlpha, dofLevel: dofLevel,
-                        feather: 0, flags: 0.0
-                    )
-                }
+            if scrollIndicatorAlpha > 0.005 && lineCount > 0 {
+                mainCount = appendBrowseScrollbar(
+                    ptr: mainPtr,
+                    count: mainCount,
+                    scrollEngine: scrollEngine,
+                    edgeTopSolid: edgeTopSolid,
+                    edgeBotSolid: edgeBotSolid,
+                    indicatorAlpha: scrollIndicatorAlpha * layerAlphaScale
+                )
             }
         }
 
-        if scrollIndicatorAlpha > 0.005 && lineCount > 0 {
-            mainCount = appendBrowseScrollbar(
-                ptr: mainPtr,
-                count: mainCount,
-                scrollEngine: scrollEngine,
-                edgeTopSolid: edgeTopSolid,
-                edgeBotSolid: edgeBotSolid,
-                indicatorAlpha: scrollIndicatorAlpha
-            )
-        }
-
         let edgeMaskVec = SIMD4<Float>(Float(edgeTopStart), Float(edgeTopSolid), Float(edgeBotSolid), Float(edgeBotEnd))
+        let backdropUniforms = makeFluidUniforms(config: config)
 
         // =====================================================================
-        // PASS 0: 30Hz 低分辨率缓存流体背景（零冗余计算，120Hz 复用纹理合成）
+        // PASS 0: 30Hz 原版风格真实封面 4 层旋转 + 4 级 Dual-Kawase 重度模糊缓存
         // =====================================================================
-        if fluidTarget == nil { resizeFluidTarget() }
+        if fluidTarget == nil || fluidBlurPyr.count < 4 { resizeFluidTarget() }
         if let fTarget = fluidTarget {
             let needsFluidUpdate = fluidDirty
                 || elapsedPerfSec < lastFluidTime
                 || (elapsedPerfSec - lastFluidTime >= Self.mobileFluidInterval - 0.0001)
+                || abs(artworkTransitionMix - lastFluidMix) > 0.0005
                 || config.scrimStrength != lastFluidScrim
                 || config.bgSaturation != lastFluidSaturation
                 || config.bgDepthContrast != lastFluidContrast
             if needsFluidUpdate {
-                encodeFluidPass(cmd: cmd, target: fTarget, timeSec: elapsedPerfSec, config: config)
+                encodeFluidPass(cmd: cmd, target: fTarget, uniforms: backdropUniforms)
                 fluidDirty = false
                 lastFluidTime = elapsedPerfSec
+                lastFluidMix = artworkTransitionMix
                 lastFluidScrim = config.scrimStrength
                 lastFluidSaturation = config.bgSaturation
                 lastFluidContrast = config.bgDepthContrast
@@ -1879,7 +2053,7 @@ final class MetalLyricRenderer {
         }
 
         // =====================================================================
-        // PASS 1: Apple 轮廓外光 2-Pass 可分离高斯模糊（无长音发光时完全跳过零开销）
+        // PASS 1: Apple 轮廓外光 2-Pass 可分离高斯模糊（封面模式/无长音发光时完全跳过零开销）
         // =====================================================================
         let bloomSkipped = (emissiveCount == 0) || !bloomEnabled
             || emissiveTarget == nil || glowBlurTempTarget == nil || glowBlurTarget == nil
@@ -1900,20 +2074,22 @@ final class MetalLyricRenderer {
         }
 
         // =====================================================================
-        // PASS 2: 单次主屏幕合成（流体背景 + Apple 轮廓外光 + 批量实例化歌词）
+        // PASS 2: 单次主屏幕合成（Pinch 扭曲 + 3 步色彩控制背景 + Apple 轮廓外光 + 歌词）
         // =====================================================================
         screenPassDesc.colorAttachments[0].loadAction = .dontCare
         screenPassDesc.colorAttachments[0].storeAction = .store
         if let enc = cmd.makeRenderCommandEncoder(descriptor: screenPassDesc) {
-            // 2a. 流体背景合成 + 梯度抖动
+            // 2a. 原版风格 Pinch 流动扭曲 + 色彩分级 + 梯度抖动合成
             if let fTarget = fluidTarget {
                 enc.setRenderPipelineState(fluidCompositePipeline)
+                var compFluidU = backdropUniforms
+                enc.setFragmentBytes(&compFluidU, length: MemoryLayout<MetalFluidUniforms>.stride, index: 0)
                 enc.setFragmentTexture(fTarget, index: 0)
                 enc.setFragmentSamplerState(linearSampler, index: 0)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
 
-            // 2b. Apple 5pt 轮廓高光合成（Additive 光学叠亮，保留紧致轮廓并兼顾亮/暗背景通透感）
+            // 2b. Apple 5pt 轮廓高光合成（Additive 光学叠亮，随歌词层平滑淡入淡出）
             if !bloomSkipped, let glowTex = glowBlurTarget {
                 enc.setRenderPipelineState(bloomCompositePipeline)
                 enc.setFragmentTexture(glowTex, index: 0)
@@ -1921,7 +2097,7 @@ final class MetalLyricRenderer {
                 var compU = MetalBloomCompositeUniforms(
                     edgeMask: edgeMaskVec,
                     highlightColor: SIMD4<Float>(currentHighlight, 1.0),
-                    intensity: Float(wordSpringTuning.glowOpacityMax),
+                    intensity: Float(wordSpringTuning.glowOpacityMax) * lyricsLayerAlpha,
                     tintMix: Float(config.bloomTintMix)
                 )
                 enc.setFragmentBytes(&compU, length: MemoryLayout<MetalBloomCompositeUniforms>.stride, index: 0)
@@ -1955,39 +2131,80 @@ final class MetalLyricRenderer {
         cmd.commit()
     }
 
-    private func encodeFluidPass(cmd: MTLCommandBuffer, target: MTLTexture, timeSec: Double, config: EngineConfigModel) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
-
-        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
-        enc.setRenderPipelineState(fluidPipeline)
-
-        @inline(__always)
-        func toLin(_ c: SIMD3<Float>) -> SIMD4<Float> {
-            SIMD4<Float>(
-                pow(max(0.001, c.x), 2.2),
-                pow(max(0.001, c.y), 2.2),
-                pow(max(0.001, c.z), 2.2),
-                1.0
-            )
-        }
-
-        var u = MetalFluidUniforms(
-            c0: toLin(currentColors[0]),
-            c1: toLin(currentColors[1]),
-            c2: toLin(currentColors[2]),
-            c3: toLin(currentColors[3]),
-            c4: toLin(currentColors[4]),
-            c5: toLin(currentColors[5]),
+    private func makeFluidUniforms(config: EngineConfigModel) -> MetalFluidUniforms {
+        // 平滑 ease-out 切歌混合曲线
+        let t = max(0.0, min(1.0, artworkTransitionMix))
+        let smoothMix = t * t * (3.0 - 2.0 * t)
+        return MetalFluidUniforms(
+            fb0: SIMD4<Float>(currentColors[0], 1.0),
+            fb1: SIMD4<Float>(currentColors[1], 1.0),
+            fb2: SIMD4<Float>(currentColors[2], 1.0),
+            fb3: SIMD4<Float>(currentColors[3], 1.0),
             resolution: SIMD2<Float>(Float(fbWidth), Float(fbHeight)),
-            time: Float(timeSec),
+            time: Float(backdropTimeSec),
+            transitionMix: smoothMix,
             scrimStrength: Float(config.scrimStrength),
             bgSaturation: Float(config.bgSaturation),
-            bgContrast: Float(config.bgDepthContrast)
+            bgContrast: Float(config.bgDepthContrast),
+            hasArtwork: hasArtworkTexture ? 1.0 : 0.0,
+            lyricsMode: lyricsLayerAlpha
         )
-        enc.setFragmentBytes(&u, length: MemoryLayout<MetalFluidUniforms>.stride, index: 0)
+    }
+
+    private func encodeFluidPass(cmd: MTLCommandBuffer, target: MTLTexture, uniforms: MetalFluidUniforms) {
+        // 0a. 4 层真实封面旋转铺底渲染到 target (~168x336)
+        let rotPass = MTLRenderPassDescriptor()
+        rotPass.colorAttachments[0].texture = target
+        rotPass.colorAttachments[0].loadAction = .dontCare
+        rotPass.colorAttachments[0].storeAction = .store
+        if let enc = cmd.makeRenderCommandEncoder(descriptor: rotPass) {
+            enc.setRenderPipelineState(fluidPipeline)
+            var u = uniforms
+            enc.setFragmentBytes(&u, length: MemoryLayout<MetalFluidUniforms>.stride, index: 0)
+            enc.setFragmentTexture(sourceArtworkTex ?? destArtworkTex ?? fallbackArtTex, index: 0)
+            enc.setFragmentTexture(destArtworkTex ?? fallbackArtTex, index: 1)
+            enc.setFragmentSamplerState(linearSampler, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+        }
+
+        // 0b. 4 级 Dual-Kawase 重度模糊金字塔（等效全屏 ~300pt 丝绸高斯模糊，彻底融化封面线条与文字）
+        guard fluidBlurPyr.count == 4 else { return }
+        let downOffsets: [Float] = [1.5, 2.0, 2.5, 3.0]
+        var src: MTLTexture = target
+        for level in 0..<4 {
+            let dst = fluidBlurPyr[level]
+            encodeBackdropKawase(cmd: cmd, pipeline: kawaseDownPipeline, src: src, dst: dst, offset: downOffsets[level])
+            src = dst
+        }
+        let upOffsets: [Float] = [2.5, 2.0, 1.5, 1.0]
+        for idx in (0..<4).reversed() {
+            let dst: MTLTexture = (idx == 0) ? target : fluidBlurPyr[idx - 1]
+            encodeBackdropKawase(cmd: cmd, pipeline: kawaseUpPipeline, src: src, dst: dst, offset: upOffsets[3 - idx])
+            src = dst
+        }
+    }
+
+    private func encodeBackdropKawase(
+        cmd: MTLCommandBuffer,
+        pipeline: MTLRenderPipelineState,
+        src: MTLTexture,
+        dst: MTLTexture,
+        offset: Float
+    ) {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = dst
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+        enc.setRenderPipelineState(pipeline)
+        enc.setFragmentTexture(src, index: 0)
+        enc.setFragmentSamplerState(linearSampler, index: 0)
+        var u = MetalBackdropKawaseUniforms(
+            halfPixel: SIMD2<Float>(0.5 / Float(max(1, dst.width)), 0.5 / Float(max(1, dst.height))),
+            offset: offset
+        )
+        enc.setFragmentBytes(&u, length: MemoryLayout<MetalBackdropKawaseUniforms>.stride, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
     }

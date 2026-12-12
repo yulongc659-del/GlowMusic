@@ -18,13 +18,74 @@ enum NativeLyricsCrypto {
 
     // MARK: - 繁简转换与实体解码
 
+    /// 检测文本中是否包含日文假名（平假名 / 片假名），用于繁简转换时自动保护日文汉字不被误改
+    static func containsJapaneseKana(_ value: String) -> Bool {
+        value.unicodeScalars.contains { s in
+            (0x3040...0x309F).contains(s.value) || (0x30A0...0x30FF).contains(s.value)
+        }
+    }
+
     /// 使用系统 ICU Traditional-Simplified 转换表将繁体中文规范化为简体中文
     static func toSimplifiedChinese(_ value: String) -> String {
         guard !value.isEmpty else { return "" }
-        guard value.unicodeScalars.contains(where: { (0x3400...0x9FFF).contains($0.value) }) else {
+        guard value.unicodeScalars.contains(where: { (0x3400...0x9FFF).contains($0.value) || (0xF900...0xFAFF).contains($0.value) }) else {
             return value
         }
         return value.applyingTransform(StringTransform(rawValue: "Traditional-Simplified"), reverse: false) ?? value
+    }
+
+    /// 使用系统 ICU Simplified-Traditional 转换表按上下文语义将简体中文转为繁体中文
+    static func toTraditionalChinese(_ value: String) -> String {
+        guard !value.isEmpty else { return "" }
+        guard value.unicodeScalars.contains(where: { (0x3400...0x9FFF).contains($0.value) || (0xF900...0xFAFF).contains($0.value) }) else {
+            return value
+        }
+        return value.applyingTransform(StringTransform(rawValue: "Simplified-Traditional"), reverse: false) ?? value
+    }
+
+    /// 通用繁简转换入口（自动避开含日文假名的日文原文）
+    static func convertChineseScript(_ value: String, mode: ChineseScriptMode, protectJapanese: Bool = true) -> String {
+        guard mode != .original, !value.isEmpty else { return value }
+        if protectJapanese && containsJapaneseKana(value) {
+            return value
+        }
+        switch mode {
+        case .original: return value
+        case .simplified: return toSimplifiedChinese(value)
+        case .traditional: return toTraditionalChinese(value)
+        }
+    }
+
+    /// 仅转换 TTML XML 标签之外的纯文本节点（保留全部 XML 标签、属性与时间戳，供 WebGL2 兼容后端使用）
+    static func convertTtmlTextNodes(_ xml: String, mode: ChineseScriptMode) -> String {
+        guard mode != .original, !xml.isEmpty else { return xml }
+        // 若整首 TTML 正文包含日文假名，跳过转换原文，避免破坏日文汉字
+        let plain = xml.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        if containsJapaneseKana(plain) {
+            return xml
+        }
+        guard let regex = try? NSRegularExpression(pattern: #">([^<]+)<"#, options: []) else {
+            return xml
+        }
+        let ns = xml as NSString
+        let matches = regex.matches(in: xml, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return xml }
+        var out = ""
+        out.reserveCapacity(xml.count)
+        var last = 0
+        for m in matches {
+            let r = m.range(at: 1)
+            if r.location > last {
+                out += ns.substring(with: NSRange(location: last, length: r.location - last))
+            }
+            let text = ns.substring(with: r)
+            out += convertChineseScript(text, mode: mode, protectJapanese: true)
+            last = r.location + r.length
+        }
+        if last < ns.length {
+            out += ns.substring(from: last)
+        }
+        return out
     }
 
     static func decodeEntities(_ value: String) -> String {

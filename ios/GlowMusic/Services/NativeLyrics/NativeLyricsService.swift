@@ -68,15 +68,21 @@ actor NativeLyricsService {
     private let cacheDir: URL
 
     private var lunaBeatSongs: [LunaBeatSong]?
+    private var lunaBeatByAppleId: [String: LunaBeatSong] = [:]
+    private var lunaBeatByNormTitle: [String: [Int]] = [:]
     private var lunaBeatLoadingTask: Task<[LunaBeatSong], Never>?
     private var amLyricsEntries: [AmLyricsEntry]?
+    private var amLyricsByAppleId: [String: AmLyricsEntry] = [:]
+    private var amLyricsByNormTitle: [String: [Int]] = [:]
     private var amLyricsLoadingTask: Task<[AmLyricsEntry], Never>?
     private var itunesCache: [String: ItunesIdentity] = [:]
+    /// 不可达/超时主机的短暂冷却表（仅记录网络传输级失败，不记录 HTTP 404），避免单点被墙拖慢每首歌 6~20 秒
+    private var failedHostUntil: [String: Date] = [:]
 
     init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 8
-        cfg.timeoutIntervalForResource = 16
+        cfg.timeoutIntervalForRequest = 6
+        cfg.timeoutIntervalForResource = 12
         cfg.waitsForConnectivity = false
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpAdditionalHeaders = ["User-Agent": Self.defaultUA]
@@ -89,6 +95,13 @@ actor NativeLyricsService {
         self.cacheDir = dir
     }
 
+    /// 启动时静默预热 TTML 索引到内存与哈希表，避免首次切歌被索引下载/解码阻塞
+    func prewarmIndexes() async {
+        async let lb = ensureLunaBeatIndex()
+        async let am = ensureAmLyricsIndex()
+        _ = await (lb, am)
+    }
+
     // MARK: - Public Entrypoint & Cache Management
 
     func resolveAutoLyrics(
@@ -96,6 +109,7 @@ actor NativeLyricsService {
         sourcePref: LyricSourcePref,
         storefront: StorefrontCode,
         autoBackfillTranslation: Bool,
+        deferTranslationBackfill: Bool = false,
         force: Bool = false
     ) async -> AutoLyricsResponse {
         let trackIdParam: String
@@ -116,6 +130,7 @@ actor NativeLyricsService {
             trackId: trackIdParam,
             qqSongId: track.qqSongId ?? "",
             autoBackfillTranslation: autoBackfillTranslation,
+            deferTranslationBackfill: deferTranslationBackfill,
             force: force
         )
     }
@@ -130,6 +145,7 @@ actor NativeLyricsService {
         trackId: String = "",
         qqSongId: String = "",
         autoBackfillTranslation: Bool = true,
+        deferTranslationBackfill: Bool = false,
         force: Bool = false
     ) async -> AutoLyricsResponse {
         let norm = NativeLyricsMatcher.normalizeTrackQuery(title: title, artist: artist, album: album)
@@ -139,9 +155,15 @@ actor NativeLyricsService {
 
         let pref = sourcePref
         let sf = storefront.rawValue.lowercased()
-        let durBucket = durationSec > 10 ? Int(round(durationSec / 4.0)) : 0
-        let rawKey = "\(Self.cacheVersion)|\(pref.rawValue)|\(sf)|\(trackId)|\(autoBackfillTranslation ? "1" : "0")|\(NativeLyricsMatcher.normalize(norm.title))|\(NativeLyricsMatcher.normalize(norm.artist))|\(durBucket)"
-        let cacheURL = cacheFileURL(forKey: rawKey)
+        let cacheURL = cacheURLForQuery(
+            normTitle: norm.title,
+            normArtist: norm.artist,
+            durationSec: durationSec,
+            pref: pref,
+            sf: sf,
+            trackId: trackId,
+            autoBackfillTranslation: autoBackfillTranslation
+        )
 
         if !force, let cached = readCachedResponse(at: cacheURL), cached.found, let c = cached.content, !c.isEmpty {
             var copy = cached
@@ -170,6 +192,7 @@ actor NativeLyricsService {
                     var mutableHit = directHit
                     var backfilled = false
                     if autoBackfillTranslation,
+                       !deferTranslationBackfill,
                        mutableHit.provider != "netease",
                        !mutableHit.parsed.data.contains(where: { $0.translationText?.isEmpty == false }),
                        NativeLyricsMatcher.lyricsNeedChineseTranslation(mutableHit.parsed.data.map(\.text).joined(separator: "\n")) {
@@ -184,7 +207,9 @@ actor NativeLyricsService {
                         resp.source = (resp.source ?? "") + " + 网易云译"
                         resp.translationBackfilled = true
                     }
-                    writeCachedResponse(resp, to: cacheURL)
+                    if !deferTranslationBackfill || !responseNeedsTranslationBackfill(resp, autoBackfill: autoBackfillTranslation) {
+                        writeCachedResponse(resp, to: cacheURL)
+                    }
                     return resp
                 }
                 directLineFallback = directHit
@@ -193,98 +218,97 @@ actor NativeLyricsService {
 
         if Task.isCancelled { return AutoLyricsResponse(found: false, reason: "CANCELLED") }
 
-        // 0.5 iTunes Search & Lookup 跨区归一化（获取 Apple Music ID 与简体中文官方元数据）
-        let needItunes = pref == .auto || pref == .ttml
-            || !NativeLyricsMatcher.containsHan("\(songQuery.title) \(songQuery.artist)")
-        let itunes = needItunes ? await lookupItunesTrack(song: songQuery, preferredStorefront: sf) : nil
-        let appleIds = itunes?.appleMusicIds ?? []
-        if songQuery.duration <= 0, let d = itunes?.duration, d > 0 {
-            songQuery.duration = d
-        }
-
-        let locTitle = NativeLyricsCrypto.toSimplifiedChinese(itunes?.localizedTitle ?? itunes?.title ?? "")
-        let locArtist = NativeLyricsCrypto.toSimplifiedChinese(itunes?.localizedArtist ?? itunes?.artist ?? "")
-        let locAlbum = NativeLyricsCrypto.toSimplifiedChinese(itunes?.localizedAlbum ?? itunes?.album ?? "")
-        let hasLocalizedVariant = !locTitle.isEmpty && (
-            NativeLyricsMatcher.normalize(locTitle) != NativeLyricsMatcher.normalize(songQuery.title)
-            || (!locArtist.isEmpty && NativeLyricsMatcher.normalize(locArtist) != NativeLyricsMatcher.normalize(songQuery.artist))
-        )
-        let localizedQuery: LyricSongQuery? = hasLocalizedVariant
-            ? LyricSongQuery(
-                title: locTitle,
-                artist: locArtist.isEmpty ? songQuery.artist : locArtist,
-                album: locAlbum.isEmpty ? songQuery.album : locAlbum,
-                duration: songQuery.duration
-            )
-            : nil
-        let altQueries = localizedQuery.map { [$0] } ?? []
-
-        let preferLocalizedFirst: Bool
-        if let lq = localizedQuery {
-            preferLocalizedFirst = (NativeLyricsMatcher.containsCjk(lq.title) || NativeLyricsMatcher.containsCjk(lq.artist))
-                && (!NativeLyricsMatcher.containsCjk(songQuery.title) || (!songQuery.artist.isEmpty && !NativeLyricsMatcher.containsCjk(songQuery.artist)))
-        } else {
-            preferLocalizedFirst = false
-        }
-        let primaryQuery = preferLocalizedFirst ? (localizedQuery ?? songQuery) : songQuery
-        let secondaryQuery = preferLocalizedFirst ? songQuery : localizedQuery
-
         var result: AutoLyricsResponse?
         var bestHit = directLineFallback
+        var harvestedNeteaseTranslation = ""
+        var localizedQuery: LyricSongQuery?
 
-        // 1-3. TTML 精校梯队 (LunaBeat -> Zennmn/am-lyrics -> AMLL DB)
-        if pref == .auto || pref == .ttml {
-            result = await fetchFromLunaBeat(query: songQuery, appleIds: appleIds, altQueries: altQueries, pref: pref)
-            if result == nil && !Task.isCancelled {
-                result = await fetchFromAmLyrics(query: songQuery, appleIds: appleIds, altQueries: altQueries, pref: pref)
+        if pref == .auto {
+            // 并发竞速核心：
+            // - 分支 A：iTunes 跨区归一化 + 3 大精校 TTML 梯队（LunaBeat / am-lyrics / AMLL DB 内部并发）
+            // - 分支 B：国内高命中多源直连（QQ / 酷狗 / 网易云 0ms 立即并发起飞，不等 GitHub/iTunes）
+            // 策略：TTML 精校优先；若分支 B 先拿到高质量逐字词，给分支 A 最多 0.65s 宽限窗口（缓存 TTML 毫秒级胜出，被墙/慢源绝不拖慢出词）
+            let ttmlBranch = Task<TtmlBranchResult, Never> {
+                await self.runItunesAndTtmlBranch(songQuery: songQuery, sf: sf, pref: pref)
             }
-            if result == nil && !Task.isCancelled {
-                result = await fetchFromAmllDb(query: songQuery, appleIds: appleIds, pref: pref)
+            let platformBranch = Task<ParallelPlatformBatch, Never> {
+                await self.fetchPlatformsInParallel(providers: ["qq", "kugou", "netease"], song: songQuery)
             }
-        }
 
-        // 4-7. 中文多平台梯队 (QQ / 酷狗 / 网易云 / 汽水)
-        if result == nil && pref != .ttml && pref != .lrclib && !Task.isCancelled {
-            let platformOrder: [String] = pref == .auto ? ["qq", "kugou", "netease", "soda"] : [pref.rawValue]
-            for provider in platformOrder {
-                if Task.isCancelled { break }
-                let outcome = await fetchFromPlatform(provider: provider, song: primaryQuery)
-                if outcome.sawInstrumental { sawInstrumental = true }
-                if let hit = outcome.hit {
-                    if bestHit == nil || hit.quality > bestHit!.quality {
-                        bestHit = hit
-                    }
+            let fastBatch = await platformBranch.value
+            if fastBatch.sawInstrumental { sawInstrumental = true }
+            if !fastBatch.neteaseTranslation.isEmpty {
+                harvestedNeteaseTranslation = fastBatch.neteaseTranslation
+            }
+            if let hit = fastBatch.bestHit, bestHit == nil || hit.quality > bestHit!.quality {
+                bestHit = hit
+            }
+
+            let hasRichFastHit = bestHit.map { NativeLyricsMatcher.isRichWordHit($0.parsed) } ?? false
+            var ttmlOutcome: TtmlBranchResult?
+            if hasRichFastHit {
+                // 已有高质量逐字结果：仅给精校 TTML 0.65s 极短优先宽限期，不拖慢首帧出词
+                ttmlOutcome = await awaitWithTimeout(seconds: 0.65, task: ttmlBranch)
+            } else {
+                ttmlOutcome = await ttmlBranch.value
+            }
+
+            if let ttmlRes = ttmlOutcome?.ttmlResult {
+                result = ttmlRes
+            }
+            if let d = ttmlOutcome?.resolvedDuration, d > 0, songQuery.duration <= 0 {
+                songQuery.duration = d
+            }
+            localizedQuery = ttmlOutcome?.localizedQuery
+
+            // 若分支 B 未拿到高质量逐字，但 iTunes 给出汉化译名（如美区英文歌名 -> 国区中文原名），立刻并发补查 QQ/酷狗/网易云
+            let bestIsRichNow = bestHit.map { NativeLyricsMatcher.isRichWordHit($0.parsed) } ?? false
+            if result == nil, !bestIsRichNow, let lq = localizedQuery, !Task.isCancelled {
+                let locBatch = await fetchPlatformsInParallel(providers: ["qq", "kugou", "netease"], song: lq)
+                if locBatch.sawInstrumental { sawInstrumental = true }
+                if harvestedNeteaseTranslation.isEmpty && !locBatch.neteaseTranslation.isEmpty {
+                    harvestedNeteaseTranslation = locBatch.neteaseTranslation
                 }
-                if let bh = bestHit, NativeLyricsMatcher.isRichWordHit(bh.parsed) { break }
-            }
-
-            let bestIsRich = bestHit.map { NativeLyricsMatcher.isRichWordHit($0.parsed) } ?? false
-            if !bestIsRich, let secQuery = secondaryQuery, !Task.isCancelled {
-                let secondOrder: [String] = pref == .auto ? ["qq", "kugou", "netease"] : [pref.rawValue]
-                for provider in secondOrder {
-                    if Task.isCancelled { break }
-                    let outcome = await fetchFromPlatform(provider: provider, song: secQuery)
-                    if outcome.sawInstrumental { sawInstrumental = true }
-                    if let hit = outcome.hit {
-                        if bestHit == nil || hit.quality > bestHit!.quality {
-                            bestHit = hit
-                        }
-                    }
-                    if let bh = bestHit, NativeLyricsMatcher.isRichWordHit(bh.parsed) { break }
+                if let hit = locBatch.bestHit, bestHit == nil || hit.quality > bestHit!.quality {
+                    bestHit = hit
                 }
             }
 
-            if var hit = bestHit {
+            // 仍无高质量逐字时，并发兜底汽水音乐 + LRCLIB
+            let finalIsRich = bestHit.map { NativeLyricsMatcher.isRichWordHit($0.parsed) } ?? false
+            if result == nil, !finalIsRich, !Task.isCancelled {
+                let sodaQuery = localizedQuery ?? songQuery
+                let primaryLrcQuery = songQuery
+                let secondaryLrcQuery = localizedQuery
+                async let sodaTask = fetchFromPlatform(provider: "soda", song: sodaQuery)
+                async let lrcTask = fetchFromLrclibBest(primary: primaryLrcQuery, secondary: secondaryLrcQuery)
+                let (sodaOut, lrcHit) = await (sodaTask, lrcTask)
+                if sodaOut.sawInstrumental { sawInstrumental = true }
+                if let sh = sodaOut.hit, bestHit == nil || sh.quality > bestHit!.quality {
+                    bestHit = sh
+                }
+                if bestHit == nil, let lh = lrcHit {
+                    bestHit = lh
+                }
+            }
+
+            if result == nil, var hit = bestHit {
                 var backfilled = false
                 if autoBackfillTranslation,
                    hit.provider != "netease",
                    !hit.parsed.data.contains(where: { $0.translationText?.isEmpty == false }),
                    NativeLyricsMatcher.lyricsNeedChineseTranslation(hit.parsed.data.map(\.text).joined(separator: "\n")) {
-                    let qs = [songQuery] + (localizedQuery.map { [$0] } ?? [])
-                    let tLrc = await fetchNetEaseTranslationLrc(queries: qs)
-                    if !tLrc.isEmpty,
-                       NativeLyricsMatcher.backfillParsedTranslationsFromLrc(&hit.parsed, translationLrc: tLrc) > 0 {
+                    // 优先 0ms 直接复用并发批次里网易云已抓回的翻译，零额外请求
+                    if !harvestedNeteaseTranslation.isEmpty,
+                       NativeLyricsMatcher.backfillParsedTranslationsFromLrc(&hit.parsed, translationLrc: harvestedNeteaseTranslation) > 0 {
                         backfilled = true
+                    } else if !deferTranslationBackfill {
+                        let qs = [songQuery] + (localizedQuery.map { [$0] } ?? [])
+                        let tLrc = await fetchNetEaseTranslationLrc(queries: qs)
+                        if !tLrc.isEmpty,
+                           NativeLyricsMatcher.backfillParsedTranslationsFromLrc(&hit.parsed, translationLrc: tLrc) > 0 {
+                            backfilled = true
+                        }
                     }
                 }
                 var built = buildPlatformResponse(hit: hit, sourcePref: pref)
@@ -294,35 +318,81 @@ actor NativeLyricsService {
                 }
                 result = built
             }
-        }
-
-        // 8. LRCLIB 同步歌词兜底
-        if result == nil && (pref == .auto || pref == .lrclib) && !Task.isCancelled {
-            var lrcHit = await fetchFromLrclib(song: songQuery)
-            if lrcHit == nil, let lq = localizedQuery {
-                lrcHit = await fetchFromLrclib(song: lq)
+        } else {
+            // 用户指定了单一词源偏好（ttml / qq / kugou / netease / soda / lrclib）
+            let needItunes = pref == .ttml || !NativeLyricsMatcher.containsHan("\(songQuery.title) \(songQuery.artist)")
+            let itunes = needItunes ? await lookupItunesTrack(song: songQuery, preferredStorefront: sf) : nil
+            let appleIds = itunes?.appleMusicIds ?? []
+            if songQuery.duration <= 0, let d = itunes?.duration, d > 0 {
+                songQuery.duration = d
             }
-            if var hit = lrcHit {
-                var backfilled = false
-                if autoBackfillTranslation,
-                   NativeLyricsMatcher.lyricsNeedChineseTranslation(hit.parsed.data.map(\.text).joined(separator: "\n")) {
-                    let qs = [songQuery] + (localizedQuery.map { [$0] } ?? [])
-                    let tLrc = await fetchNetEaseTranslationLrc(queries: qs)
-                    if !tLrc.isEmpty,
-                       NativeLyricsMatcher.backfillParsedTranslationsFromLrc(&hit.parsed, translationLrc: tLrc) > 0 {
-                        backfilled = true
+            let loc = buildLocalizedQuery(songQuery: songQuery, itunes: itunes)
+            localizedQuery = loc.localizedQuery
+            let altQueries = localizedQuery.map { [$0] } ?? []
+            let primaryQuery = loc.primaryQuery
+            let secondaryQuery = loc.secondaryQuery
+
+            if pref == .ttml {
+                result = await fetchTtmlTierInParallel(query: songQuery, appleIds: appleIds, altQueries: altQueries, pref: pref)
+            } else if pref == .lrclib {
+                if var lrcHit = await fetchFromLrclibBest(primary: songQuery, secondary: localizedQuery) {
+                    var backfilled = false
+                    if autoBackfillTranslation,
+                       !deferTranslationBackfill,
+                       NativeLyricsMatcher.lyricsNeedChineseTranslation(lrcHit.parsed.data.map(\.text).joined(separator: "\n")) {
+                        let qs = [songQuery] + (localizedQuery.map { [$0] } ?? [])
+                        let tLrc = await fetchNetEaseTranslationLrc(queries: qs)
+                        if !tLrc.isEmpty,
+                           NativeLyricsMatcher.backfillParsedTranslationsFromLrc(&lrcHit.parsed, translationLrc: tLrc) > 0 {
+                            backfilled = true
+                        }
+                    }
+                    var built = buildPlatformResponse(hit: lrcHit, sourcePref: pref)
+                    if backfilled {
+                        built.source = (built.source ?? "") + " + 网易云译"
+                        built.translationBackfilled = true
+                    }
+                    result = built
+                }
+            } else {
+                let outcome = await fetchFromPlatform(provider: pref.rawValue, song: primaryQuery)
+                if outcome.sawInstrumental { sawInstrumental = true }
+                if let hit = outcome.hit, bestHit == nil || hit.quality > bestHit!.quality {
+                    bestHit = hit
+                }
+                let bestIsRich = bestHit.map { NativeLyricsMatcher.isRichWordHit($0.parsed) } ?? false
+                if !bestIsRich, let secQuery = secondaryQuery, !Task.isCancelled {
+                    let secOut = await fetchFromPlatform(provider: pref.rawValue, song: secQuery)
+                    if secOut.sawInstrumental { sawInstrumental = true }
+                    if let hit = secOut.hit, bestHit == nil || hit.quality > bestHit!.quality {
+                        bestHit = hit
                     }
                 }
-                var built = buildPlatformResponse(hit: hit, sourcePref: pref)
-                if backfilled {
-                    built.source = (built.source ?? "") + " + 网易云译"
-                    built.translationBackfilled = true
+                if var hit = bestHit {
+                    var backfilled = false
+                    if autoBackfillTranslation,
+                       !deferTranslationBackfill,
+                       hit.provider != "netease",
+                       !hit.parsed.data.contains(where: { $0.translationText?.isEmpty == false }),
+                       NativeLyricsMatcher.lyricsNeedChineseTranslation(hit.parsed.data.map(\.text).joined(separator: "\n")) {
+                        let qs = [songQuery] + (localizedQuery.map { [$0] } ?? [])
+                        let tLrc = await fetchNetEaseTranslationLrc(queries: qs)
+                        if !tLrc.isEmpty,
+                           NativeLyricsMatcher.backfillParsedTranslationsFromLrc(&hit.parsed, translationLrc: tLrc) > 0 {
+                            backfilled = true
+                        }
+                    }
+                    var built = buildPlatformResponse(hit: hit, sourcePref: pref)
+                    if backfilled {
+                        built.source = (built.source ?? "") + " + 网易云译"
+                        built.translationBackfilled = true
+                    }
+                    result = built
                 }
-                result = built
             }
         }
 
-        // TTML 命中项的外文翻译补全
+        // TTML 命中项的外文翻译补全：若并发批次已抓到网易云翻译则 0ms 瞬补，否则按 deferTranslationBackfill 决定是否阻塞
         if var res = result,
            res.format == .ttml,
            res.sourceId == "ttml",
@@ -331,8 +401,15 @@ actor NativeLyricsService {
            !NativeLyricsMatcher.ttmlHasTranslations(xml),
            NativeLyricsMatcher.lyricsNeedChineseTranslation(NativeLyricsMatcher.ttmlPlainLines(xml).joined(separator: "\n")),
            !Task.isCancelled {
-            let qs = [songQuery] + (localizedQuery.map { [$0] } ?? [])
-            let tLrc = await fetchNetEaseTranslationLrc(queries: qs)
+            let tLrc: String
+            if !harvestedNeteaseTranslation.isEmpty {
+                tLrc = harvestedNeteaseTranslation
+            } else if !deferTranslationBackfill {
+                let qs = [songQuery] + (localizedQuery.map { [$0] } ?? [])
+                tLrc = await fetchNetEaseTranslationLrc(queries: qs)
+            } else {
+                tLrc = ""
+            }
             if !tLrc.isEmpty {
                 let filled = NativeLyricsMatcher.backfillTtmlTranslationsFromLrc(xml, translationLrc: tLrc)
                 if filled.attachedCount > 0 {
@@ -353,8 +430,235 @@ actor NativeLyricsService {
             )
         }
 
-        writeCachedResponse(finalRes, to: cacheURL)
+        if !deferTranslationBackfill || !responseNeedsTranslationBackfill(finalRes, autoBackfill: autoBackfillTranslation) {
+            writeCachedResponse(finalRes, to: cacheURL)
+        }
         return finalRes
+    }
+
+    /// 两阶段无阻塞翻译补全：首帧先立即展示逐字原词，再在后台静默补齐网易云中文翻译并写入磁盘缓存
+    func backfillTranslationIfNeeded(
+        response: AutoLyricsResponse,
+        track: TrackItem,
+        sourcePref: LyricSourcePref,
+        storefront: StorefrontCode,
+        autoBackfillTranslation: Bool
+    ) async -> AutoLyricsResponse? {
+        guard responseNeedsTranslationBackfill(response, autoBackfill: autoBackfillTranslation),
+              let xml = response.content, !xml.isEmpty else {
+            return nil
+        }
+        let norm = NativeLyricsMatcher.normalizeTrackQuery(title: track.title, artist: track.artist, album: track.album)
+        guard !norm.title.isEmpty else { return nil }
+
+        let songQuery = LyricSongQuery(
+            title: norm.title,
+            artist: norm.artist,
+            album: norm.album,
+            duration: max(0, track.durationSec)
+        )
+        let tLrc = await fetchNetEaseTranslationLrc(queries: [songQuery])
+        guard !Task.isCancelled else { return nil }
+
+        let trackIdParam: String
+        if track.backend == "netease" {
+            trackIdParam = track.rawId.hasPrefix("ne:") ? track.rawId : "ne:\(track.rawId)"
+        } else if track.backend == "qq" {
+            trackIdParam = track.rawId.hasPrefix("qq:") ? track.rawId : "qq:\(track.rawId)"
+        } else {
+            trackIdParam = ""
+        }
+        let cacheURL = cacheURLForQuery(
+            normTitle: norm.title,
+            normArtist: norm.artist,
+            durationSec: track.durationSec,
+            pref: sourcePref,
+            sf: storefront.rawValue.lowercased(),
+            trackId: trackIdParam,
+            autoBackfillTranslation: autoBackfillTranslation
+        )
+
+        if !tLrc.isEmpty {
+            let filled = NativeLyricsMatcher.backfillTtmlTranslationsFromLrc(xml, translationLrc: tLrc)
+            if filled.attachedCount > 0 {
+                var updated = response
+                updated.content = filled.xml
+                updated.source = (updated.source ?? "") + " + 网易云译"
+                updated.translationBackfilled = true
+                writeCachedResponse(updated, to: cacheURL)
+                return updated
+            }
+        }
+        // 未找到可用翻译也把原词落盘，下次播放直接秒命中缓存
+        writeCachedResponse(response, to: cacheURL)
+        return nil
+    }
+
+    private func responseNeedsTranslationBackfill(_ res: AutoLyricsResponse, autoBackfill: Bool) -> Bool {
+        guard autoBackfill,
+              res.found,
+              res.translationBackfilled != true,
+              res.sourceId != "netease",
+              res.format == .ttml,
+              let xml = res.content,
+              !xml.isEmpty,
+              !NativeLyricsMatcher.ttmlHasTranslations(xml) else {
+            return false
+        }
+        return NativeLyricsMatcher.lyricsNeedChineseTranslation(
+            NativeLyricsMatcher.ttmlPlainLines(xml).joined(separator: "\n")
+        )
+    }
+
+    private func cacheURLForQuery(
+        normTitle: String,
+        normArtist: String,
+        durationSec: Double,
+        pref: LyricSourcePref,
+        sf: String,
+        trackId: String,
+        autoBackfillTranslation: Bool
+    ) -> URL {
+        let durBucket = durationSec > 10 ? Int(round(durationSec / 4.0)) : 0
+        let rawKey = "\(Self.cacheVersion)|\(pref.rawValue)|\(sf)|\(trackId)|\(autoBackfillTranslation ? "1" : "0")|\(NativeLyricsMatcher.normalize(normTitle))|\(NativeLyricsMatcher.normalize(normArtist))|\(durBucket)"
+        return cacheFileURL(forKey: rawKey)
+    }
+
+    private struct TtmlBranchResult {
+        var ttmlResult: AutoLyricsResponse?
+        var localizedQuery: LyricSongQuery?
+        var resolvedDuration: Double
+    }
+
+    private struct ParallelPlatformBatch {
+        var bestHit: PlatformHit?
+        var neteaseTranslation: String
+        var sawInstrumental: Bool
+    }
+
+    private func buildLocalizedQuery(
+        songQuery: LyricSongQuery,
+        itunes: ItunesIdentity?
+    ) -> (localizedQuery: LyricSongQuery?, primaryQuery: LyricSongQuery, secondaryQuery: LyricSongQuery?) {
+        let locTitle = NativeLyricsCrypto.toSimplifiedChinese(itunes?.localizedTitle ?? itunes?.title ?? "")
+        let locArtist = NativeLyricsCrypto.toSimplifiedChinese(itunes?.localizedArtist ?? itunes?.artist ?? "")
+        let locAlbum = NativeLyricsCrypto.toSimplifiedChinese(itunes?.localizedAlbum ?? itunes?.album ?? "")
+        let hasLocalizedVariant = !locTitle.isEmpty && (
+            NativeLyricsMatcher.normalize(locTitle) != NativeLyricsMatcher.normalize(songQuery.title)
+            || (!locArtist.isEmpty && NativeLyricsMatcher.normalize(locArtist) != NativeLyricsMatcher.normalize(songQuery.artist))
+        )
+        let localizedQuery: LyricSongQuery? = hasLocalizedVariant
+            ? LyricSongQuery(
+                title: locTitle,
+                artist: locArtist.isEmpty ? songQuery.artist : locArtist,
+                album: locAlbum.isEmpty ? songQuery.album : locAlbum,
+                duration: songQuery.duration
+            )
+            : nil
+        let preferLocalizedFirst: Bool
+        if let lq = localizedQuery {
+            preferLocalizedFirst = (NativeLyricsMatcher.containsCjk(lq.title) || NativeLyricsMatcher.containsCjk(lq.artist))
+                && (!NativeLyricsMatcher.containsCjk(songQuery.title) || (!songQuery.artist.isEmpty && !NativeLyricsMatcher.containsCjk(songQuery.artist)))
+        } else {
+            preferLocalizedFirst = false
+        }
+        let primaryQuery = preferLocalizedFirst ? (localizedQuery ?? songQuery) : songQuery
+        let secondaryQuery = preferLocalizedFirst ? songQuery : localizedQuery
+        return (localizedQuery, primaryQuery, secondaryQuery)
+    }
+
+    private func runItunesAndTtmlBranch(
+        songQuery: LyricSongQuery,
+        sf: String,
+        pref: LyricSourcePref
+    ) async -> TtmlBranchResult {
+        let itunes = await lookupItunesTrack(song: songQuery, preferredStorefront: sf)
+        var effectiveQuery = songQuery
+        if effectiveQuery.duration <= 0, let d = itunes?.duration, d > 0 {
+            effectiveQuery.duration = d
+        }
+        let loc = buildLocalizedQuery(songQuery: effectiveQuery, itunes: itunes)
+        let appleIds = itunes?.appleMusicIds ?? []
+        let altQueries = loc.localizedQuery.map { [$0] } ?? []
+        let ttml = await fetchTtmlTierInParallel(
+            query: effectiveQuery,
+            appleIds: appleIds,
+            altQueries: altQueries,
+            pref: pref
+        )
+        return TtmlBranchResult(
+            ttmlResult: ttml,
+            localizedQuery: loc.localizedQuery,
+            resolvedDuration: effectiveQuery.duration
+        )
+    }
+
+    private func fetchTtmlTierInParallel(
+        query: LyricSongQuery,
+        appleIds: [String],
+        altQueries: [LyricSongQuery],
+        pref: LyricSourcePref
+    ) async -> AutoLyricsResponse? {
+        guard !Task.isCancelled else { return nil }
+        async let lb = fetchFromLunaBeat(query: query, appleIds: appleIds, altQueries: altQueries, pref: pref)
+        async let am = fetchFromAmLyrics(query: query, appleIds: appleIds, altQueries: altQueries, pref: pref)
+        async let amll = fetchFromAmllDb(query: query, appleIds: appleIds, pref: pref)
+        let (lbRes, amRes, amllRes) = await (lb, am, amll)
+        return lbRes ?? amRes ?? amllRes
+    }
+
+    private func fetchPlatformsInParallel(providers: [String], song: LyricSongQuery) async -> ParallelPlatformBatch {
+        await withTaskGroup(of: (String, PlatformFetchOutcome).self) { group in
+            for p in providers {
+                group.addTask {
+                    let out = await self.fetchFromPlatform(provider: p, song: song)
+                    return (p, out)
+                }
+            }
+            var best: PlatformHit?
+            var neTrans = ""
+            var sawInst = false
+            for await (provider, outcome) in group {
+                if outcome.sawInstrumental { sawInst = true }
+                if provider == "netease", !outcome.rawTranslationLrc.isEmpty {
+                    neTrans = outcome.rawTranslationLrc
+                }
+                if let hit = outcome.hit {
+                    if best == nil || hit.quality > best!.quality {
+                        best = hit
+                    }
+                }
+            }
+            return ParallelPlatformBatch(bestHit: best, neteaseTranslation: neTrans, sawInstrumental: sawInst)
+        }
+    }
+
+    private func fetchFromLrclibBest(primary: LyricSongQuery, secondary: LyricSongQuery?) async -> PlatformHit? {
+        if let hit = await fetchFromLrclib(song: primary) {
+            return hit
+        }
+        if let sec = secondary, !Task.isCancelled {
+            return await fetchFromLrclib(song: sec)
+        }
+        return nil
+    }
+
+    private func awaitWithTimeout<T: Sendable>(seconds: Double, task: Task<T, Never>) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask {
+                await task.value
+            }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            if first == nil {
+                task.cancel()
+            }
+            return first
+        }
     }
 
     func cacheStatistics() -> (lyricCount: Int, totalBytes: Int64) {
@@ -391,9 +695,14 @@ actor NativeLyricsService {
         }
         if includeIndexes {
             lunaBeatSongs = nil
+            lunaBeatByAppleId.removeAll()
+            lunaBeatByNormTitle.removeAll()
             amLyricsEntries = nil
+            amLyricsByAppleId.removeAll()
+            amLyricsByNormTitle.removeAll()
         }
         itunesCache.removeAll()
+        failedHostUntil.removeAll()
     }
 
     // MARK: - Internal Models
@@ -410,6 +719,7 @@ actor NativeLyricsService {
     private struct PlatformFetchOutcome {
         var hit: PlatformHit?
         var sawInstrumental: Bool
+        var rawTranslationLrc: String = ""
     }
 
     private struct ItunesIdentity {
@@ -532,12 +842,30 @@ actor NativeLyricsService {
         return Data(encoded.utf8)
     }
 
+    private func isHostCoolingDown(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), let until = failedHostUntil[host] else { return false }
+        if Date() < until { return true }
+        failedHostUntil.removeValue(forKey: host)
+        return false
+    }
+
+    private func recordHostTransportFailure(_ url: URL, error: Error) {
+        guard let host = url.host?.lowercased(),
+              let urlErr = error as? URLError else { return }
+        switch urlErr.code {
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed, .secureConnectionFailed:
+            failedHostUntil[host] = Date().addingTimeInterval(180)
+        default:
+            break
+        }
+    }
+
     private func requestData(
         url: URL,
         method: String = "GET",
         headers: [String: String] = [:],
         body: Data? = nil,
-        timeout: TimeInterval = 7
+        timeout: TimeInterval = 4.5
     ) async throws -> Data {
         try Task.checkCancellation()
         var req = URLRequest(url: url, timeoutInterval: timeout)
@@ -552,10 +880,20 @@ actor NativeLyricsService {
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
-        let (data, resp) = try await session.data(for: req)
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await session.data(for: req)
+        } catch {
+            recordHostTransportFailure(url, error: error)
+            throw error
+        }
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
+        }
+        if let host = url.host?.lowercased() {
+            failedHostUntil.removeValue(forKey: host)
         }
         return data
     }
@@ -565,7 +903,7 @@ actor NativeLyricsService {
         method: String = "GET",
         headers: [String: String] = [:],
         body: Data? = nil,
-        timeout: TimeInterval = 7
+        timeout: TimeInterval = 4.5
     ) async throws -> Any {
         var hdrs = headers
         if hdrs["Accept"] == nil { hdrs["Accept"] = "application/json" }
@@ -581,16 +919,37 @@ actor NativeLyricsService {
         throw URLError(.cannotParseResponse)
     }
 
-    private func fetchTextWithMirrors(_ urlStrings: [String], timeout: TimeInterval = 7) async -> String {
-        for raw in urlStrings {
-            if Task.isCancelled { return "" }
-            guard let url = URL(string: raw) else { continue }
-            if let data = try? await requestData(url: url, headers: ["User-Agent": "GlowMusic/2.5"], timeout: timeout),
+    /// 并发竞速拉取多镜像文本：首个返回有效非空内容即刻取消其余镜像，且自动跳过近期超时的失联域名
+    private func fetchTextWithMirrors(_ urlStrings: [String], timeout: TimeInterval = 3.5) async -> String {
+        let parsed = urlStrings.compactMap { URL(string: $0) }
+        guard !parsed.isEmpty else { return "" }
+        let preferred = parsed.filter { !isHostCoolingDown($0) }
+        let targets = preferred.isEmpty ? [parsed[0]] : preferred
+        if targets.count == 1 {
+            if let data = try? await requestData(url: targets[0], headers: ["User-Agent": "GlowMusic/2.6"], timeout: timeout),
                let txt = String(data: data, encoding: .utf8), !txt.isEmpty {
                 return txt
             }
+            return ""
         }
-        return ""
+        return await withTaskGroup(of: String?.self) { group in
+            for url in targets {
+                group.addTask {
+                    if let data = try? await self.requestData(url: url, headers: ["User-Agent": "GlowMusic/2.6"], timeout: timeout),
+                       let txt = String(data: data, encoding: .utf8), !txt.isEmpty {
+                        return txt
+                    }
+                    return nil
+                }
+            }
+            for await hit in group {
+                if let txt = hit, !txt.isEmpty {
+                    group.cancelAll()
+                    return txt
+                }
+            }
+            return ""
+        }
     }
 
     private func buildPlatformResponse(hit: PlatformHit, sourcePref: LyricSourcePref) -> AutoLyricsResponse {
@@ -718,16 +1077,28 @@ actor NativeLyricsService {
         var bestScore: Double = 0
         var bestMatch: (id: String, title: String, artist: String, album: String, sf: String, duration: Double)?
 
-        func runSearch(sf: (country: String, lang: String), searchTitle: String, searchArtist: String) async {
-            if Task.isCancelled { return }
+        struct SearchOutcome {
+            var scoredIds: [String: Double]
+            var bestScore: Double
+            var bestMatch: (id: String, title: String, artist: String, album: String, sf: String, duration: Double)?
+        }
+
+        func searchOneStorefront(sf: (country: String, lang: String), searchTitle: String, searchArtist: String) async -> SearchOutcome {
+            if Task.isCancelled { return SearchOutcome(scoredIds: [:], bestScore: 0, bestMatch: nil) }
             let core = NativeLyricsMatcher.coreTitle(searchTitle)
             let q = "\(core.isEmpty ? searchTitle : core) \(searchArtist)".trimmingCharacters(in: .whitespacesAndNewlines)
             guard let url = buildURL("https://itunes.apple.com/search", query: [
                 ("term", q), ("media", "music"), ("entity", "song"),
-                ("limit", "15"), ("country", sf.country), ("lang", sf.lang),
-            ]) else { return }
-            guard let root = try? await requestJSONObject(url: url, timeout: 3.2) as? [String: Any],
-                  let results = root["results"] as? [[String: Any]] else { return }
+                ("limit", "12"), ("country", sf.country), ("lang", sf.lang),
+            ]) else { return SearchOutcome(scoredIds: [:], bestScore: 0, bestMatch: nil) }
+            guard let root = try? await requestJSONObject(url: url, timeout: 2.4) as? [String: Any],
+                  let results = root["results"] as? [[String: Any]] else {
+                return SearchOutcome(scoredIds: [:], bestScore: 0, bestMatch: nil)
+            }
+
+            var localScored: [String: Double] = [:]
+            var localBestScore: Double = 0
+            var localBest: (id: String, title: String, artist: String, album: String, sf: String, duration: Double)?
 
             for (idx, cand) in results.enumerated() {
                 guard (cand["kind"] as? String) == "song",
@@ -759,19 +1130,41 @@ actor NativeLyricsService {
                 }
                 let score = tSim * 50 + aSim * 25 + albSim * 15 + durBonus + Double(max(0, 8 - idx))
                 if score >= 58 {
-                    if score > (scoredIds[id] ?? -1) { scoredIds[id] = score }
-                    if score > bestScore {
-                        bestScore = score
-                        bestMatch = (id, cTitle, cArtist, cAlbum, sf.country, cMs > 0 ? cMs / 1000.0 : song.duration)
+                    if score > (localScored[id] ?? -1) { localScored[id] = score }
+                    if score > localBestScore {
+                        localBestScore = score
+                        localBest = (id, cTitle, cArtist, cAlbum, sf.country, cMs > 0 ? cMs / 1000.0 : song.duration)
                     }
                 }
             }
+            return SearchOutcome(scoredIds: localScored, bestScore: localBestScore, bestMatch: localBest)
         }
 
-        for sf in storefronts {
-            if Task.isCancelled { break }
-            await runSearch(sf: sf, searchTitle: title, searchArtist: artist)
-            if bestScore >= 82 { break }
+        func mergeOutcome(_ out: SearchOutcome) {
+            for (k, v) in out.scoredIds {
+                if v > (scoredIds[k] ?? -1) { scoredIds[k] = v }
+            }
+            if out.bestScore > bestScore, let bm = out.bestMatch {
+                bestScore = out.bestScore
+                bestMatch = bm
+            }
+        }
+
+        // 并发查前 2 个主力区服（典型为 us+cn 或首选区+cn），将 iTunes 归一化耗时压半
+        let primaryBatch = Array(storefronts.prefix(2))
+        await withTaskGroup(of: SearchOutcome.self) { group in
+            for sf in primaryBatch {
+                group.addTask {
+                    await searchOneStorefront(sf: sf, searchTitle: title, searchArtist: artist)
+                }
+            }
+            for await out in group {
+                mergeOutcome(out)
+            }
+        }
+        if bestScore < 82 && storefronts.count > 2 && !Task.isCancelled {
+            let extra = await searchOneStorefront(sf: storefronts[2], searchTitle: title, searchArtist: artist)
+            mergeOutcome(extra)
         }
 
         var locTitle: String?
@@ -781,7 +1174,8 @@ actor NativeLyricsService {
         // 中英混排兜底（例如 "瞬 | Zheng Runze" -> 先查艺人中文名再查 CN 曲库）
         if scoredIds.isEmpty && !artist.isEmpty && !NativeLyricsMatcher.containsCjk(artist) && !Task.isCancelled {
             if let cnArtist = await resolveChineseArtistName(artist: artist), !cnArtist.isEmpty {
-                await runSearch(sf: ("cn", "zh_cn"), searchTitle: NativeLyricsCrypto.toSimplifiedChinese(title), searchArtist: cnArtist)
+                let cnOut = await searchOneStorefront(sf: ("cn", "zh_cn"), searchTitle: NativeLyricsCrypto.toSimplifiedChinese(title), searchArtist: cnArtist)
+                mergeOutcome(cnOut)
                 if let bm = bestMatch {
                     locTitle = NativeLyricsCrypto.toSimplifiedChinese(bm.title)
                     locArtist = NativeLyricsCrypto.toSimplifiedChinese(bm.artist)
@@ -864,6 +1258,47 @@ actor NativeLyricsService {
         return nil
     }
 
+    private func lookupItunesRegionForLocalization(
+        ids: [String],
+        country: String,
+        lang: String,
+        expectedVersions: Set<String>,
+        expectedDurationMs: Double
+    ) async -> (title: String, artist: String, album: String)? {
+        guard !Task.isCancelled,
+              let url = buildURL("https://itunes.apple.com/lookup", query: [
+                  ("id", ids.joined(separator: ",")), ("country", country), ("lang", lang),
+              ]),
+              let root = try? await requestJSONObject(url: url, timeout: 2.4) as? [String: Any],
+              let results = root["results"] as? [[String: Any]] else { return nil }
+
+        let songs = results.filter { ($0["kind"] as? String) == "song" && $0["trackId"] != nil }
+        guard !songs.isEmpty else { return nil }
+
+        var byId: [String: [String: Any]] = [:]
+        for s in songs {
+            if let tid = s["trackId"] { byId["\(tid)"] = s }
+        }
+        var picked: [String: Any]?
+        for id in ids {
+            guard let cand = byId[id] else { continue }
+            let cMs = (cand["trackTimeMillis"] as? Double) ?? Double(cand["trackTimeMillis"] as? Int ?? 0)
+            if expectedDurationMs > 10000 && cMs > 10000 && abs(expectedDurationMs - cMs) > 12000 { continue }
+            let cName = (cand["trackName"] as? String) ?? ""
+            if !expectedVersions.isEmpty && NativeLyricsMatcher.versionTags(cName) != expectedVersions { continue }
+            picked = cand
+            break
+        }
+        let chosen = picked ?? songs[0]
+        let lt = NativeLyricsCrypto.toSimplifiedChinese((chosen["trackName"] as? String) ?? "")
+        let la = NativeLyricsCrypto.toSimplifiedChinese((chosen["artistName"] as? String) ?? "")
+        let lAlb = NativeLyricsCrypto.toSimplifiedChinese((chosen["collectionName"] as? String) ?? "")
+        if NativeLyricsMatcher.containsCjk(lt) || NativeLyricsMatcher.containsCjk(la) {
+            return (lt, la, lAlb)
+        }
+        return nil
+    }
+
     private func localizeTrackIdsToChinese(
         orderedIds: [String],
         expectedVersions: Set<String>,
@@ -872,48 +1307,53 @@ actor NativeLyricsService {
         let ids = Array(orderedIds.prefix(6))
         guard !ids.isEmpty else { return nil }
 
-        for (country, lang) in [("cn", "zh_cn"), ("hk", "zh_cn")] {
-            if Task.isCancelled { break }
-            guard let url = buildURL("https://itunes.apple.com/lookup", query: [
-                ("id", ids.joined(separator: ",")), ("country", country), ("lang", lang),
-            ]),
-            let root = try? await requestJSONObject(url: url, timeout: 3.0) as? [String: Any],
-            let results = root["results"] as? [[String: Any]] else { continue }
-
-            let songs = results.filter { ($0["kind"] as? String) == "song" && $0["trackId"] != nil }
-            if songs.isEmpty { continue }
-
-            var byId: [String: [String: Any]] = [:]
-            for s in songs {
-                if let tid = s["trackId"] { byId["\(tid)"] = s }
-            }
-            var picked: [String: Any]?
-            for id in ids {
-                guard let cand = byId[id] else { continue }
-                let cMs = (cand["trackTimeMillis"] as? Double) ?? Double(cand["trackTimeMillis"] as? Int ?? 0)
-                if expectedDurationMs > 10000 && cMs > 10000 && abs(expectedDurationMs - cMs) > 12000 { continue }
-                let cName = (cand["trackName"] as? String) ?? ""
-                if !expectedVersions.isEmpty && NativeLyricsMatcher.versionTags(cName) != expectedVersions { continue }
-                picked = cand
-                break
-            }
-            let chosen = picked ?? songs[0]
-            let lt = NativeLyricsCrypto.toSimplifiedChinese((chosen["trackName"] as? String) ?? "")
-            let la = NativeLyricsCrypto.toSimplifiedChinese((chosen["artistName"] as? String) ?? "")
-            let lAlb = NativeLyricsCrypto.toSimplifiedChinese((chosen["collectionName"] as? String) ?? "")
-            if NativeLyricsMatcher.containsCjk(lt) || NativeLyricsMatcher.containsCjk(la) {
-                return (lt, la, lAlb)
-            }
-            if country == "cn" { return nil }
-        }
-        return nil
+        async let cnRes = lookupItunesRegionForLocalization(
+            ids: ids, country: "cn", lang: "zh_cn",
+            expectedVersions: expectedVersions, expectedDurationMs: expectedDurationMs
+        )
+        async let hkRes = lookupItunesRegionForLocalization(
+            ids: ids, country: "hk", lang: "zh_cn",
+            expectedVersions: expectedVersions, expectedDurationMs: expectedDurationMs
+        )
+        let (cn, hk) = await (cnRes, hkRes)
+        return cn ?? hk
     }
 
     // MARK: - Sources 1-3: Curated TTML Tier (LunaBeat / Zennmn am-lyrics / AMLL DB)
 
+    private func rebuildLunaBeatLookupMaps(_ songs: [LunaBeatSong]) {
+        var byId: [String: LunaBeatSong] = [:]
+        var byTitle: [String: [Int]] = [:]
+        byId.reserveCapacity(songs.count)
+        byTitle.reserveCapacity(songs.count)
+        for (idx, s) in songs.enumerated() {
+            if let ids = s.sourceIds?.appleMusicId {
+                for aid in ids where !aid.isEmpty {
+                    byId[aid] = s
+                }
+            }
+            let rawT = s.title ?? ""
+            if !rawT.isEmpty {
+                let normT = NativeLyricsMatcher.normalize(rawT)
+                if !normT.isEmpty {
+                    byTitle[normT, default: []].append(idx)
+                }
+                let coreT = NativeLyricsMatcher.normalize(NativeLyricsMatcher.coreTitle(rawT))
+                if !coreT.isEmpty && coreT != normT {
+                    byTitle[coreT, default: []].append(idx)
+                }
+            }
+        }
+        lunaBeatByAppleId = byId
+        lunaBeatByNormTitle = byTitle
+    }
+
     private func ensureLunaBeatIndex() async -> [LunaBeatSong] {
         if let cached = lunaBeatSongs, !cached.isEmpty { return cached }
         if let task = lunaBeatLoadingTask { return await task.value }
+
+        let manifestURL = URL(string: "\(Self.lunaBeatBase)api/v1/manifest.json")
+        let skipNetwork = manifestURL.map { isHostCoolingDown($0) } ?? false
 
         let task = Task<[LunaBeatSong], Never> { [cacheDir, session] in
             let fileURL = cacheDir.appendingPathComponent("lunabeat-songs.json")
@@ -925,24 +1365,30 @@ actor NativeLyricsService {
                let songs = decoded.songs, !songs.isEmpty {
                 return songs
             }
-            guard let manifestURL = URL(string: "\(Self.lunaBeatBase)api/v1/manifest.json") else { return [] }
-            var req = URLRequest(url: manifestURL, timeoutInterval: 6)
-            req.setValue("GlowMusic/2.5", forHTTPHeaderField: "User-Agent")
-            guard let (mData, mResp) = try? await session.data(for: req),
-                  (mResp as? HTTPURLResponse)?.statusCode == 200,
-                  let manifest = try? JSONDecoder().decode(LunaBeatManifest.self, from: mData),
-                  let idxPath = manifest.index,
-                  let baseV1 = URL(string: "\(Self.lunaBeatBase)api/v1/"),
-                  let songsURL = URL(string: idxPath, relativeTo: baseV1) else {
-                // 网络失败时若磁盘有过期索引，继续兜底使用
+            if skipNetwork {
                 if let data = try? Data(contentsOf: fileURL),
                    let decoded = try? JSONDecoder().decode(LunaBeatIndexFile.self, from: data) {
                     return decoded.songs ?? []
                 }
                 return []
             }
-            var sReq = URLRequest(url: songsURL, timeoutInterval: 10)
-            sReq.setValue("GlowMusic/2.5", forHTTPHeaderField: "User-Agent")
+            guard let manifestURL else { return [] }
+            var req = URLRequest(url: manifestURL, timeoutInterval: 4.0)
+            req.setValue("GlowMusic/2.6", forHTTPHeaderField: "User-Agent")
+            guard let (mData, mResp) = try? await session.data(for: req),
+                  (mResp as? HTTPURLResponse)?.statusCode == 200,
+                  let manifest = try? JSONDecoder().decode(LunaBeatManifest.self, from: mData),
+                  let idxPath = manifest.index,
+                  let baseV1 = URL(string: "\(Self.lunaBeatBase)api/v1/"),
+                  let songsURL = URL(string: idxPath, relativeTo: baseV1) else {
+                if let data = try? Data(contentsOf: fileURL),
+                   let decoded = try? JSONDecoder().decode(LunaBeatIndexFile.self, from: data) {
+                    return decoded.songs ?? []
+                }
+                return []
+            }
+            var sReq = URLRequest(url: songsURL, timeoutInterval: 7.0)
+            sReq.setValue("GlowMusic/2.6", forHTTPHeaderField: "User-Agent")
             if let (sData, sResp) = try? await session.data(for: sReq),
                (sResp as? HTTPURLResponse)?.statusCode == 200,
                let decoded = try? JSONDecoder().decode(LunaBeatIndexFile.self, from: sData),
@@ -955,7 +1401,12 @@ actor NativeLyricsService {
         lunaBeatLoadingTask = task
         let songs = await task.value
         lunaBeatLoadingTask = nil
-        if !songs.isEmpty { lunaBeatSongs = songs }
+        if !songs.isEmpty {
+            lunaBeatSongs = songs
+            rebuildLunaBeatLookupMaps(songs)
+        } else if let url = manifestURL, !skipNetwork {
+            failedHostUntil[url.host?.lowercased() ?? ""] = Date().addingTimeInterval(180)
+        }
         return songs
     }
 
@@ -968,18 +1419,29 @@ actor NativeLyricsService {
         let songs = await ensureLunaBeatIndex()
         guard !songs.isEmpty, !Task.isCancelled else { return nil }
 
-        let idSet = Set(appleIds)
+        // O(1) Apple Music ID 哈希直查
         var matched: LunaBeatSong?
-        if !idSet.isEmpty {
-            matched = songs.first { song in
-                guard let ids = song.sourceIds?.appleMusicId else { return false }
-                return ids.contains { idSet.contains($0) }
+        for aid in appleIds {
+            if let hit = lunaBeatByAppleId[aid] {
+                matched = hit
+                break
             }
         }
+        // O(1) 标准化歌名桶直查（仅对同名候选打分，耗时 <0.1ms，避免每次切歌线性扫描数千条）
         if matched == nil {
             let variants = [query] + altQueries
+            var candidateIdx = Set<Int>()
+            for q in variants {
+                let n1 = NativeLyricsMatcher.normalize(q.title)
+                if let bucket = lunaBeatByNormTitle[n1] { candidateIdx.formUnion(bucket) }
+                let n2 = NativeLyricsMatcher.normalize(NativeLyricsMatcher.coreTitle(q.title))
+                if !n2.isEmpty && n2 != n1, let bucket = lunaBeatByNormTitle[n2] {
+                    candidateIdx.formUnion(bucket)
+                }
+            }
             var bestScore: Double = 0
-            for song in songs {
+            for idx in candidateIdx {
+                let song = songs[idx]
                 var albums: [String] = []
                 if let a = song.album, !a.isEmpty { albums.append(a) }
                 if let arr = song.albums { albums.append(contentsOf: arr.filter { !$0.isEmpty }) }
@@ -1001,7 +1463,7 @@ actor NativeLyricsService {
         guard let hit = matched, let relPath = hit.path, !relPath.isEmpty,
               let base = URL(string: Self.lunaBeatBase),
               let url = URL(string: relPath, relativeTo: base) else { return nil }
-        let ttml = await fetchTextWithMirrors([url.absoluteString], timeout: 7)
+        let ttml = await fetchTextWithMirrors([url.absoluteString], timeout: 3.5)
         guard !ttml.isEmpty, ttml.contains("<p"),
               !NativeLyricsMatcher.isEffectivelyInstrumentalOrEmpty(lines: NativeLyricsMatcher.ttmlPlainLines(ttml)) else {
             return nil
@@ -1025,6 +1487,32 @@ actor NativeLyricsService {
         )
     }
 
+    private func rebuildAmLyricsLookupMaps(_ entries: [AmLyricsEntry]) {
+        var byId: [String: AmLyricsEntry] = [:]
+        var byTitle: [String: [Int]] = [:]
+        byId.reserveCapacity(entries.count)
+        byTitle.reserveCapacity(entries.count)
+        for (idx, e) in entries.enumerated() {
+            if let aid = e.appleMusicId, !aid.isEmpty { byId[aid] = e }
+            if let alts = e.alternateIds {
+                for aid in alts where !aid.isEmpty { byId[aid] = e }
+            }
+            let rawT = e.title ?? ""
+            if !rawT.isEmpty {
+                let normT = NativeLyricsMatcher.normalize(rawT)
+                if !normT.isEmpty {
+                    byTitle[normT, default: []].append(idx)
+                }
+                let coreT = NativeLyricsMatcher.normalize(NativeLyricsMatcher.coreTitle(rawT))
+                if !coreT.isEmpty && coreT != normT {
+                    byTitle[coreT, default: []].append(idx)
+                }
+            }
+        }
+        amLyricsByAppleId = byId
+        amLyricsByNormTitle = byTitle
+    }
+
     private func ensureAmLyricsIndex() async -> [AmLyricsEntry] {
         if let cached = amLyricsEntries, !cached.isEmpty { return cached }
         if let task = amLyricsLoadingTask { return await task.value }
@@ -1039,18 +1527,32 @@ actor NativeLyricsService {
                let entries = decoded.entries {
                 return entries.filter { $0.enabled != false }
             }
-            for rawUrl in Self.amLyricsIndexURLs {
-                guard let url = URL(string: rawUrl) else { continue }
-                var req = URLRequest(url: url, timeoutInterval: 7)
-                req.setValue("GlowMusic/2.5", forHTTPHeaderField: "User-Agent")
-                if let (data, resp) = try? await session.data(for: req),
-                   (resp as? HTTPURLResponse)?.statusCode == 200,
-                   let decoded = try? JSONDecoder().decode(AmLyricsIndexFile.self, from: data),
-                   let entries = decoded.entries {
-                    try? data.write(to: fileURL, options: .atomic)
-                    return entries.filter { $0.enabled != false }
+            // 并发竞速拉取 3 个 CDN 镜像，首个成功即刻取消其余镜像（不再串行等 3×7s=21s）
+            let downloaded: [AmLyricsEntry] = await withTaskGroup(of: [AmLyricsEntry]?.self) { group in
+                for rawUrl in Self.amLyricsIndexURLs {
+                    guard let url = URL(string: rawUrl) else { continue }
+                    group.addTask {
+                        var req = URLRequest(url: url, timeoutInterval: 4.5)
+                        req.setValue("GlowMusic/2.6", forHTTPHeaderField: "User-Agent")
+                        if let (data, resp) = try? await session.data(for: req),
+                           (resp as? HTTPURLResponse)?.statusCode == 200,
+                           let decoded = try? JSONDecoder().decode(AmLyricsIndexFile.self, from: data),
+                           let entries = decoded.entries {
+                            try? data.write(to: fileURL, options: .atomic)
+                            return entries.filter { $0.enabled != false }
+                        }
+                        return nil
+                    }
                 }
+                for await hit in group {
+                    if let entries = hit, !entries.isEmpty {
+                        group.cancelAll()
+                        return entries
+                    }
+                }
+                return []
             }
+            if !downloaded.isEmpty { return downloaded }
             if let data = try? Data(contentsOf: fileURL),
                let decoded = try? JSONDecoder().decode(AmLyricsIndexFile.self, from: data),
                let entries = decoded.entries {
@@ -1061,7 +1563,10 @@ actor NativeLyricsService {
         amLyricsLoadingTask = task
         let entries = await task.value
         amLyricsLoadingTask = nil
-        if !entries.isEmpty { amLyricsEntries = entries }
+        if !entries.isEmpty {
+            amLyricsEntries = entries
+            rebuildAmLyricsLookupMaps(entries)
+        }
         return entries
     }
 
@@ -1074,20 +1579,29 @@ actor NativeLyricsService {
         let entries = await ensureAmLyricsIndex()
         guard !entries.isEmpty, !Task.isCancelled else { return nil }
 
-        let idSet = Set(appleIds)
+        // O(1) Apple Music ID 哈希直查
         var matched: AmLyricsEntry?
-        if !idSet.isEmpty {
-            matched = entries.first { e in
-                var all: [String] = []
-                if let aid = e.appleMusicId { all.append(aid) }
-                if let alt = e.alternateIds { all.append(contentsOf: alt) }
-                return all.contains { idSet.contains($0) }
+        for aid in appleIds {
+            if let hit = amLyricsByAppleId[aid] {
+                matched = hit
+                break
             }
         }
+        // O(1) 标准化歌名桶直查
         if matched == nil {
             let variants = [query] + altQueries
+            var candidateIdx = Set<Int>()
+            for q in variants {
+                let n1 = NativeLyricsMatcher.normalize(q.title)
+                if let bucket = amLyricsByNormTitle[n1] { candidateIdx.formUnion(bucket) }
+                let n2 = NativeLyricsMatcher.normalize(NativeLyricsMatcher.coreTitle(q.title))
+                if !n2.isEmpty && n2 != n1, let bucket = amLyricsByNormTitle[n2] {
+                    candidateIdx.formUnion(bucket)
+                }
+            }
             var bestScore: Double = 0
-            for e in entries {
+            for idx in candidateIdx {
+                let e = entries[idx]
                 let artists = (e.artist?.isEmpty == false) ? [e.artist!] : []
                 let albums = (e.album?.isEmpty == false) ? [e.album!] : []
                 for q in variants {
@@ -1110,7 +1624,7 @@ actor NativeLyricsService {
             String(seg).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(seg)
         }.joined(separator: "/")
         let urls = Self.amLyricsRawBases.map { "\($0)\(encodedPath)" }
-        let ttml = await fetchTextWithMirrors(urls, timeout: 7)
+        let ttml = await fetchTextWithMirrors(urls, timeout: 3.5)
         guard !ttml.isEmpty, ttml.contains("<p"),
               !NativeLyricsMatcher.isEffectivelyInstrumentalOrEmpty(lines: NativeLyricsMatcher.ttmlPlainLines(ttml)) else {
             return nil
@@ -1135,31 +1649,34 @@ actor NativeLyricsService {
     }
 
     private func fetchFromAmllDb(query: LyricSongQuery, appleIds: [String], pref: LyricSourcePref) async -> AutoLyricsResponse? {
-        guard !appleIds.isEmpty, !Task.isCancelled else { return nil }
-        for aid in appleIds.prefix(2) {
-            guard aid.allSatisfy(\.isNumber) else { continue }
-            let urls = Self.amllDbBases.map { "\($0)\(aid).ttml" }
-            let ttml = await fetchTextWithMirrors(urls, timeout: 2.2)
-            if !ttml.isEmpty, ttml.contains("<p"),
-               !NativeLyricsMatcher.isEffectivelyInstrumentalOrEmpty(lines: NativeLyricsMatcher.ttmlPlainLines(ttml)) {
-                let syl = NativeLyricsMatcher.ttmlIsSyllableSynced(ttml)
-                return AutoLyricsResponse(
-                    found: true,
-                    fromCache: false,
-                    source: syl ? "AMLL TTML (直连精校逐字)" : "AMLL 同步歌词 (直连)",
-                    sourceId: "ttml",
-                    sourcePref: pref.rawValue,
-                    format: .ttml,
-                    syllableSynced: syl,
-                    translationBackfilled: false,
-                    instrumental: false,
-                    content: ttml,
-                    translationLrc: nil,
-                    matchedTitle: query.title,
-                    matchedArtist: query.artist,
-                    reason: nil
-                )
+        let validIds = appleIds.prefix(2).filter { $0.allSatisfy(\.isNumber) && !$0.isEmpty }
+        guard !validIds.isEmpty, !Task.isCancelled else { return nil }
+        var urls: [String] = []
+        for aid in validIds {
+            for base in Self.amllDbBases {
+                urls.append("\(base)\(aid).ttml")
             }
+        }
+        let ttml = await fetchTextWithMirrors(urls, timeout: 2.0)
+        if !ttml.isEmpty, ttml.contains("<p"),
+           !NativeLyricsMatcher.isEffectivelyInstrumentalOrEmpty(lines: NativeLyricsMatcher.ttmlPlainLines(ttml)) {
+            let syl = NativeLyricsMatcher.ttmlIsSyllableSynced(ttml)
+            return AutoLyricsResponse(
+                found: true,
+                fromCache: false,
+                source: syl ? "AMLL TTML (直连精校逐字)" : "AMLL 同步歌词 (直连)",
+                sourceId: "ttml",
+                sourcePref: pref.rawValue,
+                format: .ttml,
+                syllableSynced: syl,
+                translationBackfilled: false,
+                instrumental: false,
+                content: ttml,
+                translationLrc: nil,
+                matchedTitle: query.title,
+                matchedArtist: query.artist,
+                reason: nil
+            )
         }
         return nil
     }
@@ -1170,6 +1687,7 @@ actor NativeLyricsService {
         var attempted = Set<String>()
         var best: PlatformHit?
         var sawInstrumental = false
+        var bestRawTranslation = ""
 
         let plans: [LyricSearchPlan]
         if ["qq", "kugou", "netease"].contains(provider) {
@@ -1184,55 +1702,89 @@ actor NativeLyricsService {
             plans = list
         }
 
+        func evaluateCandidate(_ cand: LyricSearchCandidate, payload: RawLyricPayload?) {
+            guard let payload else { return }
+            if bestRawTranslation.isEmpty && !payload.translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                bestRawTranslation = payload.translation
+            }
+            guard let parsed = NativeLyricsMatcher.parseFallbackLyrics(
+                payload: payload,
+                songDurationSec: song.duration > 0 ? song.duration : cand.duration
+            ) else { return }
+            let prec = NativeLyricsMatcher.lyricsPrecision(parsed)
+            if prec < 2 { return }
+            if NativeLyricsMatcher.tcrrryLyricBody(parsed.data.map(\.text)).isEmpty
+                || NativeLyricsMatcher.isEffectivelyInstrumentalOrEmpty(parsedLines: parsed.data) {
+                sawInstrumental = true
+                return
+            }
+            let q = NativeLyricsMatcher.candidateQuality(parsed, matchScore: cand.matchScore)
+            if best == nil || q > best!.quality {
+                best = PlatformHit(provider: provider, candidate: cand, parsed: parsed, precision: prec, quality: q)
+            }
+        }
+
         for plan in plans {
             if Task.isCancelled { break }
             let rawResults = await searchPlatform(provider: provider, keyword: plan.query)
             if rawResults.isEmpty { continue }
 
-            let candidates = NativeLyricsMatcher.rankTcrrryCandidates(
-                song: song,
-                candidates: rawResults,
-                searchTitle: plan.title,
-                allowRankFallback: plan.includesArtist
+            let candidates = Array(
+                NativeLyricsMatcher.rankTcrrryCandidates(
+                    song: song,
+                    candidates: rawResults,
+                    searchTitle: plan.title,
+                    allowRankFallback: plan.includesArtist
+                )
+                .filter { !attempted.contains($0.id) }
+                .prefix(provider == "soda" ? 2 : 3)
             )
-            .filter { !attempted.contains($0.id) }
-            .prefix(provider == "soda" ? 3 : 4)
+            guard !candidates.isEmpty else { continue }
 
-            for cand in candidates {
-                if Task.isCancelled { break }
-                if let b = best, b.precision == 3 && !NativeLyricsMatcher.sameTcrrryRecording(b.candidate, cand) {
-                    break
+            // 先单发命中率最高的第 1 候选（约 85% 曲目单次 RTT 直接拿到完整逐字词）
+            let first = candidates[0]
+            attempted.insert(first.id)
+            let firstPayload = await fetchPlatformLyrics(provider: provider, candidate: first, songDuration: song.duration)
+            evaluateCandidate(first, payload: firstPayload)
+
+            let firstDone = best.map {
+                NativeLyricsMatcher.isRichWordHit($0.parsed)
+                    && $0.parsed.data.contains(where: { $0.translationText?.isEmpty == false })
+            } ?? false
+
+            // 仅当第 1 候选未达标时，并发拉取剩余候选 #2~#3（不再串行累加延迟）
+            if !firstDone && candidates.count > 1 && !Task.isCancelled {
+                let remaining = candidates.dropFirst().filter { cand in
+                    if let b = best, b.precision == 3 && !NativeLyricsMatcher.sameTcrrryRecording(b.candidate, cand) {
+                        return false
+                    }
+                    return true
                 }
-                attempted.insert(cand.id)
-                guard let payload = await fetchPlatformLyrics(provider: provider, candidate: cand, songDuration: song.duration) else {
-                    continue
-                }
-                guard let parsed = NativeLyricsMatcher.parseFallbackLyrics(
-                    payload: payload,
-                    songDurationSec: song.duration > 0 ? song.duration : cand.duration
-                ) else {
-                    continue
-                }
-                let prec = NativeLyricsMatcher.lyricsPrecision(parsed)
-                if prec < 2 { continue }
-                if NativeLyricsMatcher.tcrrryLyricBody(parsed.data.map(\.text)).isEmpty
-                    || NativeLyricsMatcher.isEffectivelyInstrumentalOrEmpty(parsedLines: parsed.data) {
-                    sawInstrumental = true
-                    continue
-                }
-                let q = NativeLyricsMatcher.candidateQuality(parsed, matchScore: cand.matchScore)
-                if best == nil || q > best!.quality {
-                    best = PlatformHit(provider: provider, candidate: cand, parsed: parsed, precision: prec, quality: q)
-                }
-                if let b = best, NativeLyricsMatcher.isRichWordHit(b.parsed),
-                   b.parsed.data.contains(where: { $0.translationText?.isEmpty == false }) {
-                    break
+                if !remaining.isEmpty {
+                    for c in remaining { attempted.insert(c.id) }
+                    let results: [(LyricSearchCandidate, RawLyricPayload?)] = await withTaskGroup(of: (LyricSearchCandidate, RawLyricPayload?).self) { group in
+                        for cand in remaining {
+                            group.addTask {
+                                let p = await self.fetchPlatformLyrics(provider: provider, candidate: cand, songDuration: song.duration)
+                                return (cand, p)
+                            }
+                        }
+                        var collected: [(LyricSearchCandidate, RawLyricPayload?)] = []
+                        for await pair in group {
+                            collected.append(pair)
+                        }
+                        return collected
+                    }
+                    for (cand, payload) in results {
+                        evaluateCandidate(cand, payload: payload)
+                    }
                 }
             }
+
             if let b = best, NativeLyricsMatcher.isRichWordHit(b.parsed) { break }
         }
 
-        return PlatformFetchOutcome(hit: best, sawInstrumental: sawInstrumental)
+        return PlatformFetchOutcome(hit: best, sawInstrumental: sawInstrumental, rawTranslationLrc: bestRawTranslation)
     }
 
     private func searchPlatform(provider: String, keyword: String) async -> [LyricSearchCandidate] {
@@ -1261,7 +1813,7 @@ actor NativeLyricsService {
         guard let url = buildURL("https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp", query: [
             ("format", "json"), ("p", "1"), ("n", "\(Self.searchLimit)"), ("w", keyword),
         ]),
-        let root = try? await requestJSONObject(url: url, timeout: 6) as? [String: Any],
+        let root = try? await requestJSONObject(url: url, timeout: 4.0) as? [String: Any],
         let data = root["data"] as? [String: Any],
         let songObj = data["song"] as? [String: Any],
         let list = songObj["list"] as? [[String: Any]] else { return [] }
@@ -1313,7 +1865,7 @@ actor NativeLyricsService {
                     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                 ],
                 body: body,
-                timeout: 6
+                timeout: 4.0
             ),
             let xml = NativeLyricsCrypto.decodeTextUTF8OrGBK(data),
             xml.range(of: #"<result>\s*0\s*</result>"#, options: .regularExpression) != nil,
@@ -1346,7 +1898,7 @@ actor NativeLyricsService {
               let url = buildURL("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg", query: [
                   ("songmid", candidate.id), ("format", "json"), ("nobase64", "1"), ("trans", "1"),
               ]),
-              let root = try? await requestJSONObject(url: url, timeout: 6) as? [String: Any] else {
+              let root = try? await requestJSONObject(url: url, timeout: 4.0) as? [String: Any] else {
             return nil
         }
         let lineContent = NativeLyricsCrypto.decodeEntities((root["lyric"] as? String) ?? "")
@@ -1481,7 +2033,7 @@ actor NativeLyricsService {
             ("clientver", ""), ("tag", "em"), ("filter", "2"),
             ("iscorrection", "1"), ("privilege_filter", "0"),
         ]),
-        let root = try? await requestJSONObject(url: url, timeout: 6) as? [String: Any],
+        let root = try? await requestJSONObject(url: url, timeout: 4.0) as? [String: Any],
         let data = root["data"] as? [String: Any],
         let lists = data["lists"] as? [[String: Any]] else { return [] }
 
@@ -1519,7 +2071,7 @@ actor NativeLyricsService {
             ("ver", "1"), ("client", "mobi"), ("hash", candidate.id),
             ("duration", "\(durMs)"), ("album_audio_id", candidate.albumAudioId ?? ""),
         ]),
-        let root = try? await requestJSONObject(url: url, timeout: 6) as? [String: Any],
+        let root = try? await requestJSONObject(url: url, timeout: 4.0) as? [String: Any],
         let candidates = root["candidates"] as? [[String: Any]] else { return nil }
 
         let targetSong = LyricSongQuery(title: candidate.title, artist: candidate.artist, album: candidate.album, duration: candidate.duration)
@@ -1548,7 +2100,7 @@ actor NativeLyricsService {
                 ("ver", "1"), ("client", "pc"), ("id", "\(idVal)"),
                 ("accesskey", ak), ("fmt", "krc"), ("charset", "utf8"),
             ]),
-            let dl = try? await requestJSONObject(url: dlUrl, timeout: 6) as? [String: Any],
+            let dl = try? await requestJSONObject(url: dlUrl, timeout: 4.0) as? [String: Any],
             let rawContent = dl["content"] as? String, !rawContent.isEmpty else { continue }
 
             let fmtStr = (dl["fmt"] as? String)?.lowercased() ?? ""
@@ -1588,7 +2140,7 @@ actor NativeLyricsService {
             method: "POST",
             headers: ["Content-Type": "application/x-www-form-urlencoded"],
             body: body,
-            timeout: 6
+            timeout: 4.0
         ) as? [String: Any] else {
             throw URLError(.cannotParseResponse)
         }
@@ -1607,7 +2159,7 @@ actor NativeLyricsService {
                 method: "POST",
                 headers: ["Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"],
                 body: body,
-                timeout: 6
+                timeout: 4.0
             ) as? [String: Any], (r["code"] as? Int) == 200 {
                 root = r
             }
@@ -1696,53 +2248,56 @@ actor NativeLyricsService {
         return out
     }
 
-    private func fetchNeteaseLyrics(id: String, songDuration: Double) async -> RawLyricPayload? {
-        guard id.allSatisfy(\.isNumber), !id.isEmpty else { return nil }
-        var direct: RawLyricPayload?
-        var directPrec = 0
-
-        if let url = buildURL("https://music.163.com/api/song/lyric", query: [
+    private func fetchNeteaseDirectRoot(id: String) async -> [String: Any]? {
+        guard let url = buildURL("https://music.163.com/api/song/lyric", query: [
             ("os", "pc"), ("id", id), ("lv", "-1"), ("kv", "-1"), ("tv", "-1"), ("yv", "-1"), ("rv", "-1"),
         ]),
-        let root = try? await requestJSONObject(url: url, timeout: 6) as? [String: Any],
-        (root["code"] as? Int) == 200 {
-            direct = extractNeteasePayload(root)
-            if let d = direct {
-                directPrec = NativeLyricsMatcher.lyricsPrecision(
-                    NativeLyricsMatcher.parseFallbackLyrics(payload: d, songDurationSec: songDuration)
-                )
-                if directPrec == 3 { return d }
-            }
-        }
+        let root = try? await requestJSONObject(url: url, timeout: 4.0) as? [String: Any],
+        (root["code"] as? Int) == 200 else { return nil }
+        return root
+    }
 
-        if let eapiRoot = try? await neteaseEapi(
+    private func fetchNeteaseLyrics(id: String, songDuration: Double) async -> RawLyricPayload? {
+        guard id.allSatisfy(\.isNumber), !id.isEmpty else { return nil }
+
+        // 并发请求直连与 EAPI 接口（单次 RTT 同时拿全 YRC 逐字 + 翻译，耗时减半）
+        async let directRootTask = fetchNeteaseDirectRoot(id: id)
+        async let eapiRootTask: [String: Any]? = try? await neteaseEapi(
             endpointPath: "/eapi/song/lyric/v1",
             params: ["id": id, "lv": -1, "tv": -1, "rv": -1, "yv": -1, "ytv": -1, "yrv": -1]
-        ),
-        let fallback = extractNeteasePayload(eapiRoot) {
-            let fbPrec = NativeLyricsMatcher.lyricsPrecision(
-                NativeLyricsMatcher.parseFallbackLyrics(payload: fallback, songDurationSec: songDuration)
-            )
-            let chosen: RawLyricPayload
-            if fbPrec > directPrec {
-                chosen = mergeNeteasePayloads(primary: fallback, other: direct)
-            } else if let d = direct, directPrec > 0 {
-                chosen = mergeNeteasePayloads(primary: d, other: fallback)
-            } else {
-                chosen = fallback
-            }
-            if chosen.format == "yrc",
-               !chosen.lineContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               NativeLyricsMatcher.lyricsPrecision(NativeLyricsMatcher.parseFallbackLyrics(payload: chosen, songDurationSec: songDuration)) == 0 {
-                var downgraded = chosen
-                downgraded.format = detectLyricFormat(chosen.lineContent)
-                downgraded.content = chosen.lineContent
-                downgraded.lineContent = ""
-                return downgraded
-            }
-            return chosen
+        )
+
+        let (directRoot, eapiRoot) = await (directRootTask, eapiRootTask)
+        let direct = directRoot.flatMap { extractNeteasePayload($0) }
+        let fallback = eapiRoot.flatMap { extractNeteasePayload($0) }
+
+        let directPrec = direct.map {
+            NativeLyricsMatcher.lyricsPrecision(NativeLyricsMatcher.parseFallbackLyrics(payload: $0, songDurationSec: songDuration))
+        } ?? 0
+        let fbPrec = fallback.map {
+            NativeLyricsMatcher.lyricsPrecision(NativeLyricsMatcher.parseFallbackLyrics(payload: $0, songDurationSec: songDuration))
+        } ?? 0
+
+        let chosen: RawLyricPayload?
+        if let fb = fallback, fbPrec > directPrec {
+            chosen = mergeNeteasePayloads(primary: fb, other: direct)
+        } else if let d = direct, directPrec > 0 {
+            chosen = mergeNeteasePayloads(primary: d, other: fallback)
+        } else {
+            chosen = fallback ?? direct
         }
-        return direct
+
+        guard let result = chosen else { return nil }
+        if result.format == "yrc",
+           !result.lineContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           NativeLyricsMatcher.lyricsPrecision(NativeLyricsMatcher.parseFallbackLyrics(payload: result, songDurationSec: songDuration)) == 0 {
+            var downgraded = result
+            downgraded.format = detectLyricFormat(result.lineContent)
+            downgraded.content = result.lineContent
+            downgraded.lineContent = ""
+            return downgraded
+        }
+        return result
     }
 
     // MARK: - Provider: Soda (汽水音乐)
@@ -1763,7 +2318,7 @@ actor NativeLyricsService {
             ("device_id", "2204957404565290"),
             ("_rticket", "\(Int64(Date().timeIntervalSince1970 * 1000))"),
         ]),
-        let root = try? await requestJSONObject(url: url, timeout: 6) as? [String: Any] else { return [] }
+        let root = try? await requestJSONObject(url: url, timeout: 4.0) as? [String: Any] else { return [] }
         let container = (root["data"] as? [String: Any]).flatMap { $0["result_groups"] != nil ? $0 : nil } ?? root
         guard let groups = container["result_groups"] as? [[String: Any]] else { return [] }
 
@@ -1801,7 +2356,7 @@ actor NativeLyricsService {
               let url = buildURL("https://beta-luna.douyin.com/luna/h5/seo_track", query: [
                   ("track_id", id), ("device_platform", "web"),
               ]),
-              let root = try? await requestJSONObject(url: url, timeout: 6) as? [String: Any] else { return nil }
+              let root = try? await requestJSONObject(url: url, timeout: 4.0) as? [String: Any] else { return nil }
         let dataObj = root["data"] as? [String: Any]
         let seoTrack = (root["seo_track"] as? [String: Any]) ?? (dataObj?["seo_track"] as? [String: Any])
         let lyricObj = seoTrack?["lyric"] ?? root["lyric"] ?? dataObj?["lyric"]

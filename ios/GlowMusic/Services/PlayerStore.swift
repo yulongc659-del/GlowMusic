@@ -41,6 +41,7 @@ final class PlayerStore {
     var showLyrics: Bool = false {
         didSet {
             if showLyrics != oldValue {
+                stage.setLyricsLayerVisible(showLyrics)
                 refreshIdleTimerState()
             }
         }
@@ -54,7 +55,15 @@ final class PlayerStore {
     var statusBanner: String? = nil
 
     // MARK: - Dynamic Album Artwork & Colors
-    var currentArtworkImage: UIImage?
+    var currentArtworkImage: UIImage? {
+        didSet {
+            if let img = currentArtworkImage {
+                stage.updateArtwork(img)
+            } else if currentTrack == nil {
+                stage.updateArtwork(nil)
+            }
+        }
+    }
     var currentCoverDataUrl: String?
     var albumPalette: AlbumPalette = .defaultDarkVelvet {
         didSet {
@@ -66,6 +75,8 @@ final class PlayerStore {
     var engineConfig: EngineConfig = .default
     var lyricOffsetSec: Double = 0.0
     var manualGlowBackup: [String: [ManualGlowMark]] = [:]
+    /// 单曲繁简转换偏好（按 track.canonicalKey 独立持久化，默认保持原样）
+    var trackChineseScriptModes: [String: ChineseScriptMode] = [:]
 
     // MARK: - Bridge & Settings
     var bridgeBaseURL: String
@@ -112,6 +123,7 @@ final class PlayerStore {
     private let offsetKey = "glowmusic.lyricOffset.v1"
     private let translationKey = "glowmusic.showTranslation.v1"
     private let manualGlowKey = "glowmusic.manualGlowBackup.v1"
+    private let trackChineseScriptKey = "glowmusic.trackChineseScript.v1"
     private let searchHistoryKey = "glowmusic.searchHistory.v1"
     private let lyricEngineModeKey = "glowmusic.lyricEngineMode.v1"
     private let stageRendererBackendKey = "glowmusic.stageRendererBackend.v1"
@@ -148,6 +160,10 @@ final class PlayerStore {
     // MARK: - Startup & Bridge / Native Refresh
 
     func bootstrap() async {
+        // 启动即静默预热 TTML 词库索引到内存与 O(1) 哈希表，加速后续首次搜词
+        Task(priority: .utility) {
+            await NativeLyricsService.shared.prewarmIndexes()
+        }
         // 并发检测 Bridge、加载曲库并静默修复历史缺失/失效的 Apple Music 收藏封面
         async let healthTask: Void = refreshBridgeHealthAndSettings()
         async let catalogTask: Void = loadCatalogAndCharts()
@@ -631,6 +647,7 @@ final class PlayerStore {
                     sourcePref: pref,
                     storefront: sf,
                     autoBackfillTranslation: backfill,
+                    deferTranslationBackfill: true,
                     force: force
                 )
             } else {
@@ -659,6 +676,7 @@ final class PlayerStore {
                         sourcePref: pref,
                         storefront: sf,
                         autoBackfillTranslation: backfill,
+                        deferTranslationBackfill: true,
                         force: force
                     )
                     if nativeRes.found || resolved == nil {
@@ -683,6 +701,28 @@ final class PlayerStore {
                 pushTrackToStage(track: track, format: fmt, content: content, translation: res.translationLrc, coverDataUrl: currentCoverDataUrl)
                 // 歌词就绪瞬间用实时真实音频时钟（及真实出声状态）硬锁相，避免歌词晚到或音频尚在缓冲时错拍
                 sendClockSnapshotToStage(discontinuity: true)
+
+                // 两阶段无阻塞翻译补全：外文逐字词已先一步上屏，后台静默抓网易云中文译文并平滑挂载
+                if backfill && res.fromCache != true {
+                    if let updated = await NativeLyricsService.shared.backfillTranslationIfNeeded(
+                        response: res,
+                        track: track,
+                        sourcePref: pref,
+                        storefront: sf,
+                        autoBackfillTranslation: backfill
+                    ),
+                    !Task.isCancelled,
+                    currentTrack?.canonicalKey == track.canonicalKey,
+                    let newContent = updated.content, !newContent.isEmpty {
+                        let newFmt = updated.format ?? fmt
+                        currentLyricFormat = newFmt
+                        currentLyricContent = newContent
+                        currentTranslationLrc = updated.translationLrc
+                        lyricSourceLabel = updated.source ?? lyricSourceLabel
+                        lyricStatusText = updated.syllableSynced == true ? "逐字同步 · \(lyricSourceLabel)" : "逐行同步 · \(lyricSourceLabel)"
+                        pushTrackToStage(track: track, format: newFmt, content: newContent, translation: updated.translationLrc, coverDataUrl: currentCoverDataUrl)
+                    }
+                }
             } else if res.instrumental == true {
                 lyricStatusText = "纯音乐，请欣赏"
                 lyricSourceLabel = "纯音乐"
@@ -705,6 +745,9 @@ final class PlayerStore {
             withAnimation(.easeInOut(duration: 0.55)) {
                 self.currentArtworkImage = result.image
                 self.albumPalette = result.palette
+            }
+            if result.image == nil {
+                self.stage.updateArtwork(nil)
             }
             self.currentCoverDataUrl = result.dataUrl
             // 同步把高清封面 dataUrl 补发给 Codex 舞台（保留播放时钟）
@@ -868,6 +911,41 @@ final class PlayerStore {
         }
     }
 
+    func chineseScriptMode(for track: TrackItem?) -> ChineseScriptMode {
+        guard let key = track?.canonicalKey, !key.isEmpty else { return .original }
+        return trackChineseScriptModes[key] ?? .original
+    }
+
+    func setChineseScriptMode(_ mode: ChineseScriptMode, for track: TrackItem) {
+        let key = track.canonicalKey
+        guard !key.isEmpty else { return }
+        if mode == .original {
+            trackChineseScriptModes.removeValue(forKey: key)
+        } else {
+            trackChineseScriptModes[key] = mode
+        }
+        persistTrackChineseScriptModes()
+
+        if currentTrack?.canonicalKey == key {
+            pushTrackToStage(
+                track: currentTrack ?? track,
+                format: currentLyricFormat,
+                content: currentLyricContent,
+                translation: currentTranslationLrc,
+                coverDataUrl: currentCoverDataUrl
+            )
+            syncNowPlayingMetadata()
+        }
+    }
+
+    func displayTitle(for track: TrackItem) -> String {
+        NativeLyricsCrypto.convertChineseScript(track.title, mode: chineseScriptMode(for: track), protectJapanese: true)
+    }
+
+    func displayArtist(for track: TrackItem) -> String {
+        NativeLyricsCrypto.convertChineseScript(track.artist, mode: chineseScriptMode(for: track), protectJapanese: true)
+    }
+
     func setLyricEngineMode(_ mode: LyricEngineMode) {
         lyricEngineMode = mode
         defaults.set(mode.rawValue, forKey: lyricEngineModeKey)
@@ -877,6 +955,11 @@ final class PlayerStore {
         stageRendererBackend = backend
         defaults.set(backend.rawValue, forKey: stageRendererBackendKey)
         stage.setBackend(backend)
+        stage.setLyricsLayerVisible(showLyrics)
+        if let img = currentArtworkImage {
+            stage.updateArtwork(img, immediate: true)
+        }
+        setStageVisualVisible(shouldStageVisualBeActive)
     }
 
     func setStageRenderProfile(_ profile: StageRenderProfile) {
@@ -949,6 +1032,12 @@ final class PlayerStore {
     }
 
     // MARK: - Stage Visual Lifecycle & Options
+
+    /// 原生 Metal 引擎在播放页展开期间统一承担封面模式与歌词模式背景，WebGL2 兼容模式仅在歌词模式运行
+    var shouldStageVisualBeActive: Bool {
+        guard isAppForeground, isPlayerExpanded else { return false }
+        return stageRendererBackend == .metal ? true : showLyrics
+    }
 
     func setStageVisualVisible(_ visible: Bool) {
         let shouldPause = !visible
@@ -1353,8 +1442,9 @@ final class PlayerStore {
             }
 
             let now = CACurrentMediaTime()
-            // 仅当歌词舞台可见且用户未在拖动进度条时才做周期校准，避免收起/封面态唤醒 WKWebView 或拖动时抢回歌词进度
-            if !self.lastStageVisualPaused && !self.isUserScrubbing && self.audio.isClockAdvancing && now - self.lastCalibrationSentAt >= 1.5 {
+            // 仅当歌词舞台可见且用户未在拖动进度条时才做周期校准（Metal 进程内同步零开销，0.5s 校准彻底杜绝微漂移）
+            let calInterval: Double = (self.stage.backend == .metal) ? 0.50 : 1.20
+            if !self.lastStageVisualPaused && !self.isUserScrubbing && self.audio.isClockAdvancing && now - self.lastCalibrationSentAt >= calInterval {
                 self.sendClockSnapshotToStage(discontinuity: false)
             }
         }
@@ -1415,7 +1505,7 @@ final class PlayerStore {
 
             if !isSameSong {
                 self.isPlayingAppQueue = false
-                self.audio.adoptSystemAppleMusicControl()
+                self.audio.adoptSystemAppleMusicControl(snapshot: snap)
                 // 切歌瞬间清空上一首封面与背景数据，防止 MiniPlayer 残留旧曲（如 GLOW）封面
                 self.currentArtworkImage = nil
                 self.currentCoverDataUrl = nil
@@ -1528,7 +1618,7 @@ final class PlayerStore {
                 if stateFlipped {
                     self.refreshSystemPollingProfile()
                 }
-                if !self.isUserScrubbing && !inSeekGrace && (stateFlipped || jumped || (!self.lastStageVisualPaused && snap.isPlaying && now - self.lastCalibrationSentAt >= 1.2)) {
+                if !self.isUserScrubbing && !inSeekGrace && (stateFlipped || jumped || (!self.lastStageVisualPaused && snap.isPlaying && now - self.lastCalibrationSentAt >= 0.65)) {
                     self.sendClockSnapshotToStage(discontinuity: jumped)
                 }
             }
@@ -1540,14 +1630,19 @@ final class PlayerStore {
             guard let self else { return }
             self.stageReady = true
             self.stageErrorCode = nil
+            self.stage.setLyricsLayerVisible(self.showLyrics)
+            if let img = self.currentArtworkImage {
+                self.stage.updateArtwork(img, immediate: true)
+            }
+            let active = self.shouldStageVisualBeActive
             self.stage.updateOptions([
                 "showTranslation": self.showTranslation,
                 "lyricOffsetSec": self.lyricOffsetSec,
                 "config": self.engineConfig.toBridgeDictionary(),
-                "pausedVisual": !(self.isPlayerExpanded && self.showLyrics),
+                "pausedVisual": !active,
                 "manualGlowBackup": self.serializedManualGlowDictionary(),
             ])
-            self.lastStageVisualPaused = !(self.isPlayerExpanded && self.showLyrics)
+            self.lastStageVisualPaused = !active
         }
 
         stage.onSeek = { [weak self] pos, trackKey in
@@ -1589,17 +1684,19 @@ final class PlayerStore {
         translation: String?,
         coverDataUrl: String?
     ) {
+        let scriptMode = chineseScriptMode(for: track)
         stage.loadTrack(
             id: track.id,
-            title: track.title,
-            artist: track.artist,
-            album: track.album,
+            title: displayTitle(for: track),
+            artist: displayArtist(for: track),
+            album: NativeLyricsCrypto.convertChineseScript(track.album, mode: scriptMode, protectJapanese: true),
             durationSec: max(1, track.durationSec),
             coverDataUrl: coverDataUrl,
             lyricFormat: format,
             lyricContent: content,
             translationLrc: translation,
-            manualGlowTrackKey: track.manualGlowTrackKey
+            manualGlowTrackKey: track.manualGlowTrackKey,
+            chineseScriptMode: scriptMode
         )
     }
 
@@ -1629,10 +1726,11 @@ final class PlayerStore {
 
     private func syncNowPlayingMetadata() {
         guard let track = currentTrack else { return }
+        let scriptMode = chineseScriptMode(for: track)
         audio.updateNowPlayingInfo(
-            title: track.title,
-            artist: track.artist,
-            album: track.album,
+            title: displayTitle(for: track),
+            artist: displayArtist(for: track),
+            album: NativeLyricsCrypto.convertChineseScript(track.album, mode: scriptMode, protectJapanese: true),
             duration: durationSec,
             elapsed: currentTimeSec,
             playing: isPlaying,
@@ -1798,6 +1896,16 @@ final class PlayerStore {
             manualGlowBackup = migrated
             stage.updateManualGlowMarks(manualGlowBackup)
             if didChange { persistManualGlowBackup() }
+        }
+        if let scriptData = defaults.data(forKey: trackChineseScriptKey),
+           let decoded = try? JSONDecoder().decode([String: ChineseScriptMode].self, from: scriptData) {
+            trackChineseScriptModes = decoded.filter { $0.value != .original }
+        }
+    }
+
+    private func persistTrackChineseScriptModes() {
+        if let data = try? JSONEncoder().encode(trackChineseScriptModes) {
+            defaults.set(data, forKey: trackChineseScriptKey)
         }
     }
 

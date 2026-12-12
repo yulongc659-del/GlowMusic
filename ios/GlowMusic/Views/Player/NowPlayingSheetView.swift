@@ -96,17 +96,21 @@ struct NowPlayingSheetView: View {
                         let topBarHitHeight = compactArtY + compactArtSide + 8
 
                         ZStack {
-                            // 底层：专辑封面动态取色 6 色流体背景（仅前台封面播放态流动；进入歌词模式/暂停/退后台自动停止重绘，杜绝双流体烧 GPU）
-                            FluidAlbumBackgroundView(
-                                palette: player.albumPalette,
-                                isAnimating: !player.showLyrics && player.isPlaying && player.isAppForeground
-                            )
+                            // WebGL2 兼容模式兜底封面背景；原生 Metal 模式下封面与歌词完全共用同一层真实封面流体背景（零跳变、省双倍 GPU）
+                            if player.stageRendererBackend != .metal {
+                                FluidAlbumBackgroundView(
+                                    palette: player.albumPalette,
+                                    artworkImage: player.currentArtworkImage,
+                                    isAnimating: !player.showLyrics && player.isPlaying && player.isAppForeground
+                                )
+                            }
 
-                            // 中层：原生 Metal 120Hz（默认） / WebGL2 兼容逐字歌词舞台（不透明直通硬件合成，单实例保活零重载；
-                            // 顶部/底部歌词柔化避让直接由着色器内置 edgeMask 零开销完成）
+                            // 统一全屏舞台：
+                            // - Metal 模式：常驻 1.0 不透明承担原版真实封面流体背景（封面模式 30fps 跳过字形，歌词模式 120Hz 平滑淡入歌词）
+                            // - WebGL2 模式：仅在歌词模式淡入显示
                             LyricStageWebView(controller: player.stage, backend: player.stageRendererBackend)
                                 .frame(width: screenW, height: screenH)
-                                .opacity(player.showLyrics ? 1.0 : 0.0)
+                                .opacity((player.stageRendererBackend == .metal || player.showLyrics) ? 1.0 : 0.0)
                                 .allowsHitTesting(player.showLyrics)
                                 .animation(.easeInOut(duration: 0.28), value: player.showLyrics)
 
@@ -193,11 +197,11 @@ struct NowPlayingSheetView: View {
                                     // 单一常驻歌名 + 歌手 + ★ / … 抬头行（文字使用纯 GPU scale 缩放，杜绝重影与折行抖动）
                                     HStack(alignment: .center, spacing: 8) {
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(track.title)
+                                            Text(player.displayTitle(for: track))
                                                 .font(.system(size: 20, weight: .bold))
                                                 .foregroundStyle(.white)
                                                 .lineLimit(1)
-                                            Text(track.artist)
+                                            Text(player.displayArtist(for: track))
                                                 .font(.system(size: 17))
                                                 .foregroundStyle(.white.opacity(0.70))
                                                 .lineLimit(1)
@@ -248,7 +252,8 @@ struct NowPlayingSheetView: View {
                     lyricOverlayAlpha = 1.0
                     hasSettledEntrance = false
                     wireCanvasTapInteraction()
-                    player.setStageVisualVisible(player.showLyrics)
+                    player.stage.setLyricsLayerVisible(player.showLyrics)
+                    player.setStageVisualVisible(player.shouldStageVisualBeActive)
                     syncStageLayoutInsets()
                     refreshAutoHideState()
                     withAnimation(.spring(duration: 0.58, bounce: 0.06)) {
@@ -285,7 +290,7 @@ struct NowPlayingSheetView: View {
                     }
                 }
                 .onChange(of: player.showLyrics) { _, lyricsOn in
-                    player.setStageVisualVisible(lyricsOn)
+                    player.setStageVisualVisible(player.shouldStageVisualBeActive)
                     if !lyricsOn {
                         cancelAutoHideTask()
                         overlayUnmountTask?.cancel()
@@ -434,10 +439,28 @@ struct NowPlayingSheetView: View {
             .accessibilityLabel(fav ? "取消收藏" : "收藏歌曲")
 
             Menu {
+                let scriptMode = player.chineseScriptMode(for: track)
+
                 Button {
                     showManualGlowSheet = true
                 } label: {
                     Label("手动长音特效...", systemImage: "sparkles")
+                }
+
+                Menu {
+                    ForEach(ChineseScriptMode.allCases) { mode in
+                        Button {
+                            player.setChineseScriptMode(mode, for: track)
+                            revealControlsAndResetTimer()
+                        } label: {
+                            Label(
+                                mode.label,
+                                systemImage: scriptMode == mode ? "checkmark" : "character.book.closed"
+                            )
+                        }
+                    }
+                } label: {
+                    Label("繁简转换（当前：\(scriptMode.shortLabel)）", systemImage: "character.textbox")
                 }
 
                 Divider()
