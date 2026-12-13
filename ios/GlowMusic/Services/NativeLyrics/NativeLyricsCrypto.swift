@@ -56,6 +56,106 @@ enum NativeLyricsCrypto {
         }
     }
 
+    @inline(__always)
+    private static func isCJKHanScalar(_ scalar: UnicodeScalar) -> Bool {
+        (0x3400...0x9FFF).contains(scalar.value) || (0xF900...0xFAFF).contains(scalar.value)
+    }
+
+    /// 剥离 TTML/LRC/QRC/KRC/YRC 标签与时间戳，提取纯文本用于繁简识别
+    private static func extractPlainLyricSample(_ raw: String, isTtml: Bool) -> String {
+        guard !raw.isEmpty else { return "" }
+        var text = raw
+        if isTtml || text.contains("<tt") || text.contains("</p>") {
+            text = text.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+            text = decodeEntities(text)
+        } else {
+            text = text.replacingOccurrences(of: #"\[[^\]]*\]"#, with: " ", options: .regularExpression)
+            text = text.replacingOccurrences(of: #"<[^>]*>"#, with: "", options: .regularExpression)
+            text = text.replacingOccurrences(of: #"\(\d+,\d+(?:,\d+)?\)"#, with: "", options: .regularExpression)
+        }
+        return text
+    }
+
+    /// 自动检测默认歌词（含中文翻译，日文原词自动跳过仅检翻译）与曲目标题的繁简形态
+    static func detectDefaultChineseScript(
+        lyricContent: String,
+        format: LyricFormat,
+        translationLrc: String?,
+        fallbackMetadata: String = ""
+    ) -> DetectedChineseScript {
+        var chunks: [String] = []
+        let mainPlain = extractPlainLyricSample(lyricContent, isTtml: format == .ttml)
+        if !mainPlain.isEmpty && !containsJapaneseKana(mainPlain) {
+            chunks.append(mainPlain)
+        }
+        if let trans = translationLrc, !trans.isEmpty {
+            let transPlain = extractPlainLyricSample(trans, isTtml: false)
+            if !transPlain.isEmpty && !containsJapaneseKana(transPlain) {
+                chunks.append(transPlain)
+            }
+        }
+
+        let joinedLyrics = chunks.joined(separator: "\n")
+        let source: String
+        if joinedLyrics.unicodeScalars.contains(where: isCJKHanScalar) {
+            source = joinedLyrics
+        } else if !fallbackMetadata.isEmpty,
+                  !containsJapaneseKana(fallbackMetadata),
+                  fallbackMetadata.unicodeScalars.contains(where: isCJKHanScalar) {
+            source = fallbackMetadata
+        } else {
+            return .none
+        }
+
+        // 取前 ~800 个非空白字符作语义样本（保留词组上下文同时保证亚毫秒级开销）
+        var sample = ""
+        sample.reserveCapacity(820)
+        var nonSpaceCount = 0
+        for ch in source {
+            if ch.isNewline {
+                if !sample.isEmpty && sample.last != " " {
+                    sample.append(" ")
+                }
+                continue
+            }
+            sample.append(ch)
+            if !ch.isWhitespace {
+                nonSpaceCount += 1
+                if nonSpaceCount >= 800 { break }
+            }
+        }
+
+        let simplified = toSimplifiedChinese(sample)
+        let traditional = toTraditionalChinese(sample)
+        let origChars = Array(sample)
+        let simpChars = Array(simplified)
+        let tradChars = Array(traditional)
+
+        var tradMarkers = 0
+        var simpMarkers = 0
+        let countSimp = min(origChars.count, simpChars.count)
+        for i in 0..<countSimp {
+            let ch = origChars[i]
+            guard ch.unicodeScalars.contains(where: isCJKHanScalar) else { continue }
+            if ch != simpChars[i] {
+                tradMarkers += 1
+            }
+        }
+        let countTrad = min(origChars.count, tradChars.count)
+        for i in 0..<countTrad {
+            let ch = origChars[i]
+            guard ch.unicodeScalars.contains(where: isCJKHanScalar) else { continue }
+            if ch != tradChars[i] {
+                simpMarkers += 1
+            }
+        }
+
+        if tradMarkers > simpMarkers {
+            return .traditional
+        }
+        return .simplified
+    }
+
     /// 仅转换 TTML XML 标签之外的纯文本节点（保留全部 XML 标签、属性与时间戳，供 WebGL2 兼容后端使用）
     static func convertTtmlTextNodes(_ xml: String, mode: ChineseScriptMode) -> String {
         guard mode != .original, !xml.isEmpty else { return xml }

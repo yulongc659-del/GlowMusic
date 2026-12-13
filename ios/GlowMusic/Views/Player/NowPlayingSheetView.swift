@@ -439,28 +439,19 @@ struct NowPlayingSheetView: View {
             .accessibilityLabel(fav ? "取消收藏" : "收藏歌曲")
 
             Menu {
-                let scriptMode = player.chineseScriptMode(for: track)
-
                 Button {
                     showManualGlowSheet = true
                 } label: {
                     Label("手动长音特效...", systemImage: "sparkles")
                 }
 
-                Menu {
-                    ForEach(ChineseScriptMode.allCases) { mode in
-                        Button {
-                            player.setChineseScriptMode(mode, for: track)
-                            revealControlsAndResetTimer()
-                        } label: {
-                            Label(
-                                mode.label,
-                                systemImage: scriptMode == mode ? "checkmark" : "character.book.closed"
-                            )
-                        }
+                if let scriptAction = player.chineseScriptToggleAction(for: track) {
+                    Button {
+                        player.setChineseScriptMode(scriptAction.targetMode, for: track)
+                        revealControlsAndResetTimer()
+                    } label: {
+                        Label(scriptAction.title, systemImage: "character.textbox")
                     }
-                } label: {
-                    Label("繁简转换（当前：\(scriptMode.shortLabel)）", systemImage: "character.textbox")
                 }
 
                 Divider()

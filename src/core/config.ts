@@ -1,21 +1,21 @@
 export type ZhTriggerMode = 'unit' | 'phrase' | 'char';
 
-export const LONG_NOTE_CHARACTER_LIMITS = { zh: 6, en: 7, other: 6 } as const;
+export const LONG_NOTE_CHARACTER_LIMITS = { zh: 7, en: 7, other: 7 } as const;
 export const MIN_ENGLISH_LONG_NOTE_DURATION_SEC = 0.50;
 export const LYRIC_SWEEP_FEATHER_EM = 0.55;
 export const ORDINARY_LYRIC_LIFT = {
-  heightEm: 0.042,
-  maxHeightPx: 1.2,
-  baseRiseSec: 0.60,
-  syllableDurationWeight: 0.65,
-  maxShortNoteRiseSec: 0.95,
+  heightEm: 0.056,
+  maxHeightPx: 2.0,
+  baseRiseSec: 0.55,
+  syllableDurationWeight: 0.55,
+  maxShortNoteRiseSec: 0.90,
 };
 
 export const LONG_NOTE_MOTION = {
-  maxScale: 1.14,
+  maxScale: 1.24,
   deformationDelaySec: 0.08,
-  maxRiseSec: 1.40,
-  maxRecoverySec: 2.00,
+  maxRiseSec: 5.00,
+  maxRecoverySec: 3.00,
   risePerGlyphSec: 0.12,
   recoveryPerGlyphSec: 0.25,
   edgeExpansionLimitPx: 4.5,
@@ -96,9 +96,9 @@ export interface FluidVelvetPreset {
 }
 
 export const FLUID_VELVET_PRESETS: readonly FluidVelvetPreset[] = [
-  { id: 'velvet', label: '原版暗丝绒', scrimStrength: 0.54, bgSaturation: 0.72, bgDepthContrast: 1.06 },
-  { id: 'midnight', label: '极夜深邃', scrimStrength: 0.74, bgSaturation: 0.52, bgDepthContrast: 1.18 },
-  { id: 'vivid', label: '鲜活流光', scrimStrength: 0.28, bgSaturation: 1.05, bgDepthContrast: 0.96 },
+  { id: 'velvet', label: '原版流光', scrimStrength: 0.22, bgSaturation: 1.00, bgDepthContrast: 1.04 },
+  { id: 'vivid', label: '鲜活绚丽', scrimStrength: 0.06, bgSaturation: 1.22, bgDepthContrast: 0.94 },
+  { id: 'midnight', label: '极夜暗丝绒', scrimStrength: 0.52, bgSaturation: 0.80, bgDepthContrast: 1.14 },
 ];
 
 export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
@@ -107,28 +107,28 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   enWordDurationSec: 1.0,
 
   zhTriggerMode: 'unit',
-  longNoteScale: 1.12,
-  longNoteRiseSec: 1.40,
-  longNoteRecoverySec: 2.00,
-  longNoteExpansionStrength: 1,
-  longNoteLiftStrength: 1,
-  longNoteShiftStrength: 1,
-  lensSigma: 2.0,
-  releaseTailSec: 1.25,
-  unitReleaseSec: 0.60,
+  longNoteScale: 1.14,
+  longNoteRiseSec: 3.00,
+  longNoteRecoverySec: 1.00,
+  longNoteExpansionStrength: 1.00,
+  longNoteLiftStrength: 1.05,
+  longNoteShiftStrength: 1.00,
+  lensSigma: 1.00,
+  releaseTailSec: 2.00,
+  unitReleaseSec: 1.00,
 
-  bloomIntensity: 1.10,
-  bloomRadius: 0.40,
-  bloomTintMix: 1.0,
+  bloomIntensity: 0.50,
+  bloomRadius: 5.0,
+  bloomTintMix: 0.0,
 
   springStiffness: 175,
   springDamping: 26.2, // zeta = 0.99 (critically damped, zero bounce)
   lineCascadeDelayMs: 22,
 
   maxDofBlurPx: 5.5,
-  scrimStrength: 0.54,
-  bgSaturation: 0.72,
-  bgDepthContrast: 1.06,
+  scrimStrength: 0.22,
+  bgSaturation: 1.00,
+  bgDepthContrast: 1.04,
 
   synthAudioEnabled: true,
 };

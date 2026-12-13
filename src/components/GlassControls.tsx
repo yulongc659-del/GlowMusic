@@ -26,6 +26,11 @@ import {
 } from 'lucide-react';
 import { FLUID_VELVET_PRESETS, type EngineConfig } from '../core/config';
 import {
+  scriptModeShortLabel,
+  scriptModeTooltip,
+  type ChineseScriptMode,
+} from '../core/lyrics/chineseScript';
+import {
   LYRIC_SOURCE_OPTIONS,
   type LiveSyncStatus,
   type LyricSourcePref,
@@ -73,6 +78,8 @@ interface GlassControlsProps {
   onCycleRepeat: () => void;
   onToggleQueue: () => void;
   onToggleTranslation: () => void;
+  chineseScriptMode?: ChineseScriptMode;
+  onCycleChineseScript?: () => void;
   onToggleLiveSync: () => void;
   onChangeLyricOffset: (offsetSec: number) => void;
   onChangeLyricSourcePref?: (pref: LyricSourcePref) => void;
@@ -148,6 +155,8 @@ export const GlassControls = React.memo(
         onCycleRepeat,
         onToggleQueue,
         onToggleTranslation,
+        chineseScriptMode = 'original',
+        onCycleChineseScript,
         onToggleLiveSync,
         onChangeLyricOffset,
         onChangeLyricSourcePref,
@@ -909,6 +918,20 @@ export const GlassControls = React.memo(
                     <span>译</span>
                   </button>
 
+                  {onCycleChineseScript && (
+                    <button
+                      type="button"
+                      className={`dual-pill-chip ${chineseScriptMode !== 'original' ? 'active' : ''}`}
+                      onClick={() => {
+                        onUserActivity();
+                        onCycleChineseScript();
+                      }}
+                      title={scriptModeTooltip(chineseScriptMode)}
+                    >
+                      <span>{scriptModeShortLabel(chineseScriptMode)}</span>
+                    </button>
+                  )}
+
                   {onChangeLyricSourcePref && (
                     <button
                       type="button"
@@ -1244,6 +1267,20 @@ export const GlassControls = React.memo(
                   >
                     <Languages size={17} />
                   </button>
+                  {onCycleChineseScript && (
+                    <button
+                      type="button"
+                      className={`am-aux-btn ${chineseScriptMode !== 'original' ? 'active' : ''}`}
+                      onClick={() => {
+                        onUserActivity();
+                        onCycleChineseScript();
+                      }}
+                      title={scriptModeTooltip(chineseScriptMode)}
+                      style={{ fontSize: 13, fontWeight: 700 }}
+                    >
+                      {scriptModeShortLabel(chineseScriptMode)}
+                    </button>
+                  )}
                 </div>
 
                 <div className="am-transport-center">

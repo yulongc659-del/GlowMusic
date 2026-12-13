@@ -197,6 +197,8 @@ final class MetalLyricRenderer {
         let sweep: MetalLyricSweep
         var ordinaryLiftUnits: [OrdinaryLiftUnit]
         var hasActiveOrdinaryLift: Bool = false
+        var longNoteLiftReturnSpring = MetalOrdinaryLiftSpring()
+        var wasLineSelectedForLift: Bool = false
         let transFontSize: Double
         let transChars: [LaidOutTransChar]
         var unitList: [MetalLongNoteUnit] = []
@@ -1466,7 +1468,7 @@ final class MetalLyricRenderer {
         let widescreen = stageLayout.widescreen
         let hasPrev = interlude.previousLineIndex >= 0
         let gapPx: Double = hasPrev
-            ? (widescreen ? 40.0 : 32.0) * smoothstep01(elapsed / Self.interludeOpenSec) * smoothstep01(remaining / Self.interludeCloseSec)
+            ? (widescreen ? 44.0 : 38.0) * smoothstep01(elapsed / Self.interludeOpenSec) * smoothstep01(remaining / Self.interludeCloseSec)
             : 0.0
 
         if gapPx > 0 {
@@ -1481,7 +1483,7 @@ final class MetalLyricRenderer {
 
         let nextY = cachedPlaybackLayout.lineYs[interlude.nextLineIndex]
         let previous: LaidOutLine? = interlude.previousLineIndex >= 0 ? laidOut[interlude.previousLineIndex] : nil
-        let dotY = previous.map { ($0.docY + $0.height + nextY) * 0.5 } ?? (nextY - (widescreen ? 54.0 : 44.0))
+        let dotY = previous.map { ($0.docY + $0.height + nextY) * 0.5 } ?? (nextY - (widescreen ? 58.0 : 48.0))
         let dotFocusY = dotY - laidOut[interlude.nextLineIndex].fontSize * 0.64
         let focusWeight = smoothstep01((elapsed - 0.14) / 0.50) * smoothstep01(remaining / Self.interludeFocusReleaseSec)
         let baseY = remaining < Self.interludeFocusReleaseSec ? nextY : (previous?.docY ?? nextY)
@@ -1545,6 +1547,8 @@ final class MetalLyricRenderer {
             item.ordinaryLiftUnits[uIdx].spring.reset()
         }
         item.hasActiveOrdinaryLift = false
+        item.longNoteLiftReturnSpring.reset()
+        item.wasLineSelectedForLift = false
     }
 
     // MARK: - 逐帧长音膨胀与防撞约束
@@ -1669,29 +1673,91 @@ final class MetalLyricRenderer {
               interlude.nextLineIndex >= 0,
               interlude.nextLineIndex < states.count else { return count }
         let nextLine = states[interlude.nextLineIndex]
+        let elapsed = max(0.0, nowSec - interlude.showStart)
+        let remaining = max(0.0, interlude.showEnd - nowSec)
         let span = max(0.01, interlude.showEnd - interlude.showStart)
-        let progress = clamp01((nowSec - interlude.showStart) / span)
-        let fadeOut = smoothstep01((interlude.showEnd - nowSec) / 0.38)
-        if fadeOut <= 0.005 { return count }
+        let progress = clamp01(elapsed / span)
 
+        // 1. 退场编排：前 35% 克制蓄力微膨（1.00 -> 1.08），后 65% 利落收束至 0
+        let exitDuration = min(0.52, span * 0.30)
+        let exitScale: Double
+        let exitAlpha: Double
+        if remaining < exitDuration {
+            let u = clamp01(1.0 - remaining / max(1e-4, exitDuration))
+            if u < 0.35 {
+                let swellT = u / 0.35
+                exitScale = 1.0 + 0.08 * sin(swellT * .pi * 0.5)
+                exitAlpha = 1.0 - 0.12 * smoothstep01((u - 0.25) / 0.10)
+            } else {
+                let shrinkT = (u - 0.35) / 0.65
+                exitScale = 1.08 * (1.0 - smoothstep01(shrinkT))
+                exitAlpha = 1.0 - smoothstep01((u - 0.25) / 0.75)
+            }
+        } else {
+            exitScale = 1.0
+            exitAlpha = 1.0
+        }
+        if exitAlpha <= 0.004 || exitScale <= 0.004 { return count }
+
+        // 2. 入场轻弹：克制微过冲弹簧（0 -> 1.02 -> 1.0）
+        let enterSpring: Double
+        if elapsed <= 0 {
+            enterSpring = 0.0
+        } else if elapsed >= 0.78 {
+            enterSpring = 1.0
+        } else {
+            let decay = exp(-8.8 * elapsed)
+            enterSpring = max(0.0, 1.0 - decay * (cos(6.4 * elapsed) + 0.85 * sin(6.4 * elapsed)))
+        }
+        let enterAlpha = smoothstep01(elapsed / 0.32)
+        if enterAlpha <= 0.004 || enterSpring <= 0.004 { return count }
+
+        // 3. 克制舒缓的呼吸脉冲 + 纯垂直微悬浮（周期 ~4.25s，零左右位移）
+        let breathEnvelope = smoothstep01(elapsed / 0.55) * smoothstep01(remaining / 0.32)
+        let breathPhase = elapsed * 1.48
+        let groupBreathScale = 1.0 + 0.032 * sin(breathPhase) * breathEnvelope
+        let groupFloatY = -0.65 * sin(breathPhase - 0.55) * breathEnvelope
+        let layoutScale = enterSpring * exitScale
+        let visualScale = layoutScale * groupBreathScale
+
+        let widescreen = stageLayout.widescreen
         let anchorY: Double
         if interlude.previousLineIndex >= 0 && interlude.previousLineIndex < states.count {
             anchorY = (states[interlude.previousLineIndex].y + laidOut[interlude.previousLineIndex].height + nextLine.y) * 0.5
         } else {
-            anchorY = nextLine.y - (stageLayout.widescreen ? 54.0 : 44.0)
+            anchorY = nextLine.y - (widescreen ? 58.0 : 48.0)
         }
+
+        let baseSize = widescreen ? 14.8 : 13.4
+        let dotSpacing = widescreen ? 25.4 : 22.8
         let startX = contentLeftPx + paddingX
+        let pivotX = startX + baseSize * 0.5
+
         var c = count
         for d in 0..<3 {
-            let fadeIn = smoothstep01((nowSec - interlude.showStart - Double(d) * 0.045) / 0.34)
-            if fadeIn <= 0.005 { continue }
-            let lit = smoothstep01((progress - Double(d) / 3.0) * 4.4)
-            let size = 11.2 * (0.79 + 0.21 * fadeIn) * (0.90 + 0.10 * fadeOut)
-            let alpha = (0.24 + 0.70 * lit) * fadeIn * fadeOut * layerAlpha
-            let x = startX + Double(d) * 21.0 + (11.2 - size) * 0.5
+            let dotEnter = smoothstep01((elapsed - Double(d) * 0.045) / 0.30)
+            if dotEnter <= 0.004 { continue }
+
+            // 4. 逐点三分段充能：未亮较小较暗 (0.78x, 0.24) -> 充能中柔和微膨 (1.055x) -> 点亮后饱满稳定 (1.00x, 0.95)
+            let localP = clamp01((progress - Double(d) / 3.0) * 3.0)
+            let lit = smoothstep01(localP)
+            let activeSwell = sin(localP * .pi)
+            let waveBreath = sin(breathPhase - Double(d) * 0.55) * breathEnvelope
+
+            let perDotScale = 0.78 + 0.22 * lit + 0.055 * activeSwell + 0.016 * waveBreath
+            let size = baseSize * max(0.0, visualScale * perDotScale)
+            if size <= 0.2 { continue }
+
+            let baseDotAlpha = min(1.0, 0.24 + 0.71 * lit + 0.03 * activeSwell + 0.018 * waveBreath)
+            let alpha = baseDotAlpha * dotEnter * enterAlpha * exitAlpha * layerAlpha
+            if alpha <= 0.004 { continue }
+
+            // 呼吸仅缩放尺寸与垂直悬浮，水平间距仅跟入场/退场，杜绝左右晃动
+            let centerX = pivotX + Double(d) * dotSpacing * layoutScale
+            let centerY = anchorY + groupFloatY + (1.0 - dotEnter) * 3.2
             c = pushInstance(
                 ptr: ptr, count: c,
-                x: x, y: anchorY - size * 0.5 + (1.0 - fadeIn) * 5.0,
+                x: centerX - size * 0.5, y: centerY - size * 0.5,
                 w: size, h: size,
                 u0: dot.inkU0, v0: dot.inkV0, u1: dot.inkU1, v1: dot.inkV1,
                 sweepEnabled: 0, baseAlpha: alpha, hiAlpha: alpha, dofLevel: 0,
@@ -1849,6 +1915,20 @@ final class MetalLyricRenderer {
                 )
                 let isOffscreen = (st.y + item.height < -90 || st.y > cssHeight + 100)
 
+                if isLineSelectedForLift {
+                    if !item.wasLineSelectedForLift && item.longNoteLiftReturnSpring.value < 1e-4 {
+                        // 正常切入新行时瞬时就位（此时长音字尚未起势，pose=(0,0) 无任何跳变，保留完整起势波浪）
+                        item.longNoteLiftReturnSpring.value = 1.0
+                        item.longNoteLiftReturnSpring.velocity = 0.0
+                    } else if item.longNoteLiftReturnSpring.value < 1.0 || abs(item.longNoteLiftReturnSpring.velocity) > 1e-4 {
+                        item.longNoteLiftReturnSpring.step(target: 1.0, dt: dtSec)
+                    }
+                } else if item.longNoteLiftReturnSpring.value > 1e-4 || abs(item.longNoteLiftReturnSpring.velocity) > 1e-4 {
+                    // 失焦或进入间奏时，与普通音节共用完全一致的 Apple (mass=1, k=14, c=7) 弹簧同步回落至 0pt
+                    item.longNoteLiftReturnSpring.step(target: 0.0, dt: dtSec)
+                }
+                item.wasLineSelectedForLift = isLineSelectedForLift
+
                 if isLineSelectedForLift || item.hasActiveOrdinaryLift {
                     var anyActive = false
                     for uIdx in item.ordinaryLiftUnits.indices {
@@ -1936,16 +2016,20 @@ final class MetalLyricRenderer {
                         var glow = 0.0
                         if let effect = ch.longNote {
                             let age = nowSec - effect.startTime
-                            let pose = MetalWordSpring.sampleGlyph(
-                                timing: effect.timing,
-                                age: age,
-                                index: effect.index,
-                                tuning: wordSpringTuning,
-                                emphasisFactor: effect.emphasisFactor
-                            )
-                            glyphScale += wordSpringTuning.scaleGain * pose.expansion
-                            shiftX = effect.stretchOffset * wordSpringTuning.shiftGain * pose.expansion
-                            liftY = pose.liftY
+                            let returnGate = item.longNoteLiftReturnSpring.value
+                            if returnGate > 1e-4 {
+                                let pose = MetalWordSpring.sampleGlyph(
+                                    timing: effect.timing,
+                                    age: age,
+                                    index: effect.index,
+                                    tuning: wordSpringTuning,
+                                    emphasisFactor: effect.emphasisFactor
+                                )
+                                let effectiveExpansion = pose.expansion * returnGate
+                                glyphScale += wordSpringTuning.scaleGain * effectiveExpansion
+                                shiftX = effect.stretchOffset * wordSpringTuning.shiftGain * effectiveExpansion
+                                liftY = pose.liftY * returnGate
+                            }
                             if showGlow {
                                 glow = MetalWordSpring.sampleGlow(
                                     timing: effect.timing,

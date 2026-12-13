@@ -157,6 +157,13 @@ enum ChineseScriptMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 自动识别当前曲目默认歌词的中文繁简形态
+enum DetectedChineseScript: Equatable {
+    case simplified
+    case traditional
+    case none
+}
+
 /// 歌词舞台渲染后端：默认原生 Swift + Metal 120Hz（ProMotion 满帧、零 WebKit 进程发热），保留 WebGL2 作同曲 A/B 对比
 enum StageRendererBackend: String, Codable, CaseIterable, Identifiable {
     case metal

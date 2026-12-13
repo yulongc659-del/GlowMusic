@@ -192,10 +192,10 @@ final class MetalGlyphAtlas {
                 key: "__DOT__",
                 special: "__DOT__",
                 req: nil,
-                bearingLeft: 10,
-                ascent: 10,
-                inkWidth: 20,
-                inkHeight: 20,
+                bearingLeft: 14,
+                ascent: 14,
+                inkWidth: 28,
+                inkHeight: 28,
                 textBounds: nil
             ),
             MeasuredGlyph(

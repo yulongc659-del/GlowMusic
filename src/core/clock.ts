@@ -659,8 +659,11 @@ export class PlaybackClock {
   /**
    * Lyric render time with optional user offset applied (for fine-tuning external lyrics).
    */
+  // 对齐 Apple Music (iOS 26.1) 逐字歌词原生提前量 +0.10s（仅作用于歌词渲染时间，不影响进度条）
+  private static readonly NATIVE_LYRIC_LEAD_SEC = 0.10;
+
   public getTime(nowPerfMs = performance.now()): number {
-    return Math.max(0, this.getRawTime(nowPerfMs) + this.timeOffsetSec);
+    return Math.max(0, this.getRawTime(nowPerfMs) + this.timeOffsetSec + PlaybackClock.NATIVE_LYRIC_LEAD_SEC);
   }
 
   private teardownAudio(): void {

@@ -1,116 +1,80 @@
 #version 300 es
-precision mediump float;
+precision highp float;
 
-in highp vec2 vUv;
+in vec2 vUv;
 out vec4 fragColor;
 
-uniform highp float uTime;
-uniform highp vec2 uResolution;
-uniform highp vec3 uColors[6]; // Linear RGB, precomputed on the CPU.
-uniform float uScrimStrength;
-uniform float uBgSaturation;
-uniform float uBgContrast;
+uniform sampler2D uSourceArt;
+uniform sampler2D uDestArt;
+uniform float uTime;
+uniform vec2 uResolution;
+uniform vec3 uFallbackColors[4]; // sRGB fallback colors when no cover art is available
+uniform float uTransitionMix;    // [0..1] crossfade between previous & current cover
+uniform float uHasArtwork;       // 1.0 = sample real album artwork, 0.0 = fallback gradient
 
-// 2D Simplex Noise (Ashima / Gustavson). The permutation exceeds FP16 range.
-highp vec3 mod289(highp vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-highp vec2 mod289(highp vec2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-highp vec3 permute(highp vec3 x) { return mod289(((x * 34.0) + 1.0) * x); }
-
-float snoise(highp vec2 v) {
-  const highp vec4 C = vec4(
-    0.211324865405187,
-    0.366025403784439,
-    -0.577350269189626,
-    0.024390243902439
-  );
-  highp vec2 i = floor(v + dot(v, C.yy));
-  highp vec2 x0 = v - i + dot(i, C.xx);
-  vec2 i1 = (x0.x > x0.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
-  highp vec4 x12 = x0.xyxy + C.xxzz;
-  x12.xy -= i1;
-  i = mod289(i);
-  highp vec3 p = permute(permute(i.y + vec3(0.0, i1.y, 1.0)) + i.x + vec3(0.0, i1.x, 1.0));
-  vec3 m = max(0.5 - vec3(dot(x0, x0), dot(x12.xy, x12.xy), dot(x12.zw, x12.zw)), 0.0);
-  m = m * m;
-  m = m * m;
-  highp vec3 x = 2.0 * fract(p * C.www) - 1.0;
-  vec3 h = abs(x) - 0.5;
-  vec3 ox = floor(x + 0.5);
-  vec3 a0 = x - ox;
-  m *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);
-  vec3 g;
-  g.x = a0.x * x0.x + h.x * x0.y;
-  g.yz = a0.yz * x12.xz + h.yz * x12.yw;
-  return 130.0 * dot(m, g);
+vec2 rot2d(vec2 v, float angle) {
+  float c = cos(angle);
+  float s = sin(angle);
+  return vec2(v.x * c - v.y * s, v.x * s + v.y * c);
 }
 
-float anchorWeight(float distanceSquared) {
-  float q = distanceSquared + 0.23;
-  float inv = 1.0 / q;
-  // Correct the inverse square to the original 2.15 falloff with a bounded polynomial.
-  float z = max(-0.82, (1.0 - q) / (1.0 + q));
-  float correction = 0.99994 + z * (0.30085 + z * (0.04463 + z * (0.08869 + z * (0.04416 + z * 0.12553))));
-  return inv * inv * correction;
+vec3 sampleBlendedArtwork(vec2 uv, float mixVal) {
+  // Slightly inset UV to prevent white/black border pixels on album art from bleeding in
+  vec2 safeUv = clamp(uv, vec2(0.03), vec2(0.97));
+  if (mixVal >= 0.999) {
+    return texture(uDestArt, safeUv).rgb;
+  }
+  if (mixVal <= 0.001) {
+    return texture(uSourceArt, safeUv).rgb;
+  }
+  vec3 a = texture(uSourceArt, safeUv).rgb;
+  vec3 b = texture(uDestArt, safeUv).rgb;
+  return mix(a, b, mixVal);
 }
 
 void main() {
-  highp float aspect = uResolution.x / max(1.0, uResolution.y);
-  highp vec2 p = vec2((vUv.x - 0.5) * aspect, vUv.y - 0.5);
+  float aspect = uResolution.x / max(1.0, uResolution.y);
+  // Align vertical direction top-down (consistent with iOS Metal v3.0)
+  float topDownY = 1.0 - vUv.y;
+  vec2 p = vec2((vUv.x - 0.5) * aspect, topDownY - 0.5);
+  float t = uTime;
 
-  highp float t = uTime * 0.14;
-
-  // 2-octave organic domain warping
-  float n1 = snoise(p * 1.35 + vec2(t * 0.65, -t * 0.42));
-  float n2 = snoise(p * 2.45 + vec2(-t * 0.38, t * 0.55) + n1 * 0.45);
-  vec2 warped = p + vec2(n1 * 0.24 + n2 * 0.09, n2 * 0.22 - n1 * 0.10);
-
-  // 6 slowly drifting Lissajous color anchors
-  vec2 anchors[6];
-  anchors[0] = vec2(sin(t * 0.82) * 0.34, cos(t * 0.61) * 0.42);
-  anchors[1] = vec2(cos(t * 0.71 + 1.4) * 0.38, sin(t * 0.53 + 0.7) * 0.44);
-  anchors[2] = vec2(sin(t * 0.58 + 2.8) * 0.32, cos(t * 0.77 + 2.1) * 0.38);
-  anchors[3] = vec2(cos(t * 0.64 + 4.1) * 0.40, sin(t * 0.69 + 3.2) * 0.46);
-  anchors[4] = vec2(sin(t * 0.49 + 5.2) * 0.28, cos(t * 0.46 + 4.5) * 0.36);
-  anchors[5] = vec2(cos(t * 0.37 + 0.9) * 0.22, sin(t * 0.41 + 1.8) * 0.28);
-
-  // Keep dark linear colors in range through the tone curve and sRGB conversion.
-  highp vec3 colLinear = vec3(0.0);
-  float totalW = 0.0;
-
-  for (int i = 0; i < 6; i++) {
-    vec2 delta = warped - anchors[i];
-    float w = anchorWeight(dot(delta, delta));
-    colLinear += uColors[i] * w;
-    totalW += w;
+  if (uHasArtwork < 0.5) {
+    vec2 q = rot2d(p, t * 0.06);
+    float wTop = smoothstep(0.55, -0.55, q.y);
+    float wSide = smoothstep(-0.45, 0.45, q.x);
+    vec3 cTop = mix(uFallbackColors[0], uFallbackColors[1], wSide);
+    vec3 cBot = mix(uFallbackColors[2], uFallbackColors[3], 1.0 - wSide);
+    fragColor = vec4(mix(cBot, cTop, wTop), 1.0);
+    return;
   }
 
-  colLinear /= max(totalW, 0.0001);
+  float tMix = clamp(uTransitionMix, 0.0, 1.0);
 
-  // Plush dark-velvet vignette (subtle darker edges & bottom like native iOS Apple Music)
-  float edgeVignette = smoothstep(1.24, 0.10, length(p * vec2(1.06, 0.88)));
-  colLinear *= mix(0.56, 1.06, edgeVignette);
+  // Layer 0: Oversized base layer slowly rotating clockwise to anchor hue without black borders
+  vec2 uv0 = rot2d(p * 0.72, t * 0.065) + 0.5;
+  vec3 col = sampleBlendedArtwork(uv0, tMix);
 
-  // Velvet depth contrast around mid-dark linear pivot (~0.28 sRGB)
-  float contrast = clamp(uBgContrast, 0.45, 1.65);
-  float pivot = 0.065;
-  colLinear = pivot * pow(max(colLinear / pivot, vec3(0.0001)), vec3(contrast));
+  // Layer 1: Large drifting cloud layer orbiting gently & spinning counter-clockwise
+  vec2 c1 = vec2(sin(t * 0.11 + 0.4) * 0.18, cos(t * 0.09 + 1.1) * 0.24);
+  vec2 d1 = p - c1;
+  vec2 uv1 = rot2d(d1 * 1.06, -t * 0.095 + 0.9) + 0.5;
+  float w1 = 0.64 * smoothstep(0.92, 0.10, length(d1));
+  col = mix(col, sampleBlendedArtwork(uv1, tMix), w1);
 
-  // Real-time Rec.709 saturation control (default ~0.72 yields refined Apple Music velvet restraint)
-  highp float lumSat = dot(colLinear, vec3(0.2126, 0.7152, 0.0722));
-  colLinear = max(mix(vec3(lumSat), colLinear, clamp(uBgSaturation, 0.0, 1.6)), vec3(0.0));
+  // Layer 2: Mid-scale diffused light patch drifting across upper/center viewport
+  vec2 c2 = vec2(cos(t * 0.14 + 2.1) * 0.25, sin(t * 0.12 + 0.7) * 0.30 - 0.06);
+  vec2 d2 = p - c2;
+  vec2 uv2 = rot2d(d2 * 1.42, t * 0.13 + 2.4) + 0.5;
+  float w2 = 0.56 * smoothstep(0.70, 0.06, length(d2));
+  col = mix(col, sampleBlendedArtwork(uv2, tMix), w2);
 
-  // Smooth soft-knee luminance ceiling + velvet darkness scrim so bright covers never wash out lyrics
-  float scrim = clamp(uScrimStrength, 0.0, 0.92);
-  highp float lum = dot(colLinear, vec3(0.2126, 0.7152, 0.0722));
-  float maxAllowedLum = mix(0.32, 0.030, scrim);
-  highp float softLum = maxAllowedLum * (1.0 - exp(-lum / max(maxAllowedLum, 0.001)));
-  colLinear *= softLum / max(lum, 0.0001);
+  // Layer 3: Small accent glow layer orbiting lower viewport in opposite phase
+  vec2 c3 = vec2(sin(t * 0.16 + 3.9) * 0.23, cos(t * 0.13 + 2.7) * 0.28 + 0.10);
+  vec2 d3 = p - c3;
+  vec2 uv3 = rot2d(d3 * 1.82, -t * 0.17 + 4.2) + 0.5;
+  float w3 = 0.45 * smoothstep(0.56, 0.04, length(d3));
+  col = mix(col, sampleBlendedArtwork(uv3, tMix), w3);
 
-  // Smooth overall velvet exposure scaling across manual scrim slider (0% bright -> 56% Apple velvet -> 85% obsidian)
-  colLinear *= mix(1.16, 0.26, scrim);
-
-  // Back to sRGB
-  highp vec3 srgb = pow(max(colLinear, vec3(0.0)), vec3(1.0 / 2.2));
-
-  fragColor = vec4(clamp(srgb, 0.0, 1.0), 1.0);
+  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }

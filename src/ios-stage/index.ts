@@ -202,9 +202,11 @@ function mountStage(canvas: HTMLCanvasElement, status: HTMLParagraphElement): vo
     if (coverChanged) {
       const revision = ++coverRevision;
       if (!payload.coverDataUrl) {
+        renderer?.setArtworkUrl(null);
         setPalette(FALLBACK_PALETTE);
         return;
       }
+      renderer?.setArtworkUrl(payload.coverDataUrl);
       void extractPaletteFromImage(payload.coverDataUrl).catch(() => FALLBACK_PALETTE).then((value) => {
         if (revision === coverRevision) setPalette(value);
       });
@@ -262,6 +264,9 @@ function mountStage(canvas: HTMLCanvasElement, status: HTMLParagraphElement): vo
     }
     status.hidden = true;
     renderer.setPalette(palette, true);
+    if (track?.coverDataUrl) {
+      renderer.setArtworkUrl(track.coverDataUrl, true);
+    }
     resize();
     renderer.setLines(lines, config);
     resetScroll();

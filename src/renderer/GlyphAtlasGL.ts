@@ -1,6 +1,5 @@
-import downSrc from './shaders/kawaseDown.frag.glsl?raw';
+import gaussianSrc from './shaders/gaussianBlur1D.frag.glsl?raw';
 import vertSrc from './shaders/fullscreen.vert.glsl?raw';
-import upSrc from './shaders/kawaseUp.frag.glsl?raw';
 
 const DEFAULT_FONT_FAMILY =
   "'PingFang SC', -apple-system, 'SF Pro Display', 'Hiragino Sans GB', 'Microsoft YaHei UI', sans-serif";
@@ -116,7 +115,7 @@ function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string
   return prog;
 }
 
-function createLinearTexture(
+function createLinearR8Texture(
   gl: WebGL2RenderingContext,
   width: number,
   height: number
@@ -127,30 +126,25 @@ function createLinearTexture(
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, null);
   return tex;
 }
 
 /**
  * High-DPI GPU Glyph Atlas built ONCE per track / font-size change:
- *  - Rasterizes all unique characters at up to 2.5x oversampling with generous padding.
- *  - Uploads once to WebGL2 with LINEAR_MIPMAP_LINEAR trilinear filtering.
- *  - Pre-bakes 3 GPU Dual-Kawase blur textures (light / medium / deep DOF) once on load
- *    so per-frame Depth-of-Field rendering costs ZERO extra GPU passes!
+ *  - Rasterizes all unique characters at up to 2.5x oversampling with generous padding into R8.
+ *  - Uploads once to WebGL2 with LINEAR_MIPMAP_LINEAR trilinear filtering (75% less VRAM than RGBA8).
+ *  - Pre-bakes 3 full-resolution separable continuous Gaussian DOF blur maps (1.75 / 3.60 / 5.80 pt)
+ *    matching iOS v3.0 MPSImageGaussianBlur with zero mosaic artifacts.
  */
 export class GlyphAtlasGL {
   private gl: WebGL2RenderingContext;
-  private downProg: WebGLProgram;
-  private upProg: WebGLProgram;
+  private gaussianProg: WebGLProgram;
   private quadVao: WebGLVertexArrayObject;
 
-  private uDownTex: WebGLUniformLocation | null;
-  private uDownHalfPixel: WebGLUniformLocation | null;
-  private uDownOffset: WebGLUniformLocation | null;
-
-  private uUpTex: WebGLUniformLocation | null;
-  private uUpHalfPixel: WebGLUniformLocation | null;
-  private uUpOffset: WebGLUniformLocation | null;
+  private uGaussTex: WebGLUniformLocation | null;
+  private uGaussTexelStep: WebGLUniformLocation | null;
+  private uGaussSigmaPx: WebGLUniformLocation | null;
 
   private glyphs = new Map<string, GlyphMetric>();
   public textures: [WebGLTexture | null, WebGLTexture | null, WebGLTexture | null, WebGLTexture | null] = [
@@ -166,16 +160,11 @@ export class GlyphAtlasGL {
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
     this.quadVao = gl.createVertexArray()!;
-    this.downProg = compileProgram(gl, vertSrc, downSrc);
-    this.upProg = compileProgram(gl, vertSrc, upSrc);
+    this.gaussianProg = compileProgram(gl, vertSrc, gaussianSrc);
 
-    this.uDownTex = gl.getUniformLocation(this.downProg, 'uTexture');
-    this.uDownHalfPixel = gl.getUniformLocation(this.downProg, 'uHalfPixel');
-    this.uDownOffset = gl.getUniformLocation(this.downProg, 'uOffset');
-
-    this.uUpTex = gl.getUniformLocation(this.upProg, 'uTexture');
-    this.uUpHalfPixel = gl.getUniformLocation(this.upProg, 'uHalfPixel');
-    this.uUpOffset = gl.getUniformLocation(this.upProg, 'uOffset');
+    this.uGaussTex = gl.getUniformLocation(this.gaussianProg, 'uTexture');
+    this.uGaussTexelStep = gl.getUniformLocation(this.gaussianProg, 'uTexelStep');
+    this.uGaussSigmaPx = gl.getUniformLocation(this.gaussianProg, 'uSigmaPx');
   }
 
   public static keyOf(char: string, fontSize: number, fontWeight: number): string {
@@ -247,10 +236,10 @@ export class GlyphAtlasGL {
     measured.push({
       key: '__DOT__',
       special: '__DOT__',
-      bearingLeft: 10,
-      ascent: 10,
-      inkWidth: 20,
-      inkHeight: 20,
+      bearingLeft: 14,
+      ascent: 14,
+      inkWidth: 28,
+      inkHeight: 28,
       cellW: 0,
       cellH: 0,
       x: 0,
@@ -395,9 +384,9 @@ export class GlyphAtlasGL {
       const inkPxH = g.inkHeight * atlasScale;
 
       let textBounds = g.textBounds;
-      // On mobile WebKit, Han fallback metrics can describe the entire advance.
-      // Measure visible ink once on the atlas so animation can use real side bearings.
-      if (mobileTypography && g.req && g.req.fontWeight >= 700 && /\p{Script=Han}/u.test(g.req.char)) {
+      // Measure visible ink once on the atlas for bold Han glyphs across all platforms
+      // so optical scale/stretch anchors stay centered on real ink (macOS PingFang & Windows YaHei).
+      if (g.req && g.req.fontWeight >= 700 && /\p{Script=Han}/u.test(g.req.char)) {
         const raster = readRasterInkBounds(ctx, inkPxX, inkPxY, inkPxW, inkPxH);
         if (raster) {
           const penX = inkPxX + g.bearingLeft * atlasScale;
@@ -432,25 +421,21 @@ export class GlyphAtlasGL {
       });
     }
 
-    // Bake from the base texture so implicit mip selection cannot widen the blur kernels.
+    // Bake from the base R8 texture so implicit mip selection cannot widen the blur kernels.
     gl.activeTexture(gl.TEXTURE0);
-    const sharpTex = createLinearTexture(gl, chosenW, chosenH);
+    const sharpTex = createLinearR8Texture(gl, chosenW, chosenH);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+      // Canvas draws white (#fff) glyphs on transparent background; premultiplied R == alpha
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, gl.RED, gl.UNSIGNED_BYTE, canvas);
     } finally {
       canvas.width = 0;
       canvas.height = 0;
     }
-    const offsetScale = atlasScale / 2.5;
-    // Roughly 3.5, 7 and 11.5 CSS px of visible spread (two standard deviations).
-    const blur1 = this.bakeKawaseBlur(sharpTex, chosenW, chosenH, [1.8], [3.5], offsetScale);
-    const blur2 = this.bakeKawaseBlur(sharpTex, chosenW, chosenH, [1.8, 2], [3.3, 2.5], offsetScale);
-    // At lower densities, use a shallower pyramid to keep the filter footprint inside the padding.
-    const blur3 = atlasScale >= 2
-      ? this.bakeKawaseBlur(sharpTex, chosenW, chosenH, [1.8, 2, 1.8], [2.6, 1.9, 1.7], offsetScale)
-      : this.bakeKawaseBlur(sharpTex, chosenW, chosenH, [1.8, 2], [5.5, 3.6], offsetScale);
+
+    // 1:1 with iOS v3.0 MPSImageGaussianBlur: full-res cascaded separable Gaussian (1.75 / 3.60 / 5.80 pt)
+    const [blur1, blur2, blur3] = this.bakeGaussianPyramid(sharpTex, chosenW, chosenH, atlasScale);
 
     gl.bindTexture(gl.TEXTURE_2D, sharpTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
@@ -460,91 +445,64 @@ export class GlyphAtlasGL {
   }
 
   /**
-   * Runs N-level Dual-Kawase GPU blur ONCE on the atlas texture at track load.
+   * Runs 3 cascaded full-resolution 2-pass separable Gaussian blurs ONCE at track load,
+   * eliminating Dual-Kawase downsampling mosaics while using 75% less VRAM via R8.
    */
-  private bakeKawaseBlur(
-    srcTex: WebGLTexture,
-    fullW: number,
-    fullH: number,
-    downOffsets: readonly number[],
-    upOffsets: readonly number[],
-    offsetScale: number
-  ): WebGLTexture {
+  private bakeGaussianPyramid(
+    sharpTex: WebGLTexture,
+    width: number,
+    height: number,
+    atlasScale: number
+  ): [WebGLTexture, WebGLTexture, WebGLTexture] {
     const gl = this.gl;
-    const makeTarget = (w: number, h: number): TempFbo => {
-      const tex = createLinearTexture(gl, w, h);
+    const makeTarget = (): TempFbo => {
+      const tex = createLinearR8Texture(gl, width, height);
       const fbo = gl.createFramebuffer()!;
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      return { fbo, tex, width: w, height: h };
+      return { fbo, tex, width, height };
     };
 
-    const downChain: TempFbo[] = [];
-    let w = fullW;
-    let h = fullH;
-    for (let i = 0; i < downOffsets.length; i++) {
-      w = Math.max(4, Math.floor(w * 0.5));
-      h = Math.max(4, Math.floor(h * 0.5));
-      downChain.push(makeTarget(w, h));
-    }
-
-    const upChain: TempFbo[] = [];
-    // The last smoothing pass stays at half resolution, with the same UVs as the sharp atlas.
-    for (let i = 0; i < upOffsets.length; i++) {
-      const level = downChain[Math.max(0, downChain.length - 2 - i)];
-      upChain.push(makeTarget(level.width, level.height));
-    }
-    const finalTarget = upChain[upChain.length - 1];
+    const temp = makeTarget();
+    const b1 = makeTarget();
+    const b2 = makeTarget();
+    const b3 = makeTarget();
 
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.quadVao);
-
-    // Downsample
-    gl.useProgram(this.downProg);
-    gl.uniform1i(this.uDownTex, 0);
+    gl.useProgram(this.gaussianProg);
+    gl.uniform1i(this.uGaussTex, 0);
     gl.activeTexture(gl.TEXTURE0);
+    gl.viewport(0, 0, width, height);
 
-    let prevTex = srcTex;
-    let prevW = fullW;
-    let prevH = fullH;
-    for (let i = 0; i < downChain.length; i++) {
-      const dst = downChain[i];
-      gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-      gl.viewport(0, 0, dst.width, dst.height);
-      gl.bindTexture(gl.TEXTURE_2D, prevTex);
-      gl.uniform2f(this.uDownHalfPixel, 0.5 / prevW, 0.5 / prevH);
-      gl.uniform1f(this.uDownOffset, downOffsets[i] * offsetScale);
+    const runSeparable = (srcTex: WebGLTexture, dst: TempFbo, sigmaPx: number) => {
+      // Horizontal pass: srcTex -> temp
+      gl.bindFramebuffer(gl.FRAMEBUFFER, temp.fbo);
+      gl.bindTexture(gl.TEXTURE_2D, srcTex);
+      gl.uniform2f(this.uGaussTexelStep, 1.0 / width, 0.0);
+      gl.uniform1f(this.uGaussSigmaPx, sigmaPx);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      prevTex = dst.tex;
-      prevW = dst.width;
-      prevH = dst.height;
-    }
 
-    // Upsample
-    gl.useProgram(this.upProg);
-    gl.uniform1i(this.uUpTex, 0);
-    for (let i = 0; i < upChain.length; i++) {
-      const dst = upChain[i];
+      // Vertical pass: temp -> dst
       gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-      gl.viewport(0, 0, dst.width, dst.height);
-      gl.bindTexture(gl.TEXTURE_2D, prevTex);
-      gl.uniform2f(this.uUpHalfPixel, 0.5 / prevW, 0.5 / prevH);
-      gl.uniform1f(this.uUpOffset, upOffsets[i] * offsetScale);
+      gl.bindTexture(gl.TEXTURE_2D, temp.tex);
+      gl.uniform2f(this.uGaussTexelStep, 0.0, 1.0 / height);
+      gl.uniform1f(this.uGaussSigmaPx, sigmaPx);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      prevTex = dst.tex;
-      prevW = dst.width;
-      prevH = dst.height;
-    }
+    };
+
+    runSeparable(sharpTex, b1, 1.75 * atlasScale);
+    runSeparable(b1.tex, b2, 3.146 * atlasScale);
+    runSeparable(b2.tex, b3, 4.548 * atlasScale);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(temp.fbo);
+    gl.deleteTexture(temp.tex);
+    gl.deleteFramebuffer(b1.fbo);
+    gl.deleteFramebuffer(b2.fbo);
+    gl.deleteFramebuffer(b3.fbo);
 
-    // Cleanup temporary FBOs/textures (keep only finalTarget.tex)
-    for (const t of [...downChain, ...upChain]) {
-      gl.deleteFramebuffer(t.fbo);
-      if (t !== finalTarget) gl.deleteTexture(t.tex);
-    }
-
-    return finalTarget.tex;
+    return [b1.tex, b2.tex, b3.tex];
   }
 
   private releaseTextures(): void {
@@ -559,8 +517,7 @@ export class GlyphAtlasGL {
 
   public destroy(): void {
     this.releaseTextures();
-    this.gl.deleteProgram(this.downProg);
-    this.gl.deleteProgram(this.upProg);
+    this.gl.deleteProgram(this.gaussianProg);
     this.gl.deleteVertexArray(this.quadVao);
   }
 }

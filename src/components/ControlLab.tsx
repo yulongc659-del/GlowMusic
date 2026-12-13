@@ -492,37 +492,37 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
               onChange={(v) => onChangeConfig({ enWordDurationSec: v })}
             />
             <SliderControl
-              label="长音峰值膨胀"
+              label="长音峰值缩放"
               value={config.longNoteScale}
-              min={1.10}
-              max={LONG_NOTE_MOTION.maxScale}
+              min={1.04}
+              max={1.24}
               step={0.005}
               displayValue={`${config.longNoteScale.toFixed(3)}×`}
               onChange={(v) => onChangeConfig({ longNoteScale: v })}
             />
             <SliderControl
-              label="长音基础膨胀时长"
+              label="长音弹簧响应上限"
               value={config.longNoteRiseSec}
-              min={0.85}
-              max={LONG_NOTE_MOTION.maxRiseSec}
-              step={0.05}
-              displayValue={`${config.longNoteRiseSec.toFixed(2)} s`}
+              min={0.5}
+              max={5.0}
+              step={0.1}
+              displayValue={`${config.longNoteRiseSec.toFixed(1)} s`}
               onChange={(v) => onChangeConfig({ longNoteRiseSec: v })}
             />
             <SliderControl
-              label="长音基础收回时长"
+              label="长音回落余韵倍率"
               value={config.longNoteRecoverySec}
-              min={1.2}
-              max={LONG_NOTE_MOTION.maxRecoverySec}
+              min={0.25}
+              max={3.0}
               step={0.05}
-              displayValue={`${config.longNoteRecoverySec.toFixed(2)} s`}
+              displayValue={`${config.longNoteRecoverySec.toFixed(2)}×`}
               onChange={(v) => onChangeConfig({ longNoteRecoverySec: v })}
             />
             <SliderControl
               label="行末高亮淡出时长 (Release Tail)"
               value={config.releaseTailSec}
               min={0.3}
-              max={2.0}
+              max={3.0}
               step={0.05}
               displayValue={`${config.releaseTailSec.toFixed(2)} s`}
               onChange={(v) => onChangeConfig({ releaseTailSec: v })}
@@ -555,21 +555,21 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
               onChange={(v) => onChangeConfig({ lensSigma: v })}
             />
             <SliderControl
-              label="唱后发光余韵"
+              label="唱后退光余韵倍率"
               value={config.unitReleaseSec}
-              min={0.45}
-              max={0.70}
-              step={0.01}
-              displayValue={`${config.unitReleaseSec.toFixed(2)} s`}
+              min={0.25}
+              max={3.0}
+              step={0.05}
+              displayValue={`${config.unitReleaseSec.toFixed(2)}×`}
               onChange={(v) => onChangeConfig({ unitReleaseSec: v })}
             />
             <SliderControl
-              label="扩散半径 (Radius)"
-              value={config.bloomRadius}
-              min={0.4}
-              max={2.8}
-              step={0.05}
-              displayValue={`${config.bloomRadius.toFixed(2)}×`}
+              label="轮廓外光半径 (Radius)"
+              value={config.bloomRadius < 1.8 ? config.bloomRadius * 12.5 : config.bloomRadius}
+              min={1.5}
+              max={12.0}
+              step={0.5}
+              displayValue={`${(config.bloomRadius < 1.8 ? config.bloomRadius * 12.5 : config.bloomRadius).toFixed(1)} pt`}
               onChange={(v) => onChangeConfig({ bloomRadius: v })}
             />
             <SliderControl
@@ -680,7 +680,7 @@ export const ControlLab: React.FC<ControlLabProps> = React.memo(
               label="背景色彩浓度 (Saturation)"
               value={config.bgSaturation}
               min={0.2}
-              max={1.4}
+              max={1.6}
               step={0.02}
               displayValue={`${Math.round(config.bgSaturation * 100)}%`}
               onChange={(v) => onChangeConfig({ bgSaturation: v })}

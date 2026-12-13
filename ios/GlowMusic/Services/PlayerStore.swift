@@ -116,6 +116,8 @@ final class PlayerStore {
     private var currentLyricFormat: LyricFormat = .ttml
     private var currentLyricContent: String = ""
     private var currentTranslationLrc: String?
+    private(set) var currentTrackDefaultChineseScript: DetectedChineseScript = .none
+    @ObservationIgnored private var lastChineseScriptDetectKey: String = ""
 
     private let defaults = UserDefaults.standard
     private let configKey = "glowmusic.engineConfig.v1"
@@ -946,6 +948,55 @@ final class PlayerStore {
         NativeLyricsCrypto.convertChineseScript(track.artist, mode: chineseScriptMode(for: track), protectJapanese: true)
     }
 
+    /// 智能单按钮繁简切换：自动识别默认歌词为简体还是繁体，提供一键反向切换并在切回时无损还原原稿
+    func chineseScriptToggleAction(for track: TrackItem) -> (title: String, targetMode: ChineseScriptMode)? {
+        let defaultScript: DetectedChineseScript
+        if currentTrack?.canonicalKey == track.canonicalKey {
+            defaultScript = currentTrackDefaultChineseScript
+        } else {
+            defaultScript = NativeLyricsCrypto.detectDefaultChineseScript(
+                lyricContent: "",
+                format: .lrc,
+                translationLrc: nil,
+                fallbackMetadata: "\(track.title) \(track.artist)"
+            )
+        }
+
+        let currentMode = chineseScriptMode(for: track)
+        if defaultScript == .none && currentMode == .original {
+            return nil
+        }
+
+        let effectiveDefault: DetectedChineseScript = (defaultScript == .traditional) ? .traditional : .simplified
+        let currentlyShowingTraditional = (currentMode == .traditional)
+            || (currentMode == .original && effectiveDefault == .traditional)
+
+        if currentlyShowingTraditional {
+            let target: ChineseScriptMode = (effectiveDefault == .simplified) ? .original : .simplified
+            return (title: "切换为简体", targetMode: target)
+        } else {
+            let target: ChineseScriptMode = (effectiveDefault == .traditional) ? .original : .traditional
+            return (title: "切换为繁体", targetMode: target)
+        }
+    }
+
+    private func refreshDetectedChineseScript(
+        track: TrackItem,
+        format: LyricFormat,
+        content: String,
+        translation: String?
+    ) {
+        let detectKey = "\(track.canonicalKey)|\(format.rawValue)|\(content.count)|\(content.prefix(48))|\(translation?.count ?? 0)|\(translation?.prefix(24) ?? "")"
+        guard detectKey != lastChineseScriptDetectKey else { return }
+        lastChineseScriptDetectKey = detectKey
+        currentTrackDefaultChineseScript = NativeLyricsCrypto.detectDefaultChineseScript(
+            lyricContent: content,
+            format: format,
+            translationLrc: translation,
+            fallbackMetadata: "\(track.title) \(track.artist)"
+        )
+    }
+
     func setLyricEngineMode(_ mode: LyricEngineMode) {
         lyricEngineMode = mode
         defaults.set(mode.rawValue, forKey: lyricEngineModeKey)
@@ -1684,6 +1735,12 @@ final class PlayerStore {
         translation: String?,
         coverDataUrl: String?
     ) {
+        refreshDetectedChineseScript(
+            track: track,
+            format: format,
+            content: content,
+            translation: translation
+        )
         let scriptMode = chineseScriptMode(for: track)
         stage.loadTrack(
             id: track.id,

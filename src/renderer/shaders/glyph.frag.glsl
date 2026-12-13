@@ -18,15 +18,15 @@ out vec4 fragColor;
 
 float sampleGlyphMask(vec2 uv, float dof) {
   if (dof <= 0.002) {
-    return texture(uAtlas0, uv).a;
+    return texture(uAtlas0, uv).r;
   }
   float d = clamp(dof, 0.0, 3.0);
   if (d < 1.0) {
-    return mix(texture(uAtlas0, uv).a, texture(uAtlas1, uv).a, d);
+    return mix(texture(uAtlas0, uv).r, texture(uAtlas1, uv).r, d);
   } else if (d < 2.0) {
-    return mix(texture(uAtlas1, uv).a, texture(uAtlas2, uv).a, d - 1.0);
+    return mix(texture(uAtlas1, uv).r, texture(uAtlas2, uv).r, d - 1.0);
   } else {
-    return mix(texture(uAtlas2, uv).a, texture(uAtlas3, uv).a, d - 2.0);
+    return mix(texture(uAtlas2, uv).r, texture(uAtlas3, uv).r, d - 2.0);
   }
 }
 
@@ -36,11 +36,10 @@ void main() {
   float glowStrength = clamp(vAnim.x - 1.0, 0.0, 1.0);
   float mask = sampleGlyphMask(vUv, vAnim.w);
   if (vContourUv.x > 0.0 && vAnim.w < 0.65) {
-    // Extend the same silhouette from nearby ink. Max-compositing preserves one solid fill.
     vec2 dx = vec2(vContourUv.x, 0.0);
     vec2 dy = vec2(0.0, vContourUv.y);
-    float side = max(texture(uAtlas0, vUv - dx).a, texture(uAtlas0, vUv + dx).a);
-    float vertical = max(texture(uAtlas0, vUv + dy).a, texture(uAtlas0, vUv - 0.48 * dy).a);
+    float side = max(texture(uAtlas0, vUv - dx).r, texture(uAtlas0, vUv + dx).r);
+    float vertical = max(texture(uAtlas0, vUv + dy).r, texture(uAtlas0, vUv - 0.48 * dy).r);
     float edgeStrength = mix(0.70, 0.42, glowStrength) * (1.0 - smoothstep(0.0, 0.65, vAnim.w));
     mask = max(mask, max(side, vertical) * edgeStrength);
   }
@@ -58,22 +57,23 @@ void main() {
   float wipe = 0.0;
   float movingLight = 0.0;
   if (vAnim.x > 0.5) {
+    // 对齐 Apple Music LineProgressGradientView (线性渐变 [1.0 -> 0.0])：
+    // sweepDistance = pixelX - frontX，[-feather, 0] 线性过渡 1 -> 0
     float distance = vSweepDistance / max(vSweepParams.x, 0.001);
-    wipe = 1.0 - smoothstep(-1.0, 1.0, distance);
+    wipe = clamp(-distance, 0.0, 1.0);
     if (emissive || glowStrength > 0.0) {
-      movingLight = smoothstep(-2.1, -0.55, distance) * (1.0 - smoothstep(-0.55, 0.85, distance));
+      movingLight = smoothstep(-1.55, -0.78, distance) * (1.0 - smoothstep(-0.78, -0.08, distance));
     }
   }
 
   if (emissive) {
-    float covered = mask * edgeFade * wipe;
-    // The broad veil lingers while the tighter light follows the moving sweep.
-    vec2 emission = vAnim.yz * covered * mix(vec2(0.86, 0.64), vec2(1.0), movingLight);
-    fragColor = vec4(emission, 0.0, emission.x + emission.y);
+    // 严格跟随扫光进度（未唱部分 baseAlpha=0 -> 绝不提前给灰字套白光框）
+    float alpha = mix(vAnim.y, vAnim.z, wipe);
+    float e = clamp(mask * alpha * edgeFade, 0.0, 1.0);
+    fragColor = vec4(e, e, e, 1.0);
     return;
   }
 
-  // Retain a bright ink edge over the soft bloom.
   float litWipe = wipe * (1.0 - glowStrength * mix(0.065, 0.018, movingLight));
   float finalAlpha = mix(vAnim.y, vAnim.z, litWipe);
   float a = clamp(mask * finalAlpha * edgeFade, 0.0, 1.0);

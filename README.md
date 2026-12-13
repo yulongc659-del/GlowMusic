@@ -44,7 +44,7 @@
 ## 安装与运行
 
 ### 方式一：直接安装 Release 真机 IPA（推荐）
-1. 前往本仓库 **Releases** 页面下载最新的 `GlowMusic-v3.0-iOS26-arm64.ipa`。
+1. 前往本仓库 **Releases** 页面下载最新的 `GlowMusic-v3.0.1-iOS26-arm64.ipa`。
 2. 使用 AltStore / SideStore / Sideloadly / 爱思助手等工具完成自签并安装到 **iOS 26.0+** 真机。
 3. 打开后点击「搜索」页右上角设置按钮，即可扫码登录网易云 / QQ 音乐，或直接在系统 Apple Music 播歌自动联动。
 

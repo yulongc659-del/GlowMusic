@@ -1,5 +1,11 @@
 import { ENGLISH_LONG_NOTE_WAVE, LONG_NOTE_CHARACTER_LIMITS, LONG_NOTE_MOTION, type EngineConfig, type ZhTriggerMode } from '../config';
 import type { LangTag, LyricLine, LyricSyllable } from '../lyrics/types';
+import { computeEmphasisFactor } from './wordSpring';
+
+export interface SweepWordMeta {
+  wordLength: number;
+  isWordEnd: boolean;
+}
 
 export interface LongNoteTiming {
   startTime: number;
@@ -14,6 +20,7 @@ export interface LongNoteUnit extends LongNoteTiming {
   requiredThreshold: number;
   blockedByPhraseLength: boolean;
   isLongNote: boolean;
+  emphasisFactor: number;
   lyricCharCount: number;
   englishWave?: EnglishLongNoteWave;
 }
@@ -152,7 +159,7 @@ export function computeUnitThreshold(
 }
 
 function canJoinEnglishSpans(left: EffectSyllable, right: EffectSyllable): boolean {
-  return !left.hasTrailingSpace && right.startTime - left.endTime <= 0.36 &&
+  return !left.hasTrailingSpace &&
     ENGLISH_WORD_END.test(left.text) && ENGLISH_WORD_START.test(right.text);
 }
 
@@ -231,6 +238,45 @@ function groupEffectSyllables(syls: EffectSyllable[], mode: ZhTriggerMode): Effe
   return groups;
 }
 
+/** 解析整行（含主唱与和声）的逻辑词长度与词尾标记，供扫光四档动态羽化与词间桥接使用 */
+export function resolveSweepWordInfo(line: LyricLine): Map<string, SweepWordMeta[]> {
+  const result = new Map<string, SweepWordMeta[]>();
+  const syllables: EffectSyllable[] = [];
+  for (const span of line.syllables) {
+    const previous = syllables.at(-1);
+    if (previous?.lang === 'en' && /^\s/u.test(span.text)) previous.hasTrailingSpace = true;
+    syllables.push(...splitEffectSyllable(span));
+  }
+  let phraseStart = 0;
+  for (let index = 0; index < syllables.length; index++) {
+    if (!syllables[index].hasTrailingSpace && index < syllables.length - 1) continue;
+    const phrase = syllables.slice(phraseStart, index + 1);
+    for (const group of groupEffectSyllables(phrase, 'phrase')) {
+      let wordLength = 0;
+      for (const syl of group) {
+        const chars = Array.from(syl.text);
+        const nonPunct = chars.filter((c) => !/^[\s\p{Punctuation}\p{Mark}\p{Format}]+$/u.test(c)).length;
+        wordLength += nonPunct > 0 ? nonPunct : chars.length;
+      }
+      for (let gIdx = 0; gIdx < group.length; gIdx++) {
+        const syl = group[gIdx];
+        const meta: SweepWordMeta = {
+          wordLength: Math.max(1, wordLength),
+          isWordEnd: gIdx === group.length - 1,
+        };
+        const arr = result.get(syl.id) ?? [];
+        const count = Array.from(syl.text).length;
+        for (let k = 0; k < count; k++) {
+          arr[syl.firstGlyph + k] = meta;
+        }
+        result.set(syl.id, arr);
+      }
+    }
+    phraseStart = index + 1;
+  }
+  return result;
+}
+
 /** Resolves long-note effects using the original lyric spaces as phrase boundaries. */
 export function resolveLineLongNoteUnits(
   line: LyricLine,
@@ -238,6 +284,10 @@ export function resolveLineLongNoteUnits(
 ): { map: Map<string, LongNoteGlyph[]>; list: LongNoteUnit[] } {
   const map = new Map<string, LongNoteGlyph[]>();
   const list: LongNoteUnit[] = [];
+  // 对齐 Apple Music：和声行禁止自动触发长音强调，仅响应用户手动标注
+  if (line.role === 'backing') {
+    return { map, list };
+  }
   const syllables: EffectSyllable[] = [];
   for (const span of line.syllables) {
     const previous = syllables.at(-1);
@@ -262,6 +312,9 @@ export function resolveLineLongNoteUnits(
       const blockedByPhraseLength = phraseCharacters[lang] > LONG_NOTE_CHARACTER_LIMITS[lang];
       const requiredThreshold = computeUnitThreshold(lang, lyricCharCount, config);
       const isLongNote = lyricCharCount > 0 && !blockedByPhraseLength && duration >= requiredThreshold - 0.005;
+      const emphasisFactor = isLongNote
+        ? computeEmphasisFactor(lang, duration, requiredThreshold, config)
+        : 0.0;
       const unit: LongNoteUnit = {
         unitId: group.map((g) => `${g.id}:${g.firstGlyph}`).join('+'),
         text: group.map((g) => g.text).join(''),
@@ -272,6 +325,7 @@ export function resolveLineLongNoteUnits(
         requiredThreshold,
         blockedByPhraseLength,
         isLongNote,
+        emphasisFactor,
         lyricCharCount,
       };
       list.push(unit);

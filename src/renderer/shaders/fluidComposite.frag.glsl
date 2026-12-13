@@ -1,14 +1,97 @@
 #version 300 es
-precision mediump float;
+precision highp float;
 
-in highp vec2 vUv;
+in vec2 vUv;
 out vec4 fragColor;
 
-uniform mediump sampler2D uBackground;
+uniform sampler2D uBackground;
+uniform vec2 uResolution;
+uniform float uTime;
+uniform float uScrimStrength;
+uniform float uBgSaturation;
+uniform float uBgContrast;
+uniform float uLyricsMode;
+
+vec2 rot2d(vec2 v, float angle) {
+  float c = cos(angle);
+  float s = sin(angle);
+  return vec2(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
+vec2 applyPinchSwirl(vec2 p, vec2 center, float radius, float twistRad, float pull) {
+  vec2 disp = p - center;
+  float dist = length(disp);
+  if (dist < radius && dist > 1.0e-4) {
+    float ratio = (radius - dist) / radius;
+    float smoothR = ratio * ratio;
+    float angle = smoothR * twistRad;
+    vec2 twisted = rot2d(disp, angle);
+    twisted *= (1.0 - smoothR * pull);
+    return center + twisted;
+  }
+  return p;
+}
 
 void main() {
-  vec3 srgb = texture(uBackground, vUv).rgb;
-  // Interleaved gradient noise, one output LSB peak-to-peak.
-  highp float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
-  fragColor = vec4(srgb + dither / 255.0, 1.0);
+  float aspect = uResolution.x / max(1.0, uResolution.y);
+  float topDownY = 1.0 - vUv.y;
+  vec2 p = vec2((vUv.x - 0.5) * aspect, topDownY - 0.5);
+  float t = uTime;
+
+  // 1) Dual-core organic Pinch swirl matching Apple Music PinchRenderer
+  vec2 pCenter1 = vec2(sin(t * 0.15) * 0.18, cos(t * 0.12 + 0.8) * 0.26);
+  vec2 pCenter2 = vec2(cos(t * 0.13 + 2.6) * 0.20, sin(t * 0.16 + 1.9) * 0.28);
+  vec2 pw = applyPinchSwirl(p, pCenter1, 0.68, sin(t * 0.18) * 0.42, 0.07);
+  pw = applyPinchSwirl(pw, pCenter2, 0.62, cos(t * 0.15 + 1.4) * 0.36, -0.05);
+  vec2 warpedUv = vec2(pw.x / max(0.001, aspect) + 0.5, 1.0 - (pw.y + 0.5));
+  warpedUv = clamp(warpedUv, vec2(0.015), vec2(0.985));
+
+  vec3 c = texture(uBackground, warpedUv).rgb;
+
+  // 2) Step A: Vibrance-guarded saturation compensation (protects white/grey covers from muddiness)
+  float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float maxC = max(c.r, max(c.g, c.b));
+  float minC = min(c.r, min(c.g, c.b));
+  float chroma = maxC - minC;
+  float lowGate = smoothstep(0.008, 0.068, chroma);
+  float highCalm = 1.0 - smoothstep(0.45, 0.88, chroma);
+  float baseSatBoost = mix(1.04, mix(1.10, 1.72, highCalm), lowGate);
+  float satFactor = clamp(uBgSaturation, 0.15, 1.80) * baseSatBoost;
+  c = clamp(mix(vec3(luma), c, satFactor), 0.0, 1.0);
+
+  // 3) Step B: BackdropLUT-equivalent mathematical curve (identity on greys, velvety pullback on pure red/blue)
+  float excessR = max(0.0, c.r - max(c.g, c.b));
+  float redPull = excessR * excessR * 0.30;
+  c.r -= redPull;
+  c.gb += redPull * 0.20;
+
+  float excessB = max(0.0, c.b - max(c.r, c.g));
+  float bluePull = excessB * excessB * 0.28;
+  c.b -= bluePull;
+  c.rg += bluePull * 0.16;
+  c = clamp(c, 0.0, 1.0);
+
+  // 4) Step C: Hue-preserving gentle luminance contrast
+  float l2 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float contrast = clamp(uBgContrast, 0.50, 1.55);
+  float lCentered = clamp((l2 - 0.38) * contrast + 0.38, 0.0, 1.0);
+  float lScale = (l2 > 0.005) ? (lCentered / l2) : 1.0;
+  c = clamp(c * mix(1.0, lScale, 0.72), 0.0, 1.0);
+
+  // 5) Step D: Adaptive linear black scrim (matching Apple Music blackScrim ~0.33 default)
+  float l3 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float userScrim = clamp(uScrimStrength, 0.0, 0.85);
+  float baseScrim = clamp(userScrim * 0.90 + 0.13, 0.04, 0.86);
+  float lyricsM = clamp(uLyricsMode, 0.0, 1.0);
+  float brightGuard = smoothstep(0.45, 0.95, l3) * mix(0.10, 0.17, lyricsM);
+  float totalBlackScrim = clamp(baseScrim + brightGuard + 0.02 * lyricsM, 0.04, 0.88);
+  c *= (1.0 - totalBlackScrim);
+
+  // Gentle bottom dock shade without darkening top/side luminous bands
+  float bottomShade = smoothstep(0.70, 1.0, topDownY) * 0.08;
+  c *= (1.0 - bottomShade);
+
+  // 6) Interleaved gradient noise dither (eliminates 8-bit banding)
+  float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+  fragColor = vec4(clamp(c + dither / 255.0, 0.0, 1.0), 1.0);
 }

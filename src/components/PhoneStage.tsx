@@ -1,8 +1,16 @@
-import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { Upload } from 'lucide-react';
 import type { EngineConfig } from '../core/config';
 import { PlaybackClock, type ExternalSyncMeta } from '../core/clock';
 import { extractPaletteFromImage } from '../core/colorExtractor';
+import {
+  convertChineseScript,
+  convertLyricsWithScript,
+  loadTrackScriptModes,
+  nextChineseScriptMode,
+  saveTrackScriptModes,
+  type ChineseScriptMode,
+} from '../core/lyrics/chineseScript';
 import { CascadeSpringScrollEngine } from '../core/engine/physics';
 import type {
   LiveSyncStatus,
@@ -196,8 +204,43 @@ export const PhoneStage = React.memo(
       const lyricOffsetRef = useRef<number>(liveStatus.lyricOffsetSec);
       lyricOffsetRef.current = liveStatus.lyricOffsetSec;
 
-      const manualGlowGlyphsRef = useRef(manualGlowGlyphs);
-      manualGlowGlyphsRef.current = manualGlowGlyphs;
+      const [scriptModeMap, setScriptModeMap] = useState<Record<string, ChineseScriptMode>>(() =>
+        loadTrackScriptModes()
+      );
+      const currentScriptMode: ChineseScriptMode = scriptModeMap[track.id] ?? 'original';
+
+      const handleCycleScriptMode = useCallback(() => {
+        const next = nextChineseScriptMode(currentScriptMode);
+        setScriptModeMap((prev) => {
+          const updated = { ...prev };
+          if (next === 'original') {
+            delete updated[track.id];
+          } else {
+            updated[track.id] = next;
+          }
+          saveTrackScriptModes(updated);
+          return updated;
+        });
+      }, [currentScriptMode, track.id]);
+
+      const convertedStageData = useMemo(
+        () => convertLyricsWithScript(track.lines, currentScriptMode, manualGlowGlyphs),
+        [track.lines, currentScriptMode, manualGlowGlyphs]
+      );
+
+      const displayTrack = useMemo(() => {
+        if (currentScriptMode === 'original') return track;
+        return {
+          ...track,
+          title: convertChineseScript(track.title, currentScriptMode, true),
+          artist: convertChineseScript(track.artist, currentScriptMode, true),
+          album: track.album ? convertChineseScript(track.album, currentScriptMode, true) : track.album,
+          lines: convertedStageData.lines,
+        };
+      }, [track, currentScriptMode, convertedStageData.lines]);
+
+      const manualGlowGlyphsRef = useRef(convertedStageData.manualGlowGlyphs);
+      manualGlowGlyphsRef.current = convertedStageData.manualGlowGlyphs;
 
       const stageModeRef = useRef<StageMode>(stageMode);
       stageModeRef.current = stageMode;
@@ -511,10 +554,15 @@ export const PhoneStage = React.memo(
         clockRef.current?.setTimeOffset(liveStatus.lyricOffsetSec);
       }, [liveStatus.lyricOffsetSec]);
 
-      // 1. Extract album fluid palette independently (never cancelled when async lyrics arrive)
+      // 1. Upload real album cover texture & extract fallback palette (never cancelled when async lyrics arrive)
       useEffect(() => {
         const engine = glEngineRef.current;
-        if (!engine || !track.coverDataUrl) return;
+        if (!engine) return;
+        if (!track.coverDataUrl) {
+          engine.setArtworkUrl(null);
+          return;
+        }
+        engine.setArtworkUrl(track.coverDataUrl, false);
         if (lastLoadedPaletteCoverRef.current === track.coverDataUrl) return;
 
         let cancelled = false;
@@ -528,7 +576,7 @@ export const PhoneStage = React.memo(
         };
       }, [track.coverDataUrl]);
 
-      // 2. Build static GPU Glyph Atlas & sync scroll position whenever lyrics change (zero audio interruption)
+      // 2. Build static GPU Glyph Atlas & sync scroll position whenever lyrics or script mode change
       useEffect(() => {
         const clock = clockRef.current;
         const engine = glEngineRef.current;
@@ -551,7 +599,7 @@ export const PhoneStage = React.memo(
         scrollEngineRef.current.setAnchorYRatio(layout.widescreen ? 0.34 : 0.25);
         engine.resize(w, h, configRef.current);
         engine.setStageLayout(layout, configRef.current);
-        engine.setLines(track.lines, configRef.current);
+        engine.setLines(convertedStageData.lines, configRef.current);
         scrollEngineRef.current.reset(
           engine.getLineDocYs(),
           h,
@@ -572,7 +620,7 @@ export const PhoneStage = React.memo(
           isBrowsing: false,
           diagnostics: engine.getLineDiagnostics(curLine),
         });
-      }, [track.id, track.lines, track.duration]);
+      }, [track.id, convertedStageData.lines, track.duration]);
 
       // 3. Dedicated audio/clock lifecycle (ONLY runs when track identity, audioUrl, or live mode changes!)
       // Decoupled from track.lines so async cached lyrics can NEVER cancel loadAudio() before clock.play()!
@@ -784,7 +832,7 @@ export const PhoneStage = React.memo(
             {/* Dual-Pane Left Column / Portrait Liquid Glass Player UI */}
             <GlassControls
               ref={controlsRef}
-              track={track}
+              track={displayTrack}
               duration={uiDuration}
               isPlaying={isPlaying}
               controlsDimmed={controlsDimmed}
@@ -794,6 +842,8 @@ export const PhoneStage = React.memo(
               bgDepthContrast={config.bgDepthContrast}
               stageMode={stageMode}
               showTranslation={showTranslation}
+              chineseScriptMode={currentScriptMode}
+              onCycleChineseScript={handleCycleScriptMode}
               liveStatus={liveStatus}
               streamQualityLabel={streamQualityLabel}
               volume={volume}

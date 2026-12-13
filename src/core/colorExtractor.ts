@@ -44,16 +44,14 @@ function hslToRgb(h: number, s: number, l: number): RGBColor {
 
 function gradeVelvetColor(
   rgb: RGBColor,
-  minL = 0.12,
-  maxL = 0.40,
-  maxS = 0.58
+  minL = 0.14,
+  maxL = 0.54,
+  maxS = 0.68
 ): RGBColor {
   const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
-  // Softly compress overly vivid cover colors into refined Apple Music dark-velvet tones,
-  // while keeping near-neutral covers clean and subtle instead of forcing artificial saturation.
-  const compressedS = s / (1 + s * 0.42);
-  const refinedS = Math.min(maxS, s < 0.08 ? s * 1.05 : Math.max(compressedS * 1.08, Math.min(s, 0.18)));
-  const clampedL = Math.min(maxL, Math.max(minL, l * 0.86));
+  // 对齐 Apple Music v3.0 色彩分级：保护低彩度中性色不发绿变泥巴，保留通透亮度层次
+  const refinedS = s < 0.10 ? s * 0.90 : Math.min(maxS, s * 0.88);
+  const clampedL = Math.min(maxL, Math.max(minL, l * 0.62 + 0.04));
   return hslToRgb(h, refinedS, clampedL);
 }
 
