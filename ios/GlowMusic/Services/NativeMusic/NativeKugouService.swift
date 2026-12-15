@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// 纯 Swift 手机端酷狗概念版（Lite / appid=3116）原生直连服务：
-/// 支持酷狗概念版扫码登录、Token/Cookie 绑定、概念版 VIP 权益查询与每日免费 VIP 领取、全站搜歌以及无损/高品音频流直连解析。
+/// 支持酷狗概念版扫码登录、Token/Cookie 绑定、账号与 VIP 状态查询、全站搜歌以及无损/高品音频流直连解析。
 actor NativeKugouService {
     static let shared = NativeKugouService()
 
@@ -286,8 +286,8 @@ actor NativeKugouService {
                     vipLabel = shortDate.isEmpty ? "概念版 VIP 生效中" : "概念版 VIP（至 \(shortDate)）"
                     msg = "已连接：\(sess.nickname) · \(vipLabel)"
                 } else {
-                    vipLabel = "概念版普通账号（可点下方领今日免费 VIP）"
-                    msg = "已连接：\(sess.nickname) · 可领取每日免费 VIP"
+                    vipLabel = "概念版普通账号"
+                    msg = "已连接：\(sess.nickname) (UID \(sess.userid))"
                 }
             }
         }
@@ -301,97 +301,6 @@ actor NativeKugouService {
             vipLabel: vipLabel,
             message: msg
         )
-    }
-
-    /// 酷狗概念版特色：一键领取今日免费 VIP（听歌领 1 天概念版 VIP + 广告时长上报双通道）
-    func claimDailyConceptVip() async -> (ok: Bool, message: String) {
-        guard let sess = loadSession() else {
-            return (false, "请先扫码登录酷狗概念版账号")
-        }
-        let mid = deviceMid()
-        let dfid = deviceDfid()
-        let ts = Int64(Date().timeIntervalSince1970)
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        let today = formatter.string(from: Date())
-
-        // 通道 1：概念版听歌领当日 VIP（youth/v1/recharge/receive_vip_listen_song）
-        var p1: [String: String] = [
-            "dfid": dfid,
-            "mid": mid,
-            "uuid": "-",
-            "appid": "\(Self.liteAppid)",
-            "clientver": "\(Self.liteClientver)",
-            "clienttime": "\(ts)",
-            "token": sess.token,
-            "userid": sess.userid,
-            "source_id": "90139",
-            "receive_day": today,
-        ]
-        p1["signature"] = Self.signatureAndroid(p1)
-
-        var lastMsg = "领取失败，请确认已在酷狗概念版 App 完成登录"
-        if let url = Self.buildURL("https://gateway.kugou.com/youth/v1/recharge/receive_vip_listen_song", params: p1) {
-            var req = URLRequest(url: url, timeoutInterval: 10)
-            req.httpMethod = "POST"
-            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-            Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
-            if let (data, _) = try? await session.data(for: req),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                let status = (json["status"] as? Int) ?? 0
-                let errCode = (json["error_code"] as? Int) ?? 0
-                let errMsg = (json["error_msg"] as? String) ?? ""
-                if status == 1 && errCode == 0 {
-                    return (true, "已成功领取今日酷狗概念版免费 VIP！")
-                }
-                if !errMsg.isEmpty { lastMsg = errMsg }
-            }
-        }
-
-        // 通道 2：概念版激励视频时长上报领 VIP（youth/v1/ad/play_report）
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let bodyObj: [String: Any] = [
-            "ad_id": 12307537187,
-            "play_end": nowMs,
-            "play_start": nowMs - 30_000,
-        ]
-        if let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj),
-           let bodyStr = String(data: bodyData, encoding: .utf8) {
-            var p2: [String: String] = [
-                "dfid": dfid,
-                "mid": mid,
-                "uuid": "-",
-                "appid": "\(Self.liteAppid)",
-                "clientver": "\(Self.liteClientver)",
-                "clienttime": "\(ts)",
-                "token": sess.token,
-                "userid": sess.userid,
-            ]
-            p2["signature"] = Self.signatureAndroid(p2, body: bodyStr)
-            if let url = Self.buildURL("https://gateway.kugou.com/youth/v1/ad/play_report", params: p2) {
-                var req = URLRequest(url: url, timeoutInterval: 10)
-                req.httpMethod = "POST"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = bodyData
-                Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
-                if let (data, _) = try? await session.data(for: req),
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    let status = (json["status"] as? Int) ?? 0
-                    let errCode = (json["error_code"] as? Int) ?? 0
-                    let errMsg = (json["error_msg"] as? String) ?? ""
-                    if status == 1 && errCode == 0 {
-                        return (true, "已成功领取酷狗概念版免费 VIP！")
-                    }
-                    if !errMsg.isEmpty && lastMsg.hasPrefix("领取失败") {
-                        lastMsg = errMsg
-                    }
-                }
-            }
-        }
-
-        return (false, lastMsg)
     }
 
     // MARK: - Search Catalog (Concept Edition)

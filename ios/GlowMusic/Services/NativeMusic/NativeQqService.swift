@@ -121,26 +121,48 @@ actor NativeQqService {
         return f
     }
 
-    /// 补齐规范化的 QQ 音乐鉴权 Cookie 字段，确保手动粘贴的浏览器 Cookie 与扫码凭证都能被 musicu / vkey 识别
+    /// 补齐规范化的 QQ 音乐鉴权 Cookie 字段，并将 uin=o<数字> 规范化为纯数字 uin，确保手动粘贴的浏览器 Cookie 与扫码凭证都能被 musicu / vkey 识别
     static func normalizedCookieHeader(_ raw: String) -> String {
         let cleaned = sanitizeRawCookie(raw)
         guard !cleaned.isEmpty else { return "" }
         let fields = parseCookieFields(cleaned)
         guard !fields.uin.isEmpty || !fields.keyst.isEmpty else { return cleaned }
-        var extra: [String] = []
-        let lower = cleaned.lowercased()
+
+        var pairs: [String] = []
+        var hasUin = false
+        var hasMusicId = false
+        var hasKeyst = false
+        var hasQqMusicKey = false
+        var hasLoginType = false
+        for seg in cleaned.split(separator: ";") {
+            let trimmedSeg = seg.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmedSeg.firstIndex(of: "=") else { continue }
+            let origKey = String(trimmedSeg[..<eq]).trimmingCharacters(in: .whitespaces)
+            let lowerKey = origKey.lowercased()
+            let val = String(trimmedSeg[trimmedSeg.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if lowerKey == "uin" && !fields.uin.isEmpty {
+                pairs.append("uin=\(fields.uin)")
+                hasUin = true
+            } else {
+                pairs.append("\(origKey)=\(val)")
+                if lowerKey == "musicid" { hasMusicId = true }
+                if lowerKey == "qm_keyst" { hasKeyst = true }
+                if lowerKey == "qqmusic_key" { hasQqMusicKey = true }
+                if lowerKey == "tmelogintype" { hasLoginType = true }
+            }
+        }
         if !fields.uin.isEmpty {
-            if !lower.contains("uin=") { extra.append("uin=\(fields.uin)") }
-            if !lower.contains("musicid=") { extra.append("musicid=\(fields.uin)") }
+            if !hasUin { pairs.append("uin=\(fields.uin)") }
+            if !hasMusicId { pairs.append("musicid=\(fields.uin)") }
         }
         if !fields.keyst.isEmpty {
-            if !lower.contains("qm_keyst=") { extra.append("qm_keyst=\(fields.keyst)") }
-            if !lower.contains("qqmusic_key=") { extra.append("qqmusic_key=\(fields.keyst)") }
+            if !hasKeyst { pairs.append("qm_keyst=\(fields.keyst)") }
+            if !hasQqMusicKey { pairs.append("qqmusic_key=\(fields.keyst)") }
         }
-        if !fields.tmeLoginType.isEmpty && !lower.contains("tmelogintype=") {
-            extra.append("tmeLoginType=\(fields.tmeLoginType)")
+        if !fields.tmeLoginType.isEmpty && !hasLoginType {
+            pairs.append("tmeLoginType=\(fields.tmeLoginType)")
         }
-        return extra.isEmpty ? cleaned : (cleaned + "; " + extra.joined(separator: "; "))
+        return pairs.joined(separator: "; ")
     }
 
     // MARK: - QQ & WeChat QR Login
@@ -335,8 +357,12 @@ actor NativeQqService {
             }
 
             // Step 2: graph.qq.com/oauth2.0/authorize without auto-redirect to capture Location code
+            // 注意：旧回调 qq_redirect.html 已被腾讯下线返回 error=100010，必须使用官方白名单回调 wx_redirect.html?login_type=1&surl=https://y.qq.com/
             let gTk = Self.calcGtk(pSkey)
             let jarHeader = jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            let qqOAuthRedirect = "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/"
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+            let encodedRedirect = qqOAuthRedirect.addingPercentEncoding(withAllowedCharacters: allowed) ?? qqOAuthRedirect
             guard let authURL = URL(string: "https://graph.qq.com/oauth2.0/authorize") else { throw URLError(.badURL) }
             var authReq = URLRequest(url: authURL, timeoutInterval: 8)
             authReq.httpMethod = "POST"
@@ -344,13 +370,12 @@ actor NativeQqService {
             authReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             authReq.setValue(jarHeader, forHTTPHeaderField: "Cookie")
             authReq.setValue(
-                "https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fqq_redirect.html&state=state&scope=get_user_info",
+                "https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=\(encodedRedirect)&state=state&scope=get_user_info",
                 forHTTPHeaderField: "Referer"
             )
-            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
             let formPairs: [(String, String)] = [
                 ("response_type", "code"), ("client_id", "100497308"),
-                ("redirect_uri", "https://y.qq.com/portal/qq_redirect.html"),
+                ("redirect_uri", qqOAuthRedirect),
                 ("scope", "get_user_info"), ("state", "state"), ("switch", ""),
                 ("from_ptlogin", "1"), ("src", "1"), ("update_auth", "1"),
                 ("openapi", "1010_1030"), ("g_tk", "\(gTk)"),
@@ -372,7 +397,9 @@ actor NativeQqService {
                 oauthCode = c.removingPercentEncoding ?? c
             }
             guard !oauthCode.isEmpty else {
-                return QRPollResponse(ok: true, code: 800, message: "未能换取 QQ 互联授权码，请重试或改用微信扫码", loggedIn: false, error: nil)
+                let errCode = Self.firstGroupString(in: loc, pattern: #"[?&]error=([^&]+)"#)
+                let detail = errCode.map { "（error=\($0)）" } ?? ""
+                return QRPollResponse(ok: true, code: 800, message: "未能换取 QQ 互联授权码\(detail)，请重试或改用微信扫码", loggedIn: false, error: nil)
             }
 
             // Step 3: Exchange OAuth code for QQ Music musicid + musickey
@@ -385,10 +412,12 @@ actor NativeQqService {
                 ],
             ]
             let exch = try await rawPostJSON(Self.musicuURL, body: exchBody)
-            let loginData = ((exch["req"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+            let reqObj = (exch["req"] as? [String: Any]) ?? [:]
+            let loginData = (reqObj["data"] as? [String: Any]) ?? [:]
             let cookie = Self.buildCookieFromLoginData(loginData, loginType: "2", fallbackUin: fallbackUin)
             if cookie.isEmpty {
-                return QRPollResponse(ok: true, code: 800, message: "QQ 授权成功，但换取 QQ 音乐凭证失败", loggedIn: false, error: nil)
+                let rc = reqObj["code"].map { "\($0)" } ?? "unknown"
+                return QRPollResponse(ok: true, code: 800, message: "QQ 授权成功，但换取 QQ 音乐凭证失败（code=\(rc)）", loggedIn: false, error: nil)
             }
             _ = saveCookie(cookie)
             return QRPollResponse(ok: true, code: 803, message: "手机 QQ 扫码登录成功！", loggedIn: true, error: nil)
@@ -738,7 +767,7 @@ actor NativeQqService {
         let normCookie = Self.normalizedCookieHeader(cookie)
         let fields = Self.parseCookieFields(normCookie)
         var param: [String: Any] = [
-            "guid": "542516244",
+            "guid": fields.uin.isEmpty ? "542516244" : fields.uin,
             "songmid": [songMid],
             "songtype": [0],
             "uin": uin,
@@ -750,10 +779,10 @@ actor NativeQqService {
             "req_0": ["module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": param],
         ]
 
-        // 双通道尝试：先走 qqmusic 主客户端凭证（匹配扫码与网页登录签发的 qm_keyst），失败时再试 Web ct=24 通道
+        // 双通道尝试：优先使用实测无 101404 限制的 ct=24/cv=0 通道，其次兜底 qqmusic ct=11/cv=13050008 通道
         let candidates: [[String: Any]] = [
-            makeComm(fields: fields, webMode: false),
             makeComm(fields: fields, webMode: true),
+            makeComm(fields: fields, webMode: false),
         ]
         for comm in candidates {
             var payload = reqBody

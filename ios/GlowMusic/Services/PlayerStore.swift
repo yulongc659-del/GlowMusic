@@ -431,12 +431,6 @@ final class PlayerStore {
         return info
     }
 
-    func claimKugouDailyVip() async -> (ok: Bool, message: String) {
-        let res = await NativeKugouService.shared.claimDailyConceptVip()
-        accounts.kugou = await NativeKugouService.shared.verifyAccount()
-        return res
-    }
-
     func logoutKugou() async {
         await NativeKugouService.shared.clearSession()
         accounts.kugou = .empty
@@ -639,7 +633,7 @@ final class PlayerStore {
                 } else if track.backend == "qq" && accounts.qq.loggedIn && accounts.qq.hasKey {
                     fallbackBanner = "该曲目在 QQ 音乐受绿钻/版权限制或凭证已过期，可在设置重新扫码刷新"
                 } else if track.backend == "kugou" && accounts.kugou.loggedIn {
-                    fallbackBanner = "该曲目受酷狗概念版 VIP 限制，可在设置点击「领今日免费 VIP」解锁"
+                    fallbackBanner = "该曲目在酷狗概念版受 VIP/版权限制，或登录凭证已过期"
                 } else {
                     fallbackBanner = "该曲目受版权/VIP限制，可在设置扫码登录对应平台解锁完整音频"
                 }

@@ -12,7 +12,6 @@ struct SettingsSheetView: View {
     @State private var neteaseCookieInput: String = ""
     @State private var qqCookieInput: String = ""
     @State private var kugouCredInput: String = ""
-    @State private var isClaimingKugouVip: Bool = false
     @State private var qrImage: UIImage?
     @State private var qrTitle: String = ""
     @State private var qrStatusText: String = ""
@@ -341,24 +340,6 @@ struct SettingsSheetView: View {
                         }
                     }
 
-                    if player.accounts.kugou.loggedIn {
-                        GlassCapsuleActionButton(
-                            title: isClaimingKugouVip ? "正在领取今日概念版 VIP..." : "一键领取今日免费概念版 VIP",
-                            systemImage: "crown.fill",
-                            tint: .orange,
-                            prominent: true,
-                            fullWidth: true
-                        ) {
-                            guard !isClaimingKugouVip else { return }
-                            isClaimingKugouVip = true
-                            Task {
-                                let res = await player.claimKugouDailyVip()
-                                isClaimingKugouVip = false
-                                alertMessage = res.message
-                            }
-                        }
-                    }
-
                     HStack(spacing: 8) {
                         TextField("粘贴 token=...; userid=...", text: $kugouCredInput)
                             .textFieldStyle(.roundedBorder)
@@ -375,7 +356,7 @@ struct SettingsSheetView: View {
                 } header: {
                     Text("酷狗概念版账号")
                 } footer: {
-                    Text("扫码登录酷狗概念版后支持一键领取每日免费 VIP，搜索与跨平台兜底将自动解锁酷狗无损 / 高品直连音源。")
+                    Text("扫码登录酷狗概念版后，搜索与跨平台兜底将自动支持酷狗无损 / 高品直连音源。")
                 }
 
                 // 4. 资料库与手动长音特效 JSON 迁移
@@ -662,7 +643,7 @@ struct SettingsSheetView: View {
                     if poll.code == 800 { return }
                     if poll.loggedIn == true {
                         showQRSheet = false
-                        alertMessage = "酷狗概念版扫码登录成功（可点击下方一键领取今日免费 VIP）"
+                        alertMessage = "酷狗概念版扫码登录成功"
                         return
                     }
                 }

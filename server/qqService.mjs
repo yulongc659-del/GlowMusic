@@ -407,10 +407,11 @@ export async function pollQqQrLogin(key) {
     // Step 2: Exchange p_skey for OAuth code via graph.qq.com/oauth2.0/authorize
     const gTk = calcGtk(pSkey);
     const jarHeader = [...cookieJar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+    const qqOAuthRedirect = 'https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/';
     const authForm = new URLSearchParams({
       response_type: 'code',
       client_id: '100497308',
-      redirect_uri: 'https://y.qq.com/portal/qq_redirect.html',
+      redirect_uri: qqOAuthRedirect,
       scope: 'get_user_info',
       state: 'state',
       switch: '',
@@ -429,7 +430,7 @@ export async function pollQqQrLogin(key) {
         'User-Agent': DEFAULT_UA,
         'Content-Type': 'application/x-www-form-urlencoded',
         Cookie: jarHeader,
-        Referer: 'https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fqq_redirect.html&state=state&scope=get_user_info',
+        Referer: `https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=${encodeURIComponent(qqOAuthRedirect)}&state=state&scope=get_user_info`,
       },
       body: authForm.toString(),
       signal: AbortSignal.timeout(8000),
@@ -443,7 +444,9 @@ export async function pollQqQrLogin(key) {
       oauthCode = cm ? decodeURIComponent(cm[1]) : '';
     }
     if (!oauthCode) {
-      return { code: 800, message: '未能换取 QQ 互联授权码，请重试或使用微信扫码', cookie: '' };
+      const em = loc.match(/[?&]error=([^&]+)/);
+      const detail = em ? `（error=${em[1]}）` : '';
+      return { code: 800, message: `未能换取 QQ 互联授权码${detail}，请重试或使用微信扫码`, cookie: '' };
     }
 
     // Step 3: Exchange OAuth code for QQ Music musicid + musickey
