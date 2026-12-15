@@ -381,6 +381,7 @@ struct SearchView: View {
         case .all: return res.songs
         case .netease: return res.byPlatform?.netease?.songs ?? res.songs.filter { $0.backend == "netease" }
         case .qq: return res.byPlatform?.qq?.songs ?? res.songs.filter { $0.backend == "qq" }
+        case .kugou: return res.byPlatform?.kugou?.songs ?? res.songs.filter { $0.backend == "kugou" }
         case .itunes: return res.byPlatform?.itunes?.songs ?? res.songs.filter { $0.backend == "itunes" }
         }
     }

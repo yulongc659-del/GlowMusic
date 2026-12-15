@@ -122,7 +122,7 @@ export function createWordSpringTuning(config: EngineConfig): WordSpringTuning {
   const baseGain = Math.max(0.0, Math.min(1.24, config.longNoteScale) - 1.0);
   const expStrength = clamp(config.longNoteExpansionStrength ?? 1.0, 0.0, 1.5);
   const shiftStrength = clamp(config.longNoteShiftStrength ?? 1.0, 0.0, 1.5);
-  const liftStrength = clamp(config.longNoteLiftStrength ?? 1.05, 0.0, 1.5);
+  const liftStrength = clamp(config.longNoteLiftStrength ?? 1.7, 0.0, 2.0);
 
   // 兼容旧配置存储值（旧 longNoteRecoverySec 默认 2.0s / unitReleaseSec 默认 0.6s）
   return {

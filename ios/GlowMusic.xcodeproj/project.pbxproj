@@ -22,6 +22,7 @@
 		0F0725C53D76B183141B1078 /* NativeMusicHub.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD633CE71D6BC3BCB8C8505E /* NativeMusicHub.swift */; };
 		AE2D2DB160BC5A96B83213F7 /* NativeNeteaseService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68A292300D874EF6973CCA1B /* NativeNeteaseService.swift */; };
 		BE9E61EC858C0EFB24594F2E /* NativeQqService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 043C4E16461FFA123AA5662B /* NativeQqService.swift */; };
+		C1A92F4B7E384D10A5B6C821 /* NativeKugouService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2B83E5C8F495E21B6C7D932 /* NativeKugouService.swift */; };
 		0EAAB89AAD5AB54FFAE00397 /* LyricStageWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F32CCCC8DBD87E2858FB1C09 /* LyricStageWebView.swift */; };
 		E0B0ECD9BC879F04429C78FB /* MetalLyricModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54CF4F08D9BCAFEC3D23934E /* MetalLyricModels.swift */; };
 		7290D11B058D0E1628D8D01A /* MetalLyricParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4899DF1467860E678285C71 /* MetalLyricParser.swift */; };
@@ -66,6 +67,7 @@
 		CD633CE71D6BC3BCB8C8505E /* NativeMusicHub.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/NativeMusic/NativeMusicHub.swift"; sourceTree = "<group>"; };
 		68A292300D874EF6973CCA1B /* NativeNeteaseService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/NativeMusic/NativeNeteaseService.swift"; sourceTree = "<group>"; };
 		043C4E16461FFA123AA5662B /* NativeQqService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/NativeMusic/NativeQqService.swift"; sourceTree = "<group>"; };
+		D2B83E5C8F495E21B6C7D932 /* NativeKugouService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/NativeMusic/NativeKugouService.swift"; sourceTree = "<group>"; };
 		F32CCCC8DBD87E2858FB1C09 /* LyricStageWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Stage/LyricStageWebView.swift"; sourceTree = "<group>"; };
 		54CF4F08D9BCAFEC3D23934E /* MetalLyricModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Stage/Metal/MetalLyricModels.swift"; sourceTree = "<group>"; };
 		B4899DF1467860E678285C71 /* MetalLyricParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Stage/Metal/MetalLyricParser.swift"; sourceTree = "<group>"; };
@@ -192,6 +194,7 @@
 				CD633CE71D6BC3BCB8C8505E /* NativeMusicHub.swift */,
 				68A292300D874EF6973CCA1B /* NativeNeteaseService.swift */,
 				043C4E16461FFA123AA5662B /* NativeQqService.swift */,
+				D2B83E5C8F495E21B6C7D932 /* NativeKugouService.swift */,
 			);
 			name = "Services/NativeMusic";
 			sourceTree = "<group>";
@@ -362,6 +365,7 @@
 				0F0725C53D76B183141B1078 /* NativeMusicHub.swift in Sources */,
 				AE2D2DB160BC5A96B83213F7 /* NativeNeteaseService.swift in Sources */,
 				BE9E61EC858C0EFB24594F2E /* NativeQqService.swift in Sources */,
+				C1A92F4B7E384D10A5B6C821 /* NativeKugouService.swift in Sources */,
 				0EAAB89AAD5AB54FFAE00397 /* LyricStageWebView.swift in Sources */,
 				E0B0ECD9BC879F04429C78FB /* MetalLyricModels.swift in Sources */,
 				7290D11B058D0E1628D8D01A /* MetalLyricParser.swift in Sources */,
@@ -433,7 +437,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 27;
+				CURRENT_PROJECT_VERSION = 28;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = GlowMusic/Info.plist;
@@ -442,7 +446,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 3.0.1;
+				MARKETING_VERSION = 3.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.glowmusic.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -457,7 +461,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 27;
+				CURRENT_PROJECT_VERSION = 28;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = GlowMusic/Info.plist;
@@ -466,7 +470,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 3.0.1;
+				MARKETING_VERSION = 3.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.glowmusic.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

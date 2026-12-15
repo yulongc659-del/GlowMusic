@@ -353,7 +353,7 @@ enum MetalWordSpring {
             let baseGain = max(0.0, min(1.24, config.longNoteScale) - 1.0)
             scaleGain = baseGain * max(0.0, min(1.5, config.longNoteExpansionStrength))
             shiftGain = baseGain * max(0.0, min(1.5, config.longNoteShiftStrength))
-            liftAdjustment = max(0.0, min(1.5, config.longNoteLiftStrength)) - 1.0
+            liftAdjustment = max(0.0, min(2.0, config.longNoteLiftStrength)) - 1.0
             maxResponseSec = max(0.5, min(5.0, config.longNoteRiseSec))
             returnResponseScale = max(0.25, min(3.0, config.longNoteRecoverySec))
             glowRecoveryScale = max(0.25, min(3.0, config.unitReleaseSec))

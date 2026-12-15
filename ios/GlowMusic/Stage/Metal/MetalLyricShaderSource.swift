@@ -192,7 +192,7 @@ fragment float4 fluidCompositeFragment(
     float maxC = max(c.r, max(c.g, c.b));
     float minC = min(c.r, min(c.g, c.b));
     float chroma = maxC - minC;
-    float lowGate = smoothstep(0.015, 0.095, chroma);
+    float lowGate = smoothstep(0.008, 0.068, chroma);
     float highCalm = 1.0 - smoothstep(0.45, 0.88, chroma);
     float baseSatBoost = mix(1.04, mix(1.10, 1.72, highCalm), lowGate);
     float satFactor = clamp(u.bgSaturation, 0.15, 1.80) * baseSatBoost;
@@ -211,9 +211,9 @@ fragment float4 fluidCompositeFragment(
 
     float l2 = dot(c, float3(0.2126, 0.7152, 0.0722));
     float contrast = clamp(u.bgContrast, 0.50, 1.55);
-    float lCentered = clamp((l2 - 0.38) * contrast + 0.38, 0.0, 1.0);
-    float lScale = (l2 > 0.005) ? (lCentered / l2) : 1.0;
-    c = clamp(c * mix(1.0, lScale, 0.72), 0.0, 1.0);
+    float cAmt = clamp(contrast - 1.0, -0.50, 0.55) * 1.15;
+    float lScale = 1.0 + (l2 * (3.0 - 2.0 * l2) - 1.0) * cAmt;
+    c = clamp(c * lScale, 0.0, 1.0);
 
     float l3 = dot(c, float3(0.2126, 0.7152, 0.0722));
     float userScrim = clamp(u.scrimStrength, 0.0, 0.85);

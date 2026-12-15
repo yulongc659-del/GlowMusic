@@ -193,7 +193,7 @@ struct TuningView: View {
                     tuningSlider(
                         title: "抬起幅度",
                         value: $player.engineConfig.longNoteLiftStrength,
-                        range: 0.00...1.50,
+                        range: 0.00...2.00,
                         format: "%.2f×"
                     )
                     tuningSlider(

@@ -71,12 +71,12 @@ void main() {
   c.rg += bluePull * 0.16;
   c = clamp(c, 0.0, 1.0);
 
-  // 4) Step C: Hue-preserving gentle luminance contrast
+  // 4) Step C: Hue-preserving gentle luminance contrast (division-free C∞ S-curve, zero dark-cliff black blobs)
   float l2 = dot(c, vec3(0.2126, 0.7152, 0.0722));
   float contrast = clamp(uBgContrast, 0.50, 1.55);
-  float lCentered = clamp((l2 - 0.38) * contrast + 0.38, 0.0, 1.0);
-  float lScale = (l2 > 0.005) ? (lCentered / l2) : 1.0;
-  c = clamp(c * mix(1.0, lScale, 0.72), 0.0, 1.0);
+  float cAmt = clamp(contrast - 1.0, -0.50, 0.55) * 1.15;
+  float lScale = 1.0 + (l2 * (3.0 - 2.0 * l2) - 1.0) * cAmt;
+  c = clamp(c * lScale, 0.0, 1.0);
 
   // 5) Step D: Adaptive linear black scrim (matching Apple Music blackScrim ~0.33 default)
   float l3 = dot(c, vec3(0.2126, 0.7152, 0.0722));

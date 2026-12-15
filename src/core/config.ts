@@ -61,7 +61,7 @@ export interface EngineConfig {
   longNoteRiseSec: number;
   longNoteRecoverySec: number;
   longNoteExpansionStrength?: number; // multiplier, 0 to 1.5
-  longNoteLiftStrength?: number; // multiplier, 0 to 1.5
+  longNoteLiftStrength?: number; // multiplier, 0 to 2.0
   longNoteShiftStrength?: number; // multiplier, 0 to 1.5
   lensSigma: number; // 0.8 - 3.0 characters
   releaseTailSec: number; // 0.3 - 2.0s
@@ -111,7 +111,7 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   longNoteRiseSec: 3.00,
   longNoteRecoverySec: 1.00,
   longNoteExpansionStrength: 1.00,
-  longNoteLiftStrength: 1.05,
+  longNoteLiftStrength: 1.70,
   longNoteShiftStrength: 1.00,
   lensSigma: 1.00,
   releaseTailSec: 2.00,

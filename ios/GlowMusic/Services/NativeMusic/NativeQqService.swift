@@ -55,7 +55,7 @@ actor NativeQqService {
     }
 
     func saveCookie(_ raw: String) -> String {
-        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = Self.sanitizeRawCookie(raw)
         if cleaned.isEmpty {
             UserDefaults.standard.removeObject(forKey: Self.cookieDefaultsKey)
         } else {
@@ -74,22 +74,73 @@ actor NativeQqService {
         var tmeLoginType: String = ""
     }
 
+    static func sanitizeRawCookie(_ raw: String) -> String {
+        var s = raw
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "; ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("cookie:") {
+            s = String(s.dropFirst("cookie:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
+            s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return s
+    }
+
     static func parseCookieFields(_ raw: String) -> CookieFields {
+        let cleanedRaw = sanitizeRawCookie(raw)
         var f = CookieFields()
-        for seg in raw.split(separator: ";") {
+        var foundWxUin = false
+        for seg in cleanedRaw.split(separator: ";") {
             guard let eq = seg.firstIndex(of: "=") else { continue }
             let k = String(seg[..<eq]).trimmingCharacters(in: .whitespaces).lowercased()
             let v = String(seg[seg.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            if ["uin", "p_uin", "wxuin", "musicid"].contains(k) && f.uin.isEmpty {
+            if ["musicid", "uin", "p_uin", "wxuin", "qqmusic_uin", "o_cookie"].contains(k) {
                 let cleaned = v.replacingOccurrences(of: #"^[oO]+|^0+"#, with: "", options: .regularExpression)
-                if !cleaned.isEmpty && cleaned.allSatisfy(\.isNumber) { f.uin = cleaned }
-            } else if ["qm_keyst", "qqmusic_key", "musickey"].contains(k) && !v.isEmpty {
+                if !cleaned.isEmpty && cleaned.allSatisfy(\.isNumber) {
+                    if f.uin.isEmpty || k == "musicid" || k == "wxuin" {
+                        f.uin = cleaned
+                        if k == "wxuin" { foundWxUin = true }
+                    }
+                }
+            } else if ["qm_keyst", "qqmusic_key", "musickey", "music_key"].contains(k) && !v.isEmpty {
                 f.keyst = v
             } else if k == "tmelogintype" && !v.isEmpty {
                 f.tmeLoginType = v
             }
         }
+        // 浏览器手动复制的 y.qq.com Cookie 常缺少 tmeLoginType，根据 key 前缀自动推断（W_X_=微信 1，Q_H_L_=QQ 2）
+        if f.tmeLoginType.isEmpty && !f.keyst.isEmpty {
+            if f.keyst.hasPrefix("W_X_") || foundWxUin {
+                f.tmeLoginType = "1"
+            } else {
+                f.tmeLoginType = "2"
+            }
+        }
         return f
+    }
+
+    /// 补齐规范化的 QQ 音乐鉴权 Cookie 字段，确保手动粘贴的浏览器 Cookie 与扫码凭证都能被 musicu / vkey 识别
+    static func normalizedCookieHeader(_ raw: String) -> String {
+        let cleaned = sanitizeRawCookie(raw)
+        guard !cleaned.isEmpty else { return "" }
+        let fields = parseCookieFields(cleaned)
+        guard !fields.uin.isEmpty || !fields.keyst.isEmpty else { return cleaned }
+        var extra: [String] = []
+        let lower = cleaned.lowercased()
+        if !fields.uin.isEmpty {
+            if !lower.contains("uin=") { extra.append("uin=\(fields.uin)") }
+            if !lower.contains("musicid=") { extra.append("musicid=\(fields.uin)") }
+        }
+        if !fields.keyst.isEmpty {
+            if !lower.contains("qm_keyst=") { extra.append("qm_keyst=\(fields.keyst)") }
+            if !lower.contains("qqmusic_key=") { extra.append("qqmusic_key=\(fields.keyst)") }
+        }
+        if !fields.tmeLoginType.isEmpty && !lower.contains("tmelogintype=") {
+            extra.append("tmeLoginType=\(fields.tmeLoginType)")
+        }
+        return extra.isEmpty ? cleaned : (cleaned + "; " + extra.joined(separator: "; "))
     }
 
     // MARK: - QQ & WeChat QR Login
@@ -241,7 +292,8 @@ actor NativeQqService {
 
         let (data, resp) = try await session.data(for: req)
         let body = String(data: data, encoding: .utf8) ?? ""
-        guard let regex = try? NSRegularExpression(pattern: #"ptuiCB\('([^']*)','([^']*)','([^']*)','([^']*)','([^']*)','([^']*)'\)"#),
+        // 腾讯 ptqrlogin 返回如 ptuiCB('66','0','','0','二维码未失效。', '')，第 6 个参数逗号后带空格，必须允许 \s*
+        guard let regex = try? NSRegularExpression(pattern: #"ptuiCB\(\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*\)"#),
               let m = regex.firstMatch(in: body, range: NSRange(location: 0, length: (body as NSString).length)) else {
             return QRPollResponse(ok: true, code: 801, message: "等待手机 QQ 扫码…", loggedIn: false, error: nil)
         }
@@ -268,6 +320,9 @@ actor NativeQqService {
             var sigReq = URLRequest(url: sigURL, timeoutInterval: 8)
             sigReq.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
             sigReq.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
+            if !jar.isEmpty {
+                sigReq.setValue(jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+            }
             let (_, sigResp) = try await manualRedirectSession.data(for: sigReq)
             if let sigHttp = sigResp as? HTTPURLResponse {
                 for (k, v) in Self.extractResponseCookies(sigHttp, url: sigURL) { jar[k] = v }
@@ -343,37 +398,42 @@ actor NativeQqService {
     }
 
     func verifyAccount(rawCookie: String? = nil) async -> QQAccountInfo {
-        let trimmed = (rawCookie ?? savedCookie()).trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.sanitizeRawCookie(rawCookie ?? savedCookie())
         guard !trimmed.isEmpty else { return .empty }
         let fields = Self.parseCookieFields(trimmed)
         guard !fields.uin.isEmpty else {
             return QQAccountInfo(
                 loggedIn: false, uin: "", nickname: "", avatarUrl: "", hasKey: false,
-                message: "未从 Cookie 中解析到 uin 字段，请从 y.qq.com 复制完整 Cookie"
+                message: "未从 Cookie 中解析到 uin / wxuin，请改用上方扫码登录或从浏览器 Network 请求头复制完整 Cookie"
             )
         }
+        let hasKey = !fields.keyst.isEmpty
+        let normCookie = Self.normalizedCookieHeader(trimmed)
         let urlStr = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?cid=205360838&userid=\(fields.uin)&reqfrom=1&format=json"
         guard let url = URL(string: urlStr) else { return .empty }
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
         req.setValue(Self.referer, forHTTPHeaderField: "Referer")
-        req.setValue(trimmed, forHTTPHeaderField: "Cookie")
+        req.setValue(normCookie, forHTTPHeaderField: "Cookie")
         guard let (data, resp) = try? await session.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let msg = hasKey
+                ? "QQ \(fields.uin)（主页拉取超时，已保留本地鉴权凭证）"
+                : "Cookie 缺少 qm_keyst / qqmusic_key（该字段为 HttpOnly，请改用上方扫码登录或从 Network 请求头复制完整 Cookie）"
             return QQAccountInfo(
-                loggedIn: !fields.keyst.isEmpty, uin: fields.uin, nickname: fields.uin, avatarUrl: "",
-                hasKey: !fields.keyst.isEmpty, message: "QQ \(fields.uin)（主页拉取超时，已保留本地凭证）"
+                loggedIn: hasKey, uin: fields.uin, nickname: fields.uin, avatarUrl: "",
+                hasKey: hasKey, message: msg
             )
         }
         let creator = ((json["data"] as? [String: Any])?["creator"] as? [String: Any]) ?? [:]
         let nick = (creator["nick"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fields.uin
         let avatar = Self.upgradeHttps((creator["headpic"] as? String) ?? "")
-        let hasKey = !fields.keyst.isEmpty
-        let loggedIn = hasKey || ((creator["nick"] as? String)?.isEmpty == false)
+        // 主页接口无需鉴权即可读到昵称；若缺少 qm_keyst / qqmusic_key 无法播放付费曲目，绝不能误报「登录成功」
+        let loggedIn = hasKey
         let msg = hasKey
             ? "已连接：\(nick) (QQ \(fields.uin) · 已携带鉴权 Key)"
-            : "已识别账号：\(nick) (QQ \(fields.uin) · 未检测到 qm_keyst)"
+            : "已识别账号 \(nick)，但缺少 qm_keyst（HttpOnly 字段），请改用上方扫码登录或从抓包请求头复制完整 Cookie"
         return QQAccountInfo(loggedIn: loggedIn, uin: fields.uin, nickname: nick, avatarUrl: avatar, hasKey: hasKey, message: msg)
     }
 
@@ -675,6 +735,8 @@ actor NativeQqService {
     private func requestVkeyStream(
         songMid: String, uin: String, filename: String?, ext: String, label: String, kbps: Int, cookie: String
     ) async -> NativeNeteaseService.DirectStream? {
+        let normCookie = Self.normalizedCookieHeader(cookie)
+        let fields = Self.parseCookieFields(normCookie)
         var param: [String: Any] = [
             "guid": "542516244",
             "songmid": [songMid],
@@ -684,40 +746,64 @@ actor NativeQqService {
             "platform": "20",
         ]
         if let filename { param["filename"] = [filename] }
-        guard let vj = try? await qqMusicu([
+        let reqBody: [String: Any] = [
             "req_0": ["module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": param],
-        ], cookie: cookie, timeout: 8),
-        let data = (vj["req_0"] as? [String: Any])?["data"] as? [String: Any],
-        let info = (data["midurlinfo"] as? [[String: Any]])?.first,
-        let purl = (info["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !purl.isEmpty else { return nil }
+        ]
 
-        let sip = ((data["sip"] as? [String])?.first { $0.hasPrefix("http") }) ?? "https://ws.stream.qqmusic.qq.com/"
-        let full = (purl.hasPrefix("http") ? purl : "\(sip)\(purl)")
-            .replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
-        guard let url = URL(string: full) else { return nil }
-        var hdrs = ["User-Agent": Self.defaultUA, "Referer": Self.referer]
-        if !cookie.isEmpty { hdrs["Cookie"] = cookie }
-        return NativeNeteaseService.DirectStream(
-            url: url, ext: ext, qualityLabel: label, bitrateKbps: kbps, isTrial: false, headers: hdrs
-        )
+        // 双通道尝试：先走 qqmusic 主客户端凭证（匹配扫码与网页登录签发的 qm_keyst），失败时再试 Web ct=24 通道
+        let candidates: [[String: Any]] = [
+            makeComm(fields: fields, webMode: false),
+            makeComm(fields: fields, webMode: true),
+        ]
+        for comm in candidates {
+            var payload = reqBody
+            payload["comm"] = comm
+            guard let vj = try? await rawPostJSON(Self.musicuURL, body: payload, cookie: normCookie, timeout: 8),
+                  let data = (vj["req_0"] as? [String: Any])?["data"] as? [String: Any],
+                  let info = (data["midurlinfo"] as? [[String: Any]])?.first,
+                  let purl = (info["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !purl.isEmpty else { continue }
+
+            let sip = ((data["sip"] as? [String])?.first { $0.hasPrefix("http") }) ?? "https://ws.stream.qqmusic.qq.com/"
+            let full = (purl.hasPrefix("http") ? purl : "\(sip)\(purl)")
+                .replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
+            guard let url = URL(string: full) else { continue }
+            var hdrs = ["User-Agent": Self.defaultUA, "Referer": Self.referer]
+            if !normCookie.isEmpty { hdrs["Cookie"] = normCookie }
+            return NativeNeteaseService.DirectStream(
+                url: url, ext: ext, qualityLabel: label, bitrateKbps: kbps, isTrial: false, headers: hdrs
+            )
+        }
+        return nil
     }
 
     // MARK: - Helpers
 
-    private func qqMusicu(_ bodyObj: [String: Any], cookie: String, timeout: TimeInterval = 10) async throws -> [String: Any] {
-        let fields = Self.parseCookieFields(cookie)
-        var comm: [String: Any] = [
-            "ct": 11, "cv": 1003006, "v": 1003006,
-            "os_ver": "12", "phonetype": "0", "devicelevel": "31",
-            "tmeAppID": "qqmusiclight",
-        ]
+    private func makeComm(fields: CookieFields, webMode: Bool) -> [String: Any] {
+        var comm: [String: Any] = webMode
+            ? [
+                "ct": 24, "cv": 0, "format": "json", "platform": "yqq",
+                "tmeAppID": "qqmusic",
+                "g_tk": fields.keyst.isEmpty ? 5381 : Int(Self.calcGtk(fields.keyst)),
+            ]
+            : [
+                "ct": 11, "cv": 13050008, "v": 13050008,
+                "os_ver": "12", "phonetype": "0", "devicelevel": "31",
+                "tmeAppID": "qqmusic",
+                "g_tk": fields.keyst.isEmpty ? 5381 : Int(Self.calcGtk(fields.keyst)),
+            ]
         if !fields.uin.isEmpty { comm["uin"] = fields.uin }
         if !fields.keyst.isEmpty { comm["authst"] = fields.keyst }
         if !fields.tmeLoginType.isEmpty { comm["tmeLoginType"] = fields.tmeLoginType }
+        return comm
+    }
+
+    private func qqMusicu(_ bodyObj: [String: Any], cookie: String, timeout: TimeInterval = 10) async throws -> [String: Any] {
+        let normCookie = Self.normalizedCookieHeader(cookie)
+        let fields = Self.parseCookieFields(normCookie)
         var payload = bodyObj
-        payload["comm"] = comm
-        return try await rawPostJSON(Self.musicuURL, body: payload, cookie: cookie, timeout: timeout)
+        payload["comm"] = makeComm(fields: fields, webMode: false)
+        return try await rawPostJSON(Self.musicuURL, body: payload, cookie: normCookie, timeout: timeout)
     }
 
     private func rawPostJSON(_ urlString: String, body: [String: Any], cookie: String = "", timeout: TimeInterval = 10) async throws -> [String: Any] {

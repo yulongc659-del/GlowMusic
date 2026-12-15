@@ -415,10 +415,10 @@ final class MetalLyricRenderer {
             return try device.makeRenderPipelineState(descriptor: desc)
         }
 
-        self.fluidPipeline = try makePipeline(vertex: "fullscreenVertex", fragment: "fluidFragment", pixelFormat: .rgba8Unorm, blendMode: 0)
+        self.fluidPipeline = try makePipeline(vertex: "fullscreenVertex", fragment: "fluidFragment", pixelFormat: .rgba16Float, blendMode: 0)
         self.fluidCompositePipeline = try makePipeline(vertex: "fullscreenVertex", fragment: "fluidCompositeFragment", pixelFormat: colorPixelFormat, blendMode: 0)
-        self.kawaseDownPipeline = try makePipeline(vertex: "fullscreenVertex", fragment: "kawaseDownFragment", pixelFormat: .rgba8Unorm, blendMode: 0)
-        self.kawaseUpPipeline = try makePipeline(vertex: "fullscreenVertex", fragment: "kawaseUpFragment", pixelFormat: .rgba8Unorm, blendMode: 0)
+        self.kawaseDownPipeline = try makePipeline(vertex: "fullscreenVertex", fragment: "kawaseDownFragment", pixelFormat: .rgba16Float, blendMode: 0)
+        self.kawaseUpPipeline = try makePipeline(vertex: "fullscreenVertex", fragment: "kawaseUpFragment", pixelFormat: .rgba16Float, blendMode: 0)
         self.glowBlurPipeline = try makePipeline(vertex: "fullscreenVertex", fragment: "glowGaussianBlurFragment", pixelFormat: .r8Unorm, blendMode: 0)
         self.bloomCompositePipeline = try makePipeline(vertex: "fullscreenVertex", fragment: "bloomCompositeFragment", pixelFormat: colorPixelFormat, blendMode: 2)
         self.glyphMainPipeline = try makePipeline(vertex: "glyphVertex", fragment: "glyphFragment", pixelFormat: colorPixelFormat, blendMode: 1)
@@ -703,14 +703,14 @@ final class MetalLyricRenderer {
         let h = max(16, Int(round(Double(fbHeight) * scale)))
         fluidDirty = true
         if fluidTarget?.width == w && fluidTarget?.height == h && fluidBlurPyr.count == 4 { return }
-        fluidTarget = makeRenderTexture(width: w, height: h)
+        fluidTarget = makeRenderTexture(width: w, height: h, pixelFormat: .rgba16Float)
         var pyr: [MTLTexture] = []
         var pw = w
         var ph = h
         for _ in 0..<4 {
             pw = max(4, pw / 2)
             ph = max(4, ph / 2)
-            if let tex = makeRenderTexture(width: pw, height: ph) {
+            if let tex = makeRenderTexture(width: pw, height: ph, pixelFormat: .rgba16Float) {
                 pyr.append(tex)
             }
         }

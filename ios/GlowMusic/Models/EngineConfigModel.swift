@@ -31,7 +31,7 @@ struct EngineConfig: Codable, Equatable {
     // 回落余韵倍率：1.00× = 与起势同弹簧响应 (0x9564f8)，唱完后自然余韵落回
     var longNoteRecoverySec: Double = 1.00
     var longNoteExpansionStrength: Double = 1.00
-    var longNoteLiftStrength: Double = 1.05
+    var longNoteLiftStrength: Double = 1.70
     var longNoteShiftStrength: Double = 1.00
     // WebGL2 兼容字段（Metal 轮廓外光不再使用聚光宽度）
     var lensSigma: Double = 1.00

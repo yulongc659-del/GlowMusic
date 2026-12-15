@@ -11,6 +11,8 @@ struct SettingsSheetView: View {
     @State private var bridgeInput: String = ""
     @State private var neteaseCookieInput: String = ""
     @State private var qqCookieInput: String = ""
+    @State private var kugouCredInput: String = ""
+    @State private var isClaimingKugouVip: Bool = false
     @State private var qrImage: UIImage?
     @State private var qrTitle: String = ""
     @State private var qrStatusText: String = ""
@@ -188,6 +190,18 @@ struct SettingsSheetView: View {
                         }
                     }
 
+                    Picker("酷狗概念版首选音质", selection: Binding(
+                        get: { player.kugouQuality },
+                        set: { newVal in
+                            player.kugouQuality = newVal
+                            player.saveLocalLyricPreferences()
+                        }
+                    )) {
+                        ForEach(KugouQuality.allCases) { q in
+                            Text(q.label).tag(q)
+                        }
+                    }
+
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("原生歌词本地缓存")
@@ -286,7 +300,7 @@ struct SettingsSheetView: View {
                     }
 
                     HStack(spacing: 8) {
-                        TextField("粘贴 QQ 音乐 Cookie", text: $qqCookieInput)
+                        TextField("粘贴 QQ 音乐 Cookie（需含 qm_keyst）", text: $qqCookieInput)
                             .textFieldStyle(.roundedBorder)
                             .textInputAutocapitalization(.never)
                         GlassCapsuleActionButton(title: "绑定") {
@@ -298,6 +312,70 @@ struct SettingsSheetView: View {
                             }
                         }
                     }
+                }
+
+                Section {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(player.accounts.kugou.loggedIn ? player.accounts.kugou.nickname : "未登录")
+                                .font(.headline)
+                            Text(player.accounts.kugou.loggedIn ? player.accounts.kugou.vipLabel : player.accounts.kugou.message)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        GlassEffectContainer(spacing: 8) {
+                            HStack(spacing: 8) {
+                                GlassCapsuleActionButton(title: "扫码登录", systemImage: "qrcode") {
+                                    startKugouQRLogin()
+                                }
+                                if player.accounts.kugou.loggedIn {
+                                    GlassCapsuleActionButton(title: "退出", foreground: .red) {
+                                        Task {
+                                            await player.logoutKugou()
+                                            alertMessage = "已退出酷狗概念版账号"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if player.accounts.kugou.loggedIn {
+                        GlassCapsuleActionButton(
+                            title: isClaimingKugouVip ? "正在领取今日概念版 VIP..." : "一键领取今日免费概念版 VIP",
+                            systemImage: "crown.fill",
+                            tint: .orange,
+                            prominent: true,
+                            fullWidth: true
+                        ) {
+                            guard !isClaimingKugouVip else { return }
+                            isClaimingKugouVip = true
+                            Task {
+                                let res = await player.claimKugouDailyVip()
+                                isClaimingKugouVip = false
+                                alertMessage = res.message
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("粘贴 token=...; userid=...", text: $kugouCredInput)
+                            .textFieldStyle(.roundedBorder)
+                            .textInputAutocapitalization(.never)
+                        GlassCapsuleActionButton(title: "绑定") {
+                            let c = kugouCredInput
+                            Task {
+                                let info = await player.saveKugouCredentials(c)
+                                kugouCredInput = ""
+                                alertMessage = info.loggedIn ? "酷狗概念版登录成功：\(info.nickname)" : info.message
+                            }
+                        }
+                    }
+                } header: {
+                    Text("酷狗概念版账号")
+                } footer: {
+                    Text("扫码登录酷狗概念版后支持一键领取每日免费 VIP，搜索与跨平台兜底将自动解锁酷狗无损 / 高品直连音源。")
                 }
 
                 // 4. 资料库与手动长音特效 JSON 迁移
@@ -504,10 +582,11 @@ struct SettingsSheetView: View {
                 qrImage = img
                 qrRawUrl = start.qrUrl
                 qrStatusText = start.message ?? "请使用网易云音乐 App 扫描二维码（可保存相册扫码）"
-                for _ in 0..<60 {
-                    try? await Task.sleep(for: .seconds(2))
+                for _ in 0..<120 {
+                    try? await Task.sleep(for: .milliseconds(1500))
                     guard !Task.isCancelled else { return }
-                    let poll = try await player.pollNeteaseQR(key: key)
+                    // 切到外部 App 从相册扫码时后台网络可能短暂中断，忽略瞬时网络异常继续轮询
+                    guard let poll = try? await player.pollNeteaseQR(key: key) else { continue }
                     qrStatusText = poll.message ?? "等待扫码..."
                     if poll.code == 800 { return }
                     if poll.loggedIn == true {
@@ -539,15 +618,51 @@ struct SettingsSheetView: View {
                 }
                 qrImage = img
                 qrStatusText = start.message ?? (mode == "wx" ? "请用微信扫描二维码" : "请用手机 QQ 扫描二维码")
-                for _ in 0..<60 {
-                    try? await Task.sleep(for: .seconds(2))
+                for _ in 0..<120 {
+                    try? await Task.sleep(for: .milliseconds(1500))
                     guard !Task.isCancelled else { return }
-                    let poll = try await player.pollQqQR(key: key)
+                    guard let poll = try? await player.pollQqQR(key: key) else { continue }
                     qrStatusText = poll.message ?? "等待确认..."
                     if poll.code == 800 { return }
                     if poll.loggedIn == true {
                         showQRSheet = false
                         alertMessage = "QQ 音乐账号扫码登录成功"
+                        return
+                    }
+                }
+            } catch {
+                qrStatusText = "获取二维码失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func startKugouQRLogin() {
+        cancelQR()
+        qrTitle = "酷狗概念版 App 扫码"
+        qrStatusText = "正在生成酷狗概念版二维码..."
+        qrSavedHint = nil
+        qrRawUrl = nil
+        showQRSheet = true
+        qrPollTask = Task {
+            do {
+                let start = try await player.startKugouQR()
+                guard start.ok, let key = start.key, let dataUrl = start.qrDataUrl,
+                      let img = decodeBase64Image(dataUrl) else {
+                    qrStatusText = start.error ?? "生成二维码失败，请检查网络连接"
+                    return
+                }
+                qrImage = img
+                qrRawUrl = start.qrUrl
+                qrStatusText = start.message ?? "请使用「酷狗概念版」App 扫一扫登录"
+                for _ in 0..<120 {
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    guard !Task.isCancelled else { return }
+                    guard let poll = try? await player.pollKugouQR(key: key) else { continue }
+                    qrStatusText = poll.message ?? "等待酷狗概念版扫码..."
+                    if poll.code == 800 { return }
+                    if poll.loggedIn == true {
+                        showQRSheet = false
+                        alertMessage = "酷狗概念版扫码登录成功（可点击下方一键领取今日免费 VIP）"
                         return
                     }
                 }

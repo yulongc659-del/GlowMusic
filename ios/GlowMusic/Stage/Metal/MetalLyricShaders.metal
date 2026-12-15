@@ -191,7 +191,7 @@ fragment float4 fluidCompositeFragment(
     float maxC = max(c.r, max(c.g, c.b));
     float minC = min(c.r, min(c.g, c.b));
     float chroma = maxC - minC;
-    float lowGate = smoothstep(0.015, 0.095, chroma);
+    float lowGate = smoothstep(0.008, 0.068, chroma);
     float highCalm = 1.0 - smoothstep(0.45, 0.88, chroma);
     float baseSatBoost = mix(1.04, mix(1.10, 1.72, highCalm), lowGate);
     float satFactor = clamp(u.bgSaturation, 0.15, 1.80) * baseSatBoost;
@@ -209,12 +209,12 @@ fragment float4 fluidCompositeFragment(
     c.rg += bluePull * 0.16;
     c = clamp(c, 0.0, 1.0);
 
-    // 4) Step C: 色相保持的柔和层次对比度（按亮度比例缩放，绝不产生逐通道幂次偏色）
+    // 4) Step C: 色相保持的柔和层次对比度（代数化简 S-curve 缩放，全域 C∞ 连续、零除零、零硬阈值纯黑斑块断层）
     float l2 = dot(c, float3(0.2126, 0.7152, 0.0722));
     float contrast = clamp(u.bgContrast, 0.50, 1.55);
-    float lCentered = clamp((l2 - 0.38) * contrast + 0.38, 0.0, 1.0);
-    float lScale = (l2 > 0.005) ? (lCentered / l2) : 1.0;
-    c = clamp(c * mix(1.0, lScale, 0.72), 0.0, 1.0);
+    float cAmt = clamp(contrast - 1.0, -0.50, 0.55) * 1.15;
+    float lScale = 1.0 + (l2 * (3.0 - 2.0 * l2) - 1.0) * cAmt;
+    c = clamp(c * lScale, 0.0, 1.0);
 
     // 5) Step D: 原版自适应线性黑色幕布（默认 scrimStrength=0.22 -> 基础 blackScrim ≈ 0.33）
     //    亮白封面平滑追加少量保护黑幕保证白字清晰，暗封面保留深邃光影不被碾平

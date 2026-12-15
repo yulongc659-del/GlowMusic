@@ -15,21 +15,30 @@ export function stripQqId(raw) {
 }
 
 export function parseQqCookieFields(rawCookie) {
+  let cleanedRaw = String(rawCookie || '')
+    .replace(/[\r\n]+/g, '; ')
+    .trim()
+    .replace(/^cookie:\s*/i, '')
+    .replace(/^['"]|['"]$/g, '');
   let uin = '';
   let keyst = '';
   let tmeLoginType = '';
   let euin = '';
   let openid = '';
   let unionid = '';
-  for (const seg of String(rawCookie || '').split(';')) {
+  let foundWxUin = false;
+  for (const seg of cleanedRaw.split(';')) {
     const eq = seg.indexOf('=');
     if (eq <= 0) continue;
     const key = seg.slice(0, eq).trim().toLowerCase();
     const rawVal = seg.slice(eq + 1).trim();
-    if ((key === 'uin' || key === 'p_uin' || key === 'wxuin' || key === 'musicid') && !uin) {
+    if (key === 'musicid' || key === 'uin' || key === 'p_uin' || key === 'wxuin' || key === 'qqmusic_uin' || key === 'o_cookie') {
       const cleaned = rawVal.replace(/^o+/i, '').replace(/^0+/, '');
-      if (cleaned && /^\d+$/.test(cleaned)) uin = cleaned;
-    } else if ((key === 'qm_keyst' || key === 'qqmusic_key' || key === 'musickey') && rawVal) {
+      if (cleaned && /^\d+$/.test(cleaned) && (!uin || key === 'musicid' || key === 'wxuin')) {
+        uin = cleaned;
+        if (key === 'wxuin') foundWxUin = true;
+      }
+    } else if ((key === 'qm_keyst' || key === 'qqmusic_key' || key === 'musickey' || key === 'music_key') && rawVal) {
       keyst = rawVal;
     } else if (key === 'tmelogintype' && rawVal) {
       tmeLoginType = rawVal;
@@ -40,6 +49,9 @@ export function parseQqCookieFields(rawCookie) {
     } else if ((key === 'wxunionid' || key === 'unionid') && rawVal) {
       unionid = rawVal;
     }
+  }
+  if (!tmeLoginType && keyst) {
+    tmeLoginType = keyst.startsWith('W_X_') || foundWxUin ? '1' : '2';
   }
   return { uin, keyst, tmeLoginType, euin, openid, unionid };
 }
@@ -109,12 +121,13 @@ async function qqMusicu(bodyObj, cookie = '', timeoutMs = 10000) {
   const { uin, keyst, tmeLoginType } = parseQqCookieFields(cookie);
   const comm = {
     ct: 11,
-    cv: 1003006,
-    v: 1003006,
+    cv: 13050008,
+    v: 13050008,
     os_ver: '12',
     phonetype: '0',
     devicelevel: '31',
-    tmeAppID: 'qqmusiclight',
+    tmeAppID: 'qqmusic',
+    g_tk: keyst ? calcGtk(keyst) : 5381,
     ...(uin ? { uin } : {}),
     ...(keyst ? { authst: keyst } : {}),
     ...(tmeLoginType ? { tmeLoginType } : {}),
@@ -355,7 +368,7 @@ export async function pollQqQrLogin(key) {
     signal: AbortSignal.timeout(8000),
   });
   const body = await resp.text();
-  const m = body.match(/ptuiCB\('([^']*)','([^']*)','([^']*)','([^']*)','([^']*)','([^']*)'\)/);
+  const m = body.match(/ptuiCB\(\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*\)/);
   if (!m) {
     return { code: 801, message: '等待手机 QQ 扫码…', cookie: '' };
   }
@@ -505,10 +518,10 @@ export async function verifyQqAccount(rawCookie) {
   const nickname = String(creator.nick || uin);
   const avatarUrl = upgradeHttps(creator.headpic || '');
   const hasKey = Boolean(keyst);
-  const loggedIn = hasKey || Boolean(creator.nick);
+  const loggedIn = hasKey;
   const message = hasKey
     ? `已连接：${nickname} (QQ ${uin} · 已携带鉴权 Key)`
-    : `已识别账号：${nickname} (QQ ${uin} · 未检测到 qm_keyst，仅限公开歌单)`;
+    : `已识别账号 ${nickname}，但缺少 qm_keyst（HttpOnly 字段），请改用扫码登录或从抓包请求头复制完整 Cookie`;
 
   return { loggedIn, uin, nickname, avatarUrl, hasKey, message };
 }

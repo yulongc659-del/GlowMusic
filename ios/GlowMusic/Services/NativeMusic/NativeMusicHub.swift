@@ -170,7 +170,7 @@ actor NativeMusicHub {
                 backend: "netease",
                 songs: ne.songs ?? [], playlists: ne.playlists ?? [],
                 albums: ne.albums ?? [], artists: ne.artists ?? [],
-                byPlatform: CatalogSearchPlatformBuckets(netease: ne, qq: nil, itunes: nil)
+                byPlatform: CatalogSearchPlatformBuckets(netease: ne, qq: nil, kugou: nil, itunes: nil)
             )
         case .qq:
             let qq = await NativeQqService.shared.searchCatalog(query: q)
@@ -178,32 +178,43 @@ actor NativeMusicHub {
                 backend: "qq",
                 songs: qq.songs ?? [], playlists: qq.playlists ?? [],
                 albums: qq.albums ?? [], artists: qq.artists ?? [],
-                byPlatform: CatalogSearchPlatformBuckets(netease: nil, qq: qq, itunes: nil)
+                byPlatform: CatalogSearchPlatformBuckets(netease: nil, qq: qq, kugou: nil, itunes: nil)
+            )
+        case .kugou:
+            let kg = await NativeKugouService.shared.searchCatalog(query: q)
+            return CatalogSearchResult(
+                backend: "kugou",
+                songs: kg.songs ?? [], playlists: [], albums: [], artists: [],
+                byPlatform: CatalogSearchPlatformBuckets(netease: nil, qq: nil, kugou: kg, itunes: nil)
             )
         case .itunes:
             let it = await searchItunes(query: q, storefront: storefront)
             return CatalogSearchResult(
                 backend: "itunes",
                 songs: it.songs ?? [], playlists: [], albums: [], artists: [],
-                byPlatform: CatalogSearchPlatformBuckets(netease: nil, qq: nil, itunes: it)
+                byPlatform: CatalogSearchPlatformBuckets(netease: nil, qq: nil, kugou: nil, itunes: it)
             )
         case .all:
             async let neTask = NativeNeteaseService.shared.searchCatalog(query: q)
             async let qqTask = NativeQqService.shared.searchCatalog(query: q)
+            async let kgTask = NativeKugouService.shared.searchCatalog(query: q)
             async let itTask = searchItunes(query: q, storefront: storefront)
             let ne = await neTask
             let qq = await qqTask
+            let kg = await kgTask
             let it = await itTask
 
-            // 交错合并三平台单曲，兼顾排序相关度与平台多样性
+            // 交错合并四平台单曲，兼顾排序相关度与平台多样性
             let neSongs = ne.songs ?? []
             let qqSongs = qq.songs ?? []
+            let kgSongs = kg.songs ?? []
             let itSongs = it.songs ?? []
             var mergedSongs: [TrackItem] = []
-            let maxCount = max(neSongs.count, max(qqSongs.count, itSongs.count))
+            let maxCount = max(max(neSongs.count, qqSongs.count), max(kgSongs.count, itSongs.count))
             for i in 0..<maxCount {
                 if i < neSongs.count { mergedSongs.append(neSongs[i]) }
                 if i < qqSongs.count { mergedSongs.append(qqSongs[i]) }
+                if i < kgSongs.count { mergedSongs.append(kgSongs[i]) }
                 if i < itSongs.count { mergedSongs.append(itSongs[i]) }
             }
             return CatalogSearchResult(
@@ -212,7 +223,7 @@ actor NativeMusicHub {
                 playlists: (ne.playlists ?? []) + (qq.playlists ?? []),
                 albums: (ne.albums ?? []) + (qq.albums ?? []),
                 artists: (ne.artists ?? []) + (qq.artists ?? []),
-                byPlatform: CatalogSearchPlatformBuckets(netease: ne, qq: qq, itunes: it)
+                byPlatform: CatalogSearchPlatformBuckets(netease: ne, qq: qq, kugou: kg, itunes: it)
             )
         }
     }
@@ -230,6 +241,7 @@ actor NativeMusicHub {
         track: TrackItem,
         neteaseQuality: NetEaseQuality,
         qqQuality: QQQuality,
+        kugouQuality: KugouQuality = .flac,
         allowFallback: Bool = true
     ) async -> ResolvedDirectPlayback? {
         // 1. 优先尝试原平台直连
@@ -238,8 +250,12 @@ actor NativeMusicHub {
                !direct.isTrial {
                 return wrap(direct, fallbackUsed: false, reason: nil)
             }
-            if allowFallback, let cross = await resolveCrossPlatformMatch(track: track, target: "qq", neQuality: neteaseQuality, qqQuality: qqQuality) {
+            if allowFallback, let cross = await resolveCrossPlatformMatch(track: track, target: "qq", neQuality: neteaseQuality, qqQuality: qqQuality, kgQuality: kugouQuality) {
                 return wrap(cross, fallbackUsed: true, reason: "网易云受限，已手机直连切换 QQ 音乐音源")
+            }
+            if allowFallback, let cross = await resolveCrossPlatformMatch(track: track, target: "kugou", neQuality: neteaseQuality, qqQuality: qqQuality, kgQuality: kugouQuality),
+               !cross.isTrial {
+                return wrap(cross, fallbackUsed: true, reason: "网易云受限，已手机直连切换酷狗概念版音源")
             }
             // 若跨平台未命中，仍保留网易云试听流
             if let trial = await NativeNeteaseService.shared.resolveStream(rawSongId: track.rawId, quality: neteaseQuality) {
@@ -252,20 +268,45 @@ actor NativeMusicHub {
             if let direct = await NativeQqService.shared.resolveStream(rawSongMid: track.rawId, mediaMidOpt: track.mediaMid, quality: qqQuality) {
                 return wrap(direct, fallbackUsed: false, reason: nil)
             }
-            if allowFallback, let cross = await resolveCrossPlatformMatch(track: track, target: "netease", neQuality: neteaseQuality, qqQuality: qqQuality) {
+            if allowFallback, let cross = await resolveCrossPlatformMatch(track: track, target: "kugou", neQuality: neteaseQuality, qqQuality: qqQuality, kgQuality: kugouQuality),
+               !cross.isTrial {
+                return wrap(cross, fallbackUsed: true, reason: "QQ 音乐受限，已手机直连切换酷狗概念版音源")
+            }
+            if allowFallback, let cross = await resolveCrossPlatformMatch(track: track, target: "netease", neQuality: neteaseQuality, qqQuality: qqQuality, kgQuality: kugouQuality) {
                 return wrap(cross, fallbackUsed: true, reason: "QQ 音乐受限，已手机直连切换网易云音源")
             }
             return nil
         }
 
-        // 2. iTunes / Apple Music 曲目：尝试自动匹配网易云 / QQ 完整可播音源
+        if track.backend == "kugou" {
+            if let direct = await NativeKugouService.shared.resolveStream(track: track, quality: kugouQuality),
+               !direct.isTrial {
+                return wrap(direct, fallbackUsed: false, reason: nil)
+            }
+            if allowFallback, let cross = await resolveCrossPlatformMatch(track: track, target: "qq", neQuality: neteaseQuality, qqQuality: qqQuality, kgQuality: kugouQuality) {
+                return wrap(cross, fallbackUsed: true, reason: "酷狗概念版受限，已切换 QQ 音乐音源")
+            }
+            if allowFallback, let cross = await resolveCrossPlatformMatch(track: track, target: "netease", neQuality: neteaseQuality, qqQuality: qqQuality, kgQuality: kugouQuality) {
+                return wrap(cross, fallbackUsed: true, reason: "酷狗概念版受限，已切换网易云音源")
+            }
+            if let trial = await NativeKugouService.shared.resolveStream(track: track, quality: kugouQuality) {
+                return wrap(trial, fallbackUsed: false, reason: nil)
+            }
+            return nil
+        }
+
+        // 2. iTunes / Apple Music 曲目：尝试自动匹配网易云 / QQ / 酷狗概念版完整可播音源
         if allowFallback {
-            if let neHit = await resolveCrossPlatformMatch(track: track, target: "netease", neQuality: neteaseQuality, qqQuality: qqQuality),
+            if let neHit = await resolveCrossPlatformMatch(track: track, target: "netease", neQuality: neteaseQuality, qqQuality: qqQuality, kgQuality: kugouQuality),
                !neHit.isTrial {
                 return wrap(neHit, fallbackUsed: true, reason: "已自动匹配网易云完整音源播放")
             }
-            if let qqHit = await resolveCrossPlatformMatch(track: track, target: "qq", neQuality: neteaseQuality, qqQuality: qqQuality) {
+            if let qqHit = await resolveCrossPlatformMatch(track: track, target: "qq", neQuality: neteaseQuality, qqQuality: qqQuality, kgQuality: kugouQuality) {
                 return wrap(qqHit, fallbackUsed: true, reason: "已自动匹配 QQ 音乐完整音源播放")
+            }
+            if let kgHit = await resolveCrossPlatformMatch(track: track, target: "kugou", neQuality: neteaseQuality, qqQuality: qqQuality, kgQuality: kugouQuality),
+               !kgHit.isTrial {
+                return wrap(kgHit, fallbackUsed: true, reason: "已自动匹配酷狗概念版完整音源播放")
             }
         }
         return nil
@@ -275,7 +316,8 @@ actor NativeMusicHub {
         track: TrackItem,
         target: String,
         neQuality: NetEaseQuality,
-        qqQuality: QQQuality
+        qqQuality: QQQuality,
+        kgQuality: KugouQuality
     ) async -> NativeNeteaseService.DirectStream? {
         let q = "\(track.title) \(track.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return nil }
@@ -305,6 +347,22 @@ actor NativeMusicHub {
             for cand in ranked.prefix(3) {
                 let mediaMid = byId[cand.id]?.mediaMid
                 if let stream = await NativeQqService.shared.resolveStream(rawSongMid: cand.id, mediaMidOpt: mediaMid, quality: qqQuality) {
+                    return stream
+                }
+            }
+        } else if target == "kugou" {
+            let bucket = await NativeKugouService.shared.searchCatalog(query: q)
+            let songs = bucket.songs ?? []
+            var byId: [String: TrackItem] = [:]
+            for s in songs { byId[s.rawId] = s }
+            let cands = songs.enumerated().map { idx, s in
+                LyricSearchCandidate(id: s.rawId, title: s.title, artist: s.artist, album: s.album, duration: s.durationSec, searchIndex: idx)
+            }
+            let ranked = NativeLyricsMatcher.rankTcrrryCandidates(song: songQuery, candidates: cands, allowRankFallback: true)
+            for cand in ranked.prefix(3) {
+                if let hit = byId[cand.id],
+                   let stream = await NativeKugouService.shared.resolveStream(track: hit, quality: kgQuality),
+                   !stream.isTrial {
                     return stream
                 }
             }

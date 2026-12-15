@@ -82,6 +82,7 @@ final class PlayerStore {
     var bridgeBaseURL: String
     var bridgeOnline: Bool = false
     var bridgeSettings: BridgeAppSettings = .default
+    var kugouQuality: KugouQuality = .flac
     var accounts: AccountsState = .empty
     var appleMusicSyncEnabled: Bool = false
     var lyricEngineMode: LyricEngineMode = .auto
@@ -136,6 +137,7 @@ final class PlayerStore {
     private let localAutoBackfillKey = "glowmusic.localAutoBackfill.v1"
     private let localNeQualityKey = "glowmusic.localNeQuality.v1"
     private let localQqQualityKey = "glowmusic.localQqQuality.v1"
+    private let localKugouQualityKey = "glowmusic.localKugouQuality.v1"
 
     var api: BridgeAPIClient {
         BridgeAPIClient(baseURLString: bridgeBaseURL)
@@ -219,9 +221,10 @@ final class PlayerStore {
     }
 
     func refreshBridgeHealthAndSettings() async {
-        // 先并发校验手机本地已保存的原生网易云 / QQ 账号，确保离线 4G 也能立即可见登录态
+        // 先并发校验手机本地已保存的原生网易云 / QQ / 酷狗概念版账号，确保离线 4G 也能立即可见登录态
         async let nativeNeTask = NativeNeteaseService.shared.verifyAccount()
         async let nativeQqTask = NativeQqService.shared.verifyAccount()
+        async let nativeKgTask = NativeKugouService.shared.verifyAccount()
         async let healthTask = api.checkHealth()
 
         let health = await healthTask
@@ -229,6 +232,7 @@ final class PlayerStore {
 
         let nativeNe = await nativeNeTask
         let nativeQq = await nativeQqTask
+        let nativeKg = await nativeKgTask
 
         if bridgeOnline, let status = try? await api.fetchAccountStatus() {
             if let s = status.settings {
@@ -238,12 +242,13 @@ final class PlayerStore {
             if let a = status.accounts {
                 accounts = AccountsState(
                     netease: nativeNe.loggedIn ? nativeNe : a.netease,
-                    qq: nativeQq.loggedIn ? nativeQq : a.qq
+                    qq: nativeQq.loggedIn ? nativeQq : a.qq,
+                    kugou: nativeKg
                 )
                 return
             }
         }
-        accounts = AccountsState(netease: nativeNe, qq: nativeQq)
+        accounts = AccountsState(netease: nativeNe, qq: nativeQq, kugou: nativeKg)
     }
 
     func loadCatalogAndCharts() async {
@@ -301,9 +306,20 @@ final class PlayerStore {
     // MARK: - Unified Catalog Search, Detail & Native Account APIs (Bridge Optional)
 
     func searchCatalog(backend: SearchSourceFilter, query: String, storefront: StorefrontCode) async throws -> CatalogSearchResult {
+        if backend == .kugou {
+            return await NativeMusicHub.shared.searchCatalog(backend: .kugou, query: query, storefront: storefront)
+        }
         if bridgeOnline {
-            if let res = try? await api.searchCatalog(backend: backend, query: query, storefront: storefront),
+            async let bridgeTask = try? api.searchCatalog(backend: backend, query: query, storefront: storefront)
+            async let kgTask: CatalogSearchBucket? = (backend == .all) ? NativeKugouService.shared.searchCatalog(query: query) : nil
+            if var res = await bridgeTask,
                (!res.songs.isEmpty || !res.playlists.isEmpty || !res.albums.isEmpty || !res.artists.isEmpty) {
+                if backend == .all, let kg = await kgTask, let kgSongs = kg.songs, !kgSongs.isEmpty {
+                    var buckets = res.byPlatform ?? CatalogSearchPlatformBuckets(netease: nil, qq: nil, kugou: nil, itunes: nil)
+                    buckets.kugou = kg
+                    res.byPlatform = buckets
+                    res.songs.append(contentsOf: kgSongs)
+                }
                 return res
             }
         }
@@ -386,6 +402,44 @@ final class PlayerStore {
             try? await api.logoutQq()
         }
         accounts.qq = .empty
+    }
+
+    func startKugouQR() async throws -> QRStartResponse {
+        try await NativeKugouService.shared.startQRLogin()
+    }
+
+    func pollKugouQR(key: String) async throws -> QRPollResponse {
+        let res = try await NativeKugouService.shared.pollQRLogin(key: key)
+        if res.loggedIn == true {
+            accounts.kugou = await NativeKugouService.shared.verifyAccount()
+        }
+        return res
+    }
+
+    func saveKugouCredentials(_ raw: String) async -> KugouAccountInfo {
+        guard await NativeKugouService.shared.saveManualCredentials(raw) != nil else {
+            let empty = KugouAccountInfo(
+                loggedIn: false, userid: "", nickname: "", avatarUrl: "",
+                isVip: false, vipLabel: "",
+                message: "未识别到 token 与 userid，请使用上方「酷狗概念版」扫码或粘贴 token=...; userid=..."
+            )
+            accounts.kugou = empty
+            return empty
+        }
+        let info = await NativeKugouService.shared.verifyAccount()
+        accounts.kugou = info
+        return info
+    }
+
+    func claimKugouDailyVip() async -> (ok: Bool, message: String) {
+        let res = await NativeKugouService.shared.claimDailyConceptVip()
+        accounts.kugou = await NativeKugouService.shared.verifyAccount()
+        return res
+    }
+
+    func logoutKugou() async {
+        await NativeKugouService.shared.clearSession()
+        accounts.kugou = .empty
     }
 
     // MARK: - Track Playback Entrypoints
@@ -529,8 +583,8 @@ final class PlayerStore {
                 }
             }
 
-            // 3b. 网易云 / QQ 曲目（或 Apple Music 站内起播失败时自动跨源兜底）
-            if preferBridge,
+            // 3b. 网易云 / QQ / 酷狗概念版曲目（或 Apple Music 站内起播失败时自动跨源兜底）
+            if preferBridge && track.backend != "kugou",
                let resolved = try? await api.resolveTrackStream(track: track, allowFallback: true),
                resolved.ok, let audioPath = resolved.audioUrl, let url = api.resolveAbsoluteURL(audioPath) {
                 guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
@@ -549,10 +603,12 @@ final class PlayerStore {
             }
 
             // 手机纯 Swift 原生直连解析无损/高品 CDN 音频流（自带 Referer/Cookie 与精准 MIME 覆盖）
+            let kgQuality = self.kugouQuality
             if let direct = await NativeMusicHub.shared.resolveTrackStream(
                 track: track,
                 neteaseQuality: neQuality,
                 qqQuality: qqQuality,
+                kugouQuality: kgQuality,
                 allowFallback: true
             ) {
                 guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
@@ -577,9 +633,17 @@ final class PlayerStore {
             } else {
                 qualityBadge = "演示时钟"
                 audio.loadDemoTrack(durationSec: track.durationSec > 0 ? track.durationSec : 210, autoPlay: true)
-                showTransientBanner(isAppleMusicTrack
-                    ? "Apple Music 未能起播该曲目，请检查系统媒体库权限与账号地区"
-                    : "该曲目受版权/VIP限制，可在设置扫码登录解锁完整音频")
+                let fallbackBanner: String
+                if isAppleMusicTrack {
+                    fallbackBanner = "Apple Music 未能起播该曲目，请检查系统媒体库权限与账号地区"
+                } else if track.backend == "qq" && accounts.qq.loggedIn && accounts.qq.hasKey {
+                    fallbackBanner = "该曲目在 QQ 音乐受绿钻/版权限制或凭证已过期，可在设置重新扫码刷新"
+                } else if track.backend == "kugou" && accounts.kugou.loggedIn {
+                    fallbackBanner = "该曲目受酷狗概念版 VIP 限制，可在设置点击「领今日免费 VIP」解锁"
+                } else {
+                    fallbackBanner = "该曲目受版权/VIP限制，可在设置扫码登录对应平台解锁完整音频"
+                }
+                showTransientBanner(fallbackBanner)
             }
         }
     }
@@ -1080,6 +1144,7 @@ final class PlayerStore {
         defaults.set(bridgeSettings.autoBackfillTranslation, forKey: localAutoBackfillKey)
         defaults.set(bridgeSettings.neteaseQuality.rawValue, forKey: localNeQualityKey)
         defaults.set(bridgeSettings.qqQuality.rawValue, forKey: localQqQualityKey)
+        defaults.set(kugouQuality.rawValue, forKey: localKugouQualityKey)
     }
 
     // MARK: - Stage Visual Lifecycle & Options
@@ -1870,6 +1935,15 @@ final class PlayerStore {
                     persistEngineConfig()
                 }
             }
+            // v3.1 默认抬起幅度升级：若仍保留旧默认 1.05，自动升级为 1.70（保留用户自定义调参）
+            let liftDefaultV31Key = "glowmusic.liftStrengthDefault170.v1"
+            if !defaults.bool(forKey: liftDefaultV31Key) {
+                defaults.set(true, forKey: liftDefaultV31Key)
+                if abs(engineConfig.longNoteLiftStrength - 1.05) < 0.005 {
+                    engineConfig.longNoteLiftStrength = EngineConfig.default.longNoteLiftStrength
+                    persistEngineConfig()
+                }
+            }
             // v3.2 一次性升级：若仍为旧版过亮过艳默认值 (0.04 / 1.22 / 0.84)，自动校准至原版暗丝绒深邃默认参数 (0.22 / 1.00 / 1.04)
             let bgV32Key = "glowmusic.bgAppleVelvetMigratedV32.v1"
             if !defaults.bool(forKey: bgV32Key) {
@@ -1928,6 +2002,10 @@ final class PlayerStore {
         if let rawQqQ = defaults.string(forKey: localQqQualityKey),
            let qqQ = QQQuality(rawValue: rawQqQ) {
             bridgeSettings.qqQuality = qqQ
+        }
+        if let rawKgQ = defaults.string(forKey: localKugouQualityKey),
+           let kgQ = KugouQuality(rawValue: rawKgQ) {
+            kugouQuality = kgQ
         }
         if let mgData = defaults.data(forKey: manualGlowKey),
            let decoded = try? JSONDecoder().decode([String: [ManualGlowMark]].self, from: mgData) {
