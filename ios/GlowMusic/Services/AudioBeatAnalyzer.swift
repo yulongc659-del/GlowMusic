@@ -145,10 +145,10 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         }
 
         let safeDt = Float(max(0.001, min(0.05, dtSec)))
-        // 鼓点快起慢落包络：上升 24/s 瞬时跟拍，回落 5.5/s 柔和余韵不闪烁
-        let bassRate: Float = targetBass > smoothedBass ? 24.0 : 5.5
-        let midRate: Float = targetMid > smoothedMid ? 16.0 : 5.0
-        let hiRate: Float = targetHi > smoothedHi ? 14.0 : 5.0
+        // 鼓点快起利落回落包络：上升 30/s 瞬时踩点，回落 8.5/s 让每一拍之间有清晰起伏对比
+        let bassRate: Float = targetBass > smoothedBass ? 30.0 : 8.5
+        let midRate: Float = targetMid > smoothedMid ? 20.0 : 6.5
+        let hiRate: Float = targetHi > smoothedHi ? 18.0 : 6.5
 
         smoothedBass += (targetBass - smoothedBass) * (1.0 - exp(-bassRate * safeDt))
         smoothedMid += (targetMid - smoothedMid) * (1.0 - exp(-midRate * safeDt))
@@ -166,18 +166,20 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         )
     }
 
-    /// 精确复刻 Apple Music `ShaderFallback.Calculator` (`0x8c724c..0x8c7320`, bassAmount=0.5) 三路 LFO
-    static func computeAppleFallbackLFO(timeSec t: Double, bassAmount: Double = 0.5) -> Bands {
-        let sBass = sin(t * 0.5)
-        let lfoBass = 0.1 + (bassAmount - 0.1) * (0.5 * (sBass + 1.0))
+    /// 复刻 Apple Music `ShaderFallback.Calculator` 三路有机 LFO 兜底（增强律动动态范围，确保 DRM 系统音源肉眼可见四角呼吸）
+    static func computeAppleFallbackLFO(timeSec t: Double, bassAmount: Double = 0.88) -> Bands {
+        let primary = 0.5 * (sin(t * 1.45) + 1.0)
+        let accent = 0.5 * (sin(t * 2.90 + 0.6) + 1.0)
+        let beatPulse = pow(primary, 1.8) * 0.72 + pow(accent, 2.4) * 0.28
+        let lfoBass = 0.06 + (bassAmount - 0.06) * beatPulse
 
-        let sMid = sin(t * 0.75)
+        let sMid = sin(t * 1.05 + 0.9)
         let shapedMid = (sMid >= 0 ? 1.0 : -1.0) * sqrt(abs(sMid))
-        let lfoMid = 0.5 * (shapedMid + 1.0)
+        let lfoMid = 0.12 + 0.76 * (0.5 * (shapedMid + 1.0))
 
-        let sHi = sin(t)
+        let sHi = sin(t * 1.85 + 1.7)
         let shapedHi = (sHi >= 0 ? 1.0 : -1.0) * pow(abs(sHi), 0.75)
-        let lfoHi = 0.5 + 0.5 * (0.5 * (shapedHi + 1.0))
+        let lfoHi = 0.15 + 0.75 * (0.5 * (shapedHi + 1.0))
 
         return Bands(
             bass: Float(max(0, min(1, lfoBass))),
@@ -302,10 +304,11 @@ private final class AudioTapDSPContext {
         let rawMid = bandNorm(loHz: 300, hiHz: 3500)
         let rawHi = bandNorm(loHz: 3500, hiHz: 24000)
 
-        // 低频鼓点瞬态增强：对比慢速低频基线，突出真实底鼓冲击感
-        slowBassFloor += (rawBass - slowBassFloor) * 0.06
-        let punch = max(0, rawBass - slowBassFloor) * 1.45
-        let bass = max(0, min(1, rawBass * 0.65 + punch))
+        // 低频鼓点瞬态增强：压低稳态底噪、放大底鼓瞬态冲击，让每一下鼓点都能拉开清晰明暗与形变对比
+        slowBassFloor += (rawBass - slowBassFloor) * 0.08
+        let transient = max(0, rawBass - slowBassFloor * 0.88)
+        let punch = powf(min(1.0, transient * 3.1), 0.82)
+        let bass = max(0, min(1, rawBass * 0.35 + punch * 0.92))
 
         analyzer.pushLiveSample(
             generation: generation,

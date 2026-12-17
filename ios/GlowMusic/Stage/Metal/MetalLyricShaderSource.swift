@@ -185,15 +185,17 @@ fragment float4 fluidCompositeFragment(
 
     float2 pCenter1 = float2(sin(t * 0.15) * 0.18, cos(t * 0.12 + 0.8) * 0.26);
     float2 pCenter2 = float2(cos(t * 0.13 + 2.6) * 0.20, sin(t * 0.16 + 1.9) * 0.28);
-    float2 pw = applyPinchSwirl(p, pCenter1, 0.68, sin(t * 0.18) * (0.42 + 0.14 * bass), 0.07 + 0.055 * bass);
-    pw = applyPinchSwirl(pw, pCenter2, 0.62, cos(t * 0.15 + 1.4) * (0.36 + 0.10 * mid), -(0.05 + 0.035 * mid));
+    float2 pw = applyPinchSwirl(p, pCenter1, 0.74, sin(t * 0.18) * (0.42 + 0.32 * bass), 0.07 + 0.15 * bass);
+    pw = applyPinchSwirl(pw, pCenter2, 0.66, cos(t * 0.15 + 1.4) * (0.36 + 0.22 * mid), -(0.05 + 0.10 * mid));
     float2 warpedUv = float2(pw.x / max(0.001, aspect) + 0.5, pw.y + 0.5);
 
     float2 cornerDelta = (in.uv - float2(0.5)) * 2.0;
-    float cornerMask = smoothstep(0.55, 1.32, length(cornerDelta));
-    float cornerDiag = 0.5 + 0.5 * sin(t * 0.35 + (cornerDelta.x * cornerDelta.y) * 2.1);
-    float cornerBeat = cornerMask * (bass * 0.72 + mid * 0.28) * (0.72 + 0.28 * cornerDiag);
-    warpedUv -= cornerDelta * (cornerBeat * 0.018);
+    float radialCorner = smoothstep(0.42, 1.18, length(cornerDelta));
+    float quadCorner = smoothstep(0.18, 0.82, abs(cornerDelta.x) * abs(cornerDelta.y));
+    float cornerMask = clamp(radialCorner * 0.72 + quadCorner * 0.55, 0.0, 1.0);
+    float cornerDiag = 0.5 + 0.5 * sin(t * 0.45 + (cornerDelta.x * cornerDelta.y) * 2.2);
+    float cornerBeat = cornerMask * (bass * 0.78 + mid * 0.22) * (0.68 + 0.32 * cornerDiag);
+    warpedUv -= cornerDelta * (cornerBeat * 0.052);
     warpedUv = clamp(warpedUv, float2(0.015), float2(0.985));
 
     float3 c = bgTex.sample(linearSampler, warpedUv).rgb;
@@ -232,8 +234,11 @@ fragment float4 fluidCompositeFragment(
     float totalBlackScrim = clamp(baseScrim + brightGuard + 0.02 * clamp(u.lyricsMode, 0.0, 1.0), 0.04, 0.88);
     c *= (1.0 - totalBlackScrim);
 
-    float cornerLift = cornerBeat * (0.14 + 0.06 * hi);
-    c = clamp(c * (1.0 + cornerLift) + c * c * (cornerLift * 0.35), 0.0, 1.0);
+    float cornerLuma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    c = clamp(mix(float3(cornerLuma), c, 1.0 + cornerBeat * 0.28), 0.0, 1.0);
+    float cornerLift = cornerBeat * (0.44 + 0.16 * hi);
+    float3 cornerGlow = max(c, float3(0.055)) * (cornerBeat * 0.22);
+    c = clamp(c * (1.0 + cornerLift) + cornerGlow, 0.0, 1.0);
 
     float bottomShade = smoothstep(0.70, 1.0, in.uv.y) * 0.08;
     c *= (1.0 - bottomShade);
