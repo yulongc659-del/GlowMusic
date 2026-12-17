@@ -1954,18 +1954,15 @@ export class LyricEngineGL {
 
       const linePivotX = item.isRightAligned ? backingX : leadX;
       const lineCenterY = st.y + item.height * 0.5;
-      // 只有已换行到焦点上方（或退居间奏点上方）的歌词才进入已唱模糊；
-      // 只要尚未换行（i >= activeLineIndex），已开唱的歌词即使唱完也保持清晰不模糊，避免夹心模糊。
+      // 1:1 对齐原版 Apple Music：只有已换行到焦点上方（或退居间奏点上方）的歌词才失焦模糊；
+      // 只要尚未换行（i >= activeLineIndex），已开唱的歌词即使唱完也保持纯白扫光高亮与清晰无模糊。
       const isScrolledAboveFocus =
         i < activeLineIndex ||
         (playbackLayout.interlude != null && i <= playbackLayout.interlude.previousLineIndex);
-      const unblurKeep = isScrolledAboveFocus
-        ? 0
-        : smoothstep01(1 + (nowSec - item.vocalStartSec) / VOCAL_FOCUS_LEAD_SEC);
       const vocalFocus = isScrolledAboveFocus
         ? 0
-        : unblurKeep * (1 - smoothstep01((nowSec - item.vocalEndSec) / VOCAL_FOCUS_RELEASE_SEC));
-      const effectiveBlur = st.blur * (1 - unblurKeep);
+        : smoothstep01(1 + (nowSec - item.vocalStartSec) / VOCAL_FOCUS_LEAD_SEC);
+      const effectiveBlur = st.blur * (1 - vocalFocus);
       const dofLevel = dofLevelFromBlurPt(effectiveBlur);
 
       const releaseWindow = Math.max(1.8, config.releaseTailSec * 2.4);

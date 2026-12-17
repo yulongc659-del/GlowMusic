@@ -340,7 +340,8 @@ final class AuditRegressionTests: XCTestCase {
         // 3) During 12s sustain (line 5, 15..27) at t=24.0, focus MUST stay on line 5 so its long-note climax isn't cut off!
         XCTAssertEqual(renderer.resolveActiveLine(nowSec: 24.0, allowLookahead: true).index, 5)
 
-        // 4) Un-scrolled finished lines (6, 7) below activeLineIndex=5 must remain completely sharp (0pt blur);
+        // 4) Matching Apple Music: un-scrolled finished lines (6, 7) below activeLineIndex=5 stay BOTH
+        //    completely sharp (0pt blur) AND full-bright swept white (vocalFocus == 1.0 -> lineAlpha == 1.0, sweepWeight == 1.0);
         //    upcoming unstarted line (9) stays blurred (4pt); scrolled-above past line (4) blurs immediately (3pt);
         //    interlude past line also blurs cleanly when interlude dots appear!
         let finishedUnscrolled = MetalLyricRenderer.computeLineFocusAndBlur(
@@ -348,7 +349,7 @@ final class AuditRegressionTests: XCTestCase {
             stBlur: 2.0, vocalStartSec: 17.0, vocalEndSec: 20.0, nowSec: 24.0, pressFade: 0.0
         )
         XCTAssertEqual(finishedUnscrolled.effectiveBlur, 0.0, accuracy: 1e-9)
-        XCTAssertEqual(finishedUnscrolled.vocalFocus, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(finishedUnscrolled.vocalFocus, 1.0, accuracy: 1e-9)
 
         let upcomingUnstarted = MetalLyricRenderer.computeLineFocusAndBlur(
             lineIndex: 9, activeLineIndex: 5, interludePreviousLineIndex: nil,

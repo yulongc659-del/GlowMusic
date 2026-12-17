@@ -1693,10 +1693,10 @@ final class MetalLyricRenderer {
         return min(3.0, 2.0 + (blurPt - 3.0))
     }
 
-    /// 计算单行生效焦点权重与模糊半径（pt）：
-    /// - 已换行到焦点上方（i < activeLineIndex）或退居间奏点上方的已唱行：立即跟随 st.blur（3.0pt），绝不延迟变糊；
+    /// 计算单行生效焦点权重与模糊半径（pt）（1:1 对齐原版 Apple Music）：
+    /// - 已换行到焦点上方（i < activeLineIndex）或退居间奏点上方的已唱行：立即失焦并跟随 st.blur（3.0pt），绝不延迟变糊；
     /// - 尚未换行的行（i >= activeLineIndex）：未开唱保持原版即将到来景深模糊（2/3/4pt）；
-    ///   一旦开唱，在真正换行前（即使已唱完等待上方超长拖音句收尾）始终保持清晰（0pt），避免「上下清晰、中间模糊」夹心现象。
+    ///   一旦开唱，在真正换行前（即使已唱完等待上方超长拖音句收尾）始终保持 vocalFocus = 1.0（清晰 0pt + 纯白扫光高亮 + 1.0× 尺寸）。
     static func computeLineFocusAndBlur(
         lineIndex: Int,
         activeLineIndex: Int,
@@ -1707,17 +1707,15 @@ final class MetalLyricRenderer {
         nowSec: Double,
         pressFade: Double
     ) -> (vocalFocus: Double, effectiveBlur: Double) {
+        let _ = vocalEndSec
         let isScrolledAboveFocus = (lineIndex < activeLineIndex)
             || (interludePreviousLineIndex.map { lineIndex <= $0 } ?? false)
         if isScrolledAboveFocus {
             return (0.0, stBlur * (1.0 - pressFade))
         }
         let startedT = min(1.0, max(0.0, 1.0 + (nowSec - vocalStartSec) / vocalFocusLeadSec))
-        let unblurKeep = startedT * startedT * (3.0 - 2.0 * startedT)
-        let releaseT = min(1.0, max(0.0, (nowSec - vocalEndSec) / vocalFocusReleaseSec))
-        let releaseFade = releaseT * releaseT * (3.0 - 2.0 * releaseT)
-        let vocalFocus = unblurKeep * (1.0 - releaseFade)
-        let effectiveBlur = stBlur * (1.0 - unblurKeep) * (1.0 - pressFade)
+        let vocalFocus = startedT * startedT * (3.0 - 2.0 * startedT)
+        let effectiveBlur = stBlur * (1.0 - vocalFocus) * (1.0 - pressFade)
         return (vocalFocus, effectiveBlur)
     }
 
