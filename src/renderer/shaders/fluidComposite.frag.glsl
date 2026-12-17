@@ -38,12 +38,25 @@ void main() {
   vec2 p = vec2((vUv.x - 0.5) * aspect, topDownY - 0.5);
   float t = uTime;
 
+  // Apple ShaderFallback.Calculator LFO pulse bands (subtle rhythmic corner breathing on WebGL2)
+  float bassWave = 0.5 + 0.5 * sin(t * 2.45 + 0.35 * sin(t * 0.62));
+  float bass = clamp(pow(bassWave, 2.2) * 0.56 + 0.08, 0.0, 1.0);
+  float mid = clamp(0.18 + 0.24 * (0.5 + 0.5 * sin(t * 1.38 + 1.15)), 0.0, 1.0);
+  float hi = clamp(0.12 + 0.18 * (0.5 + 0.5 * sin(t * 3.10 + 2.40)), 0.0, 1.0);
+
   // 1) Dual-core organic Pinch swirl matching Apple Music PinchRenderer
   vec2 pCenter1 = vec2(sin(t * 0.15) * 0.18, cos(t * 0.12 + 0.8) * 0.26);
   vec2 pCenter2 = vec2(cos(t * 0.13 + 2.6) * 0.20, sin(t * 0.16 + 1.9) * 0.28);
-  vec2 pw = applyPinchSwirl(p, pCenter1, 0.68, sin(t * 0.18) * 0.42, 0.07);
-  pw = applyPinchSwirl(pw, pCenter2, 0.62, cos(t * 0.15 + 1.4) * 0.36, -0.05);
+  vec2 pw = applyPinchSwirl(p, pCenter1, 0.68, sin(t * 0.18) * (0.42 + 0.14 * bass), 0.07 + 0.055 * bass);
+  pw = applyPinchSwirl(pw, pCenter2, 0.62, cos(t * 0.15 + 1.4) * (0.36 + 0.10 * mid), -(0.05 + 0.035 * mid));
   vec2 warpedUv = vec2(pw.x / max(0.001, aspect) + 0.5, 1.0 - (pw.y + 0.5));
+
+  // Four-corner radial beat pulse (strictly zero in center reading zone)
+  vec2 cornerDelta = vec2(vUv.x - 0.5, topDownY - 0.5) * 2.0;
+  float cornerMask = smoothstep(0.55, 1.32, length(cornerDelta));
+  float cornerDiag = 0.5 + 0.5 * sin(t * 0.35 + (cornerDelta.x * cornerDelta.y) * 2.1);
+  float cornerBeat = cornerMask * (bass * 0.72 + mid * 0.28) * (0.72 + 0.28 * cornerDiag);
+  warpedUv -= vec2(cornerDelta.x, -cornerDelta.y) * (cornerBeat * 0.018);
   warpedUv = clamp(warpedUv, vec2(0.015), vec2(0.985));
 
   vec3 c = texture(uBackground, warpedUv).rgb;
@@ -78,14 +91,18 @@ void main() {
   float lScale = 1.0 + (l2 * (3.0 - 2.0 * l2) - 1.0) * cAmt;
   c = clamp(c * lScale, 0.0, 1.0);
 
-  // 5) Step D: Adaptive linear black scrim (matching Apple Music blackScrim ~0.33 default)
+  // 5) Step D: Adaptive linear black scrim (matching Apple Music blackScrim ~0.35 default)
   float l3 = dot(c, vec3(0.2126, 0.7152, 0.0722));
   float userScrim = clamp(uScrimStrength, 0.0, 0.85);
-  float baseScrim = clamp(userScrim * 0.90 + 0.13, 0.04, 0.86);
+  float baseScrim = clamp(userScrim * 0.90 + 0.16, 0.04, 0.86);
   float lyricsM = clamp(uLyricsMode, 0.0, 1.0);
   float brightGuard = smoothstep(0.45, 0.95, l3) * mix(0.10, 0.17, lyricsM);
   float totalBlackScrim = clamp(baseScrim + brightGuard + 0.02 * lyricsM, 0.04, 0.88);
   c *= (1.0 - totalBlackScrim);
+
+  // Subtle rhythmic atmospheric swell in the 4 corners
+  float cornerLift = cornerBeat * (0.14 + 0.06 * hi);
+  c = clamp(c * (1.0 + cornerLift) + c * c * (cornerLift * 0.35), 0.0, 1.0);
 
   // Gentle bottom dock shade without darkening top/side luminous bands
   float bottomShade = smoothstep(0.70, 1.0, topDownY) * 0.08;

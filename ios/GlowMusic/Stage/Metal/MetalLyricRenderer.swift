@@ -20,9 +20,9 @@ private struct MetalFluidUniforms {
     var bgContrast: Float
     var hasArtwork: Float
     var lyricsMode: Float
-    var pad0: Float = 0
-    var pad1: Float = 0
-    var pad2: Float = 0
+    var audioBass: Float = 0
+    var audioMid: Float = 0
+    var audioHi: Float = 0
 }
 
 private struct MetalBackdropKawaseUniforms {
@@ -1587,6 +1587,18 @@ final class MetalLyricRenderer {
         return count + 1
     }
 
+    /// 将逻辑 pt 模糊半径精准分段映射到 3 级原生 MPS 高斯纹理（0pt→0, 2pt→1, 3pt→2, 4pt→3），消除半锐半糊重影
+    static func dofLevelFromBlurPt(_ blurPt: Double) -> Double {
+        guard blurPt.isFinite && blurPt > 0.0 else { return 0.0 }
+        if blurPt <= 2.0 {
+            return blurPt * 0.5
+        }
+        if blurPt <= 3.0 {
+            return 1.0 + (blurPt - 2.0)
+        }
+        return min(3.0, 2.0 + (blurPt - 3.0))
+    }
+
     private func emitGlyphQuad(
         ptr: UnsafeMutablePointer<MetalGlyphInstance>,
         count: Int,
@@ -1615,7 +1627,7 @@ final class MetalLyricRenderer {
         depthPx: Double = 0,
         shiftX: Double = 0
     ) -> Int {
-        let expandCss: Double = dofLevel <= 0.002 ? 1.5 : (dofLevel <= 1.0 ? 10.0 : (dofLevel <= 2.0 ? 18.0 : g.padCss))
+        let expandCss: Double = dofLevel <= 0.002 ? 1.5 : (dofLevel <= 1.0 ? 8.0 : (dofLevel <= 2.0 ? 12.0 : min(16.0, g.padCss)))
         let rawX = penX - g.bearingLeft - expandCss
         let rawY = baselineY - g.ascent - expandCss
         let rawW = g.inkWidth + expandCss * 2.0
@@ -1914,9 +1926,6 @@ final class MetalLyricRenderer {
 
             let states = scrollEngine.states
             let isBrowsing = scrollEngine.isBrowsing
-            let topBlurStart = edgeTopSolid + Self.edgeBlurMargin
-            let botBlurStart = edgeBotSolid - Self.edgeBlurMargin
-            let maxEdgeBlurPx = max(config.maxDofBlurPx * 1.15, 7.5)
 
             let lineCount = contentWidthPx > 0 ? min(laidOut.count, states.count) : 0
             let padX = paddingX
@@ -2000,16 +2009,9 @@ final class MetalLyricRenderer {
                 let vocalFocus = smoothstep01(1.0 + (nowSec - item.vocalStartSec) / Self.vocalFocusLeadSec)
                     * (1.0 - smoothstep01((nowSec - item.vocalEndSec) / Self.vocalFocusReleaseSec))
 
-                var edgeBlurPx = 0.0
-                if !isBrowsing && i != activeLineIndex {
-                    let yNorm = lineCenterY / max(1.0, cssHeight)
-                    let top = clamp01((topBlurStart - yNorm) / max(1e-5, topBlurStart - edgeTopStart))
-                    let bottom = clamp01((yNorm - botBlurStart) / max(1e-5, edgeBotEnd - botBlurStart))
-                    let edge = max(top, bottom)
-                    edgeBlurPx = edge * edge * (3.0 - 2.0 * edge) * maxEdgeBlurPx
-                }
-                let effectiveBlur = max(st.blur, edgeBlurPx) * (1.0 - vocalFocus) * (1.0 - pressFade)
-                let dofLevel = max(0.0, min(3.0, effectiveBlur / Self.dofPxPerLevel))
+                // 对齐原版 Apple Music：移除底部额外重模糊叠加（保留干净 edgeMask 淡出），+1/+2/+3+ 精准落在纯高斯层级上
+                let effectiveBlur = st.blur * (1.0 - vocalFocus) * (1.0 - pressFade)
+                let dofLevel = Self.dofLevelFromBlurPt(effectiveBlur)
 
                 let releaseWindow = max(1.8, config.releaseTailSec * 2.4)
                 let isLineNearPlayback = (i == activeLineIndex)
@@ -2138,7 +2140,12 @@ final class MetalLyricRenderer {
         }
 
         let edgeMaskVec = SIMD4<Float>(Float(edgeTopStart), Float(edgeTopSolid), Float(edgeBotSolid), Float(edgeBotEnd))
-        let backdropUniforms = makeFluidUniforms(config: config)
+        let beatBands = AudioBeatAnalyzer.shared.sampleFrame(
+            dtSec: safeDt,
+            timeSec: backdropTimeSec,
+            isPlaying: isPlayingBackdrop
+        )
+        let backdropUniforms = makeFluidUniforms(config: config, beatBands: beatBands)
 
         // =====================================================================
         // PASS 0: 30Hz 原版风格真实封面 4 层旋转 + 4 级 Dual-Kawase 重度模糊缓存
@@ -2244,7 +2251,7 @@ final class MetalLyricRenderer {
         StagePerformance.end("Frame Submit", submitMetric)
     }
 
-    private func makeFluidUniforms(config: EngineConfigModel) -> MetalFluidUniforms {
+    private func makeFluidUniforms(config: EngineConfigModel, beatBands: AudioBeatAnalyzer.Bands) -> MetalFluidUniforms {
         // 平滑 ease-out 切歌混合曲线
         let t = max(0.0, min(1.0, artworkTransitionMix))
         let smoothMix = t * t * (3.0 - 2.0 * t)
@@ -2260,7 +2267,10 @@ final class MetalLyricRenderer {
             bgSaturation: Float(config.bgSaturation),
             bgContrast: Float(config.bgDepthContrast),
             hasArtwork: hasArtworkTexture ? 1.0 : 0.0,
-            lyricsMode: lyricsLayerAlpha
+            lyricsMode: lyricsLayerAlpha,
+            audioBass: beatBands.bass,
+            audioMid: beatBands.mid,
+            audioHi: beatBands.hi
         )
     }
 

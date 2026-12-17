@@ -6,22 +6,18 @@ final class AuditRegressionTests: XCTestCase {
     func testF03LineBodySurvivesTranslationBackfill() throws {
         let fixture = try SharedFixtures.decode("lyrics.json", as: LyricFixtures.self).regressions
         let lines = MetalLyricParser.parseTTML(fixture.lineAndTranslation)
-        XCTExpectFailure("F03 plain text and an auxiliary span should remain one lyric line") {
-            XCTAssertEqual(lines.count, 1)
-            XCTAssertEqual(lines.first?.syllables.map { $0.text + ($0.hasTrailingSpace ? " " : "") }.joined(),
-                           "Blue river")
-            XCTAssertEqual(lines.first?.translation, "蓝河")
-            XCTAssertEqual(lines.first?.startTime, 10)
-            XCTAssertEqual(lines.first?.endTime, 12)
-        }
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertEqual(lines.first?.syllables.map { $0.text + ($0.hasTrailingSpace ? " " : "") }.joined(),
+                       "Blue river")
+        XCTAssertEqual(lines.first?.translation, "蓝河")
+        XCTAssertEqual(lines.first?.startTime, 10)
+        XCTAssertEqual(lines.first?.endTime, 12)
     }
 
     func testF14UntimedSpanInheritsParent() throws {
         let fixture = try SharedFixtures.decode("lyrics.json", as: LyricFixtures.self).regressions
         let syllable = try XCTUnwrap(MetalLyricParser.parseTTML(fixture.untimedSpan).first?.syllables.first)
-        XCTExpectFailure("F14 missing span timing should inherit the enclosing line") {
-            XCTAssertEqual([syllable.startTime, syllable.endTime], [10, 12])
-        }
+        XCTAssertEqual([syllable.startTime, syllable.endTime], [10, 12])
     }
 
     func testF14BackingSiblingsUseUniqueIDs() throws {
@@ -29,10 +25,8 @@ final class AuditRegressionTests: XCTestCase {
         let lines = MetalLyricParser.parseTTML(fixture.siblingBacking)
         XCTAssertEqual(lines.filter { $0.role == .backing }.count, 2)
         let syllables = lines.flatMap(\.syllables)
-        XCTExpectFailure("F14 two backing siblings currently share an ID") {
-            XCTAssertEqual(Set(lines.map(\.id)).count, lines.count)
-            XCTAssertEqual(Set(syllables.map(\.id)).count, syllables.count)
-        }
+        XCTAssertEqual(Set(lines.map(\.id)).count, lines.count)
+        XCTAssertEqual(Set(syllables.map(\.id)).count, syllables.count)
     }
 
     func testF14PrefixedTTMLAlreadyParsesInSwift() throws {
@@ -54,13 +48,7 @@ final class AuditRegressionTests: XCTestCase {
             let line = try XCTUnwrap(MetalLyricParser.parseTTML(xml).first)
             let selected = MetalLongNoteEngine.resolveLineLongNoteUnits(line: line, config: config).list
                 .filter(\.isLongNote).map(\.text)
-            if count == 7 {
-                XCTAssertEqual(selected, text.map(String.init))
-            } else {
-                XCTExpectFailure("F17 the phrase-length cap currently blocks \(count) individually eligible glyphs") {
-                    XCTAssertEqual(selected, text.map(String.init))
-                }
-            }
+            XCTAssertEqual(selected, text.map(String.init))
         }
     }
 
@@ -87,10 +75,8 @@ final class AuditRegressionTests: XCTestCase {
         }
         let hotOffsets = Array(offsets.dropFirst())
         XCTAssertEqual(hotOffsets.count, fixture.pausedOffsets.count)
-        XCTExpectFailure("F05 the Swift hot update currently adds lead before JavaScript adds it again") {
-            for (actual, expected) in zip(hotOffsets, fixture.pausedOffsets) {
-                XCTAssertEqual(actual, expected, accuracy: 0.001)
-            }
+        for (actual, expected) in zip(hotOffsets, fixture.pausedOffsets) {
+            XCTAssertEqual(actual, expected, accuracy: 0.001)
         }
     }
 
@@ -106,11 +92,9 @@ final class AuditRegressionTests: XCTestCase {
             XCTAssertEqual(player.queueIndex, 1)
             let ended = try XCTUnwrap(player.audio.onTrackEnded)
             ended()
-            XCTExpectFailure("F07 natural completion at the queue tail should stop in repeat off") {
-                XCTAssertEqual(player.queueIndex, 1)
-                XCTAssertEqual(player.currentTrack?.canonicalKey, queue[1].canonicalKey)
-                XCTAssertFalse(player.isPlaying)
-            }
+            XCTAssertEqual(player.queueIndex, 1)
+            XCTAssertEqual(player.currentTrack?.canonicalKey, queue[1].canonicalKey)
+            XCTAssertFalse(player.isPlaying)
         }
     }
 
@@ -158,9 +142,7 @@ final class AuditRegressionTests: XCTestCase {
             await oldTask.value
             XCTAssertEqual(player.currentTrack?.id, b.id)
             XCTAssertEqual(player.lyricSourceLabel, "offline fixture")
-            XCTExpectFailure("F08 a cancelled lyrics request currently marks the bridge offline") {
-                XCTAssertTrue(player.bridgeOnline)
-            }
+            XCTAssertTrue(player.bridgeOnline)
         }
     }
 
@@ -192,10 +174,8 @@ final class AuditRegressionTests: XCTestCase {
             let anchor = stage.scroll.scrollableMetrics.offset
             let delayed = Task { @MainActor in load(cover: cover, translation: translation) }
             await delayed.value
-            XCTExpectFailure("F18 late \(label) currently resets the browsing anchor") {
-                XCTAssertTrue(stage.scroll.isBrowsing)
-                XCTAssertEqual(stage.scroll.scrollableMetrics.offset, anchor, accuracy: 1)
-            }
+            XCTAssertTrue(stage.scroll.isBrowsing, "late \(label) should preserve browsing")
+            XCTAssertEqual(stage.scroll.scrollableMetrics.offset, anchor, accuracy: 1, "late \(label) should preserve anchor")
         }
     }
 
@@ -240,15 +220,66 @@ final class AuditRegressionTests: XCTestCase {
             let clockEventsBeforeRelease = clockEvents
             gate.release()
             let oldSucceeded = await first.value
-            XCTExpectFailure("F06 stale system playback resumes after the new session at \(boundary)") {
-                XCTAssertFalse(oldSucceeded)
-                XCTAssertEqual(audio.mode, .demoClock)
-                XCTAssertEqual(audio.durationSec, 203)
-                XCTAssertEqual(playCalls, playCallsBeforeRelease)
-                XCTAssertEqual(clockEvents, clockEventsBeforeRelease)
-            }
+            XCTAssertFalse(oldSucceeded, "stale playback at \(boundary) must abort")
+            XCTAssertEqual(audio.mode, .demoClock)
+            XCTAssertEqual(audio.durationSec, 203)
+            XCTAssertEqual(playCalls, playCallsBeforeRelease)
+            XCTAssertEqual(clockEvents, clockEventsBeforeRelease)
             audio.stopForTrackSwitch()
         }
+    }
+
+    func testPlaybackControlsTapIsolation() {
+        // Visible bottom playback controls (height 260pt on 844pt screen): y >= 584 must be blocked
+        XCTAssertTrue(MetalLyricStageController.isPointInVisibleControlsArea(
+            y: 640, viewHeight: 844, isControlsHidden: false, bottomTapAreaHeight: 260, targetBottomInsetPx: 250
+        ))
+        // Empty space above bottom controls (lyric area): allowed
+        XCTAssertFalse(MetalLyricStageController.isPointInVisibleControlsArea(
+            y: 420, viewHeight: 844, isControlsHidden: false, bottomTapAreaHeight: 260, targetBottomInsetPx: 250
+        ))
+        // Controls hidden (fullscreen lyrics): lower screen is not blocked by visible-controls guard
+        XCTAssertFalse(MetalLyricStageController.isPointInVisibleControlsArea(
+            y: 640, viewHeight: 844, isControlsHidden: true, bottomTapAreaHeight: 260, targetBottomInsetPx: 0
+        ))
+    }
+
+    func testAppleMusicBlurProfileAlignment() {
+        XCTAssertEqual(MetalCascadeSpringScrollEngine.maxAppleBlurPt(config: .default), 4.0, accuracy: 1e-9)
+        XCTAssertEqual(MetalLyricRenderer.dofLevelFromBlurPt(0.0), 0.0, accuracy: 1e-9)
+        XCTAssertEqual(MetalLyricRenderer.dofLevelFromBlurPt(2.0), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(MetalLyricRenderer.dofLevelFromBlurPt(3.0), 2.0, accuracy: 1e-9)
+        XCTAssertEqual(MetalLyricRenderer.dofLevelFromBlurPt(4.0), 3.0, accuracy: 1e-9)
+        XCTAssertEqual(MetalLyricRenderer.dofLevelFromBlurPt(9.0), 3.0, accuracy: 1e-9)
+
+        let scroll = MetalCascadeSpringScrollEngine()
+        let lineYs = [0.0, 80, 160, 240, 320, 400, 480]
+        scroll.reset(lineLayoutYs: lineYs, viewportHeight: 800, totalContentHeight: 900)
+        scroll.step(dtSec: 1.0 / 60.0, nowPerfSec: 1.0, activeLineIndex: 2, lineLayoutYs: lineYs,
+                    config: .default, interludeFocus: nil)
+        let blurs = scroll.states.map(\.blur)
+        XCTAssertEqual(blurs, [3.0, 3.0, 0.0, 2.0, 3.0, 4.0, 4.0])
+    }
+
+    func testAudioBeatAnalyzerFallbackAndDecay() {
+        let lfo = AudioBeatAnalyzer.computeAppleFallbackLFO(timeSec: 1.25)
+        XCTAssertTrue(lfo.bass.isFinite && lfo.bass >= 0 && lfo.bass <= 1)
+        XCTAssertTrue(lfo.mid.isFinite && lfo.mid >= 0 && lfo.mid <= 1)
+        XCTAssertTrue(lfo.hi.isFinite && lfo.hi >= 0 && lfo.hi <= 1)
+
+        let analyzer = AudioBeatAnalyzer()
+        var playingSample = AudioBeatAnalyzer.Bands.zero
+        for step in 0..<20 {
+            playingSample = analyzer.sampleFrame(dtSec: 1.0 / 60.0, timeSec: Double(step) * 0.1, isPlaying: true)
+        }
+        XCTAssertGreaterThan(playingSample.bass, 0.05)
+
+        var pausedSample = playingSample
+        for _ in 0..<120 {
+            pausedSample = analyzer.sampleFrame(dtSec: 1.0 / 60.0, timeSec: 5.0, isPlaying: false)
+        }
+        XCTAssertLessThan(pausedSample.bass, 0.01)
+        XCTAssertLessThan(pausedSample.mid, 0.01)
     }
 
 }

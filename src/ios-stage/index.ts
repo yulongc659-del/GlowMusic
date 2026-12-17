@@ -180,24 +180,35 @@ function mountStage(canvas: HTMLCanvasElement, status: HTMLParagraphElement): vo
     post({ type: 'palette', highlightHex: rgbHex(palette.highlightColor), colors: palette.colors.map(rgbHex) });
   }
 
+  let lastLyricSignature = '';
+
   function loadTrack(payload: TrackPayload): void {
     const changed = track?.id !== payload.id;
     const coverChanged = changed || track?.coverDataUrl !== payload.coverDataUrl;
+    const lyricSig = `${payload.lyricFormat}\0${payload.lyricContent}\0${payload.translationLrc ?? ''}`;
+    const lyricsChanged = changed || lyricSig !== lastLyricSignature;
     track = payload;
     if (changed) {
       gesture = undefined;
       clock.loadExternal(payload.durationSec);
       needsClockAnchor = true;
     }
-    lines = attachTranslationLrc(
-      parseLyricsAuto(payload.lyricContent, 'lyrics.' + payload.lyricFormat),
-      payload.translationLrc,
-    );
-    glowLines = getManualGlowLines(lines);
-    syncGlow();
-    renderer?.setLines(lines, config);
-    resetScroll();
-    if (!lines.length && payload.lyricContent.trim()) post({ type: 'error', code: 'lyrics-unavailable' });
+    if (lyricsChanged) {
+      lastLyricSignature = lyricSig;
+      lines = attachTranslationLrc(
+        parseLyricsAuto(payload.lyricContent, 'lyrics.' + payload.lyricFormat),
+        payload.translationLrc,
+      );
+      glowLines = getManualGlowLines(lines);
+      syncGlow();
+      renderer?.setLines(lines, config);
+      if (changed) {
+        resetScroll();
+      } else if (renderer) {
+        scroll.updateLayoutMetrics(renderer.getLineDocYs(), height, renderer.getTotalContentHeight());
+      }
+      if (!lines.length && payload.lyricContent.trim()) post({ type: 'error', code: 'lyrics-unavailable' });
+    }
 
     if (coverChanged) {
       const revision = ++coverRevision;
@@ -277,8 +288,20 @@ function mountStage(canvas: HTMLCanvasElement, status: HTMLParagraphElement): vo
     }
   }
 
+  function isPointInControlsInset(clientY: number): boolean {
+    const bounds = canvas.getBoundingClientRect();
+    if (bounds.height <= 0) return false;
+    const y = (clientY - bounds.top) * height / bounds.height;
+    const bottomInset = Math.max(0, options.bottomInsetPx ?? 0);
+    if (bottomInset > 0 && y >= height - bottomInset) return true;
+    const topInset = Math.max(0, options.topInsetPx ?? 0);
+    if (topInset > 0 && y <= topInset - 8) return true;
+    return false;
+  }
+
   canvas.addEventListener('pointerdown', (event) => {
     if (!event.isPrimary || event.button !== 0 || !lines.length || !canRender()) return;
+    if (isPointInControlsInset(event.clientY)) return;
     gesture = { id: event.pointerId, x: event.clientX, y: event.clientY, lastY: event.clientY, dragged: false };
     canvas.setPointerCapture(event.pointerId);
   });
@@ -298,6 +321,7 @@ function mountStage(canvas: HTMLCanvasElement, status: HTMLParagraphElement): vo
     const dragged = gesture.dragged || Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) >= 8;
     gesture = undefined;
     if (dragged || !renderer || !track) return;
+    if (isPointInControlsInset(event.clientY)) return;
     const bounds = canvas.getBoundingClientRect();
     const x = (event.clientX - bounds.left) * width / bounds.width;
     const y = (event.clientY - bounds.top) * height / bounds.height;

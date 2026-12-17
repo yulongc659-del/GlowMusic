@@ -87,3 +87,11 @@ CHROME_BIN='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
 ```
 
 重复执行 XCTest 时请选一个尚未存在的 `.xcresult` 路径。Web 和 Native 的正常运行都默认关闭性能记录。XCTest 使用无 App 宿主的独立测试包，直接编译生产源，持久化使用每个用例自己的临时目录和 `UserDefaults` suite。涉及 Swift WebView 协议的测试用传输替身记录参数，真实 JS 入口由 Web 测试和离线舞台冒烟验证。
+
+## v3.1.1 修复与体验对齐更新（分支 `fix/v3.1.1`）
+
+本轮已修复全部 18 项已复现审计缺陷（F02、F03、F04、F05、F06、F07、F08、F09、F14、F15、F16、F17、F18、F23、F31、F32、F34、F38）以及 F01（安全启动脚本端口清理）、F20（并行搜词首包提速）、F26（GLSL/MSL 4 处反向 `smoothstep`），并完成 3 项 iOS 26.1 原版对齐体验优化（播控空白区点击隔离、原版 `0 / 2.0 / 3.0 / 4.0 pt` 歌词景深模糊对齐、音频三频段实时 FFT + LFO 四角节奏律动）：
+
+- **Web / Node 绿色回归套件**：`npm run test:unit` / `npm run test:all` **56 / 56 通过**（原 28 项预期失败全部晋级为绿色回归用例 + 新增 2 项体验优化单测；`npm run test:known-bugs` 0 项遗留退出 0）。
+- **iOS 26.5 模拟器 XCTest**：**21 / 21 通过**（0 失败、0 预期失败、0 跳过；原 9 项 `XCTExpectFailure` 全部转正 + 新增 3 项体验优化单测）。
+- **真机编译与离线舞台**：`iPhoneOS 26.5 arm64` 零 Swift 警告编译通过；`npm run build`、`node ios-stage/build.mjs`、Chrome WebGL2 离线舞台冒烟全通。

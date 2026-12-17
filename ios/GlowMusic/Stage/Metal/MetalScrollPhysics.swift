@@ -30,21 +30,28 @@ final class MetalCascadeSpringScrollEngine {
         let opacity: Double
     }
 
+    /// 1:1 对齐 iOS 26.1 Apple Music 景深模糊梯度（0x98bc78..0x98c220）：
+    /// 活动行 0pt；+1 行 2.0pt (0.50)；+2 行与全部已唱行 3.0pt (0.75)；+3 及更远行封顶 4.0pt (1.00)。
     private static let sungLyricFocus: [LyricFocusLevel] = [
-        LyricFocusLevel(blurFraction: 0.44, opacity: 0.56),
-        LyricFocusLevel(blurFraction: 0.68, opacity: 0.43),
-        LyricFocusLevel(blurFraction: 0.84, opacity: 0.34),
-        LyricFocusLevel(blurFraction: 0.96, opacity: 0.28),
-        LyricFocusLevel(blurFraction: 1.00, opacity: 0.22),
+        LyricFocusLevel(blurFraction: 0.75, opacity: 0.48),
+        LyricFocusLevel(blurFraction: 0.75, opacity: 0.36),
+        LyricFocusLevel(blurFraction: 0.75, opacity: 0.28),
+        LyricFocusLevel(blurFraction: 0.75, opacity: 0.22),
+        LyricFocusLevel(blurFraction: 0.75, opacity: 0.18),
     ]
 
     private static let upcomingLyricFocus: [LyricFocusLevel] = [
-        LyricFocusLevel(blurFraction: 0.24, opacity: 0.68),
-        LyricFocusLevel(blurFraction: 0.56, opacity: 0.52),
-        LyricFocusLevel(blurFraction: 0.80, opacity: 0.39),
-        LyricFocusLevel(blurFraction: 0.94, opacity: 0.30),
-        LyricFocusLevel(blurFraction: 1.00, opacity: 0.22),
+        LyricFocusLevel(blurFraction: 0.50, opacity: 0.54),
+        LyricFocusLevel(blurFraction: 0.75, opacity: 0.42),
+        LyricFocusLevel(blurFraction: 1.00, opacity: 0.33),
+        LyricFocusLevel(blurFraction: 1.00, opacity: 0.26),
+        LyricFocusLevel(blurFraction: 1.00, opacity: 0.20),
     ]
+
+    /// 在默认 maxDofBlurPx = 5.5 时精准映射到 Apple Music 4.0pt 封顶，并按用户设置同比缩放
+    static func maxAppleBlurPt(config: EngineConfigModel) -> Double {
+        4.0 * max(0.0, config.maxDofBlurPx) / 5.5
+    }
 
     private struct LinePressTrack {
         var isHighlighted: Bool = false
@@ -367,13 +374,14 @@ final class MetalCascadeSpringScrollEngine {
                 states[i].activateAtSec = nowPerfSec
 
                 let lineDist = abs(i - safeActive)
+                let maxBlurPt = Self.maxAppleBlurPt(config: config)
                 var targetBlur = 0.0
                 var targetOpacity = 1.0
                 var targetScale = 1.0
                 if lineDist > 0 {
                     let profile = (i < safeActive) ? Self.sungLyricFocus : Self.upcomingLyricFocus
                     let focus = profile[min(lineDist, profile.count) - 1]
-                    targetBlur = config.maxDofBlurPx * focus.blurFraction
+                    targetBlur = maxBlurPt * focus.blurFraction
                     targetOpacity = focus.opacity
                     targetScale = max(0.955, 1.0 - Double(lineDist) * 0.011)
                 }
@@ -534,6 +542,7 @@ final class MetalCascadeSpringScrollEngine {
             stepPressFeedback(at: i, nowPerfSec: nowPerfSec, subSteps: subSteps, h: h)
 
             let lineDist = abs(i - safeActive)
+            let maxBlurPt = Self.maxAppleBlurPt(config: config)
             var targetBlur = 0.0
             var targetOpacity = 1.0
             var targetScale = 1.0
@@ -544,7 +553,7 @@ final class MetalCascadeSpringScrollEngine {
                 if lineDist > 0 {
                     let profile = (i < safeActive) ? Self.sungLyricFocus : Self.upcomingLyricFocus
                     let focus = profile[min(lineDist, profile.count) - 1]
-                    targetBlur = config.maxDofBlurPx * focus.blurFraction
+                    targetBlur = maxBlurPt * focus.blurFraction
                     targetOpacity = focus.opacity
                     targetScale = max(0.955, 1.0 - Double(lineDist) * 0.011)
                 }
@@ -554,7 +563,7 @@ final class MetalCascadeSpringScrollEngine {
                     let dist = relative < 0 ? -relative : (relative + 1)
                     let focus = profile[min(dist, profile.count) - 1]
                     let weight = interludeFocus.weight
-                    targetBlur += (config.maxDofBlurPx * focus.blurFraction - targetBlur) * weight
+                    targetBlur += (maxBlurPt * focus.blurFraction - targetBlur) * weight
                     targetOpacity += (focus.opacity - targetOpacity) * weight
                     targetScale += (max(0.955, 1.0 - Double(dist) * 0.011) - targetScale) * weight
                 }
@@ -567,9 +576,10 @@ final class MetalCascadeSpringScrollEngine {
                 continue
             }
 
-            let blurRate = isBrowsing ? 24.0 : (targetBlur < states[i].blur ? 16.0 : 8.5)
+            // 对齐原版 0.12s 利落景深切换：入焦明快清晰，退焦柔和顺滑
+            let blurRate = isBrowsing ? 24.0 : (targetBlur < states[i].blur ? 20.0 : 14.0)
             let blurLerp = 1.0 - exp(-blurRate * clampedDt)
-            let opLerp = 1.0 - exp(-(isBrowsing ? 14.0 : 9.0) * clampedDt)
+            let opLerp = 1.0 - exp(-(isBrowsing ? 14.0 : 11.0) * clampedDt)
             states[i].blur += (targetBlur - states[i].blur) * blurLerp
             states[i].opacity += (targetOpacity - states[i].opacity) * opLerp
             states[i].scale += (targetScale - states[i].scale) * opLerp

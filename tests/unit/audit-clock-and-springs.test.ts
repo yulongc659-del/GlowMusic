@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import assert from 'node:assert/strict';
-import { vi } from 'vitest';
-import { knownBug } from '../support/knownBug.mjs';
+import { test, vi } from 'vitest';
 import { PlaybackClock } from '../../src/core/clock';
 import { DEFAULT_ENGINE_CONFIG } from '../../src/core/config';
 import { createWordSpringTuning, OrdinaryLiftSpring } from '../../src/core/engine/wordSpring';
@@ -20,7 +19,7 @@ class FakeAudio extends EventTarget {
 }
 
 for (const oldEvent of ['loadedmetadata', 'error', 'timeout']) {
-  knownBug('F04 late A ' + oldEvent + ' cannot change B duration', async () => {
+  test('F04 late A ' + oldEvent + ' cannot change B duration', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('Audio', FakeAudio);
     FakeAudio.instances = [];
@@ -37,30 +36,29 @@ for (const oldEvent of ['loadedmetadata', 'error', 'timeout']) {
       if (oldEvent === 'timeout') await vi.advanceTimersByTimeAsync(4000);
       else a.dispatchEvent(new Event(oldEvent));
       await Promise.allSettled([first]);
-      return clock.getDuration();
+      assert.equal(clock.getDuration(), 203);
     } finally {
       vi.useRealTimers();
     }
-  }, (duration) => assert.equal(duration, 203));
+  });
 }
 
-knownBug('F23 outer glow radius uses a continuous point scale', () =>
-  [1.5, 1.79, 1.8, 5, 12].map((bloomRadius) =>
-    createWordSpringTuning({ ...DEFAULT_ENGINE_CONFIG, bloomRadius }).glowRadiusPt),
-  (radii) => assert.deepEqual(radii, [1.5, 1.79, 1.8, 5, 12]));
+test('F23 outer glow radius uses a continuous point scale', () => {
+  const radii = [1.5, 1.79, 1.8, 5, 12].map((bloomRadius) =>
+    createWordSpringTuning({ ...DEFAULT_ENGINE_CONFIG, bloomRadius }).glowRadiusPt);
+  assert.deepEqual(radii, [1.5, 1.79, 1.8, 5, 12]);
+});
 
 for (const dt of [NaN, Infinity]) {
-  knownBug('F38 invalid step ' + dt + ' leaves the next valid spring step finite', () => {
+  test('F38 invalid step ' + dt + ' leaves the next valid spring step finite', () => {
     const spring = new OrdinaryLiftSpring();
     spring.step(1, dt);
     spring.step(1, 0.016);
-    return [spring.value, spring.velocity];
-  }, ([displacement, velocity]) => {
-    assert.ok(Number.isFinite(displacement));
-    assert.ok(Number.isFinite(velocity));
+    assert.ok(Number.isFinite(spring.value));
+    assert.ok(Number.isFinite(spring.velocity));
     const reference = new OrdinaryLiftSpring();
     reference.step(1, 0.016);
-    assert.ok(Math.abs(displacement - reference.value) < 1e-10);
-    assert.ok(Math.abs(velocity - reference.velocity) < 1e-10);
+    assert.ok(Math.abs(spring.value - reference.value) < 1e-10);
+    assert.ok(Math.abs(spring.velocity - reference.velocity) < 1e-10);
   });
 }

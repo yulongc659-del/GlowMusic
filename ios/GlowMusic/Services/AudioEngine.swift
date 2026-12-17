@@ -78,6 +78,8 @@ final class AudioEngine {
     private var systemPlayGuardUntil: CFTimeInterval = 0
     private var systemPlayGuardTitle: String = ""
     private let systemMusicXPCQueue = DispatchQueue(label: "com.glowmusic.systemMusicXPC", qos: .userInteractive)
+    /// 曲目播放会话代数：每次切歌 / 停播 / 切音源递增，阻断旧异步 playAppleMusicTrack 越界覆盖新会话 (F06)
+    private var playbackSessionId: UInt64 = 0
 
     // System I/O seam for replaying authorization and prepare/compensation
     // on the simulator without querying a media library or using an account.
@@ -256,10 +258,13 @@ final class AudioEngine {
 
     /// 切歌解析流之前立即停掉上一首，防止旧曲目时钟泄漏到新歌歌词舞台；切向非 Apple Music 流时一并关闭联动并暂停系统音乐防叠音
     func stopForTrackSwitch(pauseSystemMusic: Bool = false) {
+        playbackSessionId &+= 1
         seekGeneration &+= 1
         isSeekingAVPlayer = false
+        AudioBeatAnalyzer.shared.markLiveAudioInactive()
         stopDemoTimer()
         teardownAVPlayer()
+        AudioBeatAnalyzer.shared.markLiveAudioInactive()
         if pauseSystemMusic {
             deactivateAppleMusicSync(pauseSystemMusic: true)
         }
@@ -295,8 +300,10 @@ final class AudioEngine {
     // MARK: - Demo Clock Playback (Offline Simulator / TTML Verification)
 
     func loadDemoTrack(durationSec: Double, autoPlay: Bool = true) {
+        playbackSessionId &+= 1
         seekGeneration &+= 1
         isSeekingAVPlayer = false
+        AudioBeatAnalyzer.shared.markLiveAudioInactive()
         teardownAVPlayer()
         mode = .demoClock
         self.durationSec = max(1.0, durationSec)
@@ -322,10 +329,12 @@ final class AudioEngine {
         httpHeaders: [String: String] = [:],
         overrideMIMEType: String? = nil
     ) {
+        playbackSessionId &+= 1
         seekGeneration &+= 1
         isSeekingAVPlayer = false
         stopDemoTimer()
         teardownAVPlayer()
+        AudioBeatAnalyzer.shared.markLiveAudioInactive()
         ensureAudioSessionActive()
         mode = .avPlayer
         durationSec = max(1.0, fallbackDurationSec)
@@ -344,6 +353,7 @@ final class AudioEngine {
         }
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
+        AudioBeatAnalyzer.shared.attachTap(to: item)
         let avPlayer = AVPlayer(playerItem: item)
         avPlayer.volume = volume
         avPlayer.automaticallyWaitsToMinimizeStalling = true
@@ -681,6 +691,7 @@ final class AudioEngine {
     func adoptSystemAppleMusicControl(snapshot: SystemMusicSnapshot? = nil) {
         stopDemoTimer()
         teardownAVPlayer()
+        AudioBeatAnalyzer.shared.markLiveAudioInactive()
         mode = .systemAppleMusic
         if let snap = snapshot {
             currentTimeSec = snap.positionSec
@@ -718,6 +729,9 @@ final class AudioEngine {
         artist: String,
         durationSec fallbackDuration: Double
     ) async -> Bool {
+        playbackSessionId &+= 1
+        let sessionId = playbackSessionId
+
         if let systemMusicTransport {
             appleMusicAuthorized = await systemMusicTransport.authorize()
         } else {
@@ -735,10 +749,12 @@ final class AudioEngine {
             appleMusicAuthorized = (authStatus == .authorized)
             #endif
         }
+        guard sessionId == playbackSessionId, !Task.isCancelled else { return false }
         guard appleMusicAuthorized else { return false }
 
         stopDemoTimer()
         teardownAVPlayer()
+        AudioBeatAnalyzer.shared.markLiveAudioInactive()
 
         let session: SystemMusicTransport.Session?
         if let systemMusicTransport {
@@ -750,7 +766,7 @@ final class AudioEngine {
             session = enqueueSystemMusic(storeId: storeId, persistentId: persistentId, title: title, artist: artist)
             #endif
         }
-        guard let session else { return false }
+        guard sessionId == playbackSessionId, !Task.isCancelled, let session else { return false }
 
         // 起播前设置 3.2 秒防回弹保护窗，防止系统切换期间轮询读到上一首旧曲目覆盖 UI
         systemSeekGuardUntil = 0
@@ -759,7 +775,9 @@ final class AudioEngine {
 
         do {
             try await session.prepare()
+            guard sessionId == playbackSessionId, !Task.isCancelled else { return false }
         } catch {
+            guard sessionId == playbackSessionId, !Task.isCancelled else { return false }
             // 部分 iOS 版本对在线 storeID 队列偶发 prepareToPlay 报临时错误，但直接 play() 仍可正常起播；
             // 若仍无法进入播放/缓冲态再回退跨平台音源
             session.play()
@@ -768,6 +786,7 @@ final class AudioEngine {
             } else {
                 try? await Task.sleep(for: .milliseconds(450))
             }
+            guard sessionId == playbackSessionId, !Task.isCancelled else { return false }
             let state = session.playbackState()
             let currentTitle = (session.currentTitle() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let matchedNow = !currentTitle.isEmpty && (
@@ -780,6 +799,7 @@ final class AudioEngine {
             }
         }
 
+        guard sessionId == playbackSessionId, !Task.isCancelled else { return false }
         session.play()
         mode = .systemAppleMusic
         durationSec = max(1, session.currentDuration() ?? fallbackDuration)

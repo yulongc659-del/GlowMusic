@@ -17,6 +17,7 @@ struct NowPlayingSheetView: View {
     @State private var showQueueSheet: Bool = false
     @State private var showManualGlowSheet: Bool = false
     @State private var bottomControlsHeight: CGFloat = 290
+    @State private var lyricOverlayHeight: CGFloat = 60
     @State private var currentRouteName: String = "iPhone"
     @State private var currentSafeTop: CGFloat = 59
     @State private var currentSafeBottom: CGFloat = 34
@@ -128,32 +129,48 @@ struct NowPlayingSheetView: View {
                                     }
 
                                 // 底部固定 chrome：歌词左下翻译玻璃圆钮 / 词源胶囊 + 持久播控面板（切换封面↔歌词时纹丝不动）
+                                // 对整个可见播控区添加 .contentShape(Rectangle()) 与空点按承接，杜绝空白区域穿透误触底层歌词跳转
                                 VStack(spacing: 0) {
                                     Spacer(minLength: 0)
 
-                                    // 仅在挂载期渲染液态玻璃翻译圆钮；收起时 0.0s Spring B (986/62) 极速淡出并卸载 .glassEffect，
-                                    // 展开时延迟 0.15s Spring A (300/40) 柔和淡入（精确对齐 0x10029ac48）
-                                    if player.showLyrics && isLyricOverlayMounted {
-                                        lyricOverlayChrome
-                                            .offset(y: hasSettledEntrance ? 0 : 24)
-                                            .opacity(hasSettledEntrance ? lyricOverlayAlpha : 0.0)
-                                            .allowsHitTesting(!controlsCurrentlyHidden)
-                                            .animation(.spring(duration: 0.56, bounce: 0.05), value: hasSettledEntrance)
-                                    }
-
-                                    bottomControlsPanel
-                                        .padding(.horizontal, 28)
-                                        .padding(.bottom, controlsBottomPad)
-                                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
-                                            if abs(h - bottomControlsHeight) >= 2 {
-                                                bottomControlsHeight = h
-                                                syncStageLayoutInsets()
-                                            }
+                                    VStack(spacing: 0) {
+                                        // 仅在挂载期渲染液态玻璃翻译圆钮；收起时 0.0s Spring B (986/62) 极速淡出并卸载 .glassEffect，
+                                        // 展开时延迟 0.15s Spring A (300/40) 柔和淡入（精确对齐 0x10029ac48）
+                                        if player.showLyrics && isLyricOverlayMounted {
+                                            lyricOverlayChrome
+                                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                                                    if abs(h - lyricOverlayHeight) >= 2 {
+                                                        lyricOverlayHeight = h
+                                                        syncStageLayoutInsets()
+                                                    }
+                                                }
+                                                .offset(y: hasSettledEntrance ? 0 : 24)
+                                                .opacity(hasSettledEntrance ? lyricOverlayAlpha : 0.0)
+                                                .allowsHitTesting(!controlsCurrentlyHidden)
+                                                .animation(.spring(duration: 0.56, bounce: 0.05), value: hasSettledEntrance)
                                         }
-                                        .offset(y: hasSettledEntrance ? 0 : 34)
-                                        .opacity(hasSettledEntrance ? 1.0 : 0.0)
-                                        .allowsHitTesting(!controlsCurrentlyHidden)
-                                        .animation(.spring(duration: 0.58, bounce: 0.05), value: hasSettledEntrance)
+
+                                        bottomControlsPanel
+                                            .padding(.horizontal, 28)
+                                            .padding(.bottom, controlsBottomPad)
+                                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                                                if abs(h - bottomControlsHeight) >= 2 {
+                                                    bottomControlsHeight = h
+                                                    syncStageLayoutInsets()
+                                                }
+                                            }
+                                            .offset(y: hasSettledEntrance ? 0 : 34)
+                                            .opacity(hasSettledEntrance ? 1.0 : 0.0)
+                                            .allowsHitTesting(!controlsCurrentlyHidden)
+                                            .animation(.spring(duration: 0.58, bounce: 0.05), value: hasSettledEntrance)
+                                    }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if !controlsCurrentlyHidden {
+                                            revealControlsAndResetTimer()
+                                        }
+                                    }
+                                    .allowsHitTesting(!controlsCurrentlyHidden)
                                 }
                                 .frame(width: screenW, height: screenH)
 
@@ -795,14 +812,16 @@ struct NowPlayingSheetView: View {
         // 底部边罩在 Metal 侧沿 Spring A (300/40) 120Hz 平滑过渡（收起延迟 0.10s / 展开 0.0s）
         let topInset = max(120, compactHeaderInsetBottom)
         let controlsPad = max(12, currentSafeBottom + 4)
+        let overlayH = (player.showLyrics && isLyricOverlayMounted) ? lyricOverlayHeight : 0
+        let protectedBottomHeight = bottomControlsHeight + overlayH
         let bottomInset: CGFloat = controlsCurrentlyHidden
             ? max(24, currentSafeBottom + 16)
-            : max(290, bottomControlsHeight + 66)
+            : max(290, protectedBottomHeight + 6)
         player.updateStageInsets(top: topInset, bottom: bottomInset)
-        // 同步原版底部唤出热区高度 = 播控区总占位高度（0x1005d40e8）
+        // 同步底部播控保护区 / 全屏唤出热区高度：可见态完整覆盖翻译圆钮、词源胶囊与全部播控空白区，杜绝点击穿透
         player.stage.updateFullscreenControlsState(
             isHidden: controlsCurrentlyHidden,
-            bottomTapAreaHeight: Double(bottomControlsHeight + controlsPad)
+            bottomTapAreaHeight: Double(controlsCurrentlyHidden ? (bottomControlsHeight + controlsPad) : protectedBottomHeight)
         )
     }
 

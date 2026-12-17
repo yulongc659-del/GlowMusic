@@ -25,7 +25,7 @@ import {
   sampleWordSpringGlyph,
   type WordSpringTiming,
 } from '../core/engine/wordSpring';
-import type { CascadeSpringScrollEngine, InterludeScrollFocus, LineSpringState } from '../core/engine/physics';
+import { dofLevelFromBlurPt, type CascadeSpringScrollEngine, type InterludeScrollFocus, type LineSpringState } from '../core/engine/physics';
 import type { ManualGlowGlyphs } from '../core/lyrics/manualGlow';
 import type { ExtractedPalette, LyricLine, LyricSyllable, RGBColor } from '../core/lyrics/types';
 import { getGlyphFont, GlyphAtlasGL, type GlyphMetric, type GlyphRequest } from './GlyphAtlasGL';
@@ -509,8 +509,7 @@ export interface LyricStageLayout {
 
 const FLOATS_PER_INSTANCE = 19; // aRect(4) + aUvRect(4) + aAnim(4) + aSweep(4) + aPerspective(3)
 const MAX_INSTANCES = 4096;
-const DOF_PX_PER_LEVEL = 2.4;
-const EDGE_BLUR_MARGIN = 0.08;
+const DOF_PX_PER_LEVEL = 2.0;
 const MIN_EDGE_FADE_SPAN = 0.0001;
 const VOCAL_FOCUS_LEAD_SEC = 0.12;
 const VOCAL_FOCUS_RELEASE_SEC = 0.22;
@@ -1714,7 +1713,7 @@ export class LyricEngineGL {
     shiftX = 0
   ): number {
     // Each blend needs the complete footprint of its wider atlas, even at a small blend weight.
-    const expandCss = dofLevel <= 0.002 ? 1.5 : dofLevel <= 1 ? 10 : dofLevel <= 2 ? 18 : g.padCss;
+    const expandCss = dofLevel <= 0.002 ? 1.5 : dofLevel <= 1 ? 8 : dofLevel <= 2 ? 12 : Math.min(16, g.padCss);
 
     const rawX = penX - g.bearingLeft - expandCss;
     const rawY = baselineY - g.ascent - expandCss;
@@ -1819,9 +1818,6 @@ export class LyricEngineGL {
       edgeMaskPosition(this.stageLayout?.edgeBotEnd, Math.max(0.93, 1 - 50 / this.cssHeight)));
     const edgeBotSolid = Math.min(edgeBotEnd - MIN_EDGE_FADE_SPAN,
       edgeMaskPosition(this.stageLayout?.edgeBotSolid, Math.max(0.79, 1 - 146 / this.cssHeight)));
-    const topBlurStart = edgeTopSolid + EDGE_BLUR_MARGIN;
-    const botBlurStart = edgeBotSolid - EDGE_BLUR_MARGIN;
-    const maxEdgeBlurPx = Math.max(config.maxDofBlurPx * 1.15, 7.5);
     const lineCount = this.contentWidthPx > 0 ? this.laidOut.length : 0;
     const paddingX = this.paddingX;
     const leadX = this.contentLeftPx + paddingX;
@@ -1891,16 +1887,8 @@ export class LyricEngineGL {
       // Each singing line retains its own focus independently of the scroll anchor.
       const vocalFocus = smoothstep01(1 + (nowSec - item.vocalStartSec) / VOCAL_FOCUS_LEAD_SEC) *
         (1 - smoothstep01((nowSec - item.vocalEndSec) / VOCAL_FOCUS_RELEASE_SEC));
-      let edgeBlurPx = 0;
-      if (!isBrowsing && i !== activeLineIndex) {
-        const yNorm = lineCenterY / this.cssHeight;
-        const top = clamp01((topBlurStart - yNorm) / (topBlurStart - edgeTopStart));
-        const bottom = clamp01((yNorm - botBlurStart) / (edgeBotEnd - botBlurStart));
-        const edge = Math.max(top, bottom);
-        edgeBlurPx = edge * edge * (3 - 2 * edge) * maxEdgeBlurPx;
-      }
-      const effectiveBlur = Math.max(st.blur, edgeBlurPx) * (1 - vocalFocus);
-      const dofLevel = Math.max(0, Math.min(3, effectiveBlur / DOF_PX_PER_LEVEL));
+      const effectiveBlur = st.blur * (1 - vocalFocus);
+      const dofLevel = dofLevelFromBlurPt(effectiveBlur);
 
       const releaseWindow = Math.max(1.8, config.releaseTailSec * 2.4);
       const isLineNearPlayback =

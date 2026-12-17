@@ -103,6 +103,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     private var currentTrackId: String = ""
     private var currentTrackDuration: Double = 180
     private var currentManualGlowTrackKey: String = ""
+    private var lastLyricSignature: String = ""
     private var lines: [MetalLyricLine] = []
     private var glowChoices: [String: MetalManualGlowResolver.LineChoice] = [:]
     private var manualGlowBackup: [String: [ManualGlowMark]] = [:]
@@ -415,6 +416,9 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         chineseScriptMode: ChineseScriptMode = .original
     ) {
         let changed = (currentTrackId != id)
+        let lyricSig = "\(lyricFormat.rawValue)\u{0}\(lyricContent)\u{0}\(translationLrc ?? "")\u{0}\(chineseScriptMode.rawValue)"
+        let lyricsChanged = changed || lyricSig != lastLyricSignature
+
         currentTrackId = id
         currentTrackDuration = max(1, durationSec)
         currentManualGlowTrackKey = manualGlowTrackKey ?? id
@@ -426,15 +430,18 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             timelineSeq = -1
         }
 
-        var parsed = MetalLyricParser.parseAuto(content: lyricContent, format: lyricFormat)
-        parsed = MetalLyricParser.attachTranslationLrc(parsed, translationLrc: translationLrc)
-        self.lines = parsed
-        // 先基于原词建立手动高光键索引，再就地转换逐字与译文繁简（保留同一 MetalLyricSyllable 实例 ObjectIdentifier，手动高光 100% 不失效）
-        self.glowChoices = MetalManualGlowResolver.buildLineChoices(from: parsed)
-        if chineseScriptMode != .original {
-            MetalLyricParser.applyChineseScript(to: parsed, mode: chineseScriptMode)
+        if lyricsChanged {
+            lastLyricSignature = lyricSig
+            var parsed = MetalLyricParser.parseAuto(content: lyricContent, format: lyricFormat)
+            parsed = MetalLyricParser.attachTranslationLrc(parsed, translationLrc: translationLrc)
+            self.lines = parsed
+            // 先基于原词建立手动高光键索引，再就地转换逐字与译文繁简（保留同一 MetalLyricSyllable 实例 ObjectIdentifier，手动高光 100% 不失效）
+            self.glowChoices = MetalManualGlowResolver.buildLineChoices(from: parsed)
+            if chineseScriptMode != .original {
+                MetalLyricParser.applyChineseScript(to: parsed, mode: chineseScriptMode)
+            }
+            syncManualGlowGlyphs()
         }
-        syncManualGlowGlyphs()
 
         if let albumPalette {
             let pal = MetalExtractedPalette.fromAlbumPalette(albumPalette)
@@ -447,16 +454,27 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                 currentPalette = pal
                 renderer?.setPalette(pal, immediate: false)
             }
-            if currentArtworkImage == nil {
+            if changed || currentArtworkImage == nil {
                 currentArtworkImage = img
                 renderer?.setArtworkImage(img, immediate: false)
             }
         }
 
-        if let r = renderer {
+        if lyricsChanged, let r = renderer {
             applyLayoutAndResizeIfReady()
-            r.setLines(parsed, config: config, manualGlowGlyphs: manualGlowGlyphs, manualGlowVersion: manualGlowVersion)
-            resetScroll()
+            r.setLines(lines, config: config, manualGlowGlyphs: manualGlowGlyphs, manualGlowVersion: manualGlowVersion)
+            if changed || scroll.states.count != r.lineDocYs.count {
+                resetScroll()
+            } else {
+                // 同曲译文/简繁晚到时保持用户当前浏览锚点与滚动位置不被打断 (F18)
+                scroll.updateLayoutMetrics(
+                    lineLayoutYs: r.lineDocYs,
+                    viewportHeight: currentViewHeight,
+                    totalContentHeight: r.totalContentHeight,
+                    firstLineDocY: r.firstLineDocY,
+                    actualContentBottom: r.actualContentBottom
+                )
+            }
         }
         wakeInteractive(duration: 2.0)
     }
@@ -889,6 +907,30 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         return Double(pt.y) > currentViewHeight - bottomTapAreaHeight
     }
 
+    private func isInVisibleControlsArea(_ pt: CGPoint) -> Bool {
+        Self.isPointInVisibleControlsArea(
+            y: Double(pt.y),
+            viewHeight: currentViewHeight,
+            isControlsHidden: isControlsHidden,
+            bottomTapAreaHeight: bottomTapAreaHeight,
+            targetBottomInsetPx: targetBottomInsetPx
+        )
+    }
+
+    /// 供真机手势与 XCTest 共用：判定播控可见态的底部禁区（覆盖翻译按钮/词源胶囊至底部所有空白区域），杜绝点击穿透到歌词跳转
+    nonisolated static func isPointInVisibleControlsArea(
+        y: Double,
+        viewHeight: Double,
+        isControlsHidden: Bool,
+        bottomTapAreaHeight: Double,
+        targetBottomInsetPx: Double
+    ) -> Bool {
+        guard !isControlsHidden else { return false }
+        let protectedHeight = max(bottomTapAreaHeight, max(0, targetBottomInsetPx - 6.0))
+        guard protectedHeight > 0 else { return false }
+        return y >= viewHeight - protectedHeight
+    }
+
     private func handlePressDown(at pt: CGPoint) {
         let now = CACurrentMediaTime()
         if !isControlsHidden {
@@ -899,7 +941,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         // 全屏态点底部唤出热区不显示歌词行按压高亮，明确区分「唤出播控」与「点选歌词」
         if isInBottomRevealArea(pt) { return }
         // 非全屏态且落在底部播控区之内不触发歌词按压
-        if !isControlsHidden && Double(pt.y) > currentViewHeight - max(0, targetBottomInsetPx - 20.0) { return }
+        if isInVisibleControlsArea(pt) { return }
 
         let hitIndex = r.hitTestLine(y: Double(pt.y), x: Double(pt.x), springStates: scroll.states)
         guard hitIndex >= 0, hitIndex < lines.count else { return }
@@ -987,9 +1029,13 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         }
 
         // 2. 播控可见态任意轻点顺延 4.0s 自动收起倒计时（对齐 WindowDidReceiveEvent）；
-        //    全屏隐藏态点击热区之上的歌词行不弹出播控，保持原版沉浸体验
+        //    若落点位于底部播控区内（含按钮间空白处），仅顺延倒计时，绝不穿透到底层歌词触发跳句
         if !isControlsHidden {
             onWindowInteraction?()
+            if isInVisibleControlsArea(pt) {
+                scroll.setPressedLine(nil, nowPerfSec: now, immediateRelease: true)
+                return
+            }
         }
 
         guard let r = renderer, !lines.isEmpty, !currentTrackId.isEmpty else { return }
@@ -1020,6 +1066,8 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             let loc = pan.location(in: view)
             // 顶部 168pt 抬头区让给系统原生 Zoom 下拉收起
             if loc.y < 168 { return false }
+            // 播控可见态底部播控区让给进度条/音量条与按钮交互，不触发底层歌词误滚
+            if isInVisibleControlsArea(loc) { return false }
             let vel = pan.velocity(in: view)
             return abs(vel.y) >= abs(vel.x) * 0.65
         }

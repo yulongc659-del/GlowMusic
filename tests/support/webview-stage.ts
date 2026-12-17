@@ -18,6 +18,7 @@ vi.mock('../../src/renderer/LyricEngineGL', () => ({
     getTotalContentHeight = () => 600;
     getPlaybackLayout = () => ({ lineYs: this.getLineDocYs() });
     findActiveLineIndex = () => 0;
+    hitTestLine = () => 0;
     setLines = effects.setLines;
     setPalette = effects.setPalette;
     renderFrame = effects.renderFrame;

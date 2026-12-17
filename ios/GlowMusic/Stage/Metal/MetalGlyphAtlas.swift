@@ -472,14 +472,15 @@ final class MetalGlyphAtlas {
             return false
         }
 
-        // 目标逻辑 pt 高斯标准差（3σ_max = 17.4pt < padCss 24pt，100% 零串字）：
-        // Level 1: 1.75pt（紧邻行丝滑柔焦）
-        // Level 2: 3.60pt（中距行奶油散景，级联增量 sqrt(3.60^2 - 1.75^2) ≈ 3.146pt）
-        // Level 3: 5.80pt（远景行柔和云雾，级联增量 sqrt(5.80^2 - 3.60^2) ≈ 4.548pt）
+        // 1:1 对齐 iOS 26.1 Apple Music 实机高斯景深半径（MusicApplication 0x98bc78..0x98c220）：
+        // Level 1: 2.00pt（+1 行纯高斯，零锐利+模糊双重重影）
+        // Level 2: 3.00pt（+2 行与全部已唱行，级联增量 sqrt(3.00^2 - 2.00^2) = sqrt(5) ≈ 2.236068pt）
+        // Level 3: 4.00pt（+3 及更远行上限，级联增量 sqrt(4.00^2 - 3.00^2) = sqrt(7) ≈ 2.645751pt）
+        // 3σ_max = 12.0pt < padCss 24pt，100% 零串字
         let scale = Float(atlasScale)
-        let k1 = gaussianKernel(sigmaPx: 1.75 * scale)
-        let k2 = gaussianKernel(sigmaPx: 3.146 * scale)
-        let k3 = gaussianKernel(sigmaPx: 4.548 * scale)
+        let k1 = gaussianKernel(sigmaPx: 2.00 * scale)
+        let k2 = gaussianKernel(sigmaPx: 2.236068 * scale)
+        let k3 = gaussianKernel(sigmaPx: 2.645751 * scale)
 
         let metric = StagePerformance.begin("Atlas Blur Encode")
         defer { StagePerformance.end("Atlas Blur Encode", metric) }

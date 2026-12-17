@@ -508,9 +508,11 @@ export class GlyphAtlasGL {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
 
-    runSeparable(sharpTex, b1, 1.75 * atlasScale);
-    runSeparable(b1.tex, b2, 3.146 * atlasScale);
-    runSeparable(b2.tex, b3, 4.548 * atlasScale);
+    // 1:1 aligned to iOS 26.1 Apple Music: cascaded 2.00 / 3.00 / 4.00 pt Gaussian blurs
+    // (deltas: 2.00, sqrt(9-4)=2.236068, sqrt(16-9)=2.645751)
+    runSeparable(sharpTex, b1, 2.0 * atlasScale);
+    runSeparable(b1.tex, b2, 2.236068 * atlasScale);
+    runSeparable(b2.tex, b3, 2.645751 * atlasScale);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.deleteFramebuffer(temp.fbo);

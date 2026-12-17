@@ -1,21 +1,33 @@
 import type { EngineConfig } from '../config';
 
-// Upcoming lines stay readable near the focus; sung lines soften into deeper bokeh sooner.
-// Fused from Codex Desktop App asymmetric focus curve + Codex CLI dual-pane anchor contract.
+// 1:1 aligned to iOS 26.1 Apple Music DOF profile (MusicApplication 0x98bc78..0x98c220):
+// active 0pt, +1 = 2.0pt (0.50), +2 & all sung lines = 3.0pt (0.75), +3+ = 4.0pt (1.00).
 const UPCOMING_LYRIC_FOCUS = [
-  { blurFraction: 0.18, opacity: 0.64 },
-  { blurFraction: 0.42, opacity: 0.48 },
-  { blurFraction: 0.68, opacity: 0.36 },
-  { blurFraction: 0.88, opacity: 0.28 },
-  { blurFraction: 1.0, opacity: 0.24 },
+  { blurFraction: 0.50, opacity: 0.54 },
+  { blurFraction: 0.75, opacity: 0.42 },
+  { blurFraction: 1.00, opacity: 0.33 },
+  { blurFraction: 1.00, opacity: 0.26 },
+  { blurFraction: 1.00, opacity: 0.20 },
 ];
 
 const SUNG_LYRIC_FOCUS = [
-  { blurFraction: 0.48, opacity: 0.38 },
-  { blurFraction: 0.76, opacity: 0.28 },
-  { blurFraction: 0.94, opacity: 0.21 },
-  { blurFraction: 1.0, opacity: 0.18 },
+  { blurFraction: 0.75, opacity: 0.48 },
+  { blurFraction: 0.75, opacity: 0.36 },
+  { blurFraction: 0.75, opacity: 0.28 },
+  { blurFraction: 0.75, opacity: 0.22 },
+  { blurFraction: 0.75, opacity: 0.18 },
 ];
+
+export function maxAppleBlurPt(config: EngineConfig): number {
+  return (4.0 * Math.max(0, config.maxDofBlurPx)) / 5.5;
+}
+
+export function dofLevelFromBlurPt(blurPt: number): number {
+  if (!Number.isFinite(blurPt) || blurPt <= 0) return 0;
+  if (blurPt <= 2.0) return blurPt * 0.5;
+  if (blurPt <= 3.0) return 1.0 + (blurPt - 2.0);
+  return Math.min(3.0, 2.0 + (blurPt - 3.0));
+}
 
 export interface LineSpringState {
   /** Pure floating-point animated vertical position (NEVER rounded to integer px) */
@@ -241,6 +253,7 @@ export class CascadeSpringScrollEngine {
       }
 
       const lineDist = Math.abs(i - safeActive);
+      const maxBlurPt = maxAppleBlurPt(config);
 
       let targetBlur = 0;
       let targetOpacity = 1.0;
@@ -252,7 +265,7 @@ export class CascadeSpringScrollEngine {
         if (lineDist > 0) {
           const profile = i < safeActive ? SUNG_LYRIC_FOCUS : UPCOMING_LYRIC_FOCUS;
           const focus = profile[Math.min(lineDist, profile.length) - 1];
-          targetBlur = config.maxDofBlurPx * focus.blurFraction;
+          targetBlur = maxBlurPt * focus.blurFraction;
           targetOpacity = focus.opacity;
           targetScale = Math.max(0.955, 1.0 - lineDist * 0.011);
         }
@@ -262,7 +275,7 @@ export class CascadeSpringScrollEngine {
           const dist = relative < 0 ? -relative : relative + 1;
           const focus = profile[Math.min(dist, profile.length) - 1];
           const weight = interludeFocus.weight;
-          targetBlur += (config.maxDofBlurPx * focus.blurFraction - targetBlur) * weight;
+          targetBlur += (maxBlurPt * focus.blurFraction - targetBlur) * weight;
           targetOpacity += (focus.opacity - targetOpacity) * weight;
           targetScale += (Math.max(0.955, 1.0 - dist * 0.011) - targetScale) * weight;
         }
@@ -275,10 +288,10 @@ export class CascadeSpringScrollEngine {
         continue;
       }
 
-      // Resolve incoming focus briskly while letting sung lines melt smoothly into bokeh.
-      const blurRate = this.browsing ? 24 : targetBlur < st.blur ? 16 : 8.5;
+      // Match Apple Music's snappy 0.12s DOF transition.
+      const blurRate = this.browsing ? 24 : targetBlur < st.blur ? 20 : 14;
       const blurLerp = 1 - Math.exp(-blurRate * clampedDt);
-      const opLerp = 1 - Math.exp(-(this.browsing ? 14 : 9) * clampedDt);
+      const opLerp = 1 - Math.exp(-(this.browsing ? 14 : 11) * clampedDt);
       st.blur += (targetBlur - st.blur) * blurLerp;
       st.opacity += (targetOpacity - st.opacity) * opLerp;
       st.scale += (targetScale - st.scale) * opLerp;

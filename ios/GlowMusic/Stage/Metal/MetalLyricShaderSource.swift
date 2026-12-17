@@ -29,9 +29,9 @@ struct FluidUniforms {
     float bgContrast;
     float hasArtwork;
     float lyricsMode;
-    float _pad0;
-    float _pad1;
-    float _pad2;
+    float audioBass;
+    float audioMid;
+    float audioHi;
 };
 
 struct GlyphUniforms {
@@ -119,7 +119,7 @@ fragment float4 fluidFragment(
 
     if (u.hasArtwork < 0.5) {
         float2 q = rot2d(p, t * 0.06);
-        float wTop = smoothstep(0.55, -0.55, q.y);
+        float wTop = 1.0 - smoothstep(-0.55, 0.55, q.y);
         float wSide = smoothstep(-0.45, 0.45, q.x);
         float3 cTop = mix(u.fallbackColors[0].xyz, u.fallbackColors[1].xyz, wSide);
         float3 cBot = mix(u.fallbackColors[2].xyz, u.fallbackColors[3].xyz, 1.0 - wSide);
@@ -134,21 +134,21 @@ fragment float4 fluidFragment(
     float2 c1 = float2(sin(t * 0.11 + 0.4) * 0.18, cos(t * 0.09 + 1.1) * 0.24);
     float2 d1 = p - c1;
     float2 uv1 = rot2d(d1 * 1.06, -t * 0.095 + 0.9) + 0.5;
-    float w1 = 0.64 * smoothstep(0.92, 0.10, length(d1));
+    float w1 = 0.64 * (1.0 - smoothstep(0.10, 0.92, length(d1)));
     float3 s1 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv1, tMix);
     col = mix(col, s1, w1);
 
     float2 c2 = float2(cos(t * 0.14 + 2.1) * 0.25, sin(t * 0.12 + 0.7) * 0.30 - 0.06);
     float2 d2 = p - c2;
     float2 uv2 = rot2d(d2 * 1.42, t * 0.13 + 2.4) + 0.5;
-    float w2 = 0.56 * smoothstep(0.70, 0.06, length(d2));
+    float w2 = 0.56 * (1.0 - smoothstep(0.06, 0.70, length(d2)));
     float3 s2 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv2, tMix);
     col = mix(col, s2, w2);
 
     float2 c3 = float2(sin(t * 0.16 + 3.9) * 0.23, cos(t * 0.13 + 2.7) * 0.28 + 0.10);
     float2 d3 = p - c3;
     float2 uv3 = rot2d(d3 * 1.82, -t * 0.17 + 4.2) + 0.5;
-    float w3 = 0.45 * smoothstep(0.56, 0.04, length(d3));
+    float w3 = 0.45 * (1.0 - smoothstep(0.04, 0.56, length(d3)));
     float3 s3 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv3, tMix);
     col = mix(col, s3, w3);
 
@@ -179,11 +179,21 @@ fragment float4 fluidCompositeFragment(
     float2 p = float2((in.uv.x - 0.5) * aspect, in.uv.y - 0.5);
     float t = u.time;
 
+    float bass = clamp(u.audioBass, 0.0, 1.0);
+    float mid = clamp(u.audioMid, 0.0, 1.0);
+    float hi = clamp(u.audioHi, 0.0, 1.0);
+
     float2 pCenter1 = float2(sin(t * 0.15) * 0.18, cos(t * 0.12 + 0.8) * 0.26);
     float2 pCenter2 = float2(cos(t * 0.13 + 2.6) * 0.20, sin(t * 0.16 + 1.9) * 0.28);
-    float2 pw = applyPinchSwirl(p, pCenter1, 0.68, sin(t * 0.18) * 0.42, 0.07);
-    pw = applyPinchSwirl(pw, pCenter2, 0.62, cos(t * 0.15 + 1.4) * 0.36, -0.05);
+    float2 pw = applyPinchSwirl(p, pCenter1, 0.68, sin(t * 0.18) * (0.42 + 0.14 * bass), 0.07 + 0.055 * bass);
+    pw = applyPinchSwirl(pw, pCenter2, 0.62, cos(t * 0.15 + 1.4) * (0.36 + 0.10 * mid), -(0.05 + 0.035 * mid));
     float2 warpedUv = float2(pw.x / max(0.001, aspect) + 0.5, pw.y + 0.5);
+
+    float2 cornerDelta = (in.uv - float2(0.5)) * 2.0;
+    float cornerMask = smoothstep(0.55, 1.32, length(cornerDelta));
+    float cornerDiag = 0.5 + 0.5 * sin(t * 0.35 + (cornerDelta.x * cornerDelta.y) * 2.1);
+    float cornerBeat = cornerMask * (bass * 0.72 + mid * 0.28) * (0.72 + 0.28 * cornerDiag);
+    warpedUv -= cornerDelta * (cornerBeat * 0.018);
     warpedUv = clamp(warpedUv, float2(0.015), float2(0.985));
 
     float3 c = bgTex.sample(linearSampler, warpedUv).rgb;
@@ -217,10 +227,13 @@ fragment float4 fluidCompositeFragment(
 
     float l3 = dot(c, float3(0.2126, 0.7152, 0.0722));
     float userScrim = clamp(u.scrimStrength, 0.0, 0.85);
-    float baseScrim = clamp(userScrim * 0.90 + 0.13, 0.04, 0.86);
+    float baseScrim = clamp(userScrim * 0.90 + 0.16, 0.04, 0.86);
     float brightGuard = smoothstep(0.45, 0.95, l3) * mix(0.10, 0.17, clamp(u.lyricsMode, 0.0, 1.0));
     float totalBlackScrim = clamp(baseScrim + brightGuard + 0.02 * clamp(u.lyricsMode, 0.0, 1.0), 0.04, 0.88);
     c *= (1.0 - totalBlackScrim);
+
+    float cornerLift = cornerBeat * (0.14 + 0.06 * hi);
+    c = clamp(c * (1.0 + cornerLift) + c * c * (cornerLift * 0.35), 0.0, 1.0);
 
     float bottomShade = smoothstep(0.70, 1.0, in.uv.y) * 0.08;
     c *= (1.0 - bottomShade);
