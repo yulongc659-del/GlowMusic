@@ -145,10 +145,10 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         }
 
         let safeDt = Float(max(0.001, min(0.05, dtSec)))
-        // 丝滑跟拍不闪眼包络：上升 14/s 柔和推进，回落 4.8/s 温暖余韵，杜绝频闪感
-        let bassRate: Float = targetBass > smoothedBass ? 14.0 : 4.8
-        let midRate: Float = targetMid > smoothedMid ? 12.0 : 4.5
-        let hiRate: Float = targetHi > smoothedHi ? 11.0 : 4.5
+        // 丝滑跟拍不闪眼包络：上升 17/s 清晰跟拍，回落 5.4/s 柔和余韵
+        let bassRate: Float = targetBass > smoothedBass ? 17.0 : 5.4
+        let midRate: Float = targetMid > smoothedMid ? 14.0 : 5.0
+        let hiRate: Float = targetHi > smoothedHi ? 13.0 : 5.0
 
         smoothedBass += (targetBass - smoothedBass) * (1.0 - exp(-bassRate * safeDt))
         smoothedMid += (targetMid - smoothedMid) * (1.0 - exp(-midRate * safeDt))
@@ -167,11 +167,11 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
     }
 
     /// 复刻 Apple Music `ShaderFallback.Calculator` 三路有机 LFO 兜底（柔和呼吸感，清晰可见且不晃眼）
-    static func computeAppleFallbackLFO(timeSec t: Double, bassAmount: Double = 0.68) -> Bands {
-        let primary = 0.5 * (sin(t * 1.15) + 1.0)
-        let accent = 0.5 * (sin(t * 2.30 + 0.6) + 1.0)
-        let beatPulse = pow(primary, 1.5) * 0.78 + pow(accent, 2.0) * 0.22
-        let lfoBass = 0.10 + (bassAmount - 0.10) * beatPulse
+    static func computeAppleFallbackLFO(timeSec t: Double, bassAmount: Double = 0.74) -> Bands {
+        let primary = 0.5 * (sin(t * 1.22) + 1.0)
+        let accent = 0.5 * (sin(t * 2.44 + 0.6) + 1.0)
+        let beatPulse = pow(primary, 1.6) * 0.76 + pow(accent, 2.1) * 0.24
+        let lfoBass = 0.09 + (bassAmount - 0.09) * beatPulse
 
         let sMid = sin(t * 0.88 + 0.9)
         let shapedMid = (sMid >= 0 ? 1.0 : -1.0) * sqrt(abs(sMid))
@@ -304,11 +304,11 @@ private final class AudioTapDSPContext {
         let rawMid = bandNorm(loHz: 300, hiHz: 3500)
         let rawHi = bandNorm(loHz: 3500, hiHz: 24000)
 
-        // 低频鼓点适度瞬态增强：保留温暖底鼓律动，同时限制尖峰避免爆闪
-        slowBassFloor += (rawBass - slowBassFloor) * 0.07
-        let transient = max(0, rawBass - slowBassFloor * 0.90)
-        let punch = powf(min(1.0, transient * 2.1), 0.90)
-        let bass = max(0, min(0.85, rawBass * 0.45 + punch * 0.62))
+        // 低频鼓点适度瞬态增强：保留饱满底鼓律动，同时限制尖峰避免爆闪
+        slowBassFloor += (rawBass - slowBassFloor) * 0.075
+        let transient = max(0, rawBass - slowBassFloor * 0.89)
+        let punch = powf(min(1.0, transient * 2.4), 0.88)
+        let bass = max(0, min(0.92, rawBass * 0.44 + punch * 0.70))
 
         analyzer.pushLiveSample(
             generation: generation,
