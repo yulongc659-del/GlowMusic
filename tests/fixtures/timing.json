@@ -1,0 +1,40 @@
+{
+  "clock": {
+    "position": 10,
+    "duration": 20,
+    "pausedOffsets": [-0.25, 0, 0.25, 0.25, -0.25, 0],
+    "expectedLyricTimes": [9.85, 10.1, 10.35, 10.35, 9.85, 10.1],
+    "progressionSeconds": [0, 0.1, 0.2, 0.3, 0.4, 0.5],
+    "expectedRawTimes": [10, 10.1, 10.2, 10.3, 10.4, 10.5]
+  },
+  "sweep": {
+    "fontSize": 32,
+    "spans": [
+      { "rowIndex": 0, "startTime": 1, "endTime": 1.5, "startX": 10, "endX": 36, "wordLength": 2, "glyphCount": 2 },
+      { "rowIndex": 0, "startTime": 1.58, "endTime": 2, "startX": 42, "endX": 76, "wordLength": 3, "glyphCount": 3 },
+      { "rowIndex": 1, "startTime": 2, "endTime": 2.5, "startX": 10, "endX": 60, "wordLength": 4, "glyphCount": 4 },
+      { "rowIndex": 1, "startTime": 3, "endTime": 3.5, "startX": 66, "endX": 92, "wordLength": 3, "glyphCount": 3 }
+    ],
+    "glyphRuns": [0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2],
+    "samples": [
+      { "time": 0, "fronts": [8, 8, 64] },
+      { "time": 1.25, "fronts": [32.5, 8, 64] },
+      { "time": 1.50, "fronts": [57, 8, 64] },
+      { "time": 1.54, "fronts": [57, 8, 64] },
+      { "time": 1.58, "fronts": [57, 8, 64] },
+      { "time": 1.79, "fronts": [82.5, 8, 64] },
+      { "time": 2.25, "fronts": [108, 50, 64] },
+      { "time": 4, "fronts": [108, 92, 124] }
+    ]
+  },
+  "springs": {
+    "rates": [30, 60, 120],
+    "checkpointsSec": [0, 0.1, 0.2, 0.4, 0.6, 0.8, 1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6],
+    "releaseOrdinarySec": 2,
+    "scenarios": [
+      { "name": "single-han", "lang": "zh", "duration": 1.5, "glyphCount": 1 },
+      { "name": "multi-han", "lang": "zh", "duration": 3.6, "glyphCount": 4 },
+      { "name": "english", "lang": "en", "duration": 2.1, "glyphCount": 7 }
+    ]
+  }
+}

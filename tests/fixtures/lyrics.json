@@ -1,0 +1,43 @@
+{
+  "baselineCommit": "e6fc31f",
+  "thresholds": {
+    "hanBaseSec": 1.2,
+    "hanStepSec": 0.6,
+    "englishSec": 1,
+    "unit": ["听恒星", "light", "aurora", "crystal", "golden"],
+    "charHan": ["夜", "恒"]
+  },
+  "samples": [
+    { "file": "01-long-note-threshold-hell.ttml", "lines": 19, "syllables": 73, "uniqueTokens": null },
+    { "file": "02-duet-overlap-and-bg-hell.ttml", "lines": 19, "syllables": 169, "uniqueTokens": null },
+    { "file": "03-multilingual-punctuation-wrap-hell.ttml", "lines": 18, "syllables": 377, "uniqueTokens": null },
+    { "file": "04-interlude-dots-breath-hell.ttml", "lines": 14, "syllables": 98, "uniqueTokens": null },
+    { "file": "05-malformed-tolerance-hell.ttml", "lines": 15, "syllables": 89, "uniqueTokens": null },
+    { "file": "06-atlas-scroll-density-hell.ttml", "lines": 87, "syllables": 714, "uniqueTokens": 714 }
+  ],
+  "duet": {
+    "rightAligned": 8,
+    "backing": 2,
+    "inlineLineStart": 4.26,
+    "inlineTranslation": "【行内译文】若和头部译文同时出现，就是双通道重复渲染Bug。",
+    "allTranslations": 19
+  },
+  "interlude": {
+    "introMinSec": 4,
+    "betweenMinSec": 5,
+    "introDelaySec": 0.35,
+    "betweenDelaySec": 0.65,
+    "exitLeadSec": 0.34,
+    "outroDots": false,
+    "windows": [[0.35, 3.66], [22.95, 26.96], [32.59, 39.60]],
+    "probeTimes": [0.1, 0.5, 3.8, 8, 12.2, 16.5, 21, 24, 31, 36, 44, 90]
+  },
+  "regressions": {
+    "lineAndTranslation": "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:ttm=\"http://www.w3.org/ns/ttml#metadata\"><body><div><p begin=\"10s\" end=\"12s\">Blue river<span ttm:role=\"x-translation\">蓝河</span></p></div></body></tt>",
+    "untimedSpan": "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"10s\" end=\"12s\"><span>灯</span></p></div></body></tt>",
+    "prefixed": "<t:tt xmlns:t=\"http://www.w3.org/ns/ttml\"><t:body><t:div><t:p begin=\"1s\" end=\"2s\"><t:span begin=\"1s\" end=\"2s\">灯</t:span></t:p></t:div></t:body></t:tt>",
+    "siblingBacking": "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:ttm=\"http://www.w3.org/ns/ttml#metadata\"><body><div><p begin=\"10s\" end=\"12s\"><span begin=\"10s\" end=\"12s\">a</span><span ttm:role=\"x-bg\"><span begin=\"10s\" end=\"11s\">b</span></span><span ttm:role=\"x-bg\"><span begin=\"11s\" end=\"12s\">c</span></span></p></div></body></tt>",
+    "charModeText": "微光靠近照亮星海夜",
+    "charModeSecPerGlyph": 2
+  }
+}

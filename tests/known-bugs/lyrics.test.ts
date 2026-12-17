@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import assert from 'node:assert/strict';
-import duet from '../fixtures/ttml/02-duet-overlap-and-bg-hell.ttml?raw';
+import fixture from '../fixtures/lyrics.json';
+import { readTtml } from '../support/ttml-fixtures';
 import { knownBug } from '../support/knownBug.mjs';
 import { ttml, lyricText } from '../support/lyrics';
 import { attachTranslationLrc, parseLRC, parseTTML, parseYRC } from '../../src/core/lyrics/parser';
@@ -18,17 +19,15 @@ knownBug('F03 Node backfill preserves line-level TTML body and timing', () => {
 }, (lines) => assert.deepEqual(lines, [['Blue river', 10, 12, '蓝河']]));
 
 knownBug('F14 untimed span inherits the parent interval', () =>
-  parseTTML(ttml('<p begin="10s" end="12s"><span>灯</span></p>'))[0].syllables.map((s) => [s.startTime, s.endTime]),
+  parseTTML(fixture.regressions.untimedSpan)[0].syllables.map((s) => [s.startTime, s.endTime]),
   (times) => assert.deepEqual(times, [[10, 12]]));
 
 knownBug('F14 valid t:p and t:span parse by local name', () =>
-  parseTTML('<t:tt xmlns:t="http://www.w3.org/ns/ttml"><t:body><t:div><t:p begin="1s" end="2s"><t:span begin="1s" end="2s">灯</t:span></t:p></t:div></t:body></t:tt>').map(lyricText),
+  parseTTML(fixture.regressions.prefixed).map(lyricText),
   (lines) => assert.deepEqual(lines, ['灯']));
 
 knownBug('F14 sibling backing vocals receive independent line and syllable IDs', () => {
-  const lines = parseTTML(ttml('<p begin="10s" end="12s"><span begin="10s" end="12s">a</span>' +
-    '<span ttm:role="x-bg"><span begin="10s" end="11s">b</span></span>' +
-    '<span ttm:role="x-bg"><span begin="11s" end="12s">c</span></span></p>'));
+  const lines = parseTTML(fixture.regressions.siblingBacking);
   return { roles: lines.filter((line) => line.role === 'backing').map(lyricText),
     distinctLines: new Set(lines.map((line) => line.id)).size,
     distinctSyllables: new Set(lines.flatMap((line) => line.syllables.map((syllable) => syllable.id))).size };
@@ -56,17 +55,17 @@ knownBug('F16 one nearest translation is consumed once', () => {
 
 for (const count of [8, 9]) {
   knownBug('F17 char mode emphasizes each eligible Han glyph in a ' + count + '-glyph phrase', () => {
-    const spans = Array.from('微光靠近照亮星海夜').slice(0, count)
+    const spans = Array.from(fixture.regressions.charModeText).slice(0, count)
       .map((char, i) => '<span begin="' + (i * 2) + 's" end="' + (i * 2 + 2) + 's">' + char + '</span>').join('');
     const [line] = parseTTML(ttml('<p begin="0s" end="' + (count * 2) + 's">' + spans + '</p>'));
     return resolveLineLongNoteUnits(line, { ...DEFAULT_ENGINE_CONFIG, zhTriggerMode: 'char' }).list
       .filter((unit) => unit.isLongNote).map((unit) => unit.text);
-  }, (units) => assert.deepEqual(units, Array.from('微光靠近照亮星海夜').slice(0, count)));
+  }, (units) => assert.deepEqual(units, Array.from(fixture.regressions.charModeText).slice(0, count)));
 }
 
 
 knownBug('F34 restores all 19 translations with prefixed metadata and keeps inline L3', () => {
-  const xml = duet;
+  const xml = readTtml(fixture.samples[1].file);
   const p = Array.from(new DOMParser().parseFromString(xml, 'application/xml').getElementsByTagName('p'));
   const l3 = p.find((node) => node.getAttribute('itunes:key') === 'L3')!;
   const lines = parseTTML(xml);
