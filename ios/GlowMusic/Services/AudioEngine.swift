@@ -79,7 +79,25 @@ final class AudioEngine {
     private var systemPlayGuardTitle: String = ""
     private let systemMusicXPCQueue = DispatchQueue(label: "com.glowmusic.systemMusicXPC", qos: .userInteractive)
 
-    init() {
+    // System I/O seam for replaying authorization and prepare/compensation
+    // on the simulator without querying a media library or using an account.
+    struct SystemMusicTransport {
+        struct Session {
+            let prepare: () async throws -> Void
+            let play: () -> Void
+            let playbackState: () -> MPMusicPlaybackState
+            let currentTitle: () -> String?
+            let currentDuration: () -> Double?
+        }
+        let authorize: () async -> Bool
+        let enqueue: (String?, String?, String, String) -> Session?
+        let compensationDelay: () async -> Void
+    }
+
+    private let systemMusicTransport: SystemMusicTransport?
+
+    init(systemMusicTransport: SystemMusicTransport? = nil) {
+        self.systemMusicTransport = systemMusicTransport
         configureAudioSession()
         configureRemoteCommands()
         observeInterruptions()
@@ -700,39 +718,39 @@ final class AudioEngine {
         artist: String,
         durationSec fallbackDuration: Double
     ) async -> Bool {
-        #if targetEnvironment(simulator)
-        return false
-        #else
-        var authStatus = MPMediaLibrary.authorizationStatus()
-        if authStatus == .notDetermined {
-            authStatus = await withCheckedContinuation { cont in
-                MPMediaLibrary.requestAuthorization { status in
-                    cont.resume(returning: status)
+        if let systemMusicTransport {
+            appleMusicAuthorized = await systemMusicTransport.authorize()
+        } else {
+            #if targetEnvironment(simulator)
+            return false
+            #else
+            var authStatus = MPMediaLibrary.authorizationStatus()
+            if authStatus == .notDetermined {
+                authStatus = await withCheckedContinuation { cont in
+                    MPMediaLibrary.requestAuthorization { status in
+                        cont.resume(returning: status)
+                    }
                 }
             }
+            appleMusicAuthorized = (authStatus == .authorized)
+            #endif
         }
-        appleMusicAuthorized = (authStatus == .authorized)
         guard appleMusicAuthorized else { return false }
 
         stopDemoTimer()
         teardownAVPlayer()
 
-        let mp = MPMusicPlayerController.systemMusicPlayer
-        var queued = false
-
-        // 1. 优先尝试匹配用户本机 Apple Music 资料库（最快且不受不同区服 Catalog ID 差异影响）
-        if let matchedItem = findLocalMediaItem(persistentId: persistentId, title: title, artist: artist) {
-            mp.setQueue(with: MPMediaItemCollection(items: [matchedItem]))
-            queued = true
-        } else if let sid = storeId?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !sid.isEmpty,
-                  sid.allSatisfy(\.isNumber) {
-            // 2. 直接通过 Apple Music Catalog StoreID 排队起播在线无损流媒体
-            mp.setQueue(with: [sid])
-            queued = true
+        let session: SystemMusicTransport.Session?
+        if let systemMusicTransport {
+            session = systemMusicTransport.enqueue(storeId, persistentId, title, artist)
+        } else {
+            #if targetEnvironment(simulator)
+            return false
+            #else
+            session = enqueueSystemMusic(storeId: storeId, persistentId: persistentId, title: title, artist: artist)
+            #endif
         }
-
-        guard queued else { return false }
+        guard let session else { return false }
 
         // 起播前设置 3.2 秒防回弹保护窗，防止系统切换期间轮询读到上一首旧曲目覆盖 UI
         systemSeekGuardUntil = 0
@@ -740,14 +758,18 @@ final class AudioEngine {
         systemPlayGuardUntil = CACurrentMediaTime() + 3.2
 
         do {
-            try await mp.prepareToPlay()
+            try await session.prepare()
         } catch {
             // 部分 iOS 版本对在线 storeID 队列偶发 prepareToPlay 报临时错误，但直接 play() 仍可正常起播；
             // 若仍无法进入播放/缓冲态再回退跨平台音源
-            mp.play()
-            try? await Task.sleep(for: .milliseconds(450))
-            let state = mp.playbackState
-            let currentTitle = (mp.nowPlayingItem?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            session.play()
+            if let systemMusicTransport {
+                await systemMusicTransport.compensationDelay()
+            } else {
+                try? await Task.sleep(for: .milliseconds(450))
+            }
+            let state = session.playbackState()
+            let currentTitle = (session.currentTitle() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let matchedNow = !currentTitle.isEmpty && (
                 NativeLyricsMatcher.normalize(currentTitle) == NativeLyricsMatcher.normalize(title)
                     || NativeLyricsMatcher.textSimilarity(currentTitle, title) >= 0.65
@@ -758,25 +780,43 @@ final class AudioEngine {
             }
         }
 
-        mp.play()
+        session.play()
         mode = .systemAppleMusic
-        durationSec = max(1, mp.nowPlayingItem?.playbackDuration ?? fallbackDuration)
+        durationSec = max(1, session.currentDuration() ?? fallbackDuration)
         currentTimeSec = 0
         isPlaying = true
         isClockAdvancing = true
         appleMusicSyncEnabled = true
-        if isAppForeground {
+        if systemMusicTransport == nil && isAppForeground {
             startSystemAppleMusicNotificationsIfNeeded()
             scheduleSystemAppleMusicTimer(interval: recommendedSystemPollInterval())
         }
         onTimeUpdate?(0, durationSec, true)
         onClockStateChanged?(0, durationSec, true, true)
-        scheduleSystemPostStartReconcile()
+        if systemMusicTransport == nil {
+            scheduleSystemPostStartReconcile()
+        }
         return true
-        #endif
     }
 
     #if !targetEnvironment(simulator)
+    private func enqueueSystemMusic(
+        storeId: String?, persistentId: String?, title: String, artist: String
+    ) -> SystemMusicTransport.Session? {
+        let player = MPMusicPlayerController.systemMusicPlayer
+        if let item = findLocalMediaItem(persistentId: persistentId, title: title, artist: artist) {
+            player.setQueue(with: MPMediaItemCollection(items: [item]))
+        } else if let id = storeId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !id.isEmpty, id.allSatisfy(\.isNumber) {
+            player.setQueue(with: [id])
+        } else {
+            return nil
+        }
+        return .init(prepare: { try await player.prepareToPlay() }, play: { player.play() },
+                     playbackState: { player.playbackState }, currentTitle: { player.nowPlayingItem?.title },
+                     currentDuration: { player.nowPlayingItem?.playbackDuration })
+    }
+
     private func findLocalMediaItem(persistentId: String?, title: String, artist: String) -> MPMediaItem? {
         if let rawPid = persistentId {
             let pidToken = rawPid.split(separator: "|").first.map(String.init) ?? rawPid

@@ -49,6 +49,35 @@
 		901377E60CC08A44A55EE930 /* TuningView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01D26F9C7B022EFD4C8F915 /* TuningView.swift */; };
 		410185F2D693BF9F52EF4893 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3965E24B9CC6405E928A0184 /* Assets.xcassets */; };
 		71F8785936CBE84E367E1C70 /* stage-ios.html in Resources */ = {isa = PBXBuildFile; fileRef = B0DFAF26283D9EFFCA0B5CF3 /* stage-ios.html */; };
+		05F57303DE10C15FE07C7AF2 /* EngineConfigModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B36114C01AFD85C8F5FF50B /* EngineConfigModel.swift */; };
+		C95A6A0D89360D094541F9BE /* LibraryBackupModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5D3A1A667771D31EA91BB1C /* LibraryBackupModel.swift */; };
+		605A737002F1A6A37C7B0EFB /* TrackModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 136ECDEDC929907DF482F30C /* TrackModels.swift */; };
+		E72AAEE91575AD7304D55465 /* ArtworkPaletteExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 934E91B929DE5F9A955CB18D /* ArtworkPaletteExtractor.swift */; };
+		61B59DAE65516CC721CE4798 /* AudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C516DE05A03B6A00A7FC4C91 /* AudioEngine.swift */; };
+		9D62143607E846E959A119F8 /* BridgeAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25FB7A055F4617F6FFB0C433 /* BridgeAPIClient.swift */; };
+		0D6F1B8F6A6E59021D3B6490 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56B2D8F865D063D3621DDA18 /* LibraryStore.swift */; };
+		FABDF3BF8EE3BB49D504E473 /* PlayerStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30431F8EB3DB0059AFB7AE1B /* PlayerStore.swift */; };
+		31795674BBEE218B2D653863 /* NativeLyricsCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 897D786123687E85352325B2 /* NativeLyricsCrypto.swift */; };
+		A231A3C1EC7CA50FB36D4B8B /* NativeLyricsMatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = A34FE4A2F70A9E75A422E209 /* NativeLyricsMatcher.swift */; };
+		DBDF0D1297EFA28B0505CD3B /* NativeLyricsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A523838011DBC5FC8033BDF /* NativeLyricsService.swift */; };
+		4D596C135AF51423A37D6CFC /* NativeMusicHub.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD633CE71D6BC3BCB8C8505E /* NativeMusicHub.swift */; };
+		57812BA95994D35D210E347A /* NativeNeteaseService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68A292300D874EF6973CCA1B /* NativeNeteaseService.swift */; };
+		96681572A7A347859AAC7A9F /* NativeQqService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 043C4E16461FFA123AA5662B /* NativeQqService.swift */; };
+		E836A920A8C00AC7FF3C0A64 /* NativeKugouService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2B83E5C8F495E21B6C7D932 /* NativeKugouService.swift */; };
+		A209306FC6678C7494ECE3B7 /* LyricStageWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F32CCCC8DBD87E2858FB1C09 /* LyricStageWebView.swift */; };
+		5CFA9FBF7062863847AE645A /* MetalLyricModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54CF4F08D9BCAFEC3D23934E /* MetalLyricModels.swift */; };
+		9E96424FE5C64B36F7888249 /* MetalLyricParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4899DF1467860E678285C71 /* MetalLyricParser.swift */; };
+		B98B054B9312370217C0EF54 /* MetalPlaybackClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75A1A34A3FAD6D8AEB8601A1 /* MetalPlaybackClock.swift */; };
+		D2551977A508DED14ED5B698 /* MetalScrollPhysics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 806A9FDCCB1286C9D6E9327C /* MetalScrollPhysics.swift */; };
+		9D8D18B386EB9A00AE565867 /* MetalLongNoteEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7345FC45E0359583FCE1444C /* MetalLongNoteEngine.swift */; };
+		E5D79A83DEE50340E179378C /* MetalGlyphAtlas.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA5FD357A2B988AE5C4C1780 /* MetalGlyphAtlas.swift */; };
+		25D649A47E18FA1A61B09D4A /* MetalLyricShaderSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BB227B43649AAB43EAB1AA2 /* MetalLyricShaderSource.swift */; };
+		2CF799261ECEF4E5BFCEC601 /* MetalLyricRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C56E02516ADC76570FC9113 /* MetalLyricRenderer.swift */; };
+		4035C01860119F5A9D86F446 /* MetalLyricStageHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD5EA83E5FB6D5BE6E075E80 /* MetalLyricStageHost.swift */; };
+		92A330F0CF264EC50DD5AE72 /* SharedFixtures.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8580059DBA768511CE81981E /* SharedFixtures.swift */; };
+		0301A62D3AA7173010B35065 /* LyricBaselineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 888A516DD886DB863CFFB2DD /* LyricBaselineTests.swift */; };
+		C2497719FFF4B1F32D3FCB3C /* AuditRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A271DE2FF257F1B56712285 /* AuditRegressionTests.swift */; };
+		07B02BC42D5AFAF002813F22 /* fixtures in Resources */ = {isa = PBXBuildFile; fileRef = 224982D3C45BDF7FF519F387 /* fixtures */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -96,10 +125,22 @@
 		B324D0DF2476F9797A42C8FD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "GlowMusic/Info.plist"; sourceTree = "<group>"; };
 		B0DFAF26283D9EFFCA0B5CF3 /* stage-ios.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; name = "stage-ios.html"; path = "../ios-stage/dist/stage-ios.html"; sourceTree = SOURCE_ROOT; };
 		398A910E2060FA0708907504 /* GlowMusic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = GlowMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		8580059DBA768511CE81981E /* SharedFixtures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedFixtures.swift; sourceTree = "<group>"; };
+		888A516DD886DB863CFFB2DD /* LyricBaselineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricBaselineTests.swift; sourceTree = "<group>"; };
+		8A271DE2FF257F1B56712285 /* AuditRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditRegressionTests.swift; sourceTree = "<group>"; };
+		224982D3C45BDF7FF519F387 /* fixtures */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "../tests/fixtures"; sourceTree = SOURCE_ROOT; };
+		1BD62434FA399B379C20E06A /* GlowMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GlowMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		DFA0ACACB013068B06C33F96 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B56902DCFE8FF99CF1BBFD05 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -114,6 +155,7 @@
 			children = (
 				505EDCE16D8AD1E9A5DF2309 /* GlowMusic */,
 				176717DA66F541B9402B6366 /* CodexStage */,
+				29B03DD38162BB63987C14E8 /* GlowMusicTests */,
 				C769FEA752C22F7B25D62158 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -122,6 +164,7 @@
 			isa = PBXGroup;
 			children = (
 				398A910E2060FA0708907504 /* GlowMusic.app */,
+				1BD62434FA399B379C20E06A /* GlowMusicTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -279,6 +322,17 @@
 			name = "Views/Tuning";
 			sourceTree = "<group>";
 		};
+		29B03DD38162BB63987C14E8 /* GlowMusicTests */ = {
+			isa = PBXGroup;
+			children = (
+				8580059DBA768511CE81981E /* SharedFixtures.swift */,
+				888A516DD886DB863CFFB2DD /* LyricBaselineTests.swift */,
+				8A271DE2FF257F1B56712285 /* AuditRegressionTests.swift */,
+				224982D3C45BDF7FF519F387 /* fixtures */,
+			);
+			path = GlowMusicTests;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -298,6 +352,21 @@
 			productName = GlowMusic;
 			productReference = 398A910E2060FA0708907504 /* GlowMusic.app */;
 			productType = "com.apple.product-type.application";
+		};
+		6DE12E9612B370E02DC86A3C /* GlowMusicTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C74CA0CF63ED3C1D36BBD1D5 /* Build configuration list for PBXNativeTarget "GlowMusicTests" */;
+			buildPhases = (
+				4F2BB56D432FCDD0E725ED58 /* Sources */,
+				B56902DCFE8FF99CF1BBFD05 /* Frameworks */,
+				ED59AB13924D1E0950FA7AC5 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = GlowMusicTests;
+			productName = GlowMusicTests;
+			productReference = 1BD62434FA399B379C20E06A /* GlowMusicTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
 		};
 /* End PBXNativeTarget section */
 
@@ -329,6 +398,7 @@
 			projectRoot = "";
 			targets = (
 				911C5582B75B82805B2E6B6E /* GlowMusic */,
+				6DE12E9612B370E02DC86A3C /* GlowMusicTests */,
 			);
 		};
 /* End PBXProject section */
@@ -340,6 +410,14 @@
 			files = (
 				410185F2D693BF9F52EF4893 /* Assets.xcassets in Resources */,
 				71F8785936CBE84E367E1C70 /* stage-ios.html in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		ED59AB13924D1E0950FA7AC5 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				07B02BC42D5AFAF002813F22 /* fixtures in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -390,6 +468,41 @@
 				331492B0A9EF51B8D8A4D966 /* SearchView.swift in Sources */,
 				4C98ED5E1142E83ACF3359EC /* SettingsSheetView.swift in Sources */,
 				901377E60CC08A44A55EE930 /* TuningView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4F2BB56D432FCDD0E725ED58 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				05F57303DE10C15FE07C7AF2 /* EngineConfigModel.swift in Sources */,
+				C95A6A0D89360D094541F9BE /* LibraryBackupModel.swift in Sources */,
+				605A737002F1A6A37C7B0EFB /* TrackModels.swift in Sources */,
+				E72AAEE91575AD7304D55465 /* ArtworkPaletteExtractor.swift in Sources */,
+				61B59DAE65516CC721CE4798 /* AudioEngine.swift in Sources */,
+				9D62143607E846E959A119F8 /* BridgeAPIClient.swift in Sources */,
+				0D6F1B8F6A6E59021D3B6490 /* LibraryStore.swift in Sources */,
+				FABDF3BF8EE3BB49D504E473 /* PlayerStore.swift in Sources */,
+				31795674BBEE218B2D653863 /* NativeLyricsCrypto.swift in Sources */,
+				A231A3C1EC7CA50FB36D4B8B /* NativeLyricsMatcher.swift in Sources */,
+				DBDF0D1297EFA28B0505CD3B /* NativeLyricsService.swift in Sources */,
+				4D596C135AF51423A37D6CFC /* NativeMusicHub.swift in Sources */,
+				57812BA95994D35D210E347A /* NativeNeteaseService.swift in Sources */,
+				96681572A7A347859AAC7A9F /* NativeQqService.swift in Sources */,
+				E836A920A8C00AC7FF3C0A64 /* NativeKugouService.swift in Sources */,
+				A209306FC6678C7494ECE3B7 /* LyricStageWebView.swift in Sources */,
+				5CFA9FBF7062863847AE645A /* MetalLyricModels.swift in Sources */,
+				9E96424FE5C64B36F7888249 /* MetalLyricParser.swift in Sources */,
+				B98B054B9312370217C0EF54 /* MetalPlaybackClock.swift in Sources */,
+				D2551977A508DED14ED5B698 /* MetalScrollPhysics.swift in Sources */,
+				9D8D18B386EB9A00AE565867 /* MetalLongNoteEngine.swift in Sources */,
+				E5D79A83DEE50340E179378C /* MetalGlyphAtlas.swift in Sources */,
+				25D649A47E18FA1A61B09D4A /* MetalLyricShaderSource.swift in Sources */,
+				2CF799261ECEF4E5BFCEC601 /* MetalLyricRenderer.swift in Sources */,
+				4035C01860119F5A9D86F446 /* MetalLyricStageHost.swift in Sources */,
+				92A330F0CF264EC50DD5AE72 /* SharedFixtures.swift in Sources */,
+				0301A62D3AA7173010B35065 /* LyricBaselineTests.swift in Sources */,
+				C2497719FFF4B1F32D3FCB3C /* AuditRegressionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -479,6 +592,30 @@
 			};
 			name = Release;
 		};
+		63A6E23E9B13A40099DDB211 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.glowmusic.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		49801014200860DCFBAF8FA7 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.glowmusic.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -496,6 +633,15 @@
 			buildConfigurations = (
 				5B88EAD902712E46E80CBBD6 /* Debug */,
 				FB624DD8FCE6597D818BFE5D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C74CA0CF63ED3C1D36BBD1D5 /* Build configuration list for PBXNativeTarget "GlowMusicTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				63A6E23E9B13A40099DDB211 /* Debug */,
+				49801014200860DCFBAF8FA7 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

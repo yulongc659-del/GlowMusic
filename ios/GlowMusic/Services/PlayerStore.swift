@@ -112,7 +112,7 @@ final class PlayerStore {
     @ObservationIgnored private var lastScrubPreviewSec: Double = -1
     @ObservationIgnored private var suppressSystemClockUntil: CFTimeInterval = 0
     private var lastSentInsets: (top: CGFloat, bottom: CGFloat) = (0, 0)
-    private var activeLyricTask: Task<Void, Never>?
+    private(set) var activeLyricTask: Task<Void, Never>?
     private var activeArtworkTask: Task<Void, Never>?
     private var currentLyricFormat: LyricFormat = .ttml
     private var currentLyricContent: String = ""
@@ -120,7 +120,8 @@ final class PlayerStore {
     private(set) var currentTrackDefaultChineseScript: DetectedChineseScript = .none
     @ObservationIgnored private var lastChineseScriptDetectKey: String = ""
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let bridgeTransport: BridgeAPIClient.Transport?
     private let configKey = "glowmusic.engineConfig.v1"
     private let bridgeUrlKey = "glowmusic.bridgeURL.v1"
     private let offsetKey = "glowmusic.lyricOffset.v1"
@@ -140,12 +141,14 @@ final class PlayerStore {
     private let localKugouQualityKey = "glowmusic.localKugouQuality.v1"
 
     var api: BridgeAPIClient {
-        BridgeAPIClient(baseURLString: bridgeBaseURL)
+        BridgeAPIClient(baseURLString: bridgeBaseURL, transport: bridgeTransport)
     }
 
-    init(library: LibraryStore) {
+    init(library: LibraryStore, defaults: UserDefaults = .standard, bridgeTransport: BridgeAPIClient.Transport? = nil) {
         self.library = library
-        self.bridgeBaseURL = UserDefaults.standard.string(forKey: "glowmusic.bridgeURL.v1") ?? BridgeAPIClient.defaultBaseURL
+        self.defaults = defaults
+        self.bridgeTransport = bridgeTransport
+        self.bridgeBaseURL = defaults.string(forKey: "glowmusic.bridgeURL.v1") ?? BridgeAPIClient.defaultBaseURL
         loadPersistedPreferences()
         wireAudioCallbacks()
         wireStageCallbacks()

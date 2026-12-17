@@ -87,7 +87,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
     private var renderer: MetalLyricRenderer?
     private let clock = MetalPlaybackClock()
-    private let scroll = MetalCascadeSpringScrollEngine()
+    let scroll = MetalCascadeSpringScrollEngine()
     private let tapFeedbackGenerator = UISelectionFeedbackGenerator()
 
     // 强引用常驻单实例 MTKView，收起播放页后零销毁重建，确保流体配色与字体图集 100% 持久保活

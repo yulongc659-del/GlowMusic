@@ -11,22 +11,29 @@ final class MetalPlaybackClock {
     private var playing: Bool = false
     private var timeOffsetSec: Double = 0
 
-    private var lastTickSec: Double = CACurrentMediaTime()
+    private let nowProvider: () -> Double
+    private var lastTickSec: Double
     private var currentSec: Double = 0
 
     private var externalTargetAnchorSec: Double = 0
-    private var externalTargetAnchorTime: Double = CACurrentMediaTime()
+    private var externalTargetAnchorTime: Double
     private var hasExternalTarget: Bool = false
     private var lastExternalSeq: Int = -1
     private var lastExternalTrackKey: String = ""
     private var externalCalibrated: Bool = false
+
+    init(nowProvider: @escaping () -> Double = CACurrentMediaTime) {
+        self.nowProvider = nowProvider
+        self.lastTickSec = nowProvider()
+        self.externalTargetAnchorTime = nowProvider()
+    }
 
     func setTimeOffset(_ offsetSec: Double) {
         timeOffsetSec = offsetSec.isFinite ? offsetSec : 0
     }
 
     func loadExternal(durationSec: Double, initialPositionSec: Double = 0, isPlaying: Bool = false) {
-        let now = CACurrentMediaTime()
+        let now = nowProvider()
         duration = max(1.0, durationSec > 0 ? durationSec : 180.0)
         playing = isPlaying
         currentSec = max(0, min(duration, initialPositionSec))
@@ -56,7 +63,7 @@ final class MetalPlaybackClock {
         positionCalibrated: Bool,
         trackKey: String
     ) {
-        let now = CACurrentMediaTime()
+        let now = nowProvider()
         if durationSec > 1 {
             duration = durationSec
         }
@@ -103,7 +110,8 @@ final class MetalPlaybackClock {
 
     var isPlaying: Bool { playing }
 
-    func getRawTime(nowSec: Double = CACurrentMediaTime()) -> Double {
+    func getRawTime(nowSec: Double? = nil) -> Double {
+        let nowSec = nowSec ?? nowProvider()
         if !playing {
             lastTickSec = nowSec
             return currentSec
@@ -141,7 +149,7 @@ final class MetalPlaybackClock {
         return next
     }
 
-    func getTime(nowSec: Double = CACurrentMediaTime()) -> Double {
+    func getTime(nowSec: Double? = nil) -> Double {
         let raw = getRawTime(nowSec: nowSec)
         let lead = (playing || raw > 0.001) ? Self.nativeLyricLeadSec : 0.0
         return max(0, raw + lead + timeOffsetSec)

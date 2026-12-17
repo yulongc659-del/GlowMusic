@@ -4,7 +4,11 @@ import Foundation
 final class BridgeAPIClient: Sendable {
     let baseURLString: String
 
-    init(baseURLString: String) {
+    typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    private let transport: Transport
+
+    init(baseURLString: String, transport: Transport? = nil) {
+        self.transport = transport ?? { request in try await URLSession.shared.data(for: request) }
         self.baseURLString = baseURLString.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
     }
 
@@ -49,7 +53,7 @@ final class BridgeAPIClient: Sendable {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await transport(req)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }

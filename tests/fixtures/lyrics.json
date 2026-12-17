@@ -12,7 +12,7 @@
     { "file": "02-duet-overlap-and-bg-hell.ttml", "lines": 19, "syllables": 169, "uniqueTokens": null },
     { "file": "03-multilingual-punctuation-wrap-hell.ttml", "lines": 18, "syllables": 377, "uniqueTokens": null },
     { "file": "04-interlude-dots-breath-hell.ttml", "lines": 14, "syllables": 98, "uniqueTokens": null },
-    { "file": "05-malformed-tolerance-hell.ttml", "lines": 15, "syllables": 89, "uniqueTokens": null },
+    { "file": "05-malformed-tolerance-hell.ttml", "lines": 15, "syllables": 89, "swiftSyllables": 88, "uniqueTokens": null },
     { "file": "06-atlas-scroll-density-hell.ttml", "lines": 87, "syllables": 714, "uniqueTokens": 714 }
   ],
   "duet": {

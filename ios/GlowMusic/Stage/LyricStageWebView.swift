@@ -74,6 +74,12 @@ final class LyricStageController {
     /// 用户原生手指拖拽歌词开始/结束时回调
     var onUserScrollStateChanged: ((Bool) -> Void)?
 
+    private let webTransport: ((String, [String: Any]) -> Void)?
+
+    init(webTransport: ((String, [String: Any]) -> Void)? = nil) {
+        self.webTransport = webTransport
+    }
+
     private func wireMetalCallbacks(_ m: MetalLyricStageController) {
         m.onReady = onReady
         m.onSeek = onSeek
@@ -104,7 +110,7 @@ final class LyricStageController {
         } else {
             // 切到 WebGL2 对比时暂停 Metal MTKView，避免双渲染
             metalStage.updateOptions(pausedVisual: true)
-            _ = reusableWebView()
+            if webTransport == nil { _ = reusableWebView() }
             if isReady {
                 if !pendingOptionsPayload.isEmpty {
                     sendJS(method: "updateOptions", payload: jsAdjustedOptions(pendingOptionsPayload))
@@ -450,7 +456,7 @@ final class LyricStageController {
         }
     }
 
-    fileprivate func handleReady() {
+    func handleReady() {
         isReady = true
         applyRenderProfile(renderProfile)
         onReady?()
@@ -613,6 +619,10 @@ final class LyricStageController {
     }
 
     private func sendJS(method: String, payload: [String: Any], wakeInteractive: Bool = false) {
+        if let webTransport {
+            webTransport(method, payload)
+            return
+        }
         guard let webView = persistentWebView else { return }
         let prefix: String
         if method == "syncClock" {

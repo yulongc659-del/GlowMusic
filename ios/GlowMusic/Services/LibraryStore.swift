@@ -12,10 +12,10 @@ final class LibraryStore {
 
     private let fileURL: URL
 
-    init() {
+    init(storageDirectory: URL? = nil) {
         let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let folder = baseDir.appendingPathComponent("GlowMusic", isDirectory: true)
+        let folder = storageDirectory ?? baseDir.appendingPathComponent("GlowMusic", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         self.fileURL = folder.appendingPathComponent("library-state.json")
         loadFromDisk()
