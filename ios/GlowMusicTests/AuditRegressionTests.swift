@@ -312,8 +312,9 @@ final class AuditRegressionTests: XCTestCase {
         // 0..1: fast back-to-back rap (must NOT cut off early at t=1.60)
         // 1..2: 1.5s gap (MUST pre-scroll ahead at t=5.10)
         // 2..4: overlapping duet (must NEVER snap backward)
-        // 5..9: 12s ultra-long sustain (15..27) overlapped by 3 consecutive lines (17..20, 20..23, 23..26) + next (26..29)
-        //       MUST supersede the sustain once line 7 starts (zero sharp-blur-blur-sharp sandwich!)
+        // 5..9: 12s ultra-long sustain (15..27) overlapped by 3 lines (17..20, 20..23, 23..26) + next (26..29)
+        //       MUST keep activeLineIndex on line 5 until its long-note climax finishes,
+        //       while keeping already-sung un-scrolled lines (6, 7) sharp (effectiveBlur == 0) until scrolled past!
         let ttml = """
         <tt><body><div>
           <p begin="0.0s" end="2.0s"><span begin="0.0s" end="1.0s">还有拿着</span><span begin="1.0s" end="2.0s">恐怖份子</span></p>
@@ -336,11 +337,38 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(renderer.resolveActiveLine(nowSec: 1.60, allowLookahead: true).index, 0)
         // 2) After line 1 finishes at 4.0s, during 1.5s gap before line 2 (5.5s), pre-scroll fires at t=5.10!
         XCTAssertEqual(renderer.resolveActiveLine(nowSec: 5.10, allowLookahead: true).index, 2)
-        // 3) During 12s sustain (line 5) when line 8 ('Cause Father, my heart aches) is singing at t=24.0,
-        //    focus MUST advance to line 8 rather than staying stuck on line 5!
-        XCTAssertEqual(renderer.resolveActiveLine(nowSec: 24.0, allowLookahead: true).index, 8)
+        // 3) During 12s sustain (line 5, 15..27) at t=24.0, focus MUST stay on line 5 so its long-note climax isn't cut off!
+        XCTAssertEqual(renderer.resolveActiveLine(nowSec: 24.0, allowLookahead: true).index, 5)
 
-        // 4) Full 20ms sweep across all 10 lines must be strictly monotonic (zero backward snaps!)
+        // 4) Un-scrolled finished lines (6, 7) below activeLineIndex=5 must remain completely sharp (0pt blur);
+        //    upcoming unstarted line (9) stays blurred (4pt); scrolled-above past line (4) blurs immediately (3pt);
+        //    interlude past line also blurs cleanly when interlude dots appear!
+        let finishedUnscrolled = MetalLyricRenderer.computeLineFocusAndBlur(
+            lineIndex: 6, activeLineIndex: 5, interludePreviousLineIndex: nil,
+            stBlur: 2.0, vocalStartSec: 17.0, vocalEndSec: 20.0, nowSec: 24.0, pressFade: 0.0
+        )
+        XCTAssertEqual(finishedUnscrolled.effectiveBlur, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(finishedUnscrolled.vocalFocus, 0.0, accuracy: 1e-9)
+
+        let upcomingUnstarted = MetalLyricRenderer.computeLineFocusAndBlur(
+            lineIndex: 9, activeLineIndex: 5, interludePreviousLineIndex: nil,
+            stBlur: 4.0, vocalStartSec: 26.0, vocalEndSec: 29.0, nowSec: 24.0, pressFade: 0.0
+        )
+        XCTAssertEqual(upcomingUnstarted.effectiveBlur, 4.0, accuracy: 1e-9)
+
+        let scrolledPast = MetalLyricRenderer.computeLineFocusAndBlur(
+            lineIndex: 4, activeLineIndex: 5, interludePreviousLineIndex: nil,
+            stBlur: 3.0, vocalStartSec: 10.7, vocalEndSec: 14.0, nowSec: 15.1, pressFade: 0.0
+        )
+        XCTAssertEqual(scrolledPast.effectiveBlur, 3.0, accuracy: 1e-9)
+
+        let interludePast = MetalLyricRenderer.computeLineFocusAndBlur(
+            lineIndex: 1, activeLineIndex: 1, interludePreviousLineIndex: 1,
+            stBlur: 3.0, vocalStartSec: 2.0, vocalEndSec: 4.0, nowSec: 5.0, pressFade: 0.0
+        )
+        XCTAssertEqual(interludePast.effectiveBlur, 3.0, accuracy: 1e-9)
+
+        // 5) Full 20ms sweep across all 10 lines must be strictly monotonic (zero backward snaps!)
         var maxSeen = 0
         for step in 0...1450 {
             let t = Double(step) * 0.02

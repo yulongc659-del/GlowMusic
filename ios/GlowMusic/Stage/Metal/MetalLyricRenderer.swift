@@ -1516,34 +1516,28 @@ final class MetalLyricRenderer {
         return nowSec >= endSec - tailAllowance
     }
 
-    /// 原版 Apple Music `SyncedLyricsManager.update()` (`0x974e3c..0x9755f0`, `maxSelectedLines = 2`) 选句逻辑：
-    /// - 快歌连唱等待整句唱完（最后 ≤ 0.06s）再换行，不抢跑截断句尾；
-    /// - 句间有气口停顿时按自适应弹簧提前量 (0.42s..0.64s) 预滚，下一句开口即到位；
-    /// - 双人对唱 2 句相邻重叠时并行保持清晰；若某句拖超长尾音（如 12s 长音叠加后续多句）导致下方已有第 2 句以上新句开唱，
-    ///   按原版 `maxSelectedLines = 2` 自动越过该拖尾句、推进到最新开唱句，彻底杜绝「上下清晰、中间已唱句模糊」的夹心现象，且全程严格单调不回跳。
+    /// 原版 Apple Music 换行选句逻辑：
+    /// - 快歌连唱等待整句唱完（最后 ≤ 0.06s）再换行，长音拖尾句（如《受难曲》）也会完整唱完高潮再滚动，绝不抢跑截断；
+    /// - 句间有气口停顿时按自适应弹簧提前量 (0.42s..0.64s) 预滚，下一句开口即稳稳落位；
+    /// - 双人对唱重叠时与预滚共享同一 `isLineInTail` 交接阈值，全程严格单调不回跳。
     func resolveActiveLine(nowSec: Double, allowLookahead: Bool = true) -> ActiveLineSelection {
         guard !laidOut.isEmpty else { return ActiveLineSelection(index: 0, transitionGapSec: 0.20) }
 
-        var lastStarted = -1
-        var lastStartedLead = -1
-        for i in 0..<laidOut.count {
-            if nowSec >= laidOut[i].vocalStartSec {
-                lastStarted = i
-                if !laidOut[i].isBacking {
-                    lastStartedLead = i
-                }
-            }
-        }
-
         var curLead = -1
         var curBacking = -1
+        var lastStarted = -1
+        var lastStartedLead = -1
 
         for i in 0..<laidOut.count {
             let item = laidOut[i]
+            if nowSec >= item.vocalStartSec {
+                lastStarted = i
+                if !item.isBacking {
+                    lastStartedLead = i
+                }
+            }
             guard nowSec >= item.vocalStartSec && nowSec < item.vocalEndSec else { continue }
             if !item.isBacking {
-                // 对齐原版 maxSelectedLines = 2：若后续已有 >= 2 句主唱新句开唱，当前长尾拖音句已被越过，不再锁死焦点
-                if lastStartedLead >= i + 2 { continue }
                 if curLead == -1 {
                     curLead = i
                 } else {
@@ -1553,7 +1547,6 @@ final class MetalLyricRenderer {
                     }
                 }
             } else {
-                if lastStarted >= i + 2 { continue }
                 if curBacking == -1 {
                     curBacking = i
                 } else {
@@ -1597,23 +1590,12 @@ final class MetalLyricRenderer {
                 let canAdvanceFromPrev: Bool
                 if currentIdx >= 0 {
                     let prevItem = laidOut[currentIdx]
-                    if nextIdx >= currentIdx + 2, currentIdx + 1 < laidOut.count {
-                        // 超长拖尾句下方相邻伴唱句已唱完、且更下一句即将开唱：按伴唱句收尾衔接，平滑越过拖尾句
-                        let bridgeItem = laidOut[currentIdx + 1]
-                        gap = max(0.0, nextItem.vocalStartSec - bridgeItem.vocalEndSec)
-                        canAdvanceFromPrev = Self.isLineInTail(
-                            startSec: bridgeItem.vocalStartSec,
-                            endSec: bridgeItem.vocalEndSec,
-                            nowSec: nowSec
-                        )
-                    } else {
-                        gap = max(0.0, nextItem.vocalStartSec - prevItem.vocalEndSec)
-                        canAdvanceFromPrev = Self.isLineInTail(
-                            startSec: prevItem.vocalStartSec,
-                            endSec: prevItem.vocalEndSec,
-                            nowSec: nowSec
-                        )
-                    }
+                    gap = max(0.0, nextItem.vocalStartSec - prevItem.vocalEndSec)
+                    canAdvanceFromPrev = Self.isLineInTail(
+                        startSec: prevItem.vocalStartSec,
+                        endSec: prevItem.vocalEndSec,
+                        nowSec: nowSec
+                    )
                 } else {
                     gap = 0.75
                     canAdvanceFromPrev = true
@@ -1709,6 +1691,34 @@ final class MetalLyricRenderer {
             return 1.0 + (blurPt - 2.0)
         }
         return min(3.0, 2.0 + (blurPt - 3.0))
+    }
+
+    /// 计算单行生效焦点权重与模糊半径（pt）：
+    /// - 已换行到焦点上方（i < activeLineIndex）或退居间奏点上方的已唱行：立即跟随 st.blur（3.0pt），绝不延迟变糊；
+    /// - 尚未换行的行（i >= activeLineIndex）：未开唱保持原版即将到来景深模糊（2/3/4pt）；
+    ///   一旦开唱，在真正换行前（即使已唱完等待上方超长拖音句收尾）始终保持清晰（0pt），避免「上下清晰、中间模糊」夹心现象。
+    static func computeLineFocusAndBlur(
+        lineIndex: Int,
+        activeLineIndex: Int,
+        interludePreviousLineIndex: Int?,
+        stBlur: Double,
+        vocalStartSec: Double,
+        vocalEndSec: Double,
+        nowSec: Double,
+        pressFade: Double
+    ) -> (vocalFocus: Double, effectiveBlur: Double) {
+        let isScrolledAboveFocus = (lineIndex < activeLineIndex)
+            || (interludePreviousLineIndex.map { lineIndex <= $0 } ?? false)
+        if isScrolledAboveFocus {
+            return (0.0, stBlur * (1.0 - pressFade))
+        }
+        let startedT = min(1.0, max(0.0, 1.0 + (nowSec - vocalStartSec) / vocalFocusLeadSec))
+        let unblurKeep = startedT * startedT * (3.0 - 2.0 * startedT)
+        let releaseT = min(1.0, max(0.0, (nowSec - vocalEndSec) / vocalFocusReleaseSec))
+        let releaseFade = releaseT * releaseT * (3.0 - 2.0 * releaseT)
+        let vocalFocus = unblurKeep * (1.0 - releaseFade)
+        let effectiveBlur = stBlur * (1.0 - unblurKeep) * (1.0 - pressFade)
+        return (vocalFocus, effectiveBlur)
     }
 
     private func emitGlyphQuad(
@@ -2118,19 +2128,18 @@ final class MetalLyricRenderer {
                     )
                 }
 
-                // 仅对当前活跃行及其紧邻下方并行演唱的重叠对唱行（activeLineIndex 或 activeLineIndex + 1）保持 vocalFocus 清晰；
-                // 已滚动到焦点上方的已唱行（i < activeLineIndex）与非相邻远行（i > activeLineIndex + 1）一律跟随 st.blur，
-                // 彻底杜绝「上下清晰、中间模糊」夹心现象与「滚上去延迟变糊」
-                let vocalFocus: Double
-                if i < activeLineIndex || i > activeLineIndex + 1 {
-                    vocalFocus = 0.0
-                } else {
-                    vocalFocus = smoothstep01(1.0 + (nowSec - item.vocalStartSec) / Self.vocalFocusLeadSec)
-                        * (1.0 - smoothstep01((nowSec - item.vocalEndSec) / Self.vocalFocusReleaseSec))
-                }
-
-                // 对齐原版 Apple Music：移除底部额外重模糊叠加（保留干净 edgeMask 淡出），+1/+2/+3+ 精准落在纯高斯层级上
-                let effectiveBlur = st.blur * (1.0 - vocalFocus) * (1.0 - pressFade)
+                // 只有已换行到焦点上方（或间奏点上方）的歌词才进入已唱模糊；
+                // 只要尚未换行（i >= activeLineIndex），已开唱的歌词即使唱完也保持清晰不模糊，彻底杜绝夹心模糊
+                let (vocalFocus, effectiveBlur) = Self.computeLineFocusAndBlur(
+                    lineIndex: i,
+                    activeLineIndex: activeLineIndex,
+                    interludePreviousLineIndex: playbackLayout.interlude?.previousLineIndex,
+                    stBlur: st.blur,
+                    vocalStartSec: item.vocalStartSec,
+                    vocalEndSec: item.vocalEndSec,
+                    nowSec: nowSec,
+                    pressFade: pressFade
+                )
                 let dofLevel = Self.dofLevelFromBlurPt(effectiveBlur)
 
                 let releaseWindow = max(1.8, config.releaseTailSec * 2.4)
