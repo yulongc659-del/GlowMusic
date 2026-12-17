@@ -1508,10 +1508,11 @@ final class MetalLyricRenderer {
         return cachedPlaybackLayout
     }
 
-    /// 判定某句是否已进入原版 `maxEndTimeOffset = 0.50s` (0x791cb0) 收尾窗口（超短句额外保护至少唱完 55%）
+    /// 整句基本唱完（最后 ≤ 0.06s 收尾）才允许换行，确保快歌/说唱最后一个字完整亮完再上滚；
+    /// 句间有停顿气口时，唱完后立刻触发原版 0.42s..0.64s 提前预滚，下一句开口即稳稳落位
     private static func isLineInTail(startSec: Double, endSec: Double, nowSec: Double) -> Bool {
         let dur = max(0.05, endSec - startSec)
-        let tailAllowance = min(0.50, dur * 0.45)
+        let tailAllowance = min(0.06, dur * 0.08)
         return nowSec >= endSec - tailAllowance
     }
 
@@ -2092,8 +2093,15 @@ final class MetalLyricRenderer {
                     )
                 }
 
-                let vocalFocus = smoothstep01(1.0 + (nowSec - item.vocalStartSec) / Self.vocalFocusLeadSec)
-                    * (1.0 - smoothstep01((nowSec - item.vocalEndSec) / Self.vocalFocusReleaseSec))
+                // 仅对当前活跃行及下方并行演唱的重叠对唱行保持 vocalFocus 清晰；
+                // 已滚动到焦点上方的已唱行（i < activeLineIndex）立刻跟随 st.blur 同步柔焦至 3.0pt，杜绝「滚上去仍清晰、过零点几秒才突然变糊」
+                let vocalFocus: Double
+                if i < activeLineIndex {
+                    vocalFocus = 0.0
+                } else {
+                    vocalFocus = smoothstep01(1.0 + (nowSec - item.vocalStartSec) / Self.vocalFocusLeadSec)
+                        * (1.0 - smoothstep01((nowSec - item.vocalEndSec) / Self.vocalFocusReleaseSec))
+                }
 
                 // 对齐原版 Apple Music：移除底部额外重模糊叠加（保留干净 edgeMask 淡出），+1/+2/+3+ 精准落在纯高斯层级上
                 let effectiveBlur = st.blur * (1.0 - vocalFocus) * (1.0 - pressFade)

@@ -1616,7 +1616,7 @@ export class LyricEngineGL {
 
   private static isLineInTail(startSec: number, endSec: number, nowSec: number): boolean {
     const dur = Math.max(0.05, endSec - startSec);
-    const tailAllowance = Math.min(0.5, dur * 0.45);
+    const tailAllowance = Math.min(0.06, dur * 0.08);
     return nowSec >= endSec - tailAllowance;
   }
 
@@ -1944,9 +1944,11 @@ export class LyricEngineGL {
 
       const linePivotX = item.isRightAligned ? backingX : leadX;
       const lineCenterY = st.y + item.height * 0.5;
-      // Each singing line retains its own focus independently of the scroll anchor.
-      const vocalFocus = smoothstep01(1 + (nowSec - item.vocalStartSec) / VOCAL_FOCUS_LEAD_SEC) *
-        (1 - smoothstep01((nowSec - item.vocalEndSec) / VOCAL_FOCUS_RELEASE_SEC));
+      // Keep active/below-overlapping singing lines crisp; past lines above activeLineIndex blur immediately with scroll.
+      const vocalFocus = i < activeLineIndex
+        ? 0
+        : smoothstep01(1 + (nowSec - item.vocalStartSec) / VOCAL_FOCUS_LEAD_SEC) *
+          (1 - smoothstep01((nowSec - item.vocalEndSec) / VOCAL_FOCUS_RELEASE_SEC));
       const effectiveBlur = st.blur * (1 - vocalFocus);
       const dofLevel = dofLevelFromBlurPt(effectiveBlur);
 

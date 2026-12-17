@@ -308,26 +308,37 @@ final class AuditRegressionTests: XCTestCase {
         let renderer = try MetalLyricRenderer(device: device, colorPixelFormat: .bgra8Unorm)
         _ = renderer.resize(cssWidth: 390, cssHeight: 844, drawableWidth: 780, drawableHeight: 1688, config: .default)
 
-        // Exact overlapping duet scenario (Line A 3.0..7.5, Line B 4.0..8.6, Line C 8.2..12.0)
+        // Exact overlapping duet + fast back-to-back + gap scenario:
+        // Line 0 (0.0..2.0) & Line 1 (2.0..4.0): fast back-to-back must NOT scroll away at t=1.60 while singing!
+        // Line 2 (5.5..10.0) after 1.5s gap: SHOULD pre-scroll ahead at t=5.10!
+        // Line 3 (6.5..11.1) & Line 4 (10.7..14.0): overlapping duet must NEVER snap backward!
         let ttml = """
         <tt><body><div>
-          <p begin="3.0s" end="7.5s"><span begin="3.0s" end="5.0s">我飘向</span><span begin="5.0s" end="7.5s">北方</span></p>
-          <p begin="4.0s" end="8.6s"><span begin="4.0s" end="6.0s">我梦在</span><span begin="6.0s" end="8.6s">前方</span></p>
-          <p begin="8.2s" end="12.0s"><span begin="8.2s" end="10.0s">肩上沉重</span><span begin="10.0s" end="12.0s">的行囊</span></p>
+          <p begin="0.0s" end="2.0s"><span begin="0.0s" end="1.0s">还有拿着</span><span begin="1.0s" end="2.0s">恐怖份子</span></p>
+          <p begin="2.0s" end="4.0s"><span begin="2.0s" end="3.0s">隔着屏幕</span><span begin="3.0s" end="4.0s">不认识</span></p>
+          <p begin="5.5s" end="10.0s"><span begin="5.5s" end="7.5s">我飘向</span><span begin="7.5s" end="10.0s">北方</span></p>
+          <p begin="6.5s" end="11.1s"><span begin="6.5s" end="8.5s">我梦在</span><span begin="8.5s" end="11.1s">前方</span></p>
+          <p begin="10.7s" end="14.0s"><span begin="10.7s" end="12.5s">肩上沉重</span><span begin="12.5s" end="14.0s">的行囊</span></p>
         </div></body></tt>
         """
         let lines = MetalLyricParser.parseTTML(ttml)
-        XCTAssertEqual(lines.count, 3)
+        XCTAssertEqual(lines.count, 5)
         renderer.setLines(lines, config: .default, manualGlowGlyphs: [:], manualGlowVersion: 0)
 
+        // 1) Fast line must finish singing before advancing (at t=1.60, still 0.40s left -> stay on line 0)
+        XCTAssertEqual(renderer.resolveActiveLine(nowSec: 1.60, allowLookahead: true).index, 0)
+        // 2) After line 1 finishes at 4.0s, during 1.5s gap before line 2 (5.5s), pre-scroll fires at t=5.10!
+        XCTAssertEqual(renderer.resolveActiveLine(nowSec: 5.10, allowLookahead: true).index, 2)
+
+        // 3) Full 20ms sweep across all 5 lines must be strictly monotonic (zero backward snaps!)
         var maxSeen = 0
-        for step in 0...600 {
+        for step in 0...700 {
             let t = Double(step) * 0.02
             let idx = renderer.resolveActiveLine(nowSec: t, allowLookahead: true).index
             XCTAssertGreaterThanOrEqual(idx, maxSeen, "Backward snap at t=\(t): \(idx) < \(maxSeen)")
             maxSeen = max(maxSeen, idx)
         }
-        XCTAssertEqual(maxSeen, 2)
+        XCTAssertEqual(maxSeen, 4)
     }
 
 }
