@@ -113,7 +113,7 @@ final class LyricStageController {
             if webTransport == nil { _ = reusableWebView() }
             if isReady {
                 if !pendingOptionsPayload.isEmpty {
-                    sendJS(method: "updateOptions", payload: jsAdjustedOptions(pendingOptionsPayload))
+                    sendJS(method: "updateOptions", payload: pendingOptionsPayload)
                 }
                 if let track = pendingTrackPayload {
                     sendJS(method: "loadTrack", payload: track)
@@ -594,16 +594,9 @@ final class LyricStageController {
         if backend == .metal {
             applyPendingOptionsToMetal(patch)
         } else if isReady {
-            sendJS(method: "updateOptions", payload: jsAdjustedOptions(patch))
+            // JS PlaybackClock.getTime() 已统一叠加 0.10s 视觉提前量，热更新直接透传原始 lyricOffsetSec 避免双重叠加 (F05)
+            sendJS(method: "updateOptions", payload: patch)
         }
-    }
-
-    private func jsAdjustedOptions(_ patch: [String: Any]) -> [String: Any] {
-        var adjusted = patch
-        if let rawOffset = patch["lyricOffsetSec"] as? Double {
-            adjusted["lyricOffsetSec"] = rawOffset + MetalPlaybackClock.nativeLyricLeadSec
-        }
-        return adjusted
     }
 
     private func applyPendingOptionsToMetal(_ patch: [String: Any]) {

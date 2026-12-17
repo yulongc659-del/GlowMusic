@@ -724,6 +724,10 @@ final class PlayerStore {
                     )
                     resolved = bridgeRes
                 } catch {
+                    let isCancelled = Task.isCancelled
+                        || error is CancellationError
+                        || (error as? URLError)?.code == .cancelled
+                    if isCancelled { return }
                     bridgeFailed = true
                     if mode == .auto {
                         bridgeOnline = false
@@ -813,8 +817,9 @@ final class PlayerStore {
                 self.stage.updateArtwork(nil)
             }
             self.currentCoverDataUrl = result.dataUrl
-            // 同步把高清封面 dataUrl 补发给 Codex 舞台（保留播放时钟）
-            if let current = self.currentTrack {
+            // Metal 后端已通过 currentArtworkImage / albumPalette 的 didSet 直接增量更新封面纹理与色盘，无需整曲重排；
+            // 仅 WebGL2 兼容后端补发 coverDataUrl（且 WebGL2 侧会跳过歌词重排与滚动复位）(F18)
+            if self.stage.backend != .metal, let current = self.currentTrack {
                 self.pushTrackToStage(
                     track: current,
                     format: self.currentLyricFormat,
@@ -1569,9 +1574,12 @@ final class PlayerStore {
                 self.audio.play()
                 self.isPlaying = true
                 self.sendClockSnapshotToStage(discontinuity: true)
-            } else if self.queue.count > 1 || self.repeatMode == .all {
+            } else if self.repeatMode == .all && !self.queue.isEmpty {
+                self.nextTrack()
+            } else if self.queueIndex + 1 < self.queue.count {
                 self.nextTrack()
             } else {
+                // F07: repeatMode == .off 且到达队尾时自然停止，不回卷到第一首
                 self.isPlaying = false
                 self.sendClockSnapshotToStage(discontinuity: false)
             }

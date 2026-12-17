@@ -270,6 +270,7 @@ struct MetalOrdinaryLiftSpring: Equatable {
     /// 精确解析推进 dt 秒至 target（0.0 回落 / 1.0 抬升），返回是否仍在运动
     @discardableResult
     mutating func step(target: Double, dt: Double) -> Bool {
+        guard target.isFinite, dt.isFinite else { return true }
         let e0 = value - target
         if abs(e0) <= Self.settleThreshold && abs(velocity) <= Self.settleThreshold {
             value = target
@@ -767,7 +768,9 @@ enum MetalLongNoteEngine {
                     : last.endTime
                 let duration = max(0, endTime - startTime)
                 let lyricCharCount = countLyricCharacters(group)[lang] ?? 0
-                let blocked = (phraseChars[lang] ?? 0) > MetalLongNoteConstants.characterLimit(for: lang)
+                let blocked = (lang == .zh && config.zhTriggerMode == .char)
+                    ? lyricCharCount > MetalLongNoteConstants.characterLimit(for: lang)
+                    : (phraseChars[lang] ?? 0) > MetalLongNoteConstants.characterLimit(for: lang)
                 let requiredThreshold = computeUnitThreshold(lang: lang, charCount: lyricCharCount, config: config)
                 let isLongNote = lyricCharCount > 0 && !blocked && duration >= requiredThreshold - 0.005
                 let emphasisFactor = isLongNote

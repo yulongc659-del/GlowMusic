@@ -17,16 +17,55 @@ function preserveLeadingEnglishSpace(syllables: LyricSyllable[], text: string): 
   if (previous?.lang === 'en' && /^\s/u.test(text)) previous.hasTrailingSpace = true;
 }
 
-function parseClockTime(raw: string | null | undefined): number {
-  if (!raw) return 0;
+function parseClockTimeOptional(raw: string | null | undefined): number | null {
+  if (!raw) return null;
   const s = raw.trim();
+  if (!s) return null;
   if (/^\d+(\.\d+)?s$/i.test(s)) return parseFloat(s);
   if (/^\d+(\.\d+)?ms$/i.test(s)) return parseFloat(s) * 0.001;
   const parts = s.split(':').map((p) => parseFloat(p));
-  if (parts.some((n) => Number.isNaN(n))) return 0;
+  if (parts.some((n) => Number.isNaN(n))) return null;
   if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
   if (parts.length === 2) return parts[0] * 60 + parts[1];
-  return parts[0] || 0;
+  return Number.isFinite(parts[0]) ? parts[0] : null;
+}
+
+function parseClockTime(raw: string | null | undefined): number {
+  return parseClockTimeOptional(raw) ?? 0;
+}
+
+function elementsByLocalName(root: Document | Element, localName: string): Element[] {
+  const target = localName.toLowerCase();
+  const suffix = `:${target}`;
+  const all = root.getElementsByTagName('*');
+  const out: Element[] = [];
+  for (let i = 0; i < all.length; i++) {
+    const el = all[i];
+    const ln = (el.localName || '').toLowerCase();
+    const tn = (el.tagName || '').toLowerCase();
+    if (ln === target || tn === target || tn.endsWith(suffix)) {
+      out.push(el);
+    }
+  }
+  return out;
+}
+
+function isLocalName(el: Element, localName: string): boolean {
+  const target = localName.toLowerCase();
+  const ln = (el.localName || '').toLowerCase();
+  const tn = (el.tagName || '').toLowerCase();
+  return ln === target || tn === target || tn.endsWith(`:${target}`);
+}
+
+function directTextContent(el: Element): string {
+  let out = '';
+  for (let i = 0; i < el.childNodes.length; i++) {
+    const node = el.childNodes[i];
+    if (node.nodeType === Node.TEXT_NODE || node.nodeType === Node.CDATA_SECTION_NODE) {
+      out += node.textContent || '';
+    }
+  }
+  return out;
 }
 
 /**
@@ -81,7 +120,7 @@ function splitLineEvenly(
 export function parseTTML(xmlText: string): LyricLine[] {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'application/xml');
-  const pNodes = Array.from(doc.getElementsByTagName('p'));
+  const pNodes = elementsByLocalName(doc, 'p');
   const lines: LyricLine[] = [];
 
   const getAttr = (el: Element, localName: string): string | null => {
@@ -95,12 +134,13 @@ export function parseTTML(xmlText: string): LyricLine[] {
   };
 
   // Parse Apple Music iTunesMetadata <translations><translation><text for="L1">...</text>
+  // Supports both unprefixed and namespace-prefixed tags (e.g. <itunes:translation><itunes:text>).
   const itunesTranslations = new Map<string, string>();
-  const translationBlocks = Array.from(doc.getElementsByTagName('translation'));
+  const translationBlocks = elementsByLocalName(doc, 'translation');
   if (translationBlocks.length > 0) {
     const preferred =
       translationBlocks.find((el) => /^zh/i.test(getAttr(el, 'lang') || '')) || translationBlocks[0];
-    const textNodes = Array.from(preferred.getElementsByTagName('text'));
+    const textNodes = elementsByLocalName(preferred, 'text');
     for (const tn of textNodes) {
       const forKey = getAttr(tn, 'for');
       const txt = (tn.textContent || '').trim();
@@ -111,8 +151,10 @@ export function parseTTML(xmlText: string): LyricLine[] {
   }
 
   pNodes.forEach((p, idx) => {
-    const begin = parseClockTime(getAttr(p, 'begin'));
-    const end = parseClockTime(getAttr(p, 'end'));
+    const beginOpt = parseClockTimeOptional(getAttr(p, 'begin'));
+    const endOpt = parseClockTimeOptional(getAttr(p, 'end'));
+    const begin = beginOpt ?? 0;
+    const end = endOpt ?? 0;
     const itunesKey = getAttr(p, 'key') || '';
     const agent = (getAttr(p, 'agent') || '').toLowerCase();
     const roleAttr = (getAttr(p, 'role') || '').toLowerCase();
@@ -121,22 +163,27 @@ export function parseTTML(xmlText: string): LyricLine[] {
 
     let translation: string | undefined = itunesKey ? itunesTranslations.get(itunesKey) : undefined;
     const syllables: LyricSyllable[] = [];
-    const spans = Array.from(p.children).filter((c) => c.localName === 'span');
+    const spans = Array.from(p.children).filter((c) => isLocalName(c, 'span'));
+    let bgSeq = 0;
 
     if (spans.length > 0) {
       spans.forEach((span, sIdx) => {
         const sRole = (getAttr(span, 'role') || '').toLowerCase();
         if (sRole === 'x-translation') {
-          translation = (span.textContent || '').trim();
+          const inlineTrans = (span.textContent || '').trim();
+          if (inlineTrans) {
+            translation = inlineTrans;
+          }
           return;
         }
         if (sRole === 'x-roman') return;
 
         // Handle nested backing-vocal span inside lead <p>
         if (sRole === 'x-bg') {
-          const bgBegin = parseClockTime(getAttr(span, 'begin')) || begin;
-          const bgEnd = parseClockTime(getAttr(span, 'end')) || end;
-          const bgSpans = Array.from(span.children).filter((c) => c.localName === 'span');
+          const curBgSeq = bgSeq++;
+          const bgBegin = parseClockTimeOptional(getAttr(span, 'begin')) ?? begin;
+          const bgEnd = parseClockTimeOptional(getAttr(span, 'end')) ?? end;
+          const bgSpans = Array.from(span.children).filter((c) => isLocalName(c, 'span'));
           const bgSyllables: LyricSyllable[] = [];
           let bgTrans: string | undefined;
 
@@ -144,9 +191,11 @@ export function parseTTML(xmlText: string): LyricLine[] {
             bgSpans.forEach((bs, bIdx) => {
               const bsRole = (getAttr(bs, 'role') || '').toLowerCase();
               if (bsRole === 'x-translation') {
-                bgTrans = (bs.textContent || '').trim();
+                const bt = (bs.textContent || '').trim();
+                if (bt) bgTrans = bt;
                 return;
               }
+              if (bsRole === 'x-roman') return;
               const rawText = bs.textContent || '';
               preserveLeadingEnglishSpace(bgSyllables, rawText);
               const trimmed = rawText.trim();
@@ -155,10 +204,10 @@ export function parseTTML(xmlText: string): LyricLine[] {
               const trailingSpace =
                 /\s$/.test(rawText) ||
                 (nextSib?.nodeType === Node.TEXT_NODE && /^\s+/.test(nextSib.textContent || ''));
-              const sb = parseClockTime(getAttr(bs, 'begin'));
-              const se = parseClockTime(getAttr(bs, 'end'));
+              const sb = parseClockTimeOptional(getAttr(bs, 'begin')) ?? bgBegin;
+              const se = parseClockTimeOptional(getAttr(bs, 'end')) ?? bgEnd;
               bgSyllables.push({
-                id: `ttml-bg-${idx}-${bIdx}`,
+                id: `ttml-bg-${idx}-${curBgSeq}-${bIdx}`,
                 text: trimmed,
                 startTime: sb,
                 endTime: Math.max(sb + 0.05, se),
@@ -166,16 +215,20 @@ export function parseTTML(xmlText: string): LyricLine[] {
                 hasTrailingSpace: trailingSpace,
               });
             });
-          } else {
-            const raw = (span.textContent || '').trim();
+          }
+
+          if (bgSyllables.length === 0) {
+            const raw = (bgSpans.length > 0 ? directTextContent(span) : (span.textContent || '')).trim();
             if (raw) {
-              bgSyllables.push(...splitLineEvenly(raw, bgBegin, Math.max(bgBegin + 0.4, bgEnd), `ttml-bg-${idx}`));
+              bgSyllables.push(
+                ...splitLineEvenly(raw, bgBegin, Math.max(bgBegin + 0.4, bgEnd), `ttml-bg-${idx}-${curBgSeq}`)
+              );
             }
           }
 
           if (bgSyllables.length > 0) {
             lines.push({
-              id: `ttml-line-bg-${idx}`,
+              id: `ttml-line-bg-${idx}-${curBgSeq}`,
               index: lines.length,
               startTime: bgSyllables[0].startTime,
               endTime: bgSyllables[bgSyllables.length - 1].endTime,
@@ -196,8 +249,8 @@ export function parseTTML(xmlText: string): LyricLine[] {
           /\s$/.test(rawText) ||
           (nextSib?.nodeType === Node.TEXT_NODE && /^\s+/.test(nextSib.textContent || ''));
 
-        const sb = parseClockTime(getAttr(span, 'begin'));
-        const se = parseClockTime(getAttr(span, 'end'));
+        const sb = parseClockTimeOptional(getAttr(span, 'begin')) ?? begin;
+        const se = parseClockTimeOptional(getAttr(span, 'end')) ?? end;
         syllables.push({
           id: `ttml-${idx}-${sIdx}`,
           text: trimmed,
@@ -207,8 +260,12 @@ export function parseTTML(xmlText: string): LyricLine[] {
           hasTrailingSpace: trailingSpace,
         });
       });
-    } else {
-      const raw = (p.textContent || '').trim();
+    }
+
+    // F03: When <p> holds plain text alongside auxiliary spans (e.g. x-translation / x-bg),
+    // recover the direct text nodes instead of dropping the line body.
+    if (syllables.length === 0) {
+      const raw = (spans.length > 0 ? directTextContent(p) : (p.textContent || '')).trim();
       if (raw) {
         syllables.push(...splitLineEvenly(raw, begin, Math.max(begin + 0.5, end), `ttml-${idx}`));
       }
@@ -218,8 +275,8 @@ export function parseTTML(xmlText: string): LyricLine[] {
       lines.push({
         id: `ttml-line-${idx}`,
         index: lines.length,
-        startTime: begin || syllables[0].startTime,
-        endTime: end || syllables[syllables.length - 1].endTime,
+        startTime: beginOpt !== null ? begin : syllables[0].startTime,
+        endTime: endOpt !== null ? end : syllables[syllables.length - 1].endTime,
         role,
         alignment: agent === 'v2' ? 'right' : undefined,
         translation,
@@ -254,15 +311,17 @@ export function parseYRC(text: string): LyricLine[] {
     const lineDur = parseInt(lineMatch[2], 10) * 0.001;
     const body = lineMatch[3];
 
-    const tokenRegex = /\((\d+),(\d+),\d+\)([^(]*)/g;
+    const tagMatches = Array.from(body.matchAll(/\((\d+),(\d+),\d+\)/g));
     const syllables: LyricSyllable[] = [];
-    let m: RegExpExecArray | null;
     let sIdx = 0;
 
-    while ((m = tokenRegex.exec(body)) !== null) {
+    for (let tIdx = 0; tIdx < tagMatches.length; tIdx++) {
+      const m = tagMatches[tIdx];
       const startTime = parseInt(m[1], 10) * 0.001;
       const dur = parseInt(m[2], 10) * 0.001;
-      const chunk = m[3];
+      const chunkStart = (m.index ?? 0) + m[0].length;
+      const chunkEnd = tIdx + 1 < tagMatches.length ? (tagMatches[tIdx + 1].index ?? body.length) : body.length;
+      const chunk = body.slice(chunkStart, chunkEnd);
       if (!chunk) continue;
 
       preserveLeadingEnglishSpace(syllables, chunk);
@@ -322,8 +381,18 @@ export function parseLRC(text: string): LyricLine[] {
     content: string;
   }
   const entries: RawEntry[] = [];
+  let offsetSec = 0;
 
   for (const raw of rawLines) {
+    const offsetMatch = /^\s*\[offset:\s*([+-]?\d+(?:\.\d+)?)\s*\]\s*$/i.exec(raw);
+    if (offsetMatch) {
+      const ms = parseFloat(offsetMatch[1]);
+      if (Number.isFinite(ms) && Math.abs(ms) <= 24 * 60 * 60 * 1000) {
+        offsetSec = ms * 0.001;
+      }
+      continue;
+    }
+
     const tagRegex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
     const times: number[] = [];
     let m: RegExpExecArray | null;
@@ -341,7 +410,7 @@ export function parseLRC(text: string): LyricLine[] {
     const content = raw.slice(lastEnd).trim();
     if (!content || times.length === 0) continue;
     for (const t of times) {
-      entries.push({ time: t, content });
+      entries.push({ time: Math.max(0, t + offsetSec), content });
     }
   }
 
@@ -370,31 +439,64 @@ export function parseLRC(text: string): LyricLine[] {
     let syllables: LyricSyllable[] = [];
 
     if (enhMatches.length > 0) {
-      syllables = enhMatches
-        .map((em, idx) => {
-          const min = parseInt(em[1], 10);
-          const sec = parseInt(em[2], 10);
-          const frac = parseInt((em[3] || '0').padEnd(3, '0'), 10) * 0.001;
-          const st = min * 60 + sec + frac;
-          const nextEm = enhMatches[idx + 1];
-          const et = nextEm
-            ? parseInt(nextEm[1], 10) * 60 +
-              parseInt(nextEm[2], 10) +
-              parseInt((nextEm[3] || '0').padEnd(3, '0'), 10) * 0.001
-            : lineEnd;
-          const rawTxt = em[4] || '';
-          const clean = rawTxt.trim();
-          const lang = detectLang(clean);
-          return {
-            id: `elrc-${i}-${idx}`,
-            text: clean,
-            startTime: st,
-            endTime: Math.max(st + 0.06, et),
-            lang,
-            hasTrailingSpace: /\s$/.test(rawTxt) || (lang === 'en' && /^\s/u.test(nextEm?.[4] ?? '')),
-          };
-        })
-        .filter((s) => s.text.length > 0);
+      const firstIndex = enhMatches[0].index ?? 0;
+      const firstSt = Math.max(
+        0,
+        parseInt(enhMatches[0][1], 10) * 60 +
+          parseInt(enhMatches[0][2], 10) +
+          parseInt((enhMatches[0][3] || '0').padEnd(3, '0'), 10) * 0.001 +
+          offsetSec
+      );
+      if (firstIndex > 0) {
+        const prefixRaw = item.primary.slice(0, firstIndex);
+        const prefixTrimmed = prefixRaw.trim();
+        if (prefixTrimmed) {
+          const prefixSyllables = splitLineEvenly(
+            prefixTrimmed,
+            item.time,
+            Math.max(item.time + 0.06, firstSt),
+            `elrc-${i}-pre`
+          );
+          if (prefixSyllables.length > 0) {
+            const lastPre = prefixSyllables[prefixSyllables.length - 1];
+            if (/\s$/.test(prefixRaw) || (lastPre.lang === 'en' && /^\s/u.test(enhMatches[0][4] ?? ''))) {
+              lastPre.hasTrailingSpace = true;
+            }
+            syllables.push(...prefixSyllables);
+          }
+        }
+      }
+      syllables.push(
+        ...enhMatches
+          .map((em, idx) => {
+            const min = parseInt(em[1], 10);
+            const sec = parseInt(em[2], 10);
+            const frac = parseInt((em[3] || '0').padEnd(3, '0'), 10) * 0.001;
+            const st = Math.max(0, min * 60 + sec + frac + offsetSec);
+            const nextEm = enhMatches[idx + 1];
+            const et = nextEm
+              ? Math.max(
+                  0,
+                  parseInt(nextEm[1], 10) * 60 +
+                    parseInt(nextEm[2], 10) +
+                    parseInt((nextEm[3] || '0').padEnd(3, '0'), 10) * 0.001 +
+                    offsetSec
+                )
+              : lineEnd;
+            const rawTxt = em[4] || '';
+            const clean = rawTxt.trim();
+            const lang = detectLang(clean);
+            return {
+              id: `elrc-${i}-${idx}`,
+              text: clean,
+              startTime: st,
+              endTime: Math.max(st + 0.06, et),
+              lang,
+              hasTrailingSpace: /\s$/.test(rawTxt) || (lang === 'en' && /^\s/u.test(nextEm?.[4] ?? '')),
+            };
+          })
+          .filter((s) => s.text.length > 0)
+      );
     } else {
       syllables = splitLineEvenly(item.primary, item.time, lineEnd, `lrc-${i}`);
     }
@@ -453,19 +555,23 @@ export function attachTranslationLrc(lines: LyricLine[], translationLrc?: string
   const transLines = parseLRC(translationLrc);
   if (transLines.length === 0) return lines;
 
+  // One-to-one nearest matching so a single translation timestamp is never consumed by two lines (F16)
+  const used = new Set<number>();
   return lines.map((line) => {
     if (line.translation) return line;
-    let best: LyricLine | null = null;
+    let bestIdx = -1;
     let bestDiff = 0.42;
-    for (const tl of transLines) {
-      const diff = Math.abs(tl.startTime - line.startTime);
+    for (let tIdx = 0; tIdx < transLines.length; tIdx++) {
+      if (used.has(tIdx)) continue;
+      const diff = Math.abs(transLines[tIdx].startTime - line.startTime);
       if (diff < bestDiff) {
         bestDiff = diff;
-        best = tl;
+        bestIdx = tIdx;
       }
     }
-    if (!best) return line;
-    const text = best.syllables
+    if (bestIdx < 0) return line;
+    used.add(bestIdx);
+    const text = transLines[bestIdx].syllables
       .map((s) => s.text + (s.hasTrailingSpace ? ' ' : ''))
       .join('')
       .trim();

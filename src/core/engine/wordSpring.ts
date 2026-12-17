@@ -40,6 +40,7 @@ export class OrdinaryLiftSpring {
 
   /** 精确解析推进 dt 秒至 target（0.0 回落 / 1.0 抬升），返回是否仍在运动 */
   public step(target: number, dt: number): boolean {
+    if (!Number.isFinite(target) || !Number.isFinite(dt)) return true;
     const e0 = this.value - target;
     if (Math.abs(e0) <= ORDINARY_SETTLE_THRESHOLD && Math.abs(this.velocity) <= ORDINARY_SETTLE_THRESHOLD) {
       this.value = target;
@@ -133,10 +134,7 @@ export function createWordSpringTuning(config: EngineConfig): WordSpringTuning {
     returnResponseScale: clamp(config.longNoteRecoverySec, 0.25, 3.0),
     glowRecoveryScale: clamp(config.unitReleaseSec, 0.25, 3.0),
     glowOpacityMax: clamp(config.bloomIntensity, 0.0, 1.5),
-    glowRadiusPt:
-      config.bloomRadius < 1.8
-        ? clamp(config.bloomRadius * 12.5, 2.5, 10.0)
-        : clamp(config.bloomRadius, 1.5, 16.0),
+    glowRadiusPt: clamp(config.bloomRadius, 0.5, 16.0),
   };
 }
 

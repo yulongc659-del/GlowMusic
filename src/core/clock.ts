@@ -385,8 +385,10 @@ export class PlaybackClock {
         if (settled) return;
         settled = true;
         window.clearTimeout(metaTimer);
-        this.duration = dur;
-        resolve(dur);
+        if (this.audioEl === audio) {
+          this.duration = dur;
+        }
+        resolve(this.audioEl === audio ? dur : this.duration);
       };
       const done = () => {
         const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : fallbackDuration;

@@ -608,27 +608,53 @@ actor NativeLyricsService {
     }
 
     private func fetchPlatformsInParallel(providers: [String], song: LyricSongQuery) async -> ParallelPlatformBatch {
-        await withTaskGroup(of: (String, PlatformFetchOutcome).self) { group in
+        enum BatchEvent: Sendable {
+            case result(String, PlatformFetchOutcome)
+            case graceExpired
+        }
+        return await withTaskGroup(of: BatchEvent.self) { group in
             for p in providers {
                 group.addTask {
                     let out = await self.fetchFromPlatform(provider: p, song: song)
-                    return (p, out)
+                    return .result(p, out)
                 }
             }
             var best: PlatformHit?
             var neTrans = ""
             var sawInst = false
-            for await (provider, outcome) in group {
-                if outcome.sawInstrumental { sawInst = true }
-                if provider == "netease", !outcome.rawTranslationLrc.isEmpty {
-                    neTrans = outcome.rawTranslationLrc
-                }
-                if let hit = outcome.hit {
-                    if best == nil || hit.quality > best!.quality {
-                        best = hit
+            var remaining = providers.count
+            var graceScheduled = false
+
+            while remaining > 0, let event = await group.next() {
+                switch event {
+                case .graceExpired:
+                    // 已有高质量逐字词且 350ms 宽限期已过：立即返回，避免被单个慢/超时源拖慢整首出词 (F20)
+                    group.cancelAll()
+                    return ParallelPlatformBatch(bestHit: best, neteaseTranslation: neTrans, sawInstrumental: sawInst)
+                case .result(let provider, let outcome):
+                    remaining -= 1
+                    if outcome.sawInstrumental { sawInst = true }
+                    if provider == "netease", !outcome.rawTranslationLrc.isEmpty {
+                        neTrans = outcome.rawTranslationLrc
+                    }
+                    if let hit = outcome.hit {
+                        if best == nil || hit.quality > best!.quality {
+                            best = hit
+                        }
+                    }
+                    if !graceScheduled,
+                       remaining > 0,
+                       let cur = best,
+                       NativeLyricsMatcher.isRichWordHit(cur.parsed) {
+                        graceScheduled = true
+                        group.addTask {
+                            try? await Task.sleep(for: .milliseconds(350))
+                            return .graceExpired
+                        }
                     }
                 }
             }
+            group.cancelAll()
             return ParallelPlatformBatch(bestHit: best, neteaseTranslation: neTrans, sawInstrumental: sawInst)
         }
     }

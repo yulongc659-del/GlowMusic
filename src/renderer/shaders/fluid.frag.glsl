@@ -41,7 +41,7 @@ void main() {
 
   if (uHasArtwork < 0.5) {
     vec2 q = rot2d(p, t * 0.06);
-    float wTop = smoothstep(0.55, -0.55, q.y);
+    float wTop = 1.0 - smoothstep(-0.55, 0.55, q.y);
     float wSide = smoothstep(-0.45, 0.45, q.x);
     vec3 cTop = mix(uFallbackColors[0], uFallbackColors[1], wSide);
     vec3 cBot = mix(uFallbackColors[2], uFallbackColors[3], 1.0 - wSide);
@@ -59,21 +59,21 @@ void main() {
   vec2 c1 = vec2(sin(t * 0.11 + 0.4) * 0.18, cos(t * 0.09 + 1.1) * 0.24);
   vec2 d1 = p - c1;
   vec2 uv1 = rot2d(d1 * 1.06, -t * 0.095 + 0.9) + 0.5;
-  float w1 = 0.64 * smoothstep(0.92, 0.10, length(d1));
+  float w1 = 0.64 * (1.0 - smoothstep(0.10, 0.92, length(d1)));
   col = mix(col, sampleBlendedArtwork(uv1, tMix), w1);
 
   // Layer 2: Mid-scale diffused light patch drifting across upper/center viewport
   vec2 c2 = vec2(cos(t * 0.14 + 2.1) * 0.25, sin(t * 0.12 + 0.7) * 0.30 - 0.06);
   vec2 d2 = p - c2;
   vec2 uv2 = rot2d(d2 * 1.42, t * 0.13 + 2.4) + 0.5;
-  float w2 = 0.56 * smoothstep(0.70, 0.06, length(d2));
+  float w2 = 0.56 * (1.0 - smoothstep(0.06, 0.70, length(d2)));
   col = mix(col, sampleBlendedArtwork(uv2, tMix), w2);
 
   // Layer 3: Small accent glow layer orbiting lower viewport in opposite phase
   vec2 c3 = vec2(sin(t * 0.16 + 3.9) * 0.23, cos(t * 0.13 + 2.7) * 0.28 + 0.10);
   vec2 d3 = p - c3;
   vec2 uv3 = rot2d(d3 * 1.82, -t * 0.17 + 4.2) + 0.5;
-  float w3 = 0.45 * smoothstep(0.56, 0.04, length(d3));
+  float w3 = 0.45 * (1.0 - smoothstep(0.04, 0.56, length(d3)));
   col = mix(col, sampleBlendedArtwork(uv3, tMix), w3);
 
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);

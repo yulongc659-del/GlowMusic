@@ -309,7 +309,10 @@ export function resolveLineLongNoteUnits(
       const duration = Math.max(0, endTime - startTime);
 
       const lyricCharCount = countLyricCharacters(group)[lang];
-      const blockedByPhraseLength = phraseCharacters[lang] > LONG_NOTE_CHARACTER_LIMITS[lang];
+      const blockedByPhraseLength =
+        lang === 'zh' && config.zhTriggerMode === 'char'
+          ? lyricCharCount > LONG_NOTE_CHARACTER_LIMITS[lang]
+          : phraseCharacters[lang] > LONG_NOTE_CHARACTER_LIMITS[lang];
       const requiredThreshold = computeUnitThreshold(lang, lyricCharCount, config);
       const isLongNote = lyricCharCount > 0 && !blockedByPhraseLength && duration >= requiredThreshold - 0.005;
       const emphasisFactor = isLongNote

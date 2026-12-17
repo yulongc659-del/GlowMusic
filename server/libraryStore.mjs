@@ -6,9 +6,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LIBRARY_PATH = path.join(__dirname, '.library-state.json');
 
 const MAX_FAVORITES = 500;
-const MAX_RECENT = 80;
+const MAX_RECENT = 120;
+const VALID_BACKENDS = new Set(['netease', 'qq', 'kugou', 'apple_music', 'itunes', 'smtc', 'local']);
 
 let cachedLibrary = null;
+let corruptOnDisk = false;
 
 function normalizeText(s) {
   return String(s || '')
@@ -21,29 +23,32 @@ export function buildLibraryTrackKey(track) {
   if (!track || typeof track !== 'object') return '';
   const backend = String(track.backend || '').trim().toLowerCase();
   const id = String(track.id || '').trim();
-  if ((backend === 'netease' || backend === 'qq') && id) {
-    return id;
+  if (id) {
+    if (!backend || id.toLowerCase().startsWith(`${backend}:`)) {
+      return id;
+    }
+    return `${backend}:${id}`;
   }
   const title = normalizeText(track.title);
   const artist = normalizeText(track.artist);
   if (title) {
-    return `meta:${title}|${artist}`;
+    return backend ? `meta:${backend}:${title}|${artist}` : `meta:${title}|${artist}`;
   }
-  return id;
+  return '';
 }
 
 function sanitizeTrack(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const title = String(raw.title || '').trim();
   if (!title) return null;
-  const backend = ['netease', 'qq', 'itunes', 'smtc', 'local'].includes(raw.backend)
-    ? raw.backend
-    : 'local';
-  const id = String(raw.id || buildLibraryTrackKey(raw) || `trk:${Date.now()}`).trim();
+  const rawBackend = String(raw.backend || '').trim().toLowerCase();
+  const backend = VALID_BACKENDS.has(rawBackend) ? rawBackend : 'local';
+  const id = String(raw.id || buildLibraryTrackKey({ ...raw, backend, title }) || `trk:${Date.now()}`).trim();
   const artworkUrl = String(raw.artworkUrl || '').trim();
   // Avoid bloating JSON with giant base64 SMTC thumbnails (> 180KB)
   const safeArtwork = artworkUrl.startsWith('data:') && artworkUrl.length > 180000 ? '' : artworkUrl;
   return {
+    ...raw,
     id,
     rawId: String(raw.rawId || '').trim(),
     mediaMid: raw.mediaMid ? String(raw.mediaMid).trim() : undefined,
@@ -65,6 +70,7 @@ export function loadLibraryState() {
   try {
     if (fs.existsSync(LIBRARY_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(LIBRARY_PATH, 'utf8'));
+      corruptOnDisk = false;
       cachedLibrary = {
         favorites: Array.isArray(parsed?.favorites) ? parsed.favorites : [],
         recent: Array.isArray(parsed?.recent) ? parsed.recent : [],
@@ -72,6 +78,7 @@ export function loadLibraryState() {
       return cachedLibrary;
     }
   } catch (err) {
+    corruptOnDisk = true;
     console.warn('[libraryStore] Failed to load library state:', err.message);
   }
   cachedLibrary = { favorites: [], recent: [] };
@@ -79,11 +86,17 @@ export function loadLibraryState() {
 }
 
 function persistLibrary(state) {
-  cachedLibrary = state;
+  if (corruptOnDisk) {
+    const err = new Error('[libraryStore] Refusing to overwrite corrupt library state JSON on disk');
+    console.warn(err.message);
+    throw err;
+  }
   try {
     fs.writeFileSync(LIBRARY_PATH, JSON.stringify(state, null, 2), 'utf8');
+    cachedLibrary = state;
   } catch (err) {
     console.warn('[libraryStore] Failed to persist library state:', err.message);
+    throw err;
   }
 }
 
@@ -93,11 +106,19 @@ export function setFavoriteTrack(rawTrack, liked) {
   if (!clean) return { state, track: null, liked: false };
 
   const key = clean.key;
+  const hasExplicitId = Boolean(String(rawTrack?.id || '').trim());
   const metaKey = `meta:${normalizeText(clean.title)}|${normalizeText(clean.artist)}`;
-  const matches = (item) =>
-    item.key === key ||
-    item.id === clean.id ||
-    (clean.title && `meta:${normalizeText(item.title)}|${normalizeText(item.artist)}` === metaKey);
+  const matches = (item) => {
+    const itemKey = item.key || buildLibraryTrackKey(item);
+    if (key && itemKey === key) return true;
+    if (hasExplicitId && item.id === clean.id && (!item.backend || item.backend === clean.backend)) {
+      return true;
+    }
+    if (!hasExplicitId && !item.id && clean.title) {
+      return `meta:${normalizeText(item.title)}|${normalizeText(item.artist)}` === metaKey;
+    }
+    return false;
+  };
 
   const filtered = state.favorites.filter((item) => !matches(item));
   const nextFavorites = liked
@@ -115,7 +136,10 @@ export function recordRecentTrack(rawTrack) {
   if (!clean) return state;
 
   const key = clean.key;
-  const filtered = state.recent.filter((item) => item.key !== key && item.id !== clean.id);
+  const filtered = state.recent.filter((item) => {
+    const itemKey = item.key || buildLibraryTrackKey(item);
+    return itemKey !== key && !(item.id === clean.id && item.backend === clean.backend);
+  });
   const nextRecent = [{ ...clean, playedAt: Date.now() }, ...filtered].slice(0, MAX_RECENT);
   const nextState = { ...state, recent: nextRecent };
   persistLibrary(nextState);
@@ -125,21 +149,23 @@ export function recordRecentTrack(rawTrack) {
 function getTrackMetaKey(track) {
   const title = normalizeText(track?.title);
   if (!title) return '';
-  return `meta:${title}|${normalizeText(track?.artist)}`;
+  return `meta:${normalizeText(track?.backend)}:${title}|${normalizeText(track?.artist)}`;
 }
 
 function mergeTrackLists(existingList, incomingList, timeField, maxItems, mode) {
   const base = mode === 'replace' ? [] : existingList.map((item) => ({ ...item }));
   const result = [];
   const seenKeys = new Set();
-  const seenIds = new Set();
-  const seenMeta = new Set();
+  const seenBackendIds = new Set();
+  const seenIdlessMeta = new Set();
 
-  const register = (item) => {
+  const register = (item, hasExplicitId) => {
     if (item.key) seenKeys.add(item.key);
-    if (item.id) seenIds.add(item.id);
-    const mk = getTrackMetaKey(item);
-    if (mk) seenMeta.add(mk);
+    if (hasExplicitId && item.id) seenBackendIds.add(`${item.backend}|${item.id}`);
+    if (!hasExplicitId) {
+      const mk = getTrackMetaKey(item);
+      if (mk) seenIdlessMeta.add(mk);
+    }
   };
 
   for (const item of base) {
@@ -147,32 +173,41 @@ function mergeTrackLists(existingList, incomingList, timeField, maxItems, mode) 
     if (!clean) continue;
     const ts = Number(item[timeField]) || Date.now();
     const entry = { ...clean, [timeField]: ts };
+    const hasExplicitId = Boolean(String(item?.id || '').trim());
     result.push(entry);
-    register(entry);
+    register(entry, hasExplicitId);
   }
 
-  let addedCount = 0;
+  let incomingAdded = 0;
   for (const raw of incomingList) {
     const clean = sanitizeTrack(raw);
     if (!clean) continue;
+    const hasExplicitId = Boolean(String(raw?.id || '').trim());
     const mk = getTrackMetaKey(clean);
     const duplicate =
       (clean.key && seenKeys.has(clean.key)) ||
-      (clean.id && seenIds.has(clean.id)) ||
-      (mk && seenMeta.has(mk));
+      (hasExplicitId && clean.id && seenBackendIds.has(`${clean.backend}|${clean.id}`)) ||
+      (!hasExplicitId && mk && seenIdlessMeta.has(mk));
     if (duplicate) continue;
 
     const ts = Number(raw?.[timeField]) || Date.now();
-    const entry = { ...clean, [timeField]: ts };
+    const entry = { ...clean, [timeField]: ts, __incoming: true };
     result.push(entry);
-    register(entry);
-    addedCount += 1;
+    register(entry, hasExplicitId);
   }
 
   result.sort((a, b) => (Number(b[timeField]) || 0) - (Number(a[timeField]) || 0));
+  const sliced = result.slice(0, maxItems).map((item) => {
+    if (item.__incoming) {
+      incomingAdded += 1;
+      const { __incoming, ...rest } = item;
+      return rest;
+    }
+    return item;
+  });
   return {
-    items: result.slice(0, maxItems),
-    addedCount,
+    items: sliced,
+    addedCount: incomingAdded,
   };
 }
 

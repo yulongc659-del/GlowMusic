@@ -646,8 +646,12 @@ export const App: React.FC = () => {
 
   /* ==================== Play Catalog Track (NetEase / QQ / Apple Music Direct) ==================== */
 
+  const playRequestSeqRef = useRef(0);
+  const searchRequestSeqRef = useRef(0);
+
   const handlePlayCatalogTrack = useCallback(
     async (src: CatalogTrack, queue?: CatalogTrack[], opts?: { forceCrossSource?: boolean }) => {
+      const requestSeq = ++playRequestSeqRef.current;
       if (queue && queue.length > 0) {
         setCatalogQueue(queue);
       }
@@ -682,6 +686,7 @@ export const App: React.FC = () => {
           durationSec: src.durationSec,
           allowFallback: true,
         });
+        if (requestSeq !== playRequestSeqRef.current) return;
 
         if (stream.ok && stream.audioUrl) {
           audioUrl = stream.audioUrl;
@@ -709,6 +714,7 @@ export const App: React.FC = () => {
           return;
         }
       } catch (err) {
+        if (requestSeq !== playRequestSeqRef.current) return;
         if (src.backend === 'itunes' && src.previewUrl) {
           audioUrl = src.previewUrl;
           qualityLabel = 'Apple 试听 30s';
@@ -718,6 +724,7 @@ export const App: React.FC = () => {
           return;
         }
       }
+      if (requestSeq !== playRequestSeqRef.current) return;
 
       const coverDataUrl =
         getArtworkProxyUrl(src.artworkUrl) ||
@@ -932,19 +939,27 @@ export const App: React.FC = () => {
 
   const handleSearchSubmit = useCallback(
     async (q: string) => {
+      const requestSeq = ++searchRequestSeqRef.current;
       setSearchQuery(q);
-      if (!q) return;
+      if (!q) {
+        setSearching(false);
+        return;
+      }
       setShellTab('search');
       setSearching(true);
       try {
         // Always fetch aggregated results across QQ Music + NetEase + Apple Music in parallel
         // so switching platform tabs in the Search page is instant!
         const res = await searchCatalog('all', q, appSettings.storefront);
+        if (requestSeq !== searchRequestSeqRef.current) return;
         setSearchResult(res);
       } catch (err) {
+        if (requestSeq !== searchRequestSeqRef.current) return;
         showHintBriefly((err as Error).message || '搜索失败');
       } finally {
-        setSearching(false);
+        if (requestSeq === searchRequestSeqRef.current) {
+          setSearching(false);
+        }
       }
     },
     [appSettings.storefront, showHintBriefly]
@@ -954,11 +969,20 @@ export const App: React.FC = () => {
     (filter: SearchSourceFilter) => {
       setSearchFilter(filter);
       if (searchQuery && (!searchResult || (!searchResult.byPlatform && searchResult.backend !== filter))) {
+        const requestSeq = ++searchRequestSeqRef.current;
         setSearching(true);
         void searchCatalog(filter === 'all' ? 'all' : filter, searchQuery, appSettings.storefront)
-          .then((res) => setSearchResult(res))
-          .catch((err) => showHintBriefly((err as Error).message || '切换搜索源失败'))
-          .finally(() => setSearching(false));
+          .then((res) => {
+            if (requestSeq === searchRequestSeqRef.current) setSearchResult(res);
+          })
+          .catch((err) => {
+            if (requestSeq === searchRequestSeqRef.current) {
+              showHintBriefly((err as Error).message || '切换搜索源失败');
+            }
+          })
+          .finally(() => {
+            if (requestSeq === searchRequestSeqRef.current) setSearching(false);
+          });
       }
     },
     [appSettings.storefront, searchQuery, searchResult, showHintBriefly]

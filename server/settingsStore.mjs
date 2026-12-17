@@ -25,12 +25,14 @@ const DEFAULT_SETTINGS = {
 };
 
 let cachedSettings = null;
+let corruptOnDisk = false;
 
 export function loadSettings() {
   if (cachedSettings) return cachedSettings;
   try {
     if (fs.existsSync(SETTINGS_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
+      corruptOnDisk = false;
       cachedSettings = {
         ...DEFAULT_SETTINGS,
         ...(parsed && typeof parsed === 'object' ? parsed : {}),
@@ -38,6 +40,7 @@ export function loadSettings() {
       return cachedSettings;
     }
   } catch (err) {
+    corruptOnDisk = true;
     console.warn('[settingsStore] Failed to load settings, using defaults:', err.message);
   }
   cachedSettings = { ...DEFAULT_SETTINGS };
@@ -83,11 +86,17 @@ export function saveSettings(patch = {}) {
     next.qqQuality = patch.qqQuality;
   }
 
-  cachedSettings = next;
+  if (corruptOnDisk) {
+    const err = new Error('[settingsStore] Refusing to overwrite corrupt settings JSON on disk');
+    console.warn(err.message);
+    throw err;
+  }
   try {
     fs.writeFileSync(SETTINGS_PATH, JSON.stringify(next, null, 2), 'utf8');
+    cachedSettings = next;
   } catch (err) {
     console.warn('[settingsStore] Failed to persist settings:', err.message);
+    throw err;
   }
   return next;
 }

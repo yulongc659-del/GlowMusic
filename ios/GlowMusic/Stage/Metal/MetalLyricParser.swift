@@ -15,7 +15,8 @@ enum MetalLyricParser {
     )
 
     private static let yrcLineRegex = try? NSRegularExpression(pattern: "^\\[(\\d+),(\\d+)\\](.*)$", options: [])
-    private static let yrcTokenRegex = try? NSRegularExpression(pattern: "\\((\\d+),(\\d+),\\d+\\)([^(]*)", options: [])
+    private static let yrcTagRegex = try? NSRegularExpression(pattern: "\\((\\d+),(\\d+),\\d+\\)", options: [])
+    private static let lrcOffsetRegex = try? NSRegularExpression(pattern: "^\\s*\\[offset:\\s*([+-]?\\d+(?:\\.\\d+)?)\\s*\\]\\s*$", options: [.caseInsensitive])
     private static let lrcTagRegex = try? NSRegularExpression(pattern: "\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]", options: [])
     private static let enhLrcRegex = try? NSRegularExpression(pattern: "<(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?>([^<]*)", options: [])
     private static let yrcDetectRegex = try? NSRegularExpression(pattern: "^\\[\\d+,\\d+\\]\\(\\d+,\\d+,\\d+\\)", options: [.anchorsMatchLines])
@@ -26,10 +27,10 @@ enum MetalLyricParser {
         }
     }
 
-    static func parseClockTime(_ raw: String?) -> Double {
-        guard let raw else { return 0 }
+    static func parseClockTimeOptional(_ raw: String?) -> Double? {
+        guard let raw else { return nil }
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return 0 }
+        guard !s.isEmpty else { return nil }
         let lower = s.lowercased()
         if lower.hasSuffix("ms"), let v = Double(lower.dropLast(2)) {
             return v * 0.001
@@ -37,11 +38,16 @@ enum MetalLyricParser {
         if lower.hasSuffix("s"), let v = Double(lower.dropLast(1)) {
             return v
         }
-        let parts = s.split(separator: ":").compactMap { Double($0) }
-        if parts.isEmpty { return 0 }
+        let rawParts = s.split(separator: ":")
+        let parts = rawParts.compactMap { Double($0) }
+        guard parts.count == rawParts.count, !parts.isEmpty else { return nil }
         if parts.count == 3 { return parts[0] * 3600 + parts[1] * 60 + parts[2] }
         if parts.count == 2 { return parts[0] * 60 + parts[1] }
         return parts[0]
+    }
+
+    static func parseClockTime(_ raw: String?) -> Double {
+        parseClockTimeOptional(raw) ?? 0
     }
 
     static func splitLineEvenly(
@@ -129,6 +135,16 @@ enum MetalLyricParser {
                 switch child {
                 case .text(let t): out += t
                 case .element(let el): out += el.textContent
+                }
+            }
+            return out
+        }
+
+        var directTextContent: String {
+            var out = ""
+            for child in children {
+                if case .text(let t) = child {
+                    out += t
                 }
             }
             return out
@@ -231,8 +247,10 @@ enum MetalLyricParser {
         }
 
         for (idx, p) in pNodes.enumerated() {
-            let begin = parseClockTime(p.attr("begin"))
-            let end = parseClockTime(p.attr("end"))
+            let beginOpt = parseClockTimeOptional(p.attr("begin"))
+            let endOpt = parseClockTimeOptional(p.attr("end"))
+            let begin = beginOpt ?? 0
+            let end = endOpt ?? 0
             let itunesKey = p.attr("key") ?? ""
             let agent = (p.attr("agent") ?? "").lowercased()
             let roleAttr = (p.attr("role") ?? "").lowercased()
@@ -247,6 +265,7 @@ enum MetalLyricParser {
                     spanChildren.append((cIdx, el))
                 }
             }
+            var bgSeq = 0
 
             if !spanChildren.isEmpty {
                 for (sIdx, (cIdx, span)) in spanChildren.enumerated() {
@@ -259,8 +278,10 @@ enum MetalLyricParser {
                     if sRole == "x-roman" { continue }
 
                     if sRole == "x-bg" {
-                        let bgBegin = { let t = parseClockTime(span.attr("begin")); return t > 0 ? t : begin }()
-                        let bgEnd = { let t = parseClockTime(span.attr("end")); return t > 0 ? t : end }()
+                        let curBgSeq = bgSeq
+                        bgSeq += 1
+                        let bgBegin = parseClockTimeOptional(span.attr("begin")) ?? begin
+                        let bgEnd = parseClockTimeOptional(span.attr("end")) ?? end
                         var bgSpans: [(Int, XMLNode)] = []
                         for (bcIdx, bChild) in span.children.enumerated() {
                             if case .element(let bel) = bChild, bel.localName == "span" {
@@ -274,19 +295,21 @@ enum MetalLyricParser {
                             for (bIdx, (bcIdx, bs)) in bgSpans.enumerated() {
                                 let bsRole = (bs.attr("role") ?? "").lowercased()
                                 if bsRole == "x-translation" {
-                                    bgTrans = bs.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let bt = bs.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !bt.isEmpty { bgTrans = bt }
                                     continue
                                 }
+                                if bsRole == "x-roman" { continue }
                                 let rawText = bs.textContent
                                 preserveLeadingEnglishSpace(bgSyllables, text: rawText)
                                 let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if trimmed.isEmpty { continue }
                                 let trailingSpace = MetalUnicode.endsWithWhitespace(rawText)
                                     || hasFollowingWhitespace(in: span.children, afterIndex: bcIdx)
-                                let sb = parseClockTime(bs.attr("begin"))
-                                let se = parseClockTime(bs.attr("end"))
+                                let sb = parseClockTimeOptional(bs.attr("begin")) ?? bgBegin
+                                let se = parseClockTimeOptional(bs.attr("end")) ?? bgEnd
                                 bgSyllables.append(MetalLyricSyllable(
-                                    id: "ttml-bg-\(idx)-\(bIdx)",
+                                    id: "ttml-bg-\(idx)-\(curBgSeq)-\(bIdx)",
                                     text: trimmed,
                                     startTime: sb,
                                     endTime: max(sb + 0.05, se),
@@ -294,21 +317,24 @@ enum MetalLyricParser {
                                     hasTrailingSpace: trailingSpace
                                 ))
                             }
-                        } else {
-                            let raw = span.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+
+                        if bgSyllables.isEmpty {
+                            let raw = (bgSpans.isEmpty ? span.textContent : span.directTextContent)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
                             if !raw.isEmpty {
                                 bgSyllables.append(contentsOf: splitLineEvenly(
                                     text: raw,
                                     lineStart: bgBegin,
                                     lineEnd: max(bgBegin + 0.4, bgEnd),
-                                    lineId: "ttml-bg-\(idx)"
+                                    lineId: "ttml-bg-\(idx)-\(curBgSeq)"
                                 ))
                             }
                         }
 
                         if !bgSyllables.isEmpty {
                             lines.append(MetalLyricLine(
-                                id: "ttml-line-bg-\(idx)",
+                                id: "ttml-line-bg-\(idx)-\(curBgSeq)",
                                 index: lines.count,
                                 startTime: bgSyllables[0].startTime,
                                 endTime: bgSyllables[bgSyllables.count - 1].endTime,
@@ -326,8 +352,8 @@ enum MetalLyricParser {
                     if trimmed.isEmpty { continue }
                     let trailingSpace = MetalUnicode.endsWithWhitespace(rawText)
                         || hasFollowingWhitespace(in: p.children, afterIndex: cIdx)
-                    let sb = parseClockTime(span.attr("begin"))
-                    let se = parseClockTime(span.attr("end"))
+                    let sb = parseClockTimeOptional(span.attr("begin")) ?? begin
+                    let se = parseClockTimeOptional(span.attr("end")) ?? end
                     syllables.append(MetalLyricSyllable(
                         id: "ttml-\(idx)-\(sIdx)",
                         text: trimmed,
@@ -337,8 +363,12 @@ enum MetalLyricParser {
                         hasTrailingSpace: trailingSpace
                     ))
                 }
-            } else {
-                let raw = p.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            // F03: 行级正文与 x-translation/x-bg 辅助 span 并存时，从直接文本节点恢复原词正文
+            if syllables.isEmpty {
+                let raw = (spanChildren.isEmpty ? p.textContent : p.directTextContent)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !raw.isEmpty {
                     syllables.append(contentsOf: splitLineEvenly(
                         text: raw,
@@ -353,8 +383,8 @@ enum MetalLyricParser {
                 lines.append(MetalLyricLine(
                     id: "ttml-line-\(idx)",
                     index: lines.count,
-                    startTime: begin > 0 ? begin : syllables[0].startTime,
-                    endTime: end > 0 ? end : syllables[syllables.count - 1].endTime,
+                    startTime: beginOpt ?? syllables[0].startTime,
+                    endTime: endOpt ?? syllables[syllables.count - 1].endTime,
                     role: role,
                     alignmentRight: agent == "v2" ? true : nil,
                     translation: translation,
@@ -371,7 +401,7 @@ enum MetalLyricParser {
     // MARK: - YRC Parser
 
     static func parseYRC(_ text: String) -> [MetalLyricLine] {
-        guard let lineRegex = yrcLineRegex, let tokRegex = yrcTokenRegex else { return [] }
+        guard let lineRegex = yrcLineRegex, let tagRegex = yrcTagRegex else { return [] }
         var lines: [MetalLyricLine] = []
         let rawLines = text.components(separatedBy: .newlines)
 
@@ -388,14 +418,17 @@ enum MetalLyricParser {
             let body = nsLine.substring(with: lm.range(at: 3))
             let nsBody = body as NSString
 
-            let tokenMatches = tokRegex.matches(in: body, range: NSRange(location: 0, length: nsBody.length))
+            let tagMatches = tagRegex.matches(in: body, range: NSRange(location: 0, length: nsBody.length))
             var syllables: [MetalLyricSyllable] = []
             var sIdx = 0
 
-            for m in tokenMatches {
+            for (tIdx, m) in tagMatches.enumerated() {
                 let startTime = (Double(nsBody.substring(with: m.range(at: 1))) ?? 0) * 0.001
                 let dur = (Double(nsBody.substring(with: m.range(at: 2))) ?? 0) * 0.001
-                let chunk = nsBody.substring(with: m.range(at: 3))
+                let chunkStart = m.range.location + m.range.length
+                let chunkEnd = (tIdx + 1 < tagMatches.count) ? tagMatches[tIdx + 1].range.location : nsBody.length
+                guard chunkEnd > chunkStart else { continue }
+                let chunk = nsBody.substring(with: NSRange(location: chunkStart, length: chunkEnd - chunkStart))
                 if chunk.isEmpty { continue }
 
                 preserveLeadingEnglishSpace(syllables, text: chunk)
@@ -450,6 +483,7 @@ enum MetalLyricParser {
             let content: String
         }
         var entries: [RawEntry] = []
+        var offsetSec: Double = 0
 
         func parseFractionMs(_ fracStr: String) -> Double {
             var padded = fracStr
@@ -460,6 +494,13 @@ enum MetalLyricParser {
 
         for raw in rawLines {
             let ns = raw as NSString
+            if let offRe = lrcOffsetRegex,
+               let om = offRe.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)),
+               let ms = Double(ns.substring(with: om.range(at: 1))),
+               ms.isFinite, abs(ms) <= 24 * 60 * 60 * 1000 {
+                offsetSec = ms * 0.001
+                continue
+            }
             let matches = tagRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
             if matches.isEmpty { continue }
             var times: [Double] = []
@@ -474,7 +515,7 @@ enum MetalLyricParser {
             let content = ns.substring(from: lastEnd).trimmingCharacters(in: .whitespacesAndNewlines)
             if content.isEmpty { continue }
             for t in times {
-                entries.append(RawEntry(time: t, content: content))
+                entries.append(RawEntry(time: max(0, t + offsetSec), content: content))
             }
         }
 
@@ -505,11 +546,37 @@ enum MetalLyricParser {
                 let nsPrimary = item.primary as NSString
                 let enhMatches = enhRe.matches(in: item.primary, range: NSRange(location: 0, length: nsPrimary.length))
                 if !enhMatches.isEmpty {
+                    let firstMatch = enhMatches[0]
+                    let fm1 = Double(nsPrimary.substring(with: firstMatch.range(at: 1))) ?? 0
+                    let fs1 = Double(nsPrimary.substring(with: firstMatch.range(at: 2))) ?? 0
+                    let ff1 = firstMatch.range(at: 3).location != NSNotFound ? nsPrimary.substring(with: firstMatch.range(at: 3)) : "0"
+                    let firstSt = max(0, fm1 * 60 + fs1 + parseFractionMs(ff1) + offsetSec)
+                    if firstMatch.range.location > 0 {
+                        let prefixRaw = nsPrimary.substring(to: firstMatch.range.location)
+                        let prefixTrimmed = prefixRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !prefixTrimmed.isEmpty {
+                            let preSyllables = splitLineEvenly(
+                                text: prefixTrimmed,
+                                lineStart: item.time,
+                                lineEnd: max(item.time + 0.06, firstSt),
+                                lineId: "elrc-\(i)-pre"
+                            )
+                            if let lastPre = preSyllables.last {
+                                let firstAfter = nsPrimary.substring(with: firstMatch.range(at: 4))
+                                if MetalUnicode.endsWithWhitespace(prefixRaw)
+                                    || (lastPre.lang == .en && MetalUnicode.startsWithWhitespace(firstAfter)) {
+                                    lastPre.hasTrailingSpace = true
+                                }
+                            }
+                            syllables.append(contentsOf: preSyllables)
+                        }
+                    }
+
                     for (idx, em) in enhMatches.enumerated() {
                         let m1 = Double(nsPrimary.substring(with: em.range(at: 1))) ?? 0
                         let s1 = Double(nsPrimary.substring(with: em.range(at: 2))) ?? 0
                         let f1 = em.range(at: 3).location != NSNotFound ? nsPrimary.substring(with: em.range(at: 3)) : "0"
-                        let st = m1 * 60 + s1 + parseFractionMs(f1)
+                        let st = max(0, m1 * 60 + s1 + parseFractionMs(f1) + offsetSec)
 
                         let et: Double
                         let nextRawTxt: String
@@ -518,7 +585,7 @@ enum MetalLyricParser {
                             let m2 = Double(nsPrimary.substring(with: nem.range(at: 1))) ?? 0
                             let s2 = Double(nsPrimary.substring(with: nem.range(at: 2))) ?? 0
                             let f2 = nem.range(at: 3).location != NSNotFound ? nsPrimary.substring(with: nem.range(at: 3)) : "0"
-                            et = m2 * 60 + s2 + parseFractionMs(f2)
+                            et = max(0, m2 * 60 + s2 + parseFractionMs(f2) + offsetSec)
                             nextRawTxt = nsPrimary.substring(with: nem.range(at: 4))
                         } else {
                             et = lineEnd
@@ -587,18 +654,22 @@ enum MetalLyricParser {
         let transLines = parseLRC(translationLrc)
         guard !transLines.isEmpty else { return lines }
 
+        var used = Set<Int>()
         for line in lines {
             if line.translation != nil && !(line.translation?.isEmpty ?? true) { continue }
-            var best: MetalLyricLine?
+            var bestIdx = -1
             var bestDiff = 0.42
-            for tl in transLines {
+            for (tIdx, tl) in transLines.enumerated() {
+                if used.contains(tIdx) { continue }
                 let diff = abs(tl.startTime - line.startTime)
                 if diff < bestDiff {
                     bestDiff = diff
-                    best = tl
+                    bestIdx = tIdx
                 }
             }
-            if let best {
+            if bestIdx >= 0 {
+                used.insert(bestIdx)
+                let best = transLines[bestIdx]
                 let text = best.syllables
                     .map { $0.text + ($0.hasTrailingSpace ? " " : "") }
                     .joined()

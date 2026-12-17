@@ -3,12 +3,17 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-echo "[0/2] Cleaning stale listeners on ports 5173 / 5174..."
+echo "[0/2] Cleaning stale Glow Music listeners on ports 5173 / 5174..."
 for port in 5173 5174; do
   PIDS=$(lsof -ti tcp:"$port" 2>/dev/null || true)
-  if [ -n "$PIDS" ]; then
-    echo "$PIDS" | xargs kill -9 2>/dev/null || true
-  fi
+  for pid in $PIDS; do
+    CMD=$(ps -p "$pid" -o command= 2>/dev/null || true)
+    if [[ "$CMD" == *"server/bridge.mjs"* || "$CMD" == *"vite"* ]]; then
+      kill "$pid" 2>/dev/null || true
+    elif [ -n "$CMD" ]; then
+      echo "[warn] Port $port is in use by another process (PID $pid: $CMD); skipping force kill."
+    fi
+  done
 done
 sleep 0.5
 
