@@ -300,6 +300,36 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(lrc.damping, 18.0, accuracy: 1e-6)
     }
 
+    @MainActor
+    func testOverlappingDuetLinesNeverSnapBackward() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Requires Metal device")
+        }
+        let renderer = try MetalLyricRenderer(device: device, colorPixelFormat: .bgra8Unorm)
+        _ = renderer.resize(cssWidth: 390, cssHeight: 844, drawableWidth: 780, drawableHeight: 1688, config: .default)
+
+        // Exact overlapping duet scenario (Line A 3.0..7.5, Line B 4.0..8.6, Line C 8.2..12.0)
+        let ttml = """
+        <tt><body><div>
+          <p begin="3.0s" end="7.5s"><span begin="3.0s" end="5.0s">我飘向</span><span begin="5.0s" end="7.5s">北方</span></p>
+          <p begin="4.0s" end="8.6s"><span begin="4.0s" end="6.0s">我梦在</span><span begin="6.0s" end="8.6s">前方</span></p>
+          <p begin="8.2s" end="12.0s"><span begin="8.2s" end="10.0s">肩上沉重</span><span begin="10.0s" end="12.0s">的行囊</span></p>
+        </div></body></tt>
+        """
+        let lines = MetalLyricParser.parseTTML(ttml)
+        XCTAssertEqual(lines.count, 3)
+        renderer.setLines(lines, config: .default, manualGlowGlyphs: [:], manualGlowVersion: 0)
+
+        var maxSeen = 0
+        for step in 0...600 {
+            let t = Double(step) * 0.02
+            let idx = renderer.resolveActiveLine(nowSec: t, allowLookahead: true).index
+            XCTAssertGreaterThanOrEqual(idx, maxSeen, "Backward snap at t=\(t): \(idx) < \(maxSeen)")
+            maxSeen = max(maxSeen, idx)
+        }
+        XCTAssertEqual(maxSeen, 2)
+    }
+
 }
 
 private enum SystemPlaybackBoundary: String {

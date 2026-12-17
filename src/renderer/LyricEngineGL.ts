@@ -1614,6 +1614,12 @@ export class LyricEngineGL {
     return this.wordSyncedTrack;
   }
 
+  private static isLineInTail(startSec: number, endSec: number, nowSec: number): boolean {
+    const dur = Math.max(0.05, endSec - startSec);
+    const tailAllowance = Math.min(0.5, dur * 0.45);
+    return nowSec >= endSec - tailAllowance;
+  }
+
   public resolveActiveLine(nowSec: number, allowLookahead = true): { index: number; transitionGapSec: number } {
     if (this.laidOut.length === 0) return { index: 0, transitionGapSec: 0.2 };
 
@@ -1626,9 +1632,21 @@ export class LyricEngineGL {
         lastStarted = i;
         if (nowSec < item.vocalEndSec) {
           if (!item.isBacking) {
-            if (curLead === -1) curLead = i;
+            if (curLead === -1) {
+              curLead = i;
+            } else {
+              const prev = this.laidOut[curLead];
+              if (LyricEngineGL.isLineInTail(prev.vocalStartSec, prev.vocalEndSec, nowSec)) {
+                curLead = i;
+              }
+            }
           } else if (curBacking === -1) {
             curBacking = i;
+          } else {
+            const prev = this.laidOut[curBacking];
+            if (LyricEngineGL.isLineInTail(prev.vocalStartSec, prev.vocalEndSec, nowSec)) {
+              curBacking = i;
+            }
           }
         }
       }
@@ -1654,9 +1672,11 @@ export class LyricEngineGL {
         if (currentIdx >= 0) {
           const prevItem = this.laidOut[currentIdx];
           gap = Math.max(0, nextItem.vocalStartSec - prevItem.vocalEndSec);
-          const prevDur = Math.max(0.05, prevItem.vocalEndSec - prevItem.vocalStartSec);
-          const tailAllowance = Math.min(0.5, prevDur * 0.45);
-          canAdvanceFromPrev = nowSec >= prevItem.vocalEndSec - tailAllowance;
+          canAdvanceFromPrev = LyricEngineGL.isLineInTail(
+            prevItem.vocalStartSec,
+            prevItem.vocalEndSec,
+            nowSec
+          );
         }
         if (canAdvanceFromPrev) {
           const spring = appleLineChangeSpring(gap, this.wordSyncedTrack);

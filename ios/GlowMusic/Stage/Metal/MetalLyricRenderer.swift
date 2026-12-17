@@ -1508,10 +1508,17 @@ final class MetalLyricRenderer {
         return cachedPlaybackLayout
     }
 
+    /// 判定某句是否已进入原版 `maxEndTimeOffset = 0.50s` (0x791cb0) 收尾窗口（超短句额外保护至少唱完 55%）
+    private static func isLineInTail(startSec: Double, endSec: Double, nowSec: Double) -> Bool {
+        let dur = max(0.05, endSec - startSec)
+        let tailAllowance = min(0.50, dur * 0.45)
+        return nowSec >= endSec - tailAllowance
+    }
+
     /// 原版 Apple Music `SyncedLyricsManager.update()` (`0x974e3c..0x9755f0`) 提前预滚选句逻辑：
     /// - 以本次换行自适应弹簧的提前量 (0.42s..0.64s) 预判下一句开口时刻；
     /// - 受 `maxEndTimeOffset = 0.50s` (`0x791cb0`) 约束，仅当上一句进入最后 0.50s 收尾（或已结束/超短句已过半）时才提前启动换行滚动，
-    ///   让下一句在真正开口瞬间稳稳落到焦点位，同时上一句尾音借助 `vocalFocus` 并行完成最后半秒扫光收尾，彻底消除「慢一拍」。
+    ///   并在两句重叠同时演唱且上一句已进入收尾窗口时无缝交接给新开口句，数学保证单调推进、绝不往回回跳。
     func resolveActiveLine(nowSec: Double, allowLookahead: Bool = true) -> ActiveLineSelection {
         guard !laidOut.isEmpty else { return ActiveLineSelection(index: 0, transitionGapSec: 0.20) }
 
@@ -1525,9 +1532,21 @@ final class MetalLyricRenderer {
                 lastStarted = i
                 if nowSec < item.vocalEndSec {
                     if !item.isBacking {
-                        if curLead == -1 { curLead = i }
+                        if curLead == -1 {
+                            curLead = i
+                        } else {
+                            let prev = laidOut[curLead]
+                            if Self.isLineInTail(startSec: prev.vocalStartSec, endSec: prev.vocalEndSec, nowSec: nowSec) {
+                                curLead = i
+                            }
+                        }
                     } else if curBacking == -1 {
                         curBacking = i
+                    } else {
+                        let prev = laidOut[curBacking]
+                        if Self.isLineInTail(startSec: prev.vocalStartSec, endSec: prev.vocalEndSec, nowSec: nowSec) {
+                            curBacking = i
+                        }
                     }
                 }
             }
@@ -1564,10 +1583,11 @@ final class MetalLyricRenderer {
                 if currentIdx >= 0 {
                     let prevItem = laidOut[currentIdx]
                     gap = max(0.0, nextItem.vocalStartSec - prevItem.vocalEndSec)
-                    let prevDur = max(0.05, prevItem.vocalEndSec - prevItem.vocalStartSec)
-                    // Apple `maxEndTimeOffset = 0.50s` (0x791cb0)，对超短句额外保护至少唱完 55%
-                    let tailAllowance = min(0.50, prevDur * 0.45)
-                    canAdvanceFromPrev = nowSec >= prevItem.vocalEndSec - tailAllowance
+                    canAdvanceFromPrev = Self.isLineInTail(
+                        startSec: prevItem.vocalStartSec,
+                        endSec: prevItem.vocalEndSec,
+                        nowSec: nowSec
+                    )
                 } else {
                     gap = 0.75
                     canAdvanceFromPrev = true
