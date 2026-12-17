@@ -85,3 +85,58 @@ test('F34 restores all 19 translations with prefixed metadata and keeps inline L
   assert.ok(inline);
   assert.equal(l3Translation, inline);
 });
+
+test('Hangul syllable-by-syllable words merge within spaces and accumulate total word duration', () => {
+  const xml = ttml(
+    '<p begin="0s" end="4.5s">' +
+      '<span begin="0.0s" end="0.3s">사</span>' +
+      '<span begin="0.3s" end="0.6s">랑</span>' +
+      '<span begin="0.6s" end="0.9s">해</span>' +
+      '<span begin="0.9s" end="1.2s">요</span>' +
+      '<span begin="1.2s" end="1.5s">아</span> ' +
+      '<span begin="1.5s" end="1.8s">너</span>' +
+      '<span begin="1.8s" end="2.1s">를</span>' +
+      '<span begin="2.1s" end="2.4s"> 기</span>' +
+      '<span begin="2.4s" end="2.7s">억</span>' +
+      '<span begin="2.7s" end="3.0s">해</span>' +
+      '<span begin="3.0s" end="3.3s">줘</span>' +
+    '</p>'
+  );
+  const [line] = parseTTML(xml);
+  const resolved = resolveLineLongNoteUnits(line, DEFAULT_ENGINE_CONFIG);
+  assert.deepEqual(
+    resolved.list.map((u) => [u.text, Number(u.duration.toFixed(2)), u.isLongNote]),
+    [
+      ['사랑해요아', 1.5, true],
+      ['너를', 0.6, false],
+      ['기억해줘', 1.2, true],
+    ]
+  );
+
+  // 8-char Hangul word stays blocked by 7-char limit
+  const longXml = ttml(
+    '<p begin="0s" end="2.4s">' +
+      Array.from('사랑해요사랑해요').map((ch, i) =>
+        `<span begin="${(i * 0.3).toFixed(1)}s" end="${((i + 1) * 0.3).toFixed(1)}s">${ch}</span>`
+      ).join('') +
+    '</p>'
+  );
+  const [longLine] = parseTTML(longXml);
+  const longResolved = resolveLineLongNoteUnits(longLine, DEFAULT_ENGINE_CONFIG);
+  assert.equal(longResolved.list.length, 1);
+  assert.equal(longResolved.list[0].blockedByPhraseLength, true);
+  assert.equal(longResolved.list[0].isLongNote, false);
+
+  // Non-space-delimited Japanese Kana must NOT falsely merge across syllables
+  const kanaXml = ttml(
+    '<p begin="0s" end="1.5s">' +
+      Array.from('ありがとう').map((ch, i) =>
+        `<span begin="${(i * 0.3).toFixed(1)}s" end="${((i + 1) * 0.3).toFixed(1)}s">${ch}</span>`
+      ).join('') +
+    '</p>'
+  );
+  const [kanaLine] = parseTTML(kanaXml);
+  const kanaResolved = resolveLineLongNoteUnits(kanaLine, DEFAULT_ENGINE_CONFIG);
+  assert.equal(kanaResolved.list.length, 5);
+  assert.equal(kanaResolved.list.some((u) => u.isLongNote), false);
+});

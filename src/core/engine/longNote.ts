@@ -1,4 +1,5 @@
 import { ENGLISH_LONG_NOTE_WAVE, LONG_NOTE_CHARACTER_LIMITS, LONG_NOTE_MOTION, type EngineConfig, type ZhTriggerMode } from '../config';
+import { containsSpaceDelimitedOther } from '../lyrics/parser';
 import type { LangTag, LyricLine, LyricSyllable } from '../lyrics/types';
 import { computeEmphasisFactor } from './wordSpring';
 
@@ -66,6 +67,10 @@ const PUNCTUATION_SPLIT_REGEX = /[，。！？、；：,.!?;:·—…()（）[\]
 const ENGLISH_WORD_START = /^[\p{Script=Latin}\p{Decimal_Number}'’-]/u;
 const ENGLISH_WORD_END = /[\p{Script=Latin}\p{Decimal_Number}'’-]$/u;
 const ENGLISH_WORD_JOINER = /^['’-]+$/u;
+const SPACE_DELIMITED_OTHER_WORD_START =
+  /^[\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Georgian}\p{Script=Hebrew}\p{Script=Arabic}'’-]/u;
+const SPACE_DELIMITED_OTHER_WORD_END =
+  /[\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Georgian}\p{Script=Hebrew}\p{Script=Arabic}'’-]\p{Mark}*$/u;
 
 let zhSegmenter: Intl.Segmenter | null = null;
 function getZhSegmenter(): Intl.Segmenter | null {
@@ -163,6 +168,12 @@ function canJoinEnglishSpans(left: EffectSyllable, right: EffectSyllable): boole
     ENGLISH_WORD_END.test(left.text) && ENGLISH_WORD_START.test(right.text);
 }
 
+function canJoinSpaceDelimitedOtherSpans(left: EffectSyllable, right: EffectSyllable): boolean {
+  return !left.hasTrailingSpace &&
+    SPACE_DELIMITED_OTHER_WORD_END.test(left.text) &&
+    SPACE_DELIMITED_OTHER_WORD_START.test(right.text);
+}
+
 function groupEffectSyllables(syls: EffectSyllable[], mode: ZhTriggerMode): EffectSyllable[][] {
   const groups: EffectSyllable[][] = [];
   let i = 0;
@@ -177,6 +188,28 @@ function groupEffectSyllables(syls: EffectSyllable[], mode: ZhTriggerMode): Effe
         if (ENGLISH_WORD_JOINER.test(next.text)) {
           if (after?.lang !== 'en' || !canJoinEnglishSpans(next, after)) break;
         } else if (next.lang !== 'en') {
+          break;
+        }
+        i++;
+      }
+      groups.push(syls.slice(start, i));
+      continue;
+    }
+
+    if (cur.lang === 'other' && containsSpaceDelimitedOther(cur.text)) {
+      const start = i++;
+      while (i < syls.length && canJoinSpaceDelimitedOtherSpans(syls[i - 1], syls[i])) {
+        const next = syls[i];
+        const after = syls[i + 1];
+        if (ENGLISH_WORD_JOINER.test(next.text)) {
+          if (
+            after?.lang !== 'other' ||
+            !containsSpaceDelimitedOther(after.text) ||
+            !canJoinSpaceDelimitedOtherSpans(next, after)
+          ) {
+            break;
+          }
+        } else if (next.lang !== 'other' || !containsSpaceDelimitedOther(next.text)) {
           break;
         }
         i++;
@@ -244,7 +277,13 @@ export function resolveSweepWordInfo(line: LyricLine): Map<string, SweepWordMeta
   const syllables: EffectSyllable[] = [];
   for (const span of line.syllables) {
     const previous = syllables.at(-1);
-    if (previous?.lang === 'en' && /^\s/u.test(span.text)) previous.hasTrailingSpace = true;
+    if (
+      previous &&
+      (previous.lang === 'en' || containsSpaceDelimitedOther(previous.text)) &&
+      /^\s/u.test(span.text)
+    ) {
+      previous.hasTrailingSpace = true;
+    }
     syllables.push(...splitEffectSyllable(span));
   }
   let phraseStart = 0;
@@ -291,7 +330,13 @@ export function resolveLineLongNoteUnits(
   const syllables: EffectSyllable[] = [];
   for (const span of line.syllables) {
     const previous = syllables.at(-1);
-    if (previous?.lang === 'en' && /^\s/u.test(span.text)) previous.hasTrailingSpace = true;
+    if (
+      previous &&
+      (previous.lang === 'en' || containsSpaceDelimitedOther(previous.text)) &&
+      /^\s/u.test(span.text)
+    ) {
+      previous.hasTrailingSpace = true;
+    }
     syllables.push(...splitEffectSyllable(span));
   }
   let phraseStart = 0;
@@ -303,7 +348,7 @@ export function resolveLineLongNoteUnits(
 
     for (const group of groupEffectSyllables(phrase, config.zhTriggerMode)) {
       const { lang, startTime } = group[0];
-      const endTime = lang === 'en'
+      const endTime = (lang === 'en' || lang === 'other')
         ? group.reduce((end, span) => Math.max(end, span.endTime), startTime)
         : group[group.length - 1].endTime;
       const duration = Math.max(0, endTime - startTime);

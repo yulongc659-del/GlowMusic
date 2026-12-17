@@ -22,7 +22,9 @@ enum MetalLyricParser {
     private static let yrcDetectRegex = try? NSRegularExpression(pattern: "^\\[\\d+,\\d+\\]\\(\\d+,\\d+,\\d+\\)", options: [.anchorsMatchLines])
 
     private static func preserveLeadingEnglishSpace(_ syllables: [MetalLyricSyllable], text: String) {
-        if let previous = syllables.last, previous.lang == .en, MetalUnicode.startsWithWhitespace(text) {
+        if let previous = syllables.last,
+           (previous.lang == .en || MetalUnicode.containsSpaceDelimitedOther(previous.text)),
+           MetalUnicode.startsWithWhitespace(text) {
             previous.hasTrailingSpace = true
         }
     }
@@ -564,7 +566,8 @@ enum MetalLyricParser {
                             if let lastPre = preSyllables.last {
                                 let firstAfter = nsPrimary.substring(with: firstMatch.range(at: 4))
                                 if MetalUnicode.endsWithWhitespace(prefixRaw)
-                                    || (lastPre.lang == .en && MetalUnicode.startsWithWhitespace(firstAfter)) {
+                                    || ((lastPre.lang == .en || MetalUnicode.containsSpaceDelimitedOther(lastPre.text))
+                                        && MetalUnicode.startsWithWhitespace(firstAfter)) {
                                     lastPre.hasTrailingSpace = true
                                 }
                             }
@@ -597,7 +600,8 @@ enum MetalLyricParser {
                         if clean.isEmpty { continue }
                         let lang = MetalUnicode.detectLang(clean)
                         let trail = MetalUnicode.endsWithWhitespace(rawTxt)
-                            || (lang == .en && MetalUnicode.startsWithWhitespace(nextRawTxt))
+                            || ((lang == .en || MetalUnicode.containsSpaceDelimitedOther(clean))
+                                && MetalUnicode.startsWithWhitespace(nextRawTxt))
                         syllables.append(MetalLyricSyllable(
                             id: "elrc-\(i)-\(idx)",
                             text: clean,

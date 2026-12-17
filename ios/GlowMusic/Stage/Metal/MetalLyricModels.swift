@@ -193,6 +193,39 @@ enum MetalUnicode {
         s.unicodeScalars.contains(where: isLatinOrDigitScalar)
     }
 
+    /// 空格分词型非拉丁/非汉字脚本（韩文 Hangul、西里尔、希腊、亚美尼亚、格鲁吉亚、希伯来、阿拉伯等），
+    /// 明确排除无空格分词的日文假名与东南亚无空格脚本，避免跨词误合并。
+    @inline(__always)
+    static func isSpaceDelimitedOtherScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        return (0xAC00...0xD7AF).contains(v) // Hangul Syllables
+            || (0x1100...0x11FF).contains(v) // Hangul Jamo
+            || (0x3130...0x318F).contains(v) // Hangul Compatibility Jamo
+            || (0xA960...0xA97F).contains(v) // Hangul Jamo Extended-A
+            || (0xD7B0...0xD7FF).contains(v) // Hangul Jamo Extended-B
+            || (0x0400...0x052F).contains(v) // Cyrillic + Supplement
+            || (0x2DE0...0x2DFF).contains(v) // Cyrillic Extended-A
+            || (0xA640...0xA69F).contains(v) // Cyrillic Extended-B
+            || (0x0370...0x03FF).contains(v) // Greek & Coptic
+            || (0x1F00...0x1FFF).contains(v) // Greek Extended
+            || (0x0530...0x058F).contains(v) // Armenian
+            || (0x10A0...0x10FF).contains(v) // Georgian
+            || (0x0590...0x05FF).contains(v) // Hebrew
+            || (0x0600...0x06FF).contains(v) // Arabic
+            || (0x0750...0x077F).contains(v) // Arabic Supplement
+            || (0x08A0...0x08FF).contains(v) // Arabic Extended-A
+    }
+
+    @inline(__always)
+    static func isSpaceDelimitedOtherChar(_ ch: Character) -> Bool {
+        ch.unicodeScalars.contains(where: isSpaceDelimitedOtherScalar)
+    }
+
+    @inline(__always)
+    static func containsSpaceDelimitedOther(_ s: String) -> Bool {
+        s.unicodeScalars.contains(where: isSpaceDelimitedOtherScalar)
+    }
+
     @inline(__always)
     static func isWhitespaceOnly(_ s: String) -> Bool {
         !s.isEmpty && s.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }

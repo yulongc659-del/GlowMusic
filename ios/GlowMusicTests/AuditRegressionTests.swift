@@ -380,6 +380,43 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(maxSeen, 9)
     }
 
+    func testHangulSyllableWordsMergeAndAccumulateDuration() {
+        let ttml = """
+        <tt><body><div>
+          <p begin="0s" end="3.3s"><span begin="0.0s" end="0.3s">사</span><span begin="0.3s" end="0.6s">랑</span><span begin="0.6s" end="0.9s">해</span><span begin="0.9s" end="1.2s">요</span><span begin="1.2s" end="1.5s">아</span> <span begin="1.5s" end="1.8s">너</span><span begin="1.8s" end="2.1s">를</span><span begin="2.1s" end="2.4s"> 기</span><span begin="2.4s" end="2.7s">억</span><span begin="2.7s" end="3.0s">해</span><span begin="3.0s" end="3.3s">줘</span></p>
+        </div></body></tt>
+        """
+        let lines = MetalLyricParser.parseTTML(ttml)
+        XCTAssertEqual(lines.count, 1)
+        let resolved = MetalLongNoteEngine.resolveLineLongNoteUnits(line: lines[0], config: .default)
+        XCTAssertEqual(resolved.list.map(\.text), ["사랑해요아", "너를", "기억해줘"])
+        XCTAssertEqual(resolved.list[0].duration, 1.5, accuracy: 1e-6)
+        XCTAssertTrue(resolved.list[0].isLongNote)
+        XCTAssertEqual(resolved.list[1].duration, 0.6, accuracy: 1e-6)
+        XCTAssertFalse(resolved.list[1].isLongNote)
+        XCTAssertEqual(resolved.list[2].duration, 1.2, accuracy: 1e-6)
+        XCTAssertTrue(resolved.list[2].isLongNote)
+
+        // 8-char Hangul word must still be blocked by 7-char limit
+        let longSpans = Array("사랑해요사랑해요").enumerated().map { idx, ch in
+            "<span begin=\"\(String(format: "%.1f", Double(idx) * 0.3))s\" end=\"\(String(format: "%.1f", Double(idx + 1) * 0.3))s\">\(ch)</span>"
+        }.joined()
+        let longLines = MetalLyricParser.parseTTML("<tt><body><div><p begin=\"0s\" end=\"2.4s\">\(longSpans)</p></div></body></tt>")
+        let longResolved = MetalLongNoteEngine.resolveLineLongNoteUnits(line: longLines[0], config: .default)
+        XCTAssertEqual(longResolved.list.count, 1)
+        XCTAssertTrue(longResolved.list[0].blockedByPhraseLength)
+        XCTAssertFalse(longResolved.list[0].isLongNote)
+
+        // Japanese Kana without spaces must NOT falsely merge into a single word
+        let kanaSpans = Array("ありがとう").enumerated().map { idx, ch in
+            "<span begin=\"\(String(format: "%.1f", Double(idx) * 0.3))s\" end=\"\(String(format: "%.1f", Double(idx + 1) * 0.3))s\">\(ch)</span>"
+        }.joined()
+        let kanaLines = MetalLyricParser.parseTTML("<tt><body><div><p begin=\"0s\" end=\"1.5s\">\(kanaSpans)</p></div></body></tt>")
+        let kanaResolved = MetalLongNoteEngine.resolveLineLongNoteUnits(line: kanaLines[0], config: .default)
+        XCTAssertEqual(kanaResolved.list.count, 5)
+        XCTAssertFalse(kanaResolved.list.contains { $0.isLongNote })
+    }
+
 }
 
 private enum SystemPlaybackBoundary: String {

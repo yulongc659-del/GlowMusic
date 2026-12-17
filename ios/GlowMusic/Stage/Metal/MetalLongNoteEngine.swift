@@ -598,6 +598,18 @@ enum MetalLongNoteEngine {
         return isEnglishWordBoundaryChar(lastL) && isEnglishWordBoundaryChar(firstR)
     }
 
+    private static func isSpaceDelimitedOtherBoundaryChar(_ ch: Character) -> Bool {
+        if englishJoinerChars.contains(ch) { return true }
+        return MetalUnicode.isSpaceDelimitedOtherChar(ch)
+    }
+
+    private static func canJoinSpaceDelimitedOtherSpans(_ left: EffectSyllable, _ right: EffectSyllable) -> Bool {
+        // 韩文 Hangul 等空格分词脚本：同一空格单位内拆开的逐字/逐音节合并为整词，按整词总时长参与长音判定
+        guard !left.hasTrailingSpace else { return false }
+        guard let lastL = left.text.last, let firstR = right.text.first else { return false }
+        return isSpaceDelimitedOtherBoundaryChar(lastL) && isSpaceDelimitedOtherBoundaryChar(firstR)
+    }
+
     private static func containsSplitPunctuation(_ text: String) -> Bool {
         text.contains { punctuationSplitChars.contains($0) }
     }
@@ -617,6 +629,26 @@ enum MetalLongNoteEngine {
                     if isEnglishWordJoinerOnly(next.text) {
                         if after?.lang != .en || !canJoinEnglishSpans(next, after!) { break }
                     } else if next.lang != .en {
+                        break
+                    }
+                    i += 1
+                }
+                groups.append(Array(syls[start..<i]))
+                continue
+            }
+
+            if cur.lang == .other && MetalUnicode.containsSpaceDelimitedOther(cur.text) {
+                let start = i
+                i += 1
+                while i < syls.count && canJoinSpaceDelimitedOtherSpans(syls[i - 1], syls[i]) {
+                    let next = syls[i]
+                    let after: EffectSyllable? = (i + 1 < syls.count) ? syls[i + 1] : nil
+                    if isEnglishWordJoinerOnly(next.text) {
+                        guard let after,
+                              after.lang == .other,
+                              MetalUnicode.containsSpaceDelimitedOther(after.text),
+                              canJoinSpaceDelimitedOtherSpans(next, after) else { break }
+                    } else if next.lang != .other || !MetalUnicode.containsSpaceDelimitedOther(next.text) {
                         break
                     }
                     i += 1
@@ -698,7 +730,7 @@ enum MetalLongNoteEngine {
 
         for span in line.syllables {
             if let lastIdx = syllables.indices.last,
-               syllables[lastIdx].lang == .en,
+               (syllables[lastIdx].lang == .en || MetalUnicode.containsSpaceDelimitedOther(syllables[lastIdx].text)),
                MetalUnicode.startsWithWhitespace(span.text) {
                 syllables[lastIdx].hasTrailingSpace = true
             }
@@ -746,7 +778,7 @@ enum MetalLongNoteEngine {
 
         for span in line.syllables {
             if let lastIdx = syllables.indices.last,
-               syllables[lastIdx].lang == .en,
+               (syllables[lastIdx].lang == .en || MetalUnicode.containsSpaceDelimitedOther(syllables[lastIdx].text)),
                MetalUnicode.startsWithWhitespace(span.text) {
                 syllables[lastIdx].hasTrailingSpace = true
             }
@@ -763,7 +795,7 @@ enum MetalLongNoteEngine {
                 guard let first = group.first, let last = group.last else { continue }
                 let lang = first.lang
                 let startTime = first.startTime
-                let endTime: Double = (lang == .en)
+                let endTime: Double = (lang == .en || lang == .other)
                     ? group.reduce(startTime) { max($0, $1.endTime) }
                     : last.endTime
                 let duration = max(0, endTime - startTime)

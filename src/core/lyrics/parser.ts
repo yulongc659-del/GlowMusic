@@ -3,6 +3,12 @@ import type { LangTag, LyricLine, LyricRole, LyricSyllable, LyricTrack } from '.
 
 const CJK_REGEX = /[\u3400-\u9FFF\uF900-\uFAFF]/;
 const LATIN_REGEX = /[A-Za-z0-9]/;
+const SPACE_DELIMITED_OTHER_REGEX =
+  /[\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Georgian}\p{Script=Hebrew}\p{Script=Arabic}]/u;
+
+export function containsSpaceDelimitedOther(text: string): boolean {
+  return SPACE_DELIMITED_OTHER_REGEX.test(text);
+}
 
 export function detectLang(text: string): LangTag {
   const trimmed = text.trim();
@@ -14,7 +20,13 @@ export function detectLang(text: string): LangTag {
 
 function preserveLeadingEnglishSpace(syllables: LyricSyllable[], text: string): void {
   const previous = syllables.at(-1);
-  if (previous?.lang === 'en' && /^\s/u.test(text)) previous.hasTrailingSpace = true;
+  if (
+    previous &&
+    (previous.lang === 'en' || containsSpaceDelimitedOther(previous.text)) &&
+    /^\s/u.test(text)
+  ) {
+    previous.hasTrailingSpace = true;
+  }
 }
 
 function parseClockTimeOptional(raw: string | null | undefined): number | null {
@@ -459,7 +471,11 @@ export function parseLRC(text: string): LyricLine[] {
           );
           if (prefixSyllables.length > 0) {
             const lastPre = prefixSyllables[prefixSyllables.length - 1];
-            if (/\s$/.test(prefixRaw) || (lastPre.lang === 'en' && /^\s/u.test(enhMatches[0][4] ?? ''))) {
+            if (
+              /\s$/.test(prefixRaw) ||
+              ((lastPre.lang === 'en' || containsSpaceDelimitedOther(lastPre.text)) &&
+                /^\s/u.test(enhMatches[0][4] ?? ''))
+            ) {
               lastPre.hasTrailingSpace = true;
             }
             syllables.push(...prefixSyllables);
@@ -492,7 +508,9 @@ export function parseLRC(text: string): LyricLine[] {
               startTime: st,
               endTime: Math.max(st + 0.06, et),
               lang,
-              hasTrailingSpace: /\s$/.test(rawTxt) || (lang === 'en' && /^\s/u.test(nextEm?.[4] ?? '')),
+              hasTrailingSpace:
+                /\s$/.test(rawTxt) ||
+                ((lang === 'en' || containsSpaceDelimitedOther(clean)) && /^\s/u.test(nextEm?.[4] ?? '')),
             };
           })
           .filter((s) => s.text.length > 0)
