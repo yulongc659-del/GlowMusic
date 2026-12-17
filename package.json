@@ -7,7 +7,11 @@
     "dev": "vite",
     "bridge": "node server/bridge.mjs",
     "build": "tsc && vite build",
-    "preview": "vite preview --host"
+    "preview": "vite preview --host",
+    "test:unit": "vitest run tests/unit",
+    "test:known-bugs": "vitest run tests/known-bugs",
+    "test:all": "vitest run",
+    "build:stage": "node ios-stage/build.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
@@ -20,7 +24,9 @@
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.5.0",
+    "jsdom": "^26.1.0",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^3.2.7"
   }
 }
