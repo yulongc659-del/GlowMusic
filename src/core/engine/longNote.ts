@@ -67,6 +67,8 @@ const PUNCTUATION_SPLIT_REGEX = /[，。！？、；：,.!?;:·—…()（）[\]
 const ENGLISH_WORD_START = /^[\p{Script=Latin}\p{Decimal_Number}'’-]/u;
 const ENGLISH_WORD_END = /[\p{Script=Latin}\p{Decimal_Number}'’-]$/u;
 const ENGLISH_WORD_JOINER = /^['’-]+$/u;
+const LONG_NOTE_BLOCKING_HYPHEN = /[-\u2010\u2011\u2013\uFF0D]/;
+const LONG_NOTE_BLOCKING_HYPHEN_ONLY = /^[-\u2010\u2011\u2013\uFF0D]+$/;
 const SPACE_DELIMITED_OTHER_WORD_START =
   /^[\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Georgian}\p{Script=Hebrew}\p{Script=Arabic}'’-]/u;
 const SPACE_DELIMITED_OTHER_WORD_END =
@@ -346,12 +348,20 @@ export function resolveLineLongNoteUnits(
     const phrase = syllables.slice(phraseStart, index + 1);
     const phraseCharacters = countLyricCharacters(phrase);
 
-    for (const group of groupEffectSyllables(phrase, config.zhTriggerMode)) {
+    const groups = groupEffectSyllables(phrase, config.zhTriggerMode);
+    const groupTexts = groups.map((g) => g.map((s) => s.text).join(''));
+
+    for (let groupIdx = 0; groupIdx < groups.length; groupIdx++) {
+      const group = groups[groupIdx];
       const { lang, startTime } = group[0];
       const endTime = (lang === 'en' || lang === 'other')
         ? group.reduce((end, span) => Math.max(end, span.endTime), startTime)
         : group[group.length - 1].endTime;
       const duration = Math.max(0, endTime - startTime);
+      const unitText = groupTexts[groupIdx];
+      const prevIsHyphen = groupIdx > 0 && LONG_NOTE_BLOCKING_HYPHEN_ONLY.test(groupTexts[groupIdx - 1]);
+      const nextIsHyphen = groupIdx + 1 < groupTexts.length && LONG_NOTE_BLOCKING_HYPHEN_ONLY.test(groupTexts[groupIdx + 1]);
+      const blockedByHyphen = LONG_NOTE_BLOCKING_HYPHEN.test(unitText) || prevIsHyphen || nextIsHyphen;
 
       const lyricCharCount = countLyricCharacters(group)[lang];
       const blockedByPhraseLength =
@@ -359,13 +369,13 @@ export function resolveLineLongNoteUnits(
           ? lyricCharCount > LONG_NOTE_CHARACTER_LIMITS[lang]
           : phraseCharacters[lang] > LONG_NOTE_CHARACTER_LIMITS[lang];
       const requiredThreshold = computeUnitThreshold(lang, lyricCharCount, config);
-      const isLongNote = lyricCharCount > 0 && !blockedByPhraseLength && duration >= requiredThreshold - 0.005;
+      const isLongNote = lyricCharCount > 0 && !blockedByPhraseLength && !blockedByHyphen && duration >= requiredThreshold - 0.005;
       const emphasisFactor = isLongNote
         ? computeEmphasisFactor(lang, duration, requiredThreshold, config)
         : 0.0;
       const unit: LongNoteUnit = {
         unitId: group.map((g) => `${g.id}:${g.firstGlyph}`).join('+'),
-        text: group.map((g) => g.text).join(''),
+        text: unitText,
         lang,
         startTime,
         endTime,

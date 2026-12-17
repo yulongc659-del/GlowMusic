@@ -415,6 +415,20 @@ final class AuditRegressionTests: XCTestCase {
         let kanaResolved = MetalLongNoteEngine.resolveLineLongNoteUnits(line: kanaLines[0], config: .default)
         XCTAssertEqual(kanaResolved.list.count, 5)
         XCTAssertFalse(kanaResolved.list.contains { $0.isLongNote })
+
+        // Hyphenated chants like "오-오-오-오" and "Eh-eh-eh" must NEVER trigger automatic long-note effects,
+        // while apostrophe contractions like "don't" remain unaffected.
+        let hyphenTtml = """
+        <tt><body><div>
+          <p begin="0s" end="4.8s"><span begin="0.0s" end="0.4s">오-</span><span begin="0.4s" end="0.8s">오-</span><span begin="0.8s" end="1.2s">오-</span><span begin="1.2s" end="1.6s">오</span> <span begin="1.6s" end="2.1s">Eh-</span><span begin="2.1s" end="2.6s">eh-</span><span begin="2.6s" end="3.2s">eh</span> <span begin="3.2s" end="4.8s">don't</span></p>
+        </div></body></tt>
+        """
+        let hyphenLines = MetalLyricParser.parseTTML(hyphenTtml)
+        let hyphenResolved = MetalLongNoteEngine.resolveLineLongNoteUnits(line: hyphenLines[0], config: .default)
+        XCTAssertEqual(hyphenResolved.list.map(\.text), ["오-오-오-오", "Eh-eh-eh", "don't"])
+        XCTAssertFalse(hyphenResolved.list[0].isLongNote)
+        XCTAssertFalse(hyphenResolved.list[1].isLongNote)
+        XCTAssertTrue(hyphenResolved.list[2].isLongNote)
     }
 
 }

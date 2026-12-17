@@ -480,6 +480,8 @@ struct MetalLongNoteGlyphRef {
 enum MetalLongNoteEngine {
     private static let punctuationSplitChars = Set("，。！？、；：,.!?;:·—…()（）[]【】\"\"''「」『』")
     private static let englishJoinerChars = Set("'’-")
+    /// 连字符集合（`-` / `‐` / `‑` / `–` / `－`）：用于拦截 `오-오-오-오`、`Eh-eh-eh` 等带连字符词组的自动长音特效（不含句读破折号 `—`）
+    private static let longNoteBlockingHyphenChars = Set("-\u{2010}\u{2011}\u{2013}\u{FF0D}")
     private static let zhTokenizerLock = NSLock()
     private static let zhWordTokenizer = NLTokenizer(unit: .word)
 
@@ -612,6 +614,14 @@ enum MetalLongNoteEngine {
 
     private static func containsSplitPunctuation(_ text: String) -> Bool {
         text.contains { punctuationSplitChars.contains($0) }
+    }
+
+    private static func containsBlockingHyphen(_ text: String) -> Bool {
+        text.contains { longNoteBlockingHyphenChars.contains($0) }
+    }
+
+    private static func isBlockingHyphenOnly(_ text: String) -> Bool {
+        !text.isEmpty && text.allSatisfy { longNoteBlockingHyphenChars.contains($0) }
     }
 
     private static func groupEffectSyllables(_ syls: [EffectSyllable], mode: ZhTriggerMode) -> [[EffectSyllable]] {
@@ -791,7 +801,10 @@ enum MetalLongNoteEngine {
             let phrase = Array(syllables[phraseStart...index])
             let phraseChars = countLyricCharacters(phrase)
 
-            for group in groupEffectSyllables(phrase, mode: config.zhTriggerMode) {
+            let groups = groupEffectSyllables(phrase, mode: config.zhTriggerMode)
+            let groupTexts = groups.map { $0.map(\.text).joined() }
+
+            for (groupIdx, group) in groups.enumerated() {
                 guard let first = group.first, let last = group.last else { continue }
                 let lang = first.lang
                 let startTime = first.startTime
@@ -799,19 +812,23 @@ enum MetalLongNoteEngine {
                     ? group.reduce(startTime) { max($0, $1.endTime) }
                     : last.endTime
                 let duration = max(0, endTime - startTime)
+                let unitText = groupTexts[groupIdx]
+                let prevIsHyphen = groupIdx > 0 && isBlockingHyphenOnly(groupTexts[groupIdx - 1])
+                let nextIsHyphen = groupIdx + 1 < groupTexts.count && isBlockingHyphenOnly(groupTexts[groupIdx + 1])
+                let blockedByHyphen = containsBlockingHyphen(unitText) || prevIsHyphen || nextIsHyphen
                 let lyricCharCount = countLyricCharacters(group)[lang] ?? 0
                 let blocked = (lang == .zh && config.zhTriggerMode == .char)
                     ? lyricCharCount > MetalLongNoteConstants.characterLimit(for: lang)
                     : (phraseChars[lang] ?? 0) > MetalLongNoteConstants.characterLimit(for: lang)
                 let requiredThreshold = computeUnitThreshold(lang: lang, charCount: lyricCharCount, config: config)
-                let isLongNote = lyricCharCount > 0 && !blocked && duration >= requiredThreshold - 0.005
+                let isLongNote = lyricCharCount > 0 && !blocked && !blockedByHyphen && duration >= requiredThreshold - 0.005
                 let emphasisFactor = isLongNote
                     ? computeEmphasisFactor(lang: lang, duration: duration, threshold: requiredThreshold, config: config)
                     : 0.0
 
                 let unit = MetalLongNoteUnit(
                     unitId: group.map { "\($0.id):\($0.firstGlyph)" }.joined(separator: "+"),
-                    text: group.map(\.text).joined(),
+                    text: unitText,
                     lang: lang,
                     startTime: startTime,
                     endTime: endTime,

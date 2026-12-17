@@ -139,4 +139,28 @@ test('Hangul syllable-by-syllable words merge within spaces and accumulate total
   const kanaResolved = resolveLineLongNoteUnits(kanaLine, DEFAULT_ENGINE_CONFIG);
   assert.equal(kanaResolved.list.length, 5);
   assert.equal(kanaResolved.list.some((u) => u.isLongNote), false);
+
+  // Hyphenated chants like "오-오-오-오" and "Eh-eh-eh" must NEVER trigger automatic long-note effects
+  const hyphenXml = ttml(
+    '<p begin="0s" end="4.8s">' +
+      '<span begin="0.0s" end="0.4s">오-</span>' +
+      '<span begin="0.4s" end="0.8s">오-</span>' +
+      '<span begin="0.8s" end="1.2s">오-</span>' +
+      '<span begin="1.2s" end="1.6s">오</span> ' +
+      '<span begin="1.6s" end="2.1s">Eh-</span>' +
+      '<span begin="2.1s" end="2.6s">eh-</span>' +
+      '<span begin="2.6s" end="3.2s">eh</span> ' +
+      '<span begin="3.2s" end="4.8s">don\'t</span>' +
+    '</p>'
+  );
+  const [hyphenLine] = parseTTML(hyphenXml);
+  const hyphenResolved = resolveLineLongNoteUnits(hyphenLine, DEFAULT_ENGINE_CONFIG);
+  assert.deepEqual(
+    hyphenResolved.list.map((u) => [u.text, u.isLongNote]),
+    [
+      ['오-오-오-오', false],
+      ['Eh-eh-eh', false],
+      ["don't", true],
+    ]
+  );
 });
