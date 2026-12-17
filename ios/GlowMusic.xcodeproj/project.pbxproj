@@ -78,6 +78,8 @@
 		0301A62D3AA7173010B35065 /* LyricBaselineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 888A516DD886DB863CFFB2DD /* LyricBaselineTests.swift */; };
 		C2497719FFF4B1F32D3FCB3C /* AuditRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A271DE2FF257F1B56712285 /* AuditRegressionTests.swift */; };
 		07B02BC42D5AFAF002813F22 /* fixtures in Resources */ = {isa = PBXBuildFile; fileRef = 224982D3C45BDF7FF519F387 /* fixtures */; };
+		F4A23F842CB4471297EBCB09 /* StagePerformance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 748284D2EA3C40B2A6A3B7A0 /* StagePerformance.swift */; };
+		8DD6A58B6B5448B28F2D0968 /* StagePerformance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 748284D2EA3C40B2A6A3B7A0 /* StagePerformance.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -130,6 +132,7 @@
 		8A271DE2FF257F1B56712285 /* AuditRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditRegressionTests.swift; sourceTree = "<group>"; };
 		224982D3C45BDF7FF519F387 /* fixtures */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "../tests/fixtures"; sourceTree = SOURCE_ROOT; };
 		1BD62434FA399B379C20E06A /* GlowMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GlowMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		748284D2EA3C40B2A6A3B7A0 /* StagePerformance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Stage/StagePerformance.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -245,6 +248,7 @@
 		2EA4212963C38C30BE8A76FB /* Stage */ = {
 			isa = PBXGroup;
 			children = (
+				748284D2EA3C40B2A6A3B7A0 /* StagePerformance.swift */,
 				F32CCCC8DBD87E2858FB1C09 /* LyricStageWebView.swift */,
 				54CF4F08D9BCAFEC3D23934E /* MetalLyricModels.swift */,
 				B4899DF1467860E678285C71 /* MetalLyricParser.swift */,
@@ -444,6 +448,7 @@
 				AE2D2DB160BC5A96B83213F7 /* NativeNeteaseService.swift in Sources */,
 				BE9E61EC858C0EFB24594F2E /* NativeQqService.swift in Sources */,
 				C1A92F4B7E384D10A5B6C821 /* NativeKugouService.swift in Sources */,
+				F4A23F842CB4471297EBCB09 /* StagePerformance.swift in Sources */,
 				0EAAB89AAD5AB54FFAE00397 /* LyricStageWebView.swift in Sources */,
 				E0B0ECD9BC879F04429C78FB /* MetalLyricModels.swift in Sources */,
 				7290D11B058D0E1628D8D01A /* MetalLyricParser.swift in Sources */,
@@ -490,6 +495,7 @@
 				57812BA95994D35D210E347A /* NativeNeteaseService.swift in Sources */,
 				96681572A7A347859AAC7A9F /* NativeQqService.swift in Sources */,
 				E836A920A8C00AC7FF3C0A64 /* NativeKugouService.swift in Sources */,
+				8DD6A58B6B5448B28F2D0968 /* StagePerformance.swift in Sources */,
 				A209306FC6678C7494ECE3B7 /* LyricStageWebView.swift in Sources */,
 				5CFA9FBF7062863847AE645A /* MetalLyricModels.swift in Sources */,
 				9E96424FE5C64B36F7888249 /* MetalLyricParser.swift in Sources */,

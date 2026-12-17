@@ -2,13 +2,17 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { vi } from 'vitest';
 import { App } from '../../src/App';
-import type { CatalogTrack } from '../../src/core/musicPlatformApi';
+import type { CatalogSearchResult, CatalogTrack } from '../../src/core/musicPlatformApi';
 import type { LyricTrack } from '../../src/core/lyrics/types';
 
-const calls = vi.hoisted(() => ({ stream: vi.fn(), lyrics: vi.fn(), recent: vi.fn() }));
+const calls = vi.hoisted(() => ({ stream: vi.fn(), lyrics: vi.fn(), recent: vi.fn(), search: vi.fn() }));
 interface ShellProps {
   displayedTrack: LyricTrack;
   repeatMode: string;
+  searchQuery: string;
+  searchResult: CatalogSearchResult | null;
+  searching: boolean;
+  onSearchSubmit(query: string): void;
   onPlayCatalogTrack(track: CatalogTrack, queue?: CatalogTrack[]): void;
   onCycleRepeat(): void;
 }
@@ -26,6 +30,7 @@ vi.mock('../../src/core/musicPlatformApi', async (load) => {
     ...original,
     resolveTrackStream: calls.stream,
     recordRecentTrackApi: calls.recent,
+    searchCatalog: calls.search,
     fetchAccountStatus: async () => ({
       settings: { ...original.DEFAULT_APP_SETTINGS, activeBackend: 'qq' },
       accounts: { netease: { loggedIn: false }, qq: { loggedIn: false } },
@@ -51,6 +56,7 @@ export async function withApp<T>(run: (app: { shell: () => ShellProps; ended: ()
   vi.useFakeTimers();
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   calls.stream.mockReset().mockImplementation(async (_, name) => stream(name));
+  calls.search.mockReset();
   calls.recent.mockReset().mockResolvedValue({ ok: true, recent: [] });
   calls.lyrics.mockReset().mockImplementation(async ({ title }) => lyric(title));
   window.history.replaceState({}, '', '/?mode=phone');

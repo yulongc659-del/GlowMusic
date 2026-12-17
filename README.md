@@ -82,6 +82,13 @@ npm run dev
 
 ---
 
+## 自动化测试与性能观测
+
+使用 Node.js 24 安装锁定依赖，运行 `npm run test:unit`、`npm run test:known-bugs` 或 `npm run test:all`。用 `npm run build:stage` 生成 iOS 离线舞台，共享 Xcode scheme 可运行 `GlowMusicTests`。
+
+- [v3.1 验收记录与复跑命令](docs/AUTOMATED_TEST_BASELINE.md)
+- [真机性能测试方案](docs/PERFORMANCE_BENCHMARK_PLAN.md)
+
 ## 免责声明
 
 本项目仅用于 iOS Metal 图形渲染、弹簧物理动画与歌词排版技术的学习与交流。仓库中不包含任何受版权保护的音频文件、歌词数据或个人账号凭据，请遵守相关平台服务条款与法律法规。

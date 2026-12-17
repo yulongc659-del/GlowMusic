@@ -1,3 +1,4 @@
+import { beginStageMeasure, endStageMeasure } from '../stagePerformance';
 import type { LangTag, LyricLine, LyricRole, LyricSyllable, LyricTrack } from './types';
 
 const CJK_REGEX = /[\u3400-\u9FFF\uF900-\uFAFF]/;
@@ -418,6 +419,15 @@ export function parseLRC(text: string): LyricLine[] {
  * Auto-detects format by extension or content and returns parsed LyricLine[].
  */
 export function parseLyricsAuto(content: string, filename = ''): LyricLine[] {
+  const start = beginStageMeasure('lyrics.parse');
+  try {
+    return detectAndParseLyrics(content, filename);
+  } finally {
+    endStageMeasure('lyrics.parse', start);
+  }
+}
+
+function detectAndParseLyrics(content: string, filename: string): LyricLine[] {
   const ext = filename.toLowerCase().split('.').pop() || '';
   const trimmed = content.trim();
 

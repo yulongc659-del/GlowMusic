@@ -145,6 +145,9 @@ final class MetalGlyphAtlas {
     /// 每次切歌或视口字号变化时执行一次（绝不在逐帧渲染中调用）：
     /// CoreText 高清 2.5× 光栅化 + 真实像素墨迹包络测量 + GPU Dual-Kawase 3 级景深模糊预烘焙 + Mipmap 生成
     func build(requests: [MetalGlyphRequest], mobileTypography: Bool = true) {
+        let metric = StagePerformance.begin("Atlas Build")
+        defer { StagePerformance.end("Atlas Build", metric) }
+
         var uniqueMap: [String: MetalGlyphRequest] = [:]
         var orderedKeys: [String] = []
         for r in requests {
@@ -478,6 +481,8 @@ final class MetalGlyphAtlas {
         let k2 = gaussianKernel(sigmaPx: 3.146 * scale)
         let k3 = gaussianKernel(sigmaPx: 4.548 * scale)
 
+        let metric = StagePerformance.begin("Atlas Blur Encode")
+        defer { StagePerformance.end("Atlas Blur Encode", metric) }
         k1.encode(commandBuffer: cmd, sourceTexture: sharpTex, destinationTexture: b1)
         k2.encode(commandBuffer: cmd, sourceTexture: b1, destinationTexture: b2)
         k3.encode(commandBuffer: cmd, sourceTexture: b2, destinationTexture: b3)

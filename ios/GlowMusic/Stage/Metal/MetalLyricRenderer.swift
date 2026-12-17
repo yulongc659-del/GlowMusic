@@ -302,6 +302,8 @@ final class MetalLyricRenderer {
     private let inflightSemaphore = DispatchSemaphore(value: 3)
 
     // 离屏纹理：原版 Apple Music 风格真实封面流光缓存 + 4 级 Dual-Kawase 重度模糊金字塔 + 光学辉光
+    private var prevPerformanceFrameSec: Double?
+    private var lastMemorySampleSec = -Double.infinity
     private var fluidTarget: MTLTexture?
     private var fluidBlurPyr: [MTLTexture] = []
     private var fluidDirty: Bool = true
@@ -1064,6 +1066,8 @@ final class MetalLyricRenderer {
     }
 
     func relayout(config: EngineConfigModel) {
+        let metric = StagePerformance.begin("Lyrics Layout")
+
         let contentWidth = contentWidthPx
         let padX = paddingX
         let leadX = contentLeftPx + padX
@@ -1399,6 +1403,7 @@ final class MetalLyricRenderer {
         layoutTimeSec = .nan
         totalContentHeight = cursorY + cssHeight * 0.55
 
+        StagePerformance.end("Lyrics Layout", metric)
         atlas.build(requests: glyphRequests, mobileTypography: mobileTypography)
     }
 
@@ -1817,16 +1822,37 @@ final class MetalLyricRenderer {
         showLyricsLayer: Bool = true,
         isPlayingBackdrop: Bool = true
     ) {
-        guard let drawable = view.currentDrawable,
-              let screenPassDesc = view.currentRenderPassDescriptor else { return }
+        let frameMetric = StagePerformance.begin("Frame CPU")
+        defer { StagePerformance.end("Frame CPU", frameMetric) }
 
+        let drawableMetric = StagePerformance.begin("Drawable Acquire")
+        let currentDrawable = view.currentDrawable
+        let currentPass = currentDrawable == nil ? nil : view.currentRenderPassDescriptor
+        StagePerformance.end("Drawable Acquire", drawableMetric)
+        guard let drawable = currentDrawable, let screenPassDesc = currentPass else { return }
+
+        let waitMetric = StagePerformance.begin("Inflight Wait")
         inflightSemaphore.wait()
+        StagePerformance.end("Inflight Wait", waitMetric)
         let ringIdx = bufferRingIndex
         bufferRingIndex = (bufferRingIndex + 1) % 3
 
         guard let cmd = commandQueue.makeCommandBuffer() else {
             inflightSemaphore.signal()
             return
+        }
+
+        let samplePerformance = StagePerformance.enabled && elapsedPerfSec - lastMemorySampleSec >= 1
+        if StagePerformance.enabled {
+            cmd.label = "Glow Music Lyric Frame"
+            if let previous = prevPerformanceFrameSec {
+                StagePerformance.recordFrameInterval((elapsedPerfSec - previous) * 1000)
+            }
+            prevPerformanceFrameSec = elapsedPerfSec
+        }
+        if samplePerformance {
+            lastMemorySampleSec = elapsedPerfSec
+            StagePerformance.recordMemory(device: device)
         }
 
         // 0. 推进封面模式⇄歌词模式平滑透明度、切歌封面 crossfade 与背景呼吸时间
@@ -1852,6 +1878,7 @@ final class MetalLyricRenderer {
         // 仅在需要绘制歌词层时才在前台活动帧烘焙字形景深模糊，封面模式零字形 GPU 开销
         let bakedAtlasBlur = drawLyrics ? atlas.encodeBlurBakeIfNeeded(cmd: cmd) : false
         cmd.addCompletedHandler { [weak self] completedBuffer in
+            if samplePerformance { StagePerformance.recordGPUFrame(completedBuffer) }
             if bakedAtlasBlur && completedBuffer.status != .completed {
                 DispatchQueue.main.async {
                     self?.atlas.markBlurBakeFailed()
@@ -2211,8 +2238,10 @@ final class MetalLyricRenderer {
             enc.endEncoding()
         }
 
+        let submitMetric = StagePerformance.begin("Frame Submit")
         cmd.present(drawable)
         cmd.commit()
+        StagePerformance.end("Frame Submit", submitMetric)
     }
 
     private func makeFluidUniforms(config: EngineConfigModel) -> MetalFluidUniforms {
@@ -2254,6 +2283,8 @@ final class MetalLyricRenderer {
 
         // 0b. 4 级 Dual-Kawase 重度模糊金字塔（等效全屏 ~300pt 丝绸高斯模糊，彻底融化封面线条与文字）
         guard fluidBlurPyr.count == 4 else { return }
+        let blurMetric = StagePerformance.begin("Backdrop Blur Encode")
+        defer { StagePerformance.end("Backdrop Blur Encode", blurMetric) }
         let downOffsets: [Float] = [1.5, 2.0, 2.5, 3.0]
         var src: MTLTexture = target
         for level in 0..<4 {
@@ -2281,6 +2312,7 @@ final class MetalLyricRenderer {
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+        if StagePerformance.enabled { enc.label = "Backdrop Blur" }
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentTexture(src, index: 0)
         enc.setFragmentSamplerState(linearSampler, index: 0)
@@ -2331,6 +2363,8 @@ final class MetalLyricRenderer {
             enc.endEncoding()
         }
 
+        let blurMetric = StagePerformance.begin("Glow Blur Encode")
+        defer { StagePerformance.end("Glow Blur Encode", blurMetric) }
         // 1b & 1c. 可分离 1D 高斯模糊：sigma = 0.68 * shadowRadius，覆盖 ±2.4σ (14 步)，贴边核心对齐真机 CALayer.shadowRadius
         let sigmaPt = 0.68 * glowRadiusPt
         let stepPt = (2.4 * sigmaPt) / 14.0
@@ -2362,6 +2396,7 @@ final class MetalLyricRenderer {
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+        if StagePerformance.enabled { enc.label = "Glow Blur" }
         enc.setRenderPipelineState(glowBlurPipeline)
         enc.setFragmentTexture(src, index: 0)
         enc.setFragmentSamplerState(linearSampler, index: 0)

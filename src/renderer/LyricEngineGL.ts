@@ -1,3 +1,5 @@
+import { beginStageMeasure, endStageMeasure, recordStageSample, stagePerformance } from '../core/stagePerformance';
+import { StageGpuTimer } from './StageGpuTimer';
 import {
   DEFAULT_ENGINE_CONFIG,
   LONG_NOTE_MOTION,
@@ -670,6 +672,11 @@ export class LyricEngineGL {
   private uCompEdgeMask: WebGLUniformLocation | null;
 
   // Backdrop FBOs & real album artwork crossfade textures
+  private gpuTimer?: StageGpuTimer;
+  private lastMemorySampleSec = -Infinity;
+  private lastMeasuredFrameSec?: number;
+  private sourceArtBytes = 0;
+  private destArtBytes = 0;
   private fluidTarget: MipTarget | null = null;
   private fluidBlurPyr: MipTarget[] = [];
   private fluidDirty = true;
@@ -908,11 +915,15 @@ export class LyricEngineGL {
       if (this.destArtTex) gl.deleteTexture(this.destArtTex);
       this.sourceArtTex = newTex;
       this.destArtTex = newTex;
+      this.sourceArtBytes = 0;
+      this.destArtBytes = side * side * 4;
       this.artworkTransitionMix = 1.0;
     } else {
       if (this.sourceArtTex && this.sourceArtTex !== this.destArtTex) gl.deleteTexture(this.sourceArtTex);
       this.sourceArtTex = this.destArtTex;
       this.destArtTex = newTex;
+      this.sourceArtBytes = this.destArtBytes;
+      this.destArtBytes = side * side * 4;
       this.artworkTransitionMix = 0.0;
     }
     this.hasArtworkTexture = true;
@@ -1133,6 +1144,7 @@ export class LyricEngineGL {
       gl.uniform1f(this.uFluidHasArtwork, this.hasArtworkTexture ? 1.0 : 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
+      const blurStart = beginStageMeasure('blur.backdrop.submit');
       // Pass 0b: 4-level Dual-Kawase silk blur (~300pt equivalent smooth radius)
       const downOffsets = [1.5, 2.0, 2.5, 3.0];
       gl.useProgram(this.downProg);
@@ -1164,6 +1176,7 @@ export class LyricEngineGL {
         srcTex = dst.tex;
       }
 
+      endStageMeasure('blur.backdrop.submit', blurStart);
       this.fluidDirty = false;
       this.lastFluidTime = elapsedPerfSec;
       this.lastFluidMix = smoothMix;
@@ -1234,6 +1247,7 @@ export class LyricEngineGL {
    * and builds the static GPU Glyph Atlas ONCE.
    */
   public relayout(config: EngineConfig): void {
+    const layoutStart = beginStageMeasure('lyrics.layout');
     const ctx = this.measureCtx;
     const contentWidth = this.contentWidthPx;
     const paddingX = this.paddingX;
@@ -1547,6 +1561,7 @@ export class LyricEngineGL {
     this.layoutTimeSec = NaN;
     this.totalContentHeight = cursorY + this.cssHeight * 0.55;
 
+    endStageMeasure('lyrics.layout', layoutStart);
     // Build static High-DPI GPU Glyph Atlas + pre-baked 3-level DOF blur textures ONCE
     this.atlas.build(glyphRequests, mobileTypography);
   }
@@ -1769,6 +1784,7 @@ export class LyricEngineGL {
     const { nowSec, elapsedPerfSec, dtSec, activeLineIndex, scrollEngine, config } = params;
     const gl = this.gl;
 
+    const frameStart = beginStageMeasure('frame.cpu');
     const manualGlowGlyphs = params.manualGlowGlyphs;
     this.syncLongNoteConfig(config, manualGlowGlyphs?.size ? manualGlowGlyphs : undefined);
 
@@ -2054,6 +2070,19 @@ export class LyricEngineGL {
     // PASS 1 (Optional — Skipped completely when emissiveCount === 0!):
     // Apple 5pt 2-Pass Separable 15-Tap Gaussian Silhouette Contour Glow (R8)
     // =========================================================================
+    let gpuSample = false;
+    if (stagePerformance.enabled) {
+      const timer = this.gpuTimer ??= new StageGpuTimer();
+      this.sampleFrameMetrics(elapsedPerfSec);
+      gpuSample = timer.begin(gl, elapsedPerfSec);
+    } else if (this.gpuTimer) {
+      this.gpuTimer.clear(gl);
+      this.gpuTimer = undefined;
+      this.lastMeasuredFrameSec = undefined;
+      this.lastMemorySampleSec = -Infinity;
+    }
+    const submitStart = beginStageMeasure('frame.submit');
+
     const bloomSkipped = emissiveCount === 0 || !bloomEnabled ||
       !this.emissiveTarget || !this.glowBlurTempTarget || !this.glowBlurTarget;
     if (!bloomSkipped && this.emissiveTarget && this.glowBlurTempTarget && this.glowBlurTarget) {
@@ -2078,6 +2107,7 @@ export class LyricEngineGL {
       gl.blendEquation(gl.FUNC_ADD);
 
       // 1b & 1c. 2-Pass Separable 1D Gaussian Blur matching CALayer.shadowRadius = 5.0pt
+      const blurStart = beginStageMeasure('blur.glow.submit');
       const glowRadiusPt = wordSpringTuning.glowRadiusPt;
       const sigmaPt = 0.68 * glowRadiusPt;
       const stepPt = (2.4 * sigmaPt) / 14.0;
@@ -2103,6 +2133,7 @@ export class LyricEngineGL {
       gl.bindTexture(gl.TEXTURE_2D, this.glowBlurTempTarget.tex);
       gl.uniform2f(this.uGlowBlurStepUv, 0, stepUvY);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
+      endStageMeasure('blur.glow.submit', blurStart);
     }
 
     // =========================================================================
@@ -2148,10 +2179,30 @@ export class LyricEngineGL {
       );
     }
 
+    if (gpuSample) this.gpuTimer?.end(gl);
+    endStageMeasure('frame.submit', submitStart);
+    endStageMeasure('frame.cpu', frameStart);
     return {
       activeBloomCount: emissiveCount,
       bloomSkipped,
     };
+  }
+
+  private sampleFrameMetrics(nowSec: number): void {
+    if (this.lastMeasuredFrameSec !== undefined) {
+      recordStageSample('frame.interval', (nowSec - this.lastMeasuredFrameSec) * 1000, 'ms');
+    }
+    this.lastMeasuredFrameSec = nowSec;
+    if (nowSec - this.lastMemorySampleSec < 1) return;
+    this.lastMemorySampleSec = nowSec;
+    const pixels = (target: MipTarget | null) => target ? target.width * target.height : 0;
+    const rgbaTargets = pixels(this.fluidTarget) + this.fluidBlurPyr.reduce((total, target) => total + pixels(target), 0);
+    const r8Targets = pixels(this.emissiveTarget) + pixels(this.glowBlurTempTarget) + pixels(this.glowBlurTarget);
+    const gpuBytes = 4 * rgbaTargets + r8Targets + this.atlas.estimatedTextureBytes
+      + this.sourceArtBytes + this.destArtBytes + this.mainInstances.byteLength;
+    recordStageSample('memory.webglEstimated', gpuBytes, 'bytes');
+    const memory = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
+    if (memory) recordStageSample('memory.jsHeap', memory.usedJSHeapSize, 'bytes');
   }
 
   private drawGlyphInstances(

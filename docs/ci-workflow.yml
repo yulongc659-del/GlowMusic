@@ -1,0 +1,117 @@
+name: Glow Music CI
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NPM_CONFIG_AUDIT: 'false'
+  NPM_CONFIG_FUND: 'false'
+
+jobs:
+  web-node:
+    name: Web and Node
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node ios-stage/build.mjs
+      - run: npm run test:unit
+      - name: Confirm and report known regressions
+        shell: bash
+        run: |
+          set -o pipefail
+          result=0
+          npm run test:known-bugs | tee known-bugs.log || result=$?
+          {
+            echo '### Known regressions'
+            if [ "$result" != 0 ]; then
+              echo 'The suite reported an unexpected failure or an unexpected pass. See the log.'
+            fi
+            awk '/^EXPECTED FAILURE / { sub(/^EXPECTED FAILURE /, ""); print "- " $0 }' known-bugs.log
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
+
+  ios:
+    name: iOS SDK and simulator
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node ios-stage/build.mjs
+      - run: plutil -lint ios/GlowMusic.xcodeproj/project.pbxproj
+      - name: Detect an installed iOS 26 SDK
+        id: sdk
+        shell: bash
+        run: |
+          for xcode_dir in "$(xcode-select -p 2>/dev/null || true)" /Applications/Xcode*.app/Contents/Developer; do
+            [ -d "$xcode_dir" ] || continue
+            sdk_version=$(DEVELOPER_DIR="$xcode_dir" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || true)
+            case "$sdk_version" in
+              26|26.*)
+                echo "DEVELOPER_DIR=$xcode_dir" >> "$GITHUB_ENV"
+                echo 'available=true' >> "$GITHUB_OUTPUT"
+                echo "Using iOS SDK $sdk_version from $xcode_dir"
+                exit 0
+                ;;
+            esac
+          done
+          echo 'available=false' >> "$GITHUB_OUTPUT"
+          echo '::notice::iOS build and XCTest skipped because no installed Xcode exposes the iOS 26 SDK.'
+          echo 'iOS build and XCTest skipped because no installed Xcode exposes the iOS 26 SDK.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Compile the iPhoneOS app
+        if: steps.sdk.outputs.available == 'true'
+        run: |
+          xcodebuild -version
+          xcodebuild build -project ios/GlowMusic.xcodeproj -scheme GlowMusic \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/glow-device" CODE_SIGNING_ALLOWED=NO
+      - name: Find an iOS 26 iPhone simulator
+        id: simulator
+        if: steps.sdk.outputs.available == 'true'
+        shell: bash
+        run: |
+          devices=$(xcrun simctl list devices available --json)
+          simulator=$(jq -r '
+            [.devices | to_entries[] | select(.key | test("iOS-26($|-)"))
+              | .value[] | select(.isAvailable and (.name | startswith("iPhone")))]
+              | sort_by(.state != "Booted") | first | .udid // empty
+          ' <<< "$devices")
+          if [ -z "$simulator" ]; then
+            echo '::notice::Swift compiled. XCTest skipped because no iOS 26 iPhone simulator is installed.'
+            echo 'Swift compiled. XCTest skipped because no iOS 26 iPhone simulator is installed.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "id=$simulator" >> "$GITHUB_OUTPUT"
+      - name: Run isolated XCTest
+        if: steps.simulator.outputs.id != ''
+        shell: bash
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.id }}
+        run: |
+          xcodebuild test -project ios/GlowMusic.xcodeproj -scheme GlowMusic \
+            -sdk iphonesimulator -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$RUNNER_TEMP/glow-simulator" \
+            -resultBundlePath "$RUNNER_TEMP/GlowMusic.xcresult" \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 CODE_SIGNING_ALLOWED=NO
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.simulator.outputs.id != ''
+        with:
+          name: GlowMusic-xcresult
+          path: ${{ runner.temp }}/GlowMusic.xcresult
+          if-no-files-found: warn

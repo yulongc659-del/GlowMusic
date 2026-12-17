@@ -563,6 +563,9 @@ enum MetalLyricParser {
     }
 
     static func parseAuto(content: String, format: LyricFormat) -> [MetalLyricLine] {
+        let metric = StagePerformance.begin("Lyrics Parse")
+        defer { StagePerformance.end("Lyrics Parse", metric) }
+
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 

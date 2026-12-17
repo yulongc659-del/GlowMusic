@@ -1,3 +1,4 @@
+import { beginStageMeasure, endStageMeasure } from '../core/stagePerformance';
 import gaussianSrc from './shaders/gaussianBlur1D.frag.glsl?raw';
 import vertSrc from './shaders/fullscreen.vert.glsl?raw';
 
@@ -184,6 +185,20 @@ export class GlyphAtlasGL {
    * Called ONLY on track change or viewport font-size change — NEVER per frame.
    */
   public build(requests: GlyphRequest[], mobileTypography = false): void {
+    const start = beginStageMeasure('atlas.build');
+    try {
+      this.buildAtlas(requests, mobileTypography);
+    } finally {
+      endStageMeasure('atlas.build', start);
+    }
+  }
+
+  get estimatedTextureBytes(): number {
+    const texels = this.atlasWidth * this.atlasHeight;
+    return texels * this.textures.filter(Boolean).length + (this.textures[0] ? Math.ceil(texels / 3) : 0);
+  }
+
+  private buildAtlas(requests: GlyphRequest[], mobileTypography = false): void {
     const gl = this.gl;
 
     // Deduplicate requests
@@ -435,7 +450,9 @@ export class GlyphAtlasGL {
     }
 
     // 1:1 with iOS v3.0 MPSImageGaussianBlur: full-res cascaded separable Gaussian (1.75 / 3.60 / 5.80 pt)
+    const blurStart = beginStageMeasure('blur.atlas.submit');
     const [blur1, blur2, blur3] = this.bakeGaussianPyramid(sharpTex, chosenW, chosenH, atlasScale);
+    endStageMeasure('blur.atlas.submit', blurStart);
 
     gl.bindTexture(gl.TEXTURE_2D, sharpTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);

@@ -36,4 +36,3 @@ test('F18 late artwork for A cannot replace B palette', async () => {
   await Promise.resolve();
   assert.equal(effects.setPalette.mock.calls.length, calls);
 });
-
