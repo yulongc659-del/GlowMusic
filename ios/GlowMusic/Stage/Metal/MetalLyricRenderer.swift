@@ -1516,38 +1516,50 @@ final class MetalLyricRenderer {
         return nowSec >= endSec - tailAllowance
     }
 
-    /// 原版 Apple Music `SyncedLyricsManager.update()` (`0x974e3c..0x9755f0`) 提前预滚选句逻辑：
-    /// - 以本次换行自适应弹簧的提前量 (0.42s..0.64s) 预判下一句开口时刻；
-    /// - 受 `maxEndTimeOffset = 0.50s` (`0x791cb0`) 约束，仅当上一句进入最后 0.50s 收尾（或已结束/超短句已过半）时才提前启动换行滚动，
-    ///   并在两句重叠同时演唱且上一句已进入收尾窗口时无缝交接给新开口句，数学保证单调推进、绝不往回回跳。
+    /// 原版 Apple Music `SyncedLyricsManager.update()` (`0x974e3c..0x9755f0`, `maxSelectedLines = 2`) 选句逻辑：
+    /// - 快歌连唱等待整句唱完（最后 ≤ 0.06s）再换行，不抢跑截断句尾；
+    /// - 句间有气口停顿时按自适应弹簧提前量 (0.42s..0.64s) 预滚，下一句开口即到位；
+    /// - 双人对唱 2 句相邻重叠时并行保持清晰；若某句拖超长尾音（如 12s 长音叠加后续多句）导致下方已有第 2 句以上新句开唱，
+    ///   按原版 `maxSelectedLines = 2` 自动越过该拖尾句、推进到最新开唱句，彻底杜绝「上下清晰、中间已唱句模糊」的夹心现象，且全程严格单调不回跳。
     func resolveActiveLine(nowSec: Double, allowLookahead: Bool = true) -> ActiveLineSelection {
         guard !laidOut.isEmpty else { return ActiveLineSelection(index: 0, transitionGapSec: 0.20) }
 
+        var lastStarted = -1
+        var lastStartedLead = -1
+        for i in 0..<laidOut.count {
+            if nowSec >= laidOut[i].vocalStartSec {
+                lastStarted = i
+                if !laidOut[i].isBacking {
+                    lastStartedLead = i
+                }
+            }
+        }
+
         var curLead = -1
         var curBacking = -1
-        var lastStarted = -1
 
         for i in 0..<laidOut.count {
             let item = laidOut[i]
-            if nowSec >= item.vocalStartSec {
-                lastStarted = i
-                if nowSec < item.vocalEndSec {
-                    if !item.isBacking {
-                        if curLead == -1 {
-                            curLead = i
-                        } else {
-                            let prev = laidOut[curLead]
-                            if Self.isLineInTail(startSec: prev.vocalStartSec, endSec: prev.vocalEndSec, nowSec: nowSec) {
-                                curLead = i
-                            }
-                        }
-                    } else if curBacking == -1 {
+            guard nowSec >= item.vocalStartSec && nowSec < item.vocalEndSec else { continue }
+            if !item.isBacking {
+                // 对齐原版 maxSelectedLines = 2：若后续已有 >= 2 句主唱新句开唱，当前长尾拖音句已被越过，不再锁死焦点
+                if lastStartedLead >= i + 2 { continue }
+                if curLead == -1 {
+                    curLead = i
+                } else {
+                    let prev = laidOut[curLead]
+                    if Self.isLineInTail(startSec: prev.vocalStartSec, endSec: prev.vocalEndSec, nowSec: nowSec) {
+                        curLead = i
+                    }
+                }
+            } else {
+                if lastStarted >= i + 2 { continue }
+                if curBacking == -1 {
+                    curBacking = i
+                } else {
+                    let prev = laidOut[curBacking]
+                    if Self.isLineInTail(startSec: prev.vocalStartSec, endSec: prev.vocalEndSec, nowSec: nowSec) {
                         curBacking = i
-                    } else {
-                        let prev = laidOut[curBacking]
-                        if Self.isLineInTail(startSec: prev.vocalStartSec, endSec: prev.vocalEndSec, nowSec: nowSec) {
-                            curBacking = i
-                        }
                     }
                 }
             }
@@ -1558,6 +1570,8 @@ final class MetalLyricRenderer {
             currentIdx = curLead
         } else if curBacking != -1 {
             currentIdx = curBacking
+        } else if lastStartedLead != -1 {
+            currentIdx = lastStartedLead
         } else {
             currentIdx = lastStarted
         }
@@ -1583,12 +1597,23 @@ final class MetalLyricRenderer {
                 let canAdvanceFromPrev: Bool
                 if currentIdx >= 0 {
                     let prevItem = laidOut[currentIdx]
-                    gap = max(0.0, nextItem.vocalStartSec - prevItem.vocalEndSec)
-                    canAdvanceFromPrev = Self.isLineInTail(
-                        startSec: prevItem.vocalStartSec,
-                        endSec: prevItem.vocalEndSec,
-                        nowSec: nowSec
-                    )
+                    if nextIdx >= currentIdx + 2, currentIdx + 1 < laidOut.count {
+                        // 超长拖尾句下方相邻伴唱句已唱完、且更下一句即将开唱：按伴唱句收尾衔接，平滑越过拖尾句
+                        let bridgeItem = laidOut[currentIdx + 1]
+                        gap = max(0.0, nextItem.vocalStartSec - bridgeItem.vocalEndSec)
+                        canAdvanceFromPrev = Self.isLineInTail(
+                            startSec: bridgeItem.vocalStartSec,
+                            endSec: bridgeItem.vocalEndSec,
+                            nowSec: nowSec
+                        )
+                    } else {
+                        gap = max(0.0, nextItem.vocalStartSec - prevItem.vocalEndSec)
+                        canAdvanceFromPrev = Self.isLineInTail(
+                            startSec: prevItem.vocalStartSec,
+                            endSec: prevItem.vocalEndSec,
+                            nowSec: nowSec
+                        )
+                    }
                 } else {
                     gap = 0.75
                     canAdvanceFromPrev = true
@@ -2093,10 +2118,11 @@ final class MetalLyricRenderer {
                     )
                 }
 
-                // 仅对当前活跃行及下方并行演唱的重叠对唱行保持 vocalFocus 清晰；
-                // 已滚动到焦点上方的已唱行（i < activeLineIndex）立刻跟随 st.blur 同步柔焦至 3.0pt，杜绝「滚上去仍清晰、过零点几秒才突然变糊」
+                // 仅对当前活跃行及其紧邻下方并行演唱的重叠对唱行（activeLineIndex 或 activeLineIndex + 1）保持 vocalFocus 清晰；
+                // 已滚动到焦点上方的已唱行（i < activeLineIndex）与非相邻远行（i > activeLineIndex + 1）一律跟随 st.blur，
+                // 彻底杜绝「上下清晰、中间模糊」夹心现象与「滚上去延迟变糊」
                 let vocalFocus: Double
-                if i < activeLineIndex {
+                if i < activeLineIndex || i > activeLineIndex + 1 {
                     vocalFocus = 0.0
                 } else {
                     vocalFocus = smoothstep01(1.0 + (nowSec - item.vocalStartSec) / Self.vocalFocusLeadSec)

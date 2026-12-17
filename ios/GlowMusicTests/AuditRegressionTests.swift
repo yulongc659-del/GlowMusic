@@ -308,10 +308,12 @@ final class AuditRegressionTests: XCTestCase {
         let renderer = try MetalLyricRenderer(device: device, colorPixelFormat: .bgra8Unorm)
         _ = renderer.resize(cssWidth: 390, cssHeight: 844, drawableWidth: 780, drawableHeight: 1688, config: .default)
 
-        // Exact overlapping duet + fast back-to-back + gap scenario:
-        // Line 0 (0.0..2.0) & Line 1 (2.0..4.0): fast back-to-back must NOT scroll away at t=1.60 while singing!
-        // Line 2 (5.5..10.0) after 1.5s gap: SHOULD pre-scroll ahead at t=5.10!
-        // Line 3 (6.5..11.1) & Line 4 (10.7..14.0): overlapping duet must NEVER snap backward!
+        // Exact extreme scenarios combined:
+        // 0..1: fast back-to-back rap (must NOT cut off early at t=1.60)
+        // 1..2: 1.5s gap (MUST pre-scroll ahead at t=5.10)
+        // 2..4: overlapping duet (must NEVER snap backward)
+        // 5..9: 12s ultra-long sustain (15..27) overlapped by 3 consecutive lines (17..20, 20..23, 23..26) + next (26..29)
+        //       MUST supersede the sustain once line 7 starts (zero sharp-blur-blur-sharp sandwich!)
         let ttml = """
         <tt><body><div>
           <p begin="0.0s" end="2.0s"><span begin="0.0s" end="1.0s">还有拿着</span><span begin="1.0s" end="2.0s">恐怖份子</span></p>
@@ -319,26 +321,34 @@ final class AuditRegressionTests: XCTestCase {
           <p begin="5.5s" end="10.0s"><span begin="5.5s" end="7.5s">我飘向</span><span begin="7.5s" end="10.0s">北方</span></p>
           <p begin="6.5s" end="11.1s"><span begin="6.5s" end="8.5s">我梦在</span><span begin="8.5s" end="11.1s">前方</span></p>
           <p begin="10.7s" end="14.0s"><span begin="10.7s" end="12.5s">肩上沉重</span><span begin="12.5s" end="14.0s">的行囊</span></p>
+          <p begin="15.0s" end="27.0s"><span begin="15.0s" end="17.0s">有没有谁</span><span begin="17.0s" end="27.0s">救救我</span></p>
+          <p begin="17.0s" end="20.0s"><span begin="17.0s" end="18.5s">He shows</span><span begin="18.5s" end="20.0s">the way</span></p>
+          <p begin="20.0s" end="23.0s"><span begin="20.0s" end="21.5s">Dark age</span><span begin="21.5s" end="23.0s">mercy</span></p>
+          <p begin="23.0s" end="26.0s"><span begin="23.0s" end="24.5s">Father my</span><span begin="24.5s" end="26.0s">heart aches</span></p>
+          <p begin="26.0s" end="29.0s"><span begin="26.0s" end="27.5s">为什么我</span><span begin="27.5s" end="29.0s">日夜煎熬</span></p>
         </div></body></tt>
         """
         let lines = MetalLyricParser.parseTTML(ttml)
-        XCTAssertEqual(lines.count, 5)
+        XCTAssertEqual(lines.count, 10)
         renderer.setLines(lines, config: .default, manualGlowGlyphs: [:], manualGlowVersion: 0)
 
         // 1) Fast line must finish singing before advancing (at t=1.60, still 0.40s left -> stay on line 0)
         XCTAssertEqual(renderer.resolveActiveLine(nowSec: 1.60, allowLookahead: true).index, 0)
         // 2) After line 1 finishes at 4.0s, during 1.5s gap before line 2 (5.5s), pre-scroll fires at t=5.10!
         XCTAssertEqual(renderer.resolveActiveLine(nowSec: 5.10, allowLookahead: true).index, 2)
+        // 3) During 12s sustain (line 5) when line 8 ('Cause Father, my heart aches) is singing at t=24.0,
+        //    focus MUST advance to line 8 rather than staying stuck on line 5!
+        XCTAssertEqual(renderer.resolveActiveLine(nowSec: 24.0, allowLookahead: true).index, 8)
 
-        // 3) Full 20ms sweep across all 5 lines must be strictly monotonic (zero backward snaps!)
+        // 4) Full 20ms sweep across all 10 lines must be strictly monotonic (zero backward snaps!)
         var maxSeen = 0
-        for step in 0...700 {
+        for step in 0...1450 {
             let t = Double(step) * 0.02
             let idx = renderer.resolveActiveLine(nowSec: t, allowLookahead: true).index
             XCTAssertGreaterThanOrEqual(idx, maxSeen, "Backward snap at t=\(t): \(idx) < \(maxSeen)")
             maxSeen = max(maxSeen, idx)
         }
-        XCTAssertEqual(maxSeen, 4)
+        XCTAssertEqual(maxSeen, 9)
     }
 
 }

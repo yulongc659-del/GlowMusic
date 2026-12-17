@@ -1623,36 +1623,50 @@ export class LyricEngineGL {
   public resolveActiveLine(nowSec: number, allowLookahead = true): { index: number; transitionGapSec: number } {
     if (this.laidOut.length === 0) return { index: 0, transitionGapSec: 0.2 };
 
+    let lastStarted = -1;
+    let lastStartedLead = -1;
+    for (let i = 0; i < this.laidOut.length; i++) {
+      if (nowSec >= this.laidOut[i].vocalStartSec) {
+        lastStarted = i;
+        if (!this.laidOut[i].isBacking) lastStartedLead = i;
+      }
+    }
+
     let curLead = -1;
     let curBacking = -1;
-    let lastStarted = -1;
     for (let i = 0; i < this.laidOut.length; i++) {
       const item = this.laidOut[i];
-      if (nowSec >= item.vocalStartSec) {
-        lastStarted = i;
-        if (nowSec < item.vocalEndSec) {
-          if (!item.isBacking) {
-            if (curLead === -1) {
-              curLead = i;
-            } else {
-              const prev = this.laidOut[curLead];
-              if (LyricEngineGL.isLineInTail(prev.vocalStartSec, prev.vocalEndSec, nowSec)) {
-                curLead = i;
-              }
-            }
-          } else if (curBacking === -1) {
+      if (nowSec < item.vocalStartSec || nowSec >= item.vocalEndSec) continue;
+      if (!item.isBacking) {
+        if (lastStartedLead >= i + 2) continue;
+        if (curLead === -1) {
+          curLead = i;
+        } else {
+          const prev = this.laidOut[curLead];
+          if (LyricEngineGL.isLineInTail(prev.vocalStartSec, prev.vocalEndSec, nowSec)) {
+            curLead = i;
+          }
+        }
+      } else {
+        if (lastStarted >= i + 2) continue;
+        if (curBacking === -1) {
+          curBacking = i;
+        } else {
+          const prev = this.laidOut[curBacking];
+          if (LyricEngineGL.isLineInTail(prev.vocalStartSec, prev.vocalEndSec, nowSec)) {
             curBacking = i;
-          } else {
-            const prev = this.laidOut[curBacking];
-            if (LyricEngineGL.isLineInTail(prev.vocalStartSec, prev.vocalEndSec, nowSec)) {
-              curBacking = i;
-            }
           }
         }
       }
     }
 
-    const currentIdx = curLead !== -1 ? curLead : curBacking !== -1 ? curBacking : lastStarted;
+    const currentIdx = curLead !== -1
+      ? curLead
+      : curBacking !== -1
+        ? curBacking
+        : lastStartedLead !== -1
+          ? lastStartedLead
+          : lastStarted;
 
     if (allowLookahead) {
       let nextIdx = -1;
@@ -1670,13 +1684,23 @@ export class LyricEngineGL {
         let gap = 0.75;
         let canAdvanceFromPrev = true;
         if (currentIdx >= 0) {
-          const prevItem = this.laidOut[currentIdx];
-          gap = Math.max(0, nextItem.vocalStartSec - prevItem.vocalEndSec);
-          canAdvanceFromPrev = LyricEngineGL.isLineInTail(
-            prevItem.vocalStartSec,
-            prevItem.vocalEndSec,
-            nowSec
-          );
+          if (nextIdx >= currentIdx + 2 && currentIdx + 1 < this.laidOut.length) {
+            const bridgeItem = this.laidOut[currentIdx + 1];
+            gap = Math.max(0, nextItem.vocalStartSec - bridgeItem.vocalEndSec);
+            canAdvanceFromPrev = LyricEngineGL.isLineInTail(
+              bridgeItem.vocalStartSec,
+              bridgeItem.vocalEndSec,
+              nowSec
+            );
+          } else {
+            const prevItem = this.laidOut[currentIdx];
+            gap = Math.max(0, nextItem.vocalStartSec - prevItem.vocalEndSec);
+            canAdvanceFromPrev = LyricEngineGL.isLineInTail(
+              prevItem.vocalStartSec,
+              prevItem.vocalEndSec,
+              nowSec
+            );
+          }
         }
         if (canAdvanceFromPrev) {
           const spring = appleLineChangeSpring(gap, this.wordSyncedTrack);
@@ -1944,8 +1968,8 @@ export class LyricEngineGL {
 
       const linePivotX = item.isRightAligned ? backingX : leadX;
       const lineCenterY = st.y + item.height * 0.5;
-      // Keep active/below-overlapping singing lines crisp; past lines above activeLineIndex blur immediately with scroll.
-      const vocalFocus = i < activeLineIndex
+      // Keep only active line and immediately adjacent overlapping partner crisp; prevent sharp-blur-sharp sandwiches.
+      const vocalFocus = (i < activeLineIndex || i > activeLineIndex + 1)
         ? 0
         : smoothstep01(1 + (nowSec - item.vocalStartSec) / VOCAL_FOCUS_LEAD_SEC) *
           (1 - smoothstep01((nowSec - item.vocalEndSec) / VOCAL_FOCUS_RELEASE_SEC));
