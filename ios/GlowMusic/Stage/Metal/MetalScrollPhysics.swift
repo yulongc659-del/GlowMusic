@@ -48,6 +48,66 @@ final class MetalCascadeSpringScrollEngine {
         LyricFocusLevel(blurFraction: 1.00, opacity: 0.20),
     ]
 
+    /// 原版 Apple Music 换行自适应弹簧参数（0x98b858 + 0x905f60 + 0x918a00）
+    struct AppleLineChangeSpring: Equatable {
+        let stiffness: Double
+        let damping: Double
+        let response: Double
+        let dampingRatio: Double
+        let leadSec: Double
+    }
+
+    /// 1:1 复刻 Apple Music iOS 26.1 换行弹簧与提前预滚窗口：
+    /// - 逐字歌词 (TTML/YRC, 0x98b858)：按句间距 gap ∈ [0.20, 0.75] 线性插值
+    ///   dampingRatio: 0.90 → 0.78, response: 0.48s → 0.75s, k = (2π/response)², c = 2ζ√k
+    /// - 行级歌词 (LRC, 0x918a00)：mass = 1, stiffness = 100, damping = 18 (ζ = 0.90)
+    /// - 默认参数 (175 / 26.2) 时精准等于原版数值；用户手动调节刚度/阻尼滑块时按比例响应
+    static func appleLineChangeSpring(
+        gapSec: Double,
+        isWordSynced: Bool,
+        config: EngineConfigModel = .default
+    ) -> AppleLineChangeSpring {
+        let safeGap = gapSec.isFinite ? max(0.0, gapSec) : 0.75
+        let baseK: Double
+        let baseZeta: Double
+        let baseResponse: Double
+        let baseLead: Double
+
+        if isWordSynced {
+            let u: Double = safeGap < 0.20 ? 0.0 : min(1.0, max(0.0, (min(safeGap, 0.75) - 0.20) / 0.55))
+            baseZeta = 0.78 + (1.0 - u) * 0.12
+            baseResponse = 0.48 + u * 0.27
+            let omega = (2.0 * .pi) / baseResponse
+            baseK = omega * omega
+            // 提前预滚量与弹簧视觉到位时间同步（紧句 0.42s，宽句 0.64s），让下一句开口瞬间稳稳落位
+            baseLead = 0.42 + u * 0.22
+        } else {
+            baseK = 100.0
+            baseZeta = 18.0 / (2.0 * sqrt(100.0)) // 0.90
+            baseResponse = (2.0 * .pi) / sqrt(100.0)
+            baseLead = 0.48
+        }
+
+        let defaultK = 175.0
+        let defaultZeta = 26.2 / (2.0 * sqrt(defaultK))
+        let userK = max(1.0, config.springStiffness)
+        let userZeta = max(0.2, config.springDamping / (2.0 * sqrt(userK)))
+        let kScale = min(2.2, max(0.35, userK / defaultK))
+        let zetaScale = min(1.4, max(0.55, userZeta / defaultZeta))
+
+        let finalK = baseK * kScale
+        let finalZeta = min(1.15, max(0.55, baseZeta * zetaScale))
+        let finalC = 2.0 * finalZeta * sqrt(finalK)
+        let finalResponse = (2.0 * .pi) / sqrt(finalK)
+        return AppleLineChangeSpring(
+            stiffness: finalK,
+            damping: finalC,
+            response: finalResponse,
+            dampingRatio: finalZeta,
+            leadSec: baseLead
+        )
+    }
+
     /// 在默认 maxDofBlurPx = 5.5 时精准映射到 Apple Music 4.0pt 封顶，并按用户设置同比缩放
     static func maxAppleBlurPt(config: EngineConfigModel) -> Double {
         4.0 * max(0.0, config.maxDofBlurPx) / 5.5
@@ -77,6 +137,9 @@ final class MetalCascadeSpringScrollEngine {
     /// 点按歌词跳转专属弹簧模式：对齐 Apple Music `Specs.tapSpringTimingParameters()` (mass=2, stiffness=260, damping=50)
     private var isTapTransition: Bool = false
     private var tapTransitionTargetLine: Int = -1
+    /// 当前换行过渡使用的原版自适应弹簧（在 anchorChanged 时按句间距 gap 刷新）
+    private var activeTransitionK: Double = 171.34
+    private var activeTransitionC: Double = 23.56
 
     private(set) var isBrowsing: Bool = false
     private(set) var isScrubbing: Bool = false
@@ -323,7 +386,9 @@ final class MetalCascadeSpringScrollEngine {
         config: EngineConfigModel,
         interludeFocus: MetalInterludeScrollFocus?,
         visibleTopY: Double? = nil,
-        visibleBottomY: Double? = nil
+        visibleBottomY: Double? = nil,
+        transitionGapSec: Double? = nil,
+        isWordSynced: Bool = true
     ) {
         let previousGapPx = interludeGapPx
         interludeGapPx = interludeFocus?.gapPx ?? 0
@@ -404,8 +469,17 @@ final class MetalCascadeSpringScrollEngine {
         }
 
         let cascadeDelaySec = config.lineCascadeDelayMs * 0.001
-        let k = config.springStiffness
-        let c = config.springDamping
+        if !isBrowsing && anchorChanged {
+            let adaptive = Self.appleLineChangeSpring(
+                gapSec: transitionGapSec ?? 0.20,
+                isWordSynced: isWordSynced,
+                config: config
+            )
+            activeTransitionK = adaptive.stiffness
+            activeTransitionC = adaptive.damping
+        }
+        let k = activeTransitionK
+        let c = activeTransitionC
 
         // 原版 Apple Music 双向非对称级联波浪与屏幕外瞬跳（0x98e6b0 / 0x9952fc）：
         // - 按目标行在屏幕上的真实位移方向判定上下滚动（即使刚从自由滑词态退出也绝不判反）

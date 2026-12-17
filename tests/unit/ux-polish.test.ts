@@ -2,8 +2,25 @@
 import assert from 'node:assert/strict';
 import { test, vi } from 'vitest';
 import { DEFAULT_ENGINE_CONFIG } from '../../src/core/config';
-import { CascadeSpringScrollEngine, dofLevelFromBlurPt, maxAppleBlurPt } from '../../src/core/engine/physics';
+import { appleLineChangeSpring, CascadeSpringScrollEngine, dofLevelFromBlurPt, maxAppleBlurPt } from '../../src/core/engine/physics';
 import { track, snapshot, mount } from '../support/webview-stage';
+
+test('Apple Music adaptive line-change spring matches iOS 26.1 gap curve (0x98b858 / 0x918a00)', () => {
+  const tight = appleLineChangeSpring(0.10, true, DEFAULT_ENGINE_CONFIG);
+  assert.ok(Math.abs(tight.dampingRatio - 0.90) < 1e-6);
+  assert.ok(Math.abs(tight.response - 0.48) < 1e-6);
+  assert.ok(Math.abs(tight.leadSec - 0.42) < 1e-6);
+
+  const wide = appleLineChangeSpring(0.90, true, DEFAULT_ENGINE_CONFIG);
+  assert.ok(Math.abs(wide.dampingRatio - 0.78) < 1e-6);
+  assert.ok(Math.abs(wide.response - 0.75) < 1e-6);
+  assert.ok(Math.abs(wide.leadSec - 0.64) < 1e-6);
+
+  const lrc = appleLineChangeSpring(0.50, false, DEFAULT_ENGINE_CONFIG);
+  assert.ok(Math.abs(lrc.stiffness - 100.0) < 1e-6);
+  assert.ok(Math.abs(lrc.damping - 18.0) < 1e-6);
+  assert.equal(DEFAULT_ENGINE_CONFIG.lineCascadeDelayMs, 50);
+});
 
 test('Apple Music DOF blur curve maps 0 / 2 / 3 / 4 pt cleanly onto pure Gaussian levels', () => {
   assert.ok(Math.abs(maxAppleBlurPt(DEFAULT_ENGINE_CONFIG) - 4.0) < 1e-9);

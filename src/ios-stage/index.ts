@@ -161,13 +161,15 @@ function mountStage(canvas: HTMLCanvasElement, status: HTMLParagraphElement): vo
     lastFrameMs = nowMs;
     const elapsedPerfSec = nowMs * 0.001;
     const nowSec = clock.getTime(nowMs);
-    const activeLineIndex = renderer.findActiveLineIndex(nowSec);
+    const selection = renderer.resolveActiveLine(nowSec, clock.isPlaying());
+    const activeLineIndex = selection.index;
     // Start scrolling to the tapped line while the native playback clock catches up.
     if (pendingTap && nowMs >= pendingTap.expiresAtMs) pendingTap = undefined;
     const layout = pendingTap ? undefined : renderer.getPlaybackLayout(nowSec);
     scroll.step(
       dtSec, elapsedPerfSec, pendingTap?.lineIndex ?? activeLineIndex,
       layout?.lineYs ?? renderer.getLineDocYs(), config, layout?.focus,
+      selection.transitionGapSec, renderer.isWordSyncedTrack(),
     );
     renderer.renderFrame({ nowSec, elapsedPerfSec, dtSec, activeLineIndex, scrollEngine: scroll, config, manualGlowGlyphs });
     publishBrowsing();

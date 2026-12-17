@@ -46,7 +46,8 @@ struct EngineConfig: Codable, Equatable {
 
     var springStiffness: Double = 175.0
     var springDamping: Double = 26.2
-    var lineCascadeDelayMs: Double = 22.0
+    // 对齐 Apple Music Specs.lineDelay = 0.05s (0x917b54)，配合原版提前预滚呈现丝滑逐行波浪
+    var lineCascadeDelayMs: Double = 50.0
 
     var maxDofBlurPx: Double = 5.5
     var scrimStrength: Double = 0.22

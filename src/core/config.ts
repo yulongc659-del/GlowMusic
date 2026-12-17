@@ -122,8 +122,8 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   bloomTintMix: 0.0,
 
   springStiffness: 175,
-  springDamping: 26.2, // zeta = 0.99 (critically damped, zero bounce)
-  lineCascadeDelayMs: 22,
+  springDamping: 26.2, // zeta = 0.99 (base scale; Apple adaptive line spring uses 0.90..0.78)
+  lineCascadeDelayMs: 50,
 
   maxDofBlurPx: 5.5,
   scrimStrength: 0.22,

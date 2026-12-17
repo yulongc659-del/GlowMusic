@@ -851,7 +851,8 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         }
 
         let nowSec = clock.getTime(nowSec: nowPerfSec)
-        let activeLineIndex = r.findActiveLineIndex(nowSec: nowSec)
+        let selection = r.resolveActiveLine(nowSec: nowSec, allowLookahead: clock.isPlaying && !scroll.isScrubbing)
+        let activeLineIndex = selection.index
         if let tap = pendingTap {
             let tappedFinished = tap.lineIndex < lines.count
                 && activeLineIndex > tap.lineIndex
@@ -876,7 +877,9 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             config: config,
             interludeFocus: layout?.focus,
             visibleTopY: topInsetPx,
-            visibleBottomY: max(topInsetPx + 80.0, currentViewHeight - displayedBottomInsetPx)
+            visibleBottomY: max(topInsetPx + 80.0, currentViewHeight - displayedBottomInsetPx),
+            transitionGapSec: selection.transitionGapSec,
+            isWordSynced: r.isWordSyncedTrack
         )
 
         r.renderFrame(

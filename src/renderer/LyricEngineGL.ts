@@ -25,7 +25,7 @@ import {
   sampleWordSpringGlyph,
   type WordSpringTiming,
 } from '../core/engine/wordSpring';
-import { dofLevelFromBlurPt, type CascadeSpringScrollEngine, type InterludeScrollFocus, type LineSpringState } from '../core/engine/physics';
+import { appleLineChangeSpring, dofLevelFromBlurPt, type CascadeSpringScrollEngine, type InterludeScrollFocus, type LineSpringState } from '../core/engine/physics';
 import type { ManualGlowGlyphs } from '../core/lyrics/manualGlow';
 import type { ExtractedPalette, LyricLine, LyricSyllable, RGBColor } from '../core/lyrics/types';
 import { getGlyphFont, GlyphAtlasGL, type GlyphMetric, type GlyphRequest } from './GlyphAtlasGL';
@@ -720,6 +720,7 @@ export class LyricEngineGL {
 
   private lines: LyricLine[] = [];
   private laidOut: LaidOutLine[] = [];
+  private wordSyncedTrack = false;
   private interludes: Interlude[] = [];
   private lineDocYs: number[] = [];
   private readonly interludeLineYs: number[] = [];
@@ -1554,6 +1555,7 @@ export class LyricEngineGL {
     }
 
     this.laidOut = results;
+    this.wordSyncedTrack = results.some((item) => item.syllables.length > 1);
     this.interludes = interludes;
     this.lineDocYs = docYs;
     this.interludeLineYs.length = docYs.length;
@@ -1608,36 +1610,74 @@ export class LyricEngineGL {
     return -1;
   }
 
-  public findActiveLineIndex(nowSec: number): number {
-    if (this.laidOut.length === 0) return 0;
+  public isWordSyncedTrack(): boolean {
+    return this.wordSyncedTrack;
+  }
 
-    let activeBacking = -1;
-    let nearbyLead = -1;
-    let nearbyLine = -1;
+  public resolveActiveLine(nowSec: number, allowLookahead = true): { index: number; transitionGapSec: number } {
+    if (this.laidOut.length === 0) return { index: 0, transitionGapSec: 0.2 };
+
+    let curLead = -1;
+    let curBacking = -1;
+    let lastStarted = -1;
     for (let i = 0; i < this.laidOut.length; i++) {
       const item = this.laidOut[i];
-      // Hold the scroll on the first singing lead during an overlap.
-      if (nowSec >= item.vocalStartSec && nowSec < item.vocalEndSec) {
-        if (!item.isBacking) return i;
-        if (activeBacking === -1) activeBacking = i;
-      }
-      if (nowSec >= item.vocalStartSec - VOCAL_FOCUS_LEAD_SEC && nowSec <= item.vocalEndSec + 0.18) {
-        nearbyLine = i;
-        if (!item.isBacking) nearbyLead = i;
+      if (nowSec >= item.vocalStartSec) {
+        lastStarted = i;
+        if (nowSec < item.vocalEndSec) {
+          if (!item.isBacking) {
+            if (curLead === -1) curLead = i;
+          } else if (curBacking === -1) {
+            curBacking = i;
+          }
+        }
       }
     }
-    if (activeBacking !== -1) return activeBacking;
-    if (nearbyLead !== -1) return nearbyLead;
-    if (nearbyLine !== -1) return nearbyLine;
 
-    for (let i = 0; i < this.laidOut.length; i++) {
-      const untilStart = this.laidOut[i].vocalStartSec - nowSec;
-      if (untilStart > 0) {
-        if (untilStart < 0.45) return i;
-        return Math.max(0, i - 1);
+    const currentIdx = curLead !== -1 ? curLead : curBacking !== -1 ? curBacking : lastStarted;
+
+    if (allowLookahead) {
+      let nextIdx = -1;
+      for (let j = Math.max(0, currentIdx + 1); j < this.laidOut.length; j++) {
+        if (this.laidOut[j].vocalStartSec > nowSec) {
+          if (!this.laidOut[j].isBacking) {
+            nextIdx = j;
+            break;
+          }
+          if (nextIdx === -1) nextIdx = j;
+        }
+      }
+      if (nextIdx !== -1) {
+        const nextItem = this.laidOut[nextIdx];
+        let gap = 0.75;
+        let canAdvanceFromPrev = true;
+        if (currentIdx >= 0) {
+          const prevItem = this.laidOut[currentIdx];
+          gap = Math.max(0, nextItem.vocalStartSec - prevItem.vocalEndSec);
+          const prevDur = Math.max(0.05, prevItem.vocalEndSec - prevItem.vocalStartSec);
+          const tailAllowance = Math.min(0.5, prevDur * 0.45);
+          canAdvanceFromPrev = nowSec >= prevItem.vocalEndSec - tailAllowance;
+        }
+        if (canAdvanceFromPrev) {
+          const spring = appleLineChangeSpring(gap, this.wordSyncedTrack);
+          if (nowSec + spring.leadSec >= nextItem.vocalStartSec) {
+            return { index: nextIdx, transitionGapSec: gap };
+          }
+        }
       }
     }
-    return this.laidOut.length - 1;
+
+    if (currentIdx >= 0) {
+      const prevGap = currentIdx > 0
+        ? Math.max(0, this.laidOut[currentIdx].vocalStartSec - this.laidOut[currentIdx - 1].vocalEndSec)
+        : 0.75;
+      return { index: currentIdx, transitionGapSec: prevGap };
+    }
+    return { index: 0, transitionGapSec: 0.75 };
+  }
+
+  public findActiveLineIndex(nowSec: number, allowLookahead = true): number {
+    return this.resolveActiveLine(nowSec, allowLookahead).index;
   }
 
   private pushInstance(

@@ -22,6 +22,63 @@ export function maxAppleBlurPt(config: EngineConfig): number {
   return (4.0 * Math.max(0, config.maxDofBlurPx)) / 5.5;
 }
 
+export interface AppleLineChangeSpring {
+  stiffness: number;
+  damping: number;
+  response: number;
+  dampingRatio: number;
+  leadSec: number;
+}
+
+/**
+ * 1:1 Apple Music iOS 26.1 adaptive line-change spring (0x98b858 + 0x905f60 + 0x918a00):
+ * - Word-synced (TTML/YRC): gap in [0.20, 0.75] interpolates zeta 0.90->0.78, response 0.48s->0.75s.
+ * - Line-synced (LRC): mass=1, stiffness=100, damping=18 (zeta=0.90).
+ */
+export function appleLineChangeSpring(
+  gapSec: number,
+  isWordSynced: boolean,
+  config?: Pick<EngineConfig, 'springStiffness' | 'springDamping'>
+): AppleLineChangeSpring {
+  const safeGap = Number.isFinite(gapSec) ? Math.max(0, gapSec) : 0.75;
+  let baseK: number;
+  let baseZeta: number;
+  let baseResponse: number;
+  let baseLead: number;
+
+  if (isWordSynced) {
+    const u = safeGap < 0.2 ? 0 : Math.min(1, Math.max(0, (Math.min(safeGap, 0.75) - 0.2) / 0.55));
+    baseZeta = 0.78 + (1 - u) * 0.12;
+    baseResponse = 0.48 + u * 0.27;
+    const omega = (2 * Math.PI) / baseResponse;
+    baseK = omega * omega;
+    baseLead = 0.42 + u * 0.22;
+  } else {
+    baseK = 100;
+    baseZeta = 18 / (2 * Math.sqrt(100));
+    baseResponse = (2 * Math.PI) / Math.sqrt(100);
+    baseLead = 0.48;
+  }
+
+  const defaultK = 175;
+  const defaultZeta = 26.2 / (2 * Math.sqrt(defaultK));
+  const userK = Math.max(1, config?.springStiffness ?? defaultK);
+  const userZeta = Math.max(0.2, (config?.springDamping ?? 26.2) / (2 * Math.sqrt(userK)));
+  const kScale = Math.min(2.2, Math.max(0.35, userK / defaultK));
+  const zetaScale = Math.min(1.4, Math.max(0.55, userZeta / defaultZeta));
+
+  const finalK = baseK * kScale;
+  const finalZeta = Math.min(1.15, Math.max(0.55, baseZeta * zetaScale));
+  const finalC = 2 * finalZeta * Math.sqrt(finalK);
+  return {
+    stiffness: finalK,
+    damping: finalC,
+    response: (2 * Math.PI) / Math.sqrt(finalK),
+    dampingRatio: finalZeta,
+    leadSec: baseLead,
+  };
+}
+
 export function dofLevelFromBlurPt(blurPt: number): number {
   if (!Number.isFinite(blurPt) || blurPt <= 0) return 0;
   if (blurPt <= 2.0) return blurPt * 0.5;
@@ -59,6 +116,8 @@ export class CascadeSpringScrollEngine {
   private activeLineIndex = 0;
   private lastAnchorLineIndex = -1;
   private focusInitialized = false;
+  private activeTransitionK = 171.34;
+  private activeTransitionC = 23.56;
 
   private browsing = false;
   private browseOffsetY = 0;
@@ -168,7 +227,9 @@ export class CascadeSpringScrollEngine {
     activeLineIndex: number,
     lineLayoutYs: number[],
     config: EngineConfig,
-    interludeFocus?: InterludeScrollFocus
+    interludeFocus?: InterludeScrollFocus,
+    transitionGapSec?: number,
+    isWordSynced = true
   ): void {
     const previousGapPx = this.interludeGapPx;
     this.interludeGapPx = interludeFocus?.gapPx ?? 0;
@@ -199,8 +260,34 @@ export class CascadeSpringScrollEngine {
     }
 
     const cascadeDelaySec = config.lineCascadeDelayMs * 0.001;
-    const k = config.springStiffness;
-    const c = config.springDamping;
+    let scrollDeltaY = 0;
+    let firstVisibleIdx = safeActive;
+    let lastVisibleIdx = safeActive;
+    if (!this.browsing && anchorChanged) {
+      const adaptive = appleLineChangeSpring(transitionGapSec ?? 0.2, isWordSynced, config);
+      this.activeTransitionK = adaptive.stiffness;
+      this.activeTransitionC = adaptive.damping;
+      const targetDesiredY = lineLayoutYs[safeActive] - focusedScrollY;
+      const rawDeltaY = this.states[safeActive].y - targetDesiredY;
+      scrollDeltaY = Math.abs(rawDeltaY) < 1 ? 0 : rawDeltaY;
+      let foundVisible = false;
+      for (let idx = 0; idx < this.states.length; idx++) {
+        const sy = this.states[idx].y;
+        if (sy >= -36 && sy <= this.viewportHeight + 36) {
+          if (!foundVisible) {
+            firstVisibleIdx = idx;
+            foundVisible = true;
+          }
+          lastVisibleIdx = idx;
+        }
+      }
+      if (!foundVisible) {
+        firstVisibleIdx = safeActive;
+        lastVisibleIdx = safeActive;
+      }
+    }
+    const k = this.activeTransitionK;
+    const c = this.activeTransitionC;
 
     for (let i = 0; i < this.states.length; i++) {
       const st = this.states[i];
@@ -216,8 +303,16 @@ export class CascadeSpringScrollEngine {
         st.delayedTargetY = desiredY;
         st.activateAtSec = nowPerfSec;
       } else if (anchorChanged) {
-        const dist = Math.abs(i - safeActive);
-        st.activateAtSec = nowPerfSec + Math.min(dist, 9) * cascadeDelaySec;
+        if (scrollDeltaY < 0) {
+          const revRank = Math.max(0, lastVisibleIdx - i);
+          const revOrder = Math.max(0, revRank - 1);
+          st.activateAtSec = nowPerfSec + Math.min(revOrder, 10) * (cascadeDelaySec * 0.5);
+        } else {
+          const anchorStart = Math.max(firstVisibleIdx, safeActive - 1);
+          const rank = Math.max(0, i - anchorStart);
+          const order = Math.max(0, rank - 1);
+          st.activateAtSec = nowPerfSec + Math.min(order, 9) * cascadeDelaySec;
+        }
       }
 
       if (nowPerfSec >= st.activateAtSec) {

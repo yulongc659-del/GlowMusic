@@ -480,9 +480,19 @@ export const PhoneStage = React.memo(
           let bloomInfo = { activeBloomCount: 0, bloomSkipped: true };
 
           if (engine) {
-            activeLineIndex = engine.findActiveLineIndex(lyricSec);
+            const selection = engine.resolveActiveLine(lyricSec, clock.isPlaying());
+            activeLineIndex = selection.index;
             const playbackLayout = engine.getPlaybackLayout(lyricSec);
-            scrollEngine.step(dtSec, elapsedSec, activeLineIndex, playbackLayout.lineYs, cfg, playbackLayout.focus);
+            scrollEngine.step(
+              dtSec,
+              elapsedSec,
+              activeLineIndex,
+              playbackLayout.lineYs,
+              cfg,
+              playbackLayout.focus,
+              selection.transitionGapSec,
+              engine.isWordSyncedTrack()
+            );
             bloomInfo = engine.renderFrame({
               nowSec: lyricSec,
               elapsedPerfSec: elapsedSec,

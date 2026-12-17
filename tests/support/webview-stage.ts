@@ -18,6 +18,8 @@ vi.mock('../../src/renderer/LyricEngineGL', () => ({
     getTotalContentHeight = () => 600;
     getPlaybackLayout = () => ({ lineYs: this.getLineDocYs() });
     findActiveLineIndex = () => 0;
+    resolveActiveLine = () => ({ index: 0, transitionGapSec: 0.2 });
+    isWordSyncedTrack = () => true;
     hitTestLine = () => 0;
     setLines = effects.setLines;
     setPalette = effects.setPalette;

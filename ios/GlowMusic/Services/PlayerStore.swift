@@ -1963,6 +1963,15 @@ final class PlayerStore {
                     persistEngineConfig()
                 }
             }
+            // v3.2 一次性升级：对齐 Apple Music Specs.lineDelay = 50ms（若用户未手动改动旧默认 22ms，自动升级至 50ms）
+            let lineDelayV32Key = "glowmusic.appleLineDelay50MigratedV32.v1"
+            if !defaults.bool(forKey: lineDelayV32Key) {
+                defaults.set(true, forKey: lineDelayV32Key)
+                if abs(engineConfig.lineCascadeDelayMs - 22.0) < 0.5 {
+                    engineConfig.lineCascadeDelayMs = EngineConfig.default.lineCascadeDelayMs
+                    persistEngineConfig()
+                }
+            }
         }
         lyricOffsetSec = defaults.double(forKey: offsetKey)
         if defaults.object(forKey: translationKey) != nil {

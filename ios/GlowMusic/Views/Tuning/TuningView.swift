@@ -257,7 +257,7 @@ struct TuningView: View {
                     tuningSlider(
                         title: "行级联延迟",
                         value: $player.engineConfig.lineCascadeDelayMs,
-                        range: 0...50,
+                        range: 0...80,
                         format: "%.0f ms"
                     )
                     tuningSlider(

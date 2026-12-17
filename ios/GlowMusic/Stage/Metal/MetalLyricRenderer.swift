@@ -355,6 +355,12 @@ final class MetalLyricRenderer {
     private(set) var lines: [MetalLyricLine] = []
     private var laidOut: [LaidOutLine] = []
     private var interludes: [Interlude] = []
+    struct ActiveLineSelection: Equatable {
+        let index: Int
+        let transitionGapSec: Double
+    }
+
+    private(set) var isWordSyncedTrack: Bool = false
     private(set) var lineDocYs: [Double] = []
     private var interludeLineYs: [Double] = []
     private var layoutTimeSec: Double = .nan
@@ -1397,6 +1403,7 @@ final class MetalLyricRenderer {
         }
 
         laidOut = results
+        isWordSyncedTrack = results.contains { $0.syllables.count > 1 }
         interludes = newInterludes
         lineDocYs = docYs
         interludeLineYs = Array(repeating: 0, count: docYs.count)
@@ -1501,35 +1508,94 @@ final class MetalLyricRenderer {
         return cachedPlaybackLayout
     }
 
-    func findActiveLineIndex(nowSec: Double) -> Int {
-        guard !laidOut.isEmpty else { return 0 }
-        var activeBacking = -1
-        var nearbyLead = -1
-        var nearbyLine = -1
+    /// 原版 Apple Music `SyncedLyricsManager.update()` (`0x974e3c..0x9755f0`) 提前预滚选句逻辑：
+    /// - 以本次换行自适应弹簧的提前量 (0.42s..0.64s) 预判下一句开口时刻；
+    /// - 受 `maxEndTimeOffset = 0.50s` (`0x791cb0`) 约束，仅当上一句进入最后 0.50s 收尾（或已结束/超短句已过半）时才提前启动换行滚动，
+    ///   让下一句在真正开口瞬间稳稳落到焦点位，同时上一句尾音借助 `vocalFocus` 并行完成最后半秒扫光收尾，彻底消除「慢一拍」。
+    func resolveActiveLine(nowSec: Double, allowLookahead: Bool = true) -> ActiveLineSelection {
+        guard !laidOut.isEmpty else { return ActiveLineSelection(index: 0, transitionGapSec: 0.20) }
+
+        var curLead = -1
+        var curBacking = -1
+        var lastStarted = -1
 
         for i in 0..<laidOut.count {
             let item = laidOut[i]
-            if nowSec >= item.vocalStartSec && nowSec < item.vocalEndSec {
-                if !item.isBacking { return i }
-                if activeBacking == -1 { activeBacking = i }
-            }
-            if nowSec >= item.vocalStartSec - Self.vocalFocusLeadSec && nowSec <= item.vocalEndSec + 0.18 {
-                nearbyLine = i
-                if !item.isBacking { nearbyLead = i }
+            if nowSec >= item.vocalStartSec {
+                lastStarted = i
+                if nowSec < item.vocalEndSec {
+                    if !item.isBacking {
+                        if curLead == -1 { curLead = i }
+                    } else if curBacking == -1 {
+                        curBacking = i
+                    }
+                }
             }
         }
-        if activeBacking != -1 { return activeBacking }
-        if nearbyLead != -1 { return nearbyLead }
-        if nearbyLine != -1 { return nearbyLine }
 
-        for i in 0..<laidOut.count {
-            let untilStart = laidOut[i].vocalStartSec - nowSec
-            if untilStart > 0 {
-                if untilStart < 0.45 { return i }
-                return max(0, i - 1)
+        let currentIdx: Int
+        if curLead != -1 {
+            currentIdx = curLead
+        } else if curBacking != -1 {
+            currentIdx = curBacking
+        } else {
+            currentIdx = lastStarted
+        }
+
+        if allowLookahead {
+            let searchStart = max(0, currentIdx + 1)
+            var nextIdx = -1
+            for j in searchStart..<laidOut.count {
+                if laidOut[j].vocalStartSec > nowSec {
+                    if !laidOut[j].isBacking {
+                        nextIdx = j
+                        break
+                    }
+                    if nextIdx == -1 {
+                        nextIdx = j
+                    }
+                }
+            }
+
+            if nextIdx != -1 {
+                let nextItem = laidOut[nextIdx]
+                let gap: Double
+                let canAdvanceFromPrev: Bool
+                if currentIdx >= 0 {
+                    let prevItem = laidOut[currentIdx]
+                    gap = max(0.0, nextItem.vocalStartSec - prevItem.vocalEndSec)
+                    let prevDur = max(0.05, prevItem.vocalEndSec - prevItem.vocalStartSec)
+                    // Apple `maxEndTimeOffset = 0.50s` (0x791cb0)，对超短句额外保护至少唱完 55%
+                    let tailAllowance = min(0.50, prevDur * 0.45)
+                    canAdvanceFromPrev = nowSec >= prevItem.vocalEndSec - tailAllowance
+                } else {
+                    gap = 0.75
+                    canAdvanceFromPrev = true
+                }
+
+                if canAdvanceFromPrev {
+                    let spring = MetalCascadeSpringScrollEngine.appleLineChangeSpring(
+                        gapSec: gap,
+                        isWordSynced: isWordSyncedTrack
+                    )
+                    if nowSec + spring.leadSec >= nextItem.vocalStartSec {
+                        return ActiveLineSelection(index: nextIdx, transitionGapSec: gap)
+                    }
+                }
             }
         }
-        return laidOut.count - 1
+
+        if currentIdx >= 0 {
+            let prevGap: Double = currentIdx > 0
+                ? max(0.0, laidOut[currentIdx].vocalStartSec - laidOut[currentIdx - 1].vocalEndSec)
+                : 0.75
+            return ActiveLineSelection(index: currentIdx, transitionGapSec: prevGap)
+        }
+        return ActiveLineSelection(index: 0, transitionGapSec: 0.75)
+    }
+
+    func findActiveLineIndex(nowSec: Double, allowLookahead: Bool = true) -> Int {
+        resolveActiveLine(nowSec: nowSec, allowLookahead: allowLookahead).index
     }
 
     func hitTestLine(y: Double, x: Double?, springStates: [MetalLineSpringState]) -> Int {

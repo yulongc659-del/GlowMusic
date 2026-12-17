@@ -282,6 +282,24 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertLessThan(pausedSample.mid, 0.01)
     }
 
+    func testAppleMusicAdaptiveLineChangeSpring() {
+        XCTAssertEqual(EngineConfigModel.default.lineCascadeDelayMs, 50.0, accuracy: 1e-9)
+
+        let tight = MetalCascadeSpringScrollEngine.appleLineChangeSpring(gapSec: 0.10, isWordSynced: true, config: .default)
+        XCTAssertEqual(tight.dampingRatio, 0.90, accuracy: 1e-6)
+        XCTAssertEqual(tight.response, 0.48, accuracy: 1e-6)
+        XCTAssertEqual(tight.leadSec, 0.42, accuracy: 1e-6)
+
+        let wide = MetalCascadeSpringScrollEngine.appleLineChangeSpring(gapSec: 0.90, isWordSynced: true, config: .default)
+        XCTAssertEqual(wide.dampingRatio, 0.78, accuracy: 1e-6)
+        XCTAssertEqual(wide.response, 0.75, accuracy: 1e-6)
+        XCTAssertEqual(wide.leadSec, 0.64, accuracy: 1e-6)
+
+        let lrc = MetalCascadeSpringScrollEngine.appleLineChangeSpring(gapSec: 0.50, isWordSynced: false, config: .default)
+        XCTAssertEqual(lrc.stiffness, 100.0, accuracy: 1e-6)
+        XCTAssertEqual(lrc.damping, 18.0, accuracy: 1e-6)
+    }
+
 }
 
 private enum SystemPlaybackBoundary: String {
