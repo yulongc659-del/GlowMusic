@@ -140,6 +140,32 @@ struct GlassCapsuleActionButton: View {
     }
 }
 
+/// 滚动列表行内轻量化圆形图标按钮（零 `.glassEffect` 离屏背景回读，避免列表滑动与底栏变形动画掉帧）
+struct ListRowCircleIconButton: View {
+    let systemImage: String
+    var size: CGFloat = 34
+    var iconFont: Font = .system(size: 13, weight: .semibold)
+    var foreground: Color = .secondary
+    var isActive: Bool = false
+    var activeTint: Color = Color.accentColor.opacity(0.16)
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(iconFont)
+                .foregroundStyle(foreground)
+                .frame(width: size, height: size)
+                .background(
+                    Circle()
+                        .fill(isActive ? activeTint : Color(.secondarySystemFill))
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(AppleMusicPressScaleStyle())
+    }
+}
+
 struct GlassFilterChip: View {
     let title: String
     let isSelected: Bool
@@ -153,22 +179,20 @@ struct GlassFilterChip: View {
                 .foregroundStyle(isSelected ? .white : .primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
+                .background(
+                    Capsule()
+                        .fill(isSelected ? activeTint : Color(.secondarySystemFill))
+                )
+                .overlay {
+                    if !isSelected {
+                        Capsule()
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.65)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .glassEffect(
-            isSelected
-                ? .regular.tint(activeTint).interactive()
-                : .clear.interactive(),
-            in: .capsule
-        )
-        .overlay {
-            if !isSelected {
-                Capsule()
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                    .allowsHitTesting(false)
-            }
-        }
+        .buttonStyle(AppleMusicPressScaleStyle())
     }
 }
 

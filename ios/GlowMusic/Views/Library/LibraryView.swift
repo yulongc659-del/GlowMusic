@@ -363,13 +363,13 @@ struct LibraryTrackListView: View {
                                 .buttonStyle(.plain)
 
                                 let fav = library.isFavorite(track)
-                                GlassCircleIconButton(
+                                ListRowCircleIconButton(
                                     systemImage: fav ? "star.fill" : "star",
                                     size: 34,
                                     iconFont: .system(size: 13, weight: .semibold),
                                     foreground: fav ? Color.accentColor : .secondary,
                                     isActive: fav,
-                                    activeTint: Color.accentColor.opacity(0.18)
+                                    activeTint: Color.accentColor.opacity(0.16)
                                 ) {
                                     library.toggleFavorite(track)
                                 }

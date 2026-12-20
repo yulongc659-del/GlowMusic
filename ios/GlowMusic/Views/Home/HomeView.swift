@@ -37,7 +37,7 @@ struct HomeView: View {
                 .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
+                LazyHStack(spacing: 14) {
                     ForEach(Array(library.recent.prefix(12))) { track in
                         Button {
                             player.playTrack(track, inQueue: library.recent, openFullPlayer: true)
@@ -139,7 +139,7 @@ struct HomeView: View {
 
             if let items = shelf.items, !items.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
+                    LazyHStack(spacing: 14) {
                         ForEach(items) { card in
                             NavigationLink(value: card) {
                                 VStack(alignment: .leading, spacing: 7) {
@@ -196,13 +196,13 @@ struct HomeView: View {
                             .buttonStyle(.plain)
 
                             let fav = library.isFavorite(track)
-                            GlassCircleIconButton(
+                            ListRowCircleIconButton(
                                 systemImage: fav ? "star.fill" : "star",
                                 size: 34,
                                 iconFont: .system(size: 13, weight: .semibold),
                                 foreground: fav ? Color.accentColor : .secondary,
                                 isActive: fav,
-                                activeTint: Color.accentColor.opacity(0.18)
+                                activeTint: Color.accentColor.opacity(0.16)
                             ) {
                                 library.toggleFavorite(track)
                             }

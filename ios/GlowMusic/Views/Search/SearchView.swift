@@ -19,6 +19,8 @@ struct SearchView: View {
     @State private var showSettingsSheet: Bool = false
     @State private var searchTask: Task<Void, Never>?
     @State private var skipNextDebouncedSearch: Bool = false
+    @State private var completedQuery: String = ""
+    @State private var inFlightQuery: String = ""
 
     private enum BrowsePlatformFilter: String, CaseIterable, Identifiable {
         case all, netease, qq, kugou
@@ -118,8 +120,18 @@ struct SearchView: View {
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .onSubmit(of: .search) {
-                player.recordSearchHistory(query)
-                triggerSearch(immediate: true)
+                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                player.recordSearchHistory(trimmed)
+                dismissKeyboard()
+                // 若当前关键词已搜出结果（或同关键词正在请求中），直接收起键盘展示结果，不再重复发请求闪烁重刷
+                if trimmed == completedQuery && searchResult != nil && searchError == nil {
+                    return
+                }
+                if isSearching && trimmed == inFlightQuery {
+                    return
+                }
+                triggerSearch(immediate: true, force: searchError != nil)
             }
             .onChange(of: query) { _, _ in
                 if skipNextDebouncedSearch {
@@ -189,7 +201,7 @@ struct SearchView: View {
             .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
+                LazyHStack(spacing: 14) {
                     ForEach(Array(displayedRecommendedPlaylists.prefix(16))) { card in
                         NavigationLink(value: card) {
                             VStack(alignment: .leading, spacing: 7) {
@@ -254,7 +266,7 @@ struct SearchView: View {
             .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                LazyHStack(spacing: 8) {
                     ForEach(player.searchHistory, id: \.self) { keyword in
                         HStack(spacing: 6) {
                             Button {
@@ -290,10 +302,13 @@ struct SearchView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("删除搜索历史 \(keyword)")
                         }
-                        .glassEffect(.clear.interactive(), in: .capsule)
+                        .background(
+                            Capsule()
+                                .fill(Color(.secondarySystemFill))
+                        )
                         .overlay {
                             Capsule()
-                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.65)
                                 .allowsHitTesting(false)
                         }
                     }
@@ -366,8 +381,7 @@ struct SearchView: View {
                             cornerRadius: 0,
                             bridgeBaseURL: player.bridgeBaseURL
                         )
-                        .opacity(0.38)
-                        .blendMode(.luminosity)
+                        .opacity(0.26)
                     } else {
                         Image(systemName: index % 2 == 0 ? "chart.line.uptrend.xyaxis" : "music.note.list")
                             .font(.system(size: 52, weight: .bold))
@@ -399,7 +413,11 @@ struct SearchView: View {
                 .padding(12)
             }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .shadow(color: colors[0].opacity(0.22), radius: 8, y: 4)
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
     }
 
     // MARK: - 聚合搜索结果
@@ -435,7 +453,7 @@ struct SearchView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     GlassCapsuleActionButton(title: "重试搜索", systemImage: "arrow.clockwise") {
-                        triggerSearch(immediate: true)
+                        triggerSearch(immediate: true, force: true)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -452,7 +470,7 @@ struct SearchView: View {
                 }
 
                 if !songs.isEmpty {
-                    VStack(spacing: 4) {
+                    LazyVStack(spacing: 4) {
                         ForEach(songs) { track in
                             searchTrackRow(track: track, allSongs: songs)
                         }
@@ -498,7 +516,7 @@ struct SearchView: View {
                 .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                LazyHStack(spacing: 12) {
                     ForEach(Array(playlists.prefix(12))) { card in
                         NavigationLink(value: card) {
                             VStack(alignment: .leading, spacing: 6) {
@@ -560,7 +578,7 @@ struct SearchView: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.white)
                     .frame(width: 38, height: 38)
-                    .glassEffect(.regular.tint(Color.accentColor).interactive(), in: .circle)
+                    .background(Circle().fill(Color.accentColor))
             }
             .padding(14)
             .background(
@@ -612,13 +630,13 @@ struct SearchView: View {
             }
             .buttonStyle(.plain)
 
-            GlassCircleIconButton(
+            ListRowCircleIconButton(
                 systemImage: fav ? "star.fill" : "star",
                 size: 34,
                 iconFont: .system(size: 13, weight: .semibold),
                 foreground: fav ? Color.accentColor : .secondary,
                 isActive: fav,
-                activeTint: Color.accentColor.opacity(0.18)
+                activeTint: Color.accentColor.opacity(0.16)
             ) {
                 library.toggleFavorite(track)
             }
@@ -626,21 +644,35 @@ struct SearchView: View {
         .padding(.vertical, 5)
     }
 
-    private func triggerSearch(immediate: Bool) {
-        searchTask?.cancel()
+    private func triggerSearch(immediate: Bool, force: Bool = false) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            searchTask?.cancel()
+            searchTask = nil
             searchResult = nil
             searchError = nil
+            completedQuery = ""
+            inFlightQuery = ""
             isSearching = false
             return
         }
 
+        if !force {
+            if trimmed == completedQuery && searchResult != nil && searchError == nil {
+                return
+            }
+            if isSearching && trimmed == inFlightQuery {
+                return
+            }
+        }
+
+        searchTask?.cancel()
         searchTask = Task {
             if !immediate {
                 try? await Task.sleep(for: .milliseconds(350))
             }
             guard !Task.isCancelled else { return }
+            inFlightQuery = trimmed
             isSearching = true
             searchError = nil
             do {
@@ -651,9 +683,13 @@ struct SearchView: View {
                 )
                 guard !Task.isCancelled else { return }
                 searchResult = res
+                completedQuery = trimmed
             } catch {
                 guard !Task.isCancelled else { return }
                 searchError = "搜索请求超时，请检查手机网络后重试。"
+            }
+            if inFlightQuery == trimmed {
+                inFlightQuery = ""
             }
             isSearching = false
         }

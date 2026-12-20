@@ -112,6 +112,7 @@ private struct TabAccessoryMiniPlayerHost: View {
                 isInlineCompactOverride: placement == .inline
             )
             .environment(player),
+            isSystemDarkMode: isSystemDarkMode,
             isInlineCompact: placement == .inline,
             presenter: presenter
         )
@@ -121,21 +122,33 @@ private struct TabAccessoryMiniPlayerHost: View {
 /// 将迷你播控条包装为具备连续圆角与真实内容快照的 UIView，作为 iOS 26 原生 Zoom 转场的 sourceView
 private struct MiniPlayerZoomAnchor<Content: View>: UIViewRepresentable {
     let rootView: Content
+    let isSystemDarkMode: Bool
     let isInlineCompact: Bool
     let presenter: ZoomPlayerPresenter
 
     func makeUIView(context: Context) -> MiniPlayerAnchorContainerView<Content> {
-        let container = MiniPlayerAnchorContainerView(rootView: rootView)
+        let container = MiniPlayerAnchorContainerView(
+            rootView: rootView,
+            isSystemDarkMode: isSystemDarkMode,
+            isInlineCompact: isInlineCompact
+        )
         presenter.sourceView = container
         return container
     }
 
     func updateUIView(_ uiView: MiniPlayerAnchorContainerView<Content>, context: Context) {
-        uiView.update(rootView: rootView, isInlineCompact: isInlineCompact)
+        uiView.update(
+            rootView: rootView,
+            isSystemDarkMode: isSystemDarkMode,
+            isInlineCompact: isInlineCompact
+        )
         presenter.sourceView = uiView
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: MiniPlayerAnchorContainerView<Content>, context: Context) -> CGSize? {
+        if let w = proposal.width, let h = proposal.height {
+            return CGSize(width: w, height: h)
+        }
         let target = CGSize(
             width: proposal.width ?? UIView.layoutFittingExpandedSize.width,
             height: proposal.height ?? UIView.layoutFittingCompressedSize.height
@@ -150,14 +163,18 @@ private struct MiniPlayerZoomAnchor<Content: View>: UIViewRepresentable {
 
 private final class MiniPlayerAnchorContainerView<Content: View>: UIView {
     let hostingController: UIHostingController<Content>
+    private var lastDarkMode: Bool
+    private var lastInlineCompact: Bool
 
-    init(rootView: Content) {
+    init(rootView: Content, isSystemDarkMode: Bool, isInlineCompact: Bool) {
         self.hostingController = UIHostingController(rootView: rootView)
+        self.lastDarkMode = isSystemDarkMode
+        self.lastInlineCompact = isInlineCompact
         super.init(frame: .zero)
         backgroundColor = .clear
         clipsToBounds = true
         layer.cornerCurve = .continuous
-        layer.cornerRadius = 24
+        layer.cornerRadius = isInlineCompact ? 20 : 24
 
         // 彻底禁用安全区自动注入与隐式尺寸反推，防止底部 TabBar 折叠为 inline 态后打开再关闭全屏播放页时被塞入底部安全区导致内容上偏错位
         hostingController.safeAreaRegions = []
@@ -174,7 +191,11 @@ private final class MiniPlayerAnchorContainerView<Content: View>: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func update(rootView: Content, isInlineCompact: Bool) {
+    func update(rootView: Content, isSystemDarkMode: Bool, isInlineCompact: Bool) {
+        // 仅在深浅模式或 inline 折叠态真正改变时才重赋 rootView，避免 Tab 切换与底栏搜索变形首帧重建嵌套 HostingController
+        guard isSystemDarkMode != lastDarkMode || isInlineCompact != lastInlineCompact else { return }
+        lastDarkMode = isSystemDarkMode
+        lastInlineCompact = isInlineCompact
         hostingController.rootView = rootView
         layer.cornerRadius = isInlineCompact ? 20 : 24
     }
