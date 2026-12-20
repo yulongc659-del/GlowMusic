@@ -25,6 +25,8 @@ final class PlayerStore {
     }
     var currentTimeSec: Double = 0
     var durationSec: Double = 0
+    /// 播控进度条单调平滑锚点（仅在状态变化、跳转或真实大漂移时更新，杜绝轮询跳帧与秒数忽快忽慢）
+    var progressAnchor: PlaybackProgressAnchor = .zero
     var volume: Float = 0.85
     var isShuffled: Bool = false
     var repeatMode: RepeatMode = .off
@@ -550,6 +552,7 @@ final class PlayerStore {
         currentTrack = track
         currentTimeSec = 0
         durationSec = max(1, track.durationSec)
+        reconcileProgressAnchor(reportedPos: 0, durationSec: durationSec, isAdvancing: false, discontinuity: true)
         isPlaying = true
         stageErrorCode = nil
         currentArtworkImage = nil
@@ -761,6 +764,7 @@ final class PlayerStore {
         currentTrack = track
         durationSec = max(1, track.durationSec)
         currentTimeSec = 0
+        reconcileProgressAnchor(reportedPos: 0, durationSec: durationSec, isAdvancing: false, discontinuity: true)
         isPlaying = false
         isCurrentTrackPendingLoad = true
         playbackErrorText = nil
@@ -979,6 +983,7 @@ final class PlayerStore {
         }
         let clamped = max(0, min(durationSec > 0 ? durationSec : seconds, seconds))
         currentTimeSec = clamped
+        reconcileProgressAnchor(reportedPos: clamped, durationSec: durationSec, isAdvancing: false, discontinuity: true)
         let now = CACurrentMediaTime()
         lastSystemSnapshotAt = now
         // 对齐原版 Apple Music lastTapDate 1.0 秒防回跳守卫（0x97d4f8）：提交 seek 后 1.0s 内屏蔽滞后的旧进度快照
@@ -987,6 +992,12 @@ final class PlayerStore {
         audio.seek(to: clamped) { [weak self] confirmed in
             guard let self else { return }
             self.currentTimeSec = confirmed
+            self.reconcileProgressAnchor(
+                reportedPos: confirmed,
+                durationSec: self.durationSec,
+                isAdvancing: self.audio.isClockAdvancing,
+                discontinuity: true
+            )
             self.lastSystemSnapshotAt = CACurrentMediaTime()
             if shouldStartPlaying {
                 self.isPlaying = true
@@ -1076,7 +1087,7 @@ final class PlayerStore {
             audio.skipSystemAppleMusicPrevious()
             return
         }
-        if currentTimeSec > 3.5 {
+        if liveDisplayedTimeSec() > 3.5 {
             seek(to: 0)
             return
         }
@@ -1561,6 +1572,28 @@ final class PlayerStore {
 
     // MARK: - Private Wiring
 
+    func liveDisplayedTimeSec() -> Double {
+        progressAnchor.interpolatedTime(at: CACurrentMediaTime())
+    }
+
+    private func reconcileProgressAnchor(
+        reportedPos: Double,
+        durationSec newDuration: Double,
+        isAdvancing: Bool,
+        discontinuity: Bool
+    ) {
+        let next = progressAnchor.reconciled(
+            reportedPos: reportedPos,
+            durationSec: newDuration,
+            isAdvancing: isAdvancing,
+            hostNow: CACurrentMediaTime(),
+            discontinuity: discontinuity
+        )
+        if next != progressAnchor {
+            progressAnchor = next
+        }
+    }
+
     private func wireAudioCallbacks() {
         audio.onClockStateChanged = { [weak self] pos, dur, advancing, discontinuity in
             guard let self else { return }
@@ -1569,6 +1602,12 @@ final class PlayerStore {
             }
             self.currentTimeSec = pos
             if dur > 0 { self.durationSec = dur }
+            self.reconcileProgressAnchor(
+                reportedPos: pos,
+                durationSec: dur > 0 ? dur : self.durationSec,
+                isAdvancing: advancing,
+                discontinuity: discontinuity
+            )
             if !self.isUserScrubbing {
                 self.sendClockSnapshotToStage(
                     discontinuity: discontinuity,
@@ -1583,6 +1622,12 @@ final class PlayerStore {
             guard let self else { return }
             self.isPlaying = false
             self.playbackErrorText = reason
+            self.reconcileProgressAnchor(
+                reportedPos: self.currentTimeSec,
+                durationSec: self.durationSec,
+                isAdvancing: false,
+                discontinuity: true
+            )
             self.showTransientBanner("音频播放失败：\(reason)")
             self.sendClockSnapshotToStage(discontinuity: false, explicitAdvancing: false)
         }
@@ -1591,6 +1636,12 @@ final class PlayerStore {
             guard let self else { return }
             self.currentTimeSec = pos
             if dur > 0 { self.durationSec = dur }
+            self.reconcileProgressAnchor(
+                reportedPos: pos,
+                durationSec: dur > 0 ? dur : self.durationSec,
+                isAdvancing: self.audio.isClockAdvancing,
+                discontinuity: false
+            )
             let playingChanged = (self.isPlaying != playing)
             self.isPlaying = playing
             if playingChanged {
@@ -1619,6 +1670,12 @@ final class PlayerStore {
             } else {
                 // F07: repeatMode == .off 且到达队尾时自然停止，不回卷到第一首
                 self.isPlaying = false
+                self.reconcileProgressAnchor(
+                    reportedPos: self.durationSec,
+                    durationSec: self.durationSec,
+                    isAdvancing: false,
+                    discontinuity: true
+                )
                 self.sendClockSnapshotToStage(discontinuity: false)
             }
         }
@@ -1687,6 +1744,12 @@ final class PlayerStore {
                 self.durationSec = max(1, snap.durationSec)
                 self.currentTimeSec = snap.positionSec
                 self.isPlaying = snap.isPlaying
+                self.reconcileProgressAnchor(
+                    reportedPos: snap.positionSec,
+                    durationSec: self.durationSec,
+                    isAdvancing: snap.isPlaying,
+                    discontinuity: true
+                )
                 self.qualityBadge = "Apple Music 无损"
                 self.library.recordRecent(track)
                 self.pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: nil)
@@ -1747,7 +1810,20 @@ final class PlayerStore {
                 self.lastSystemSnapshotAt = CACurrentMediaTime()
                 self.fetchLyricsForTrack(track, force: false)
                 self.sendClockSnapshotToStage(discontinuity: true)
-            } else if self.audio.mode == .systemAppleMusic {
+            } else {
+                // 冷启动恢复最近一次播放的 Apple Music 曲目时 audio.mode 仍为默认 demoClock；
+                // 若此时系统 Apple Music 正在播同一首歌，必须立刻接管系统控制权与同步时钟
+                var adoptedSameSong = false
+                if self.audio.mode != .systemAppleMusic {
+                    if self.audio.mode == .avPlayer && self.isPlaying {
+                        return
+                    }
+                    guard snap.isPlaying else { return }
+                    self.audio.adoptSystemAppleMusicControl(snapshot: snap)
+                    self.isCurrentTrackPendingLoad = false
+                    self.qualityBadge = "Apple Music 无损"
+                    adoptedSameSong = true
+                }
                 if let art = snap.artwork, let current = self.currentTrack {
                     let currentKey = current.canonicalKey
                     let needsDataUrl = (self.stage.backend != .metal)
@@ -1786,21 +1862,35 @@ final class PlayerStore {
                     let elapsed = max(0, now - self.lastSystemSnapshotAt)
                     return min(max(1, snap.durationSec), self.currentTimeSec + elapsed)
                 }()
-                // 按真实时钟漂移判断是否外部拖动进度，避免 1.5s 省电校时把正常前进误判为 jumped，导致滑词 1.5s 就被强行拉回
+                // 按真实时钟漂移判断是否外部拖动进度，避免省电校时把正常前进误判为 jumped，导致滑词被强行拉回
                 let drift = abs(snap.positionSec - expectedPos)
                 let jumpThreshold = self.isBrowsingLyrics ? 2.5 : 1.35
                 let jumped = !stateFlipped && !inSeekGrace && drift > jumpThreshold
                 self.lastSystemSnapshotAt = now
-                if !inSeekGrace {
-                    self.currentTimeSec = snap.positionSec
-                }
                 self.durationSec = max(1, snap.durationSec)
                 self.isPlaying = snap.isPlaying
-                if stateFlipped {
+                if !inSeekGrace {
+                    self.currentTimeSec = snap.positionSec
+                    self.reconcileProgressAnchor(
+                        reportedPos: snap.positionSec,
+                        durationSec: self.durationSec,
+                        isAdvancing: snap.isPlaying,
+                        discontinuity: adoptedSameSong || jumped || stateFlipped
+                    )
+                } else if stateFlipped || adoptedSameSong {
+                    let live = self.audio.livePlaybackTimeSec()
+                    self.reconcileProgressAnchor(
+                        reportedPos: live,
+                        durationSec: self.durationSec,
+                        isAdvancing: snap.isPlaying,
+                        discontinuity: true
+                    )
+                }
+                if stateFlipped || adoptedSameSong {
                     self.refreshSystemPollingProfile()
                 }
-                if !self.isUserScrubbing && !inSeekGrace && (stateFlipped || jumped || (!self.lastStageVisualPaused && snap.isPlaying && now - self.lastCalibrationSentAt >= 0.65)) {
-                    self.sendClockSnapshotToStage(discontinuity: jumped)
+                if !self.isUserScrubbing && (adoptedSameSong || stateFlipped || (!inSeekGrace && (jumped || (!self.lastStageVisualPaused && snap.isPlaying && now - self.lastCalibrationSentAt >= 0.65)))) {
+                    self.sendClockSnapshotToStage(discontinuity: adoptedSameSong || jumped)
                 }
             }
         }

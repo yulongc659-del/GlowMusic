@@ -835,10 +835,11 @@ struct NowPlayingSheetView: View {
     }
 }
 
-/// 独立播放进度条子视图（对齐原版 Apple Music 交互）：
+/// 独立播放进度条子视图：
 /// - 仅支持横向相对拖动，彻底去掉单点跳转，避免听歌时误触进度条跳歌；
 /// - 拖动期间实时同步逐字歌词高亮与滚动锚点，松手才真正提交音频 seek；
-/// - 将高频变化的 `player.currentTimeSec` 订阅严格限制在本局部视图内，避免整页重算。
+/// - 播放中由局部 `TimelineView(.animation(minimumInterval: 1/60))` 依据单调时钟锚点丝滑推进，
+///   彻底消除周期轮询导致的进度条卡顿与秒数忽快忽慢；暂停、隐藏或退后台时自动休眠零开销。
 private struct NowPlayingProgressScrubber: View {
     @Environment(PlayerStore.self) private var player
 
@@ -855,117 +856,125 @@ private struct NowPlayingProgressScrubber: View {
     @State private var frozenTimeSec: Double = 0
 
     var body: some View {
-        let dur = max(1.0, player.durationSec)
-        let liveSec: Double = isVisible ? player.currentTimeSec : frozenTimeSec
-        let shown = isScrubbing ? scrubPositionSec : liveSec
-        let progress = min(1.0, max(0.0, shown / dur))
+        let anchor = player.progressAnchor
+        let shouldAnimateSmoothly = isVisible && !isScrubbing && anchor.isAdvancing && player.isAppForeground
 
-        VStack(spacing: 5) {
-            GeometryReader { barGeo in
-                let w = max(1, barGeo.size.width)
-                let barHeight: CGFloat = isScrubbing ? 12.5 : 7.0
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.white.opacity(isScrubbing ? 0.28 : 0.22))
-                        .frame(height: barHeight)
-                    Capsule()
-                        .fill(Color.white.opacity(isScrubbing ? 0.98 : 0.80))
-                        .frame(width: max(0, w * progress), height: barHeight)
-                }
-                .frame(maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 6, coordinateSpace: .local)
-                        .onChanged { val in
-                            if hasRejectedCurrentDrag { return }
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !shouldAnimateSmoothly)) { _ in
+            let dur = max(1.0, max(player.durationSec, anchor.durationSec))
+            let hostNow = CACurrentMediaTime()
+            let liveSec: Double = isVisible ? anchor.interpolatedTime(at: hostNow) : frozenTimeSec
+            let shown = isScrubbing ? scrubPositionSec : liveSec
+            let progress = min(1.0, max(0.0, shown / dur))
+            let timeParts = PlaybackProgressAnchor.displayTimeComponents(positionSec: shown, durationSec: dur)
 
-                            if !isScrubbing {
-                                let absX = abs(val.translation.width)
-                                let absY = abs(val.translation.height)
-                                // 纵向擦碰直接忽略，只有明确横向拖动才进入进度条拖控
-                                if absY > absX * 1.35 {
-                                    hasRejectedCurrentDrag = true
+            VStack(spacing: 5) {
+                GeometryReader { barGeo in
+                    let w = max(1, barGeo.size.width)
+                    let barHeight: CGFloat = isScrubbing ? 12.5 : 7.0
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.white.opacity(isScrubbing ? 0.28 : 0.22))
+                            .frame(height: barHeight)
+                        Capsule()
+                            .fill(Color.white.opacity(isScrubbing ? 0.98 : 0.80))
+                            .frame(width: max(0, w * progress), height: barHeight)
+                    }
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 6, coordinateSpace: .local)
+                            .onChanged { val in
+                                if hasRejectedCurrentDrag { return }
+
+                                if !isScrubbing {
+                                    let absX = abs(val.translation.width)
+                                    let absY = abs(val.translation.height)
+                                    // 纵向擦碰直接忽略，只有明确横向拖动才进入进度条拖控
+                                    if absY > absX * 1.35 {
+                                        hasRejectedCurrentDrag = true
+                                        return
+                                    }
+                                    let startSec = player.progressAnchor.interpolatedTime(at: CACurrentMediaTime())
+                                    isScrubbing = true
+                                    scrubStartSec = startSec
+                                    scrubStartTranslationX = val.translation.width
+                                    scrubPositionSec = startSec
+                                    hasHitBoundaryHaptic = false
+                                    onInteractionBegan()
+                                    player.beginProgressScrubbing(initialSeconds: startSec)
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.65)
+                                }
+
+                                let deltaX = val.translation.width - scrubStartTranslationX
+                                let rawTarget = scrubStartSec + Double(deltaX / w) * dur
+                                let clamped = min(dur, max(0, rawTarget))
+
+                                // 拖到 0:00 或曲尾边界后自动重锚，反方向回拉零死区并给轻触反馈
+                                if rawTarget <= 0 {
+                                    scrubStartSec = 0
+                                    scrubStartTranslationX = val.translation.width
+                                    if !hasHitBoundaryHaptic {
+                                        hasHitBoundaryHaptic = true
+                                        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
+                                    }
+                                } else if rawTarget >= dur {
+                                    scrubStartSec = dur
+                                    scrubStartTranslationX = val.translation.width
+                                    if !hasHitBoundaryHaptic {
+                                        hasHitBoundaryHaptic = true
+                                        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
+                                    }
+                                } else {
+                                    hasHitBoundaryHaptic = false
+                                }
+
+                                scrubPositionSec = clamped
+                                player.previewProgressScrub(to: clamped)
+                            }
+                            .onEnded { val in
+                                if hasRejectedCurrentDrag {
+                                    hasRejectedCurrentDrag = false
                                     return
                                 }
-                                isScrubbing = true
-                                scrubStartSec = liveSec
-                                scrubStartTranslationX = val.translation.width
-                                scrubPositionSec = liveSec
+                                guard isScrubbing else { return }
+
+                                let deltaX = val.translation.width - scrubStartTranslationX
+                                let target = min(dur, max(0, scrubStartSec + Double(deltaX / w) * dur))
+                                scrubPositionSec = target
+                                frozenTimeSec = target
+                                isScrubbing = false
                                 hasHitBoundaryHaptic = false
-                                onInteractionBegan()
-                                player.beginProgressScrubbing(initialSeconds: liveSec)
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.65)
+                                player.endProgressScrubbing(commitSeconds: target)
+                                onInteractionEnded()
                             }
-
-                            let deltaX = val.translation.width - scrubStartTranslationX
-                            let rawTarget = scrubStartSec + Double(deltaX / w) * dur
-                            let clamped = min(dur, max(0, rawTarget))
-
-                            // 拖到 0:00 或曲尾边界后自动重锚，反方向回拉零死区并给轻触反馈
-                            if rawTarget <= 0 {
-                                scrubStartSec = 0
-                                scrubStartTranslationX = val.translation.width
-                                if !hasHitBoundaryHaptic {
-                                    hasHitBoundaryHaptic = true
-                                    UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
-                                }
-                            } else if rawTarget >= dur {
-                                scrubStartSec = dur
-                                scrubStartTranslationX = val.translation.width
-                                if !hasHitBoundaryHaptic {
-                                    hasHitBoundaryHaptic = true
-                                    UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
-                                }
-                            } else {
-                                hasHitBoundaryHaptic = false
-                            }
-
-                            scrubPositionSec = clamped
-                            player.previewProgressScrub(to: clamped)
-                        }
-                        .onEnded { val in
-                            if hasRejectedCurrentDrag {
-                                hasRejectedCurrentDrag = false
-                                return
-                            }
-                            guard isScrubbing else { return }
-
-                            let deltaX = val.translation.width - scrubStartTranslationX
-                            let target = min(dur, max(0, scrubStartSec + Double(deltaX / w) * dur))
-                            scrubPositionSec = target
-                            frozenTimeSec = target
-                            isScrubbing = false
-                            hasHitBoundaryHaptic = false
-                            player.endProgressScrubbing(commitSeconds: target)
-                            onInteractionEnded()
-                        }
-                )
-            }
-            .frame(height: 26)
-            .animation(.spring(response: 0.25, dampingFraction: 0.80), value: isScrubbing)
-
-            HStack {
-                Text(formatTimeCode(shown))
-                Spacer()
-                if !player.qualityBadge.isEmpty {
-                    Text(player.qualityBadge)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.72))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                    )
                 }
-                Spacer()
-                Text("-\(formatTimeCode(max(0, dur - shown)))")
+                .frame(height: 26)
+                .animation(.spring(response: 0.25, dampingFraction: 0.80), value: isScrubbing)
+
+                HStack {
+                    Text(formatWholeSeconds(timeParts.elapsedSec))
+                    Spacer()
+                    if !player.qualityBadge.isEmpty {
+                        Text(player.qualityBadge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.72))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.white.opacity(0.14)))
+                    }
+                    Spacer()
+                    Text("-\(formatWholeSeconds(timeParts.remainingSec))")
+                }
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(isScrubbing ? 0.90 : 0.62))
+                .offset(y: isScrubbing ? 1.5 : 0)
+                .animation(.spring(response: 0.25, dampingFraction: 0.80), value: isScrubbing)
             }
-            .font(.system(size: 12, weight: .medium).monospacedDigit())
-            .foregroundStyle(.white.opacity(isScrubbing ? 0.90 : 0.62))
-            .offset(y: isScrubbing ? 1.5 : 0)
-            .animation(.spring(response: 0.25, dampingFraction: 0.80), value: isScrubbing)
         }
         .onChange(of: isVisible) { _, visible in
             if !visible {
-                frozenTimeSec = player.currentTimeSec
+                frozenTimeSec = player.progressAnchor.interpolatedTime(at: CACurrentMediaTime())
             }
         }
         .onDisappear {

@@ -202,7 +202,12 @@ private struct NativeRoutePickerOverlay: UIViewRepresentable {
 func formatTimeCode(_ sec: Double) -> String {
     guard sec.isFinite, sec >= 0 else { return "0:00" }
     let total = Int(sec.rounded(.down))
-    let m = total / 60
-    let s = total % 60
+    return formatWholeSeconds(total)
+}
+
+func formatWholeSeconds(_ totalSec: Int) -> String {
+    let clamped = max(0, totalSec)
+    let m = clamped / 60
+    let s = clamped % 60
     return String(format: "%d:%02d", m, s)
 }

@@ -13,9 +13,9 @@ struct FluidUniforms {
     float bgContrast;         // 深度对比度 [0.50..1.50]
     float hasArtwork;         // 1.0=采样真实专辑封面纹理，0.0=回退渐变
     float lyricsMode;         // 0.0=封面模式，1.0=歌词模式（平滑过渡）
-    float audioBass;          // 20-300Hz 鼓点低频能量 [0..1]
-    float audioMid;           // 300-3500Hz 中频人声/乐器能量 [0..1]
-    float audioHi;            // 3500-24000Hz 高频空气感能量 [0..1]
+    float audioBass;          // 32-118Hz 纯低频底鼓/贝斯瞬态能量 [0..1]
+    float audioMid;           // 180-2800Hz 中频人声参考能量 [0..1]
+    float audioHi;            // 3500-18000Hz 高频空气感能量 [0..1]
 };
 
 struct GlyphUniforms {
@@ -177,24 +177,22 @@ fragment float4 fluidCompositeFragment(
     float t = u.time;
 
     float bass = clamp(u.audioBass, 0.0, 1.0);
-    float mid = clamp(u.audioMid, 0.0, 1.0);
-    float hi = clamp(u.audioHi, 0.0, 1.0);
 
-    // 1) 克制的双核心有机 Pinch 扭曲 + 柔和低中频鼓点形变（丝绸呼吸感，不刺眼）
+    // 1) 克制的双核心有机 Pinch 扭曲 + 纯低频底鼓形变（杜绝人声中频误拉动画面）
     float2 pCenter1 = float2(sin(t * 0.15) * 0.18, cos(t * 0.12 + 0.8) * 0.26);
     float2 pCenter2 = float2(cos(t * 0.13 + 2.6) * 0.20, sin(t * 0.16 + 1.9) * 0.28);
-    float2 pw = applyPinchSwirl(p, pCenter1, 0.73, sin(t * 0.18) * (0.42 + 0.25 * bass), 0.07 + 0.115 * bass);
-    pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(t * 0.15 + 1.4) * (0.36 + 0.18 * mid), -(0.05 + 0.08 * mid));
+    float2 pw = applyPinchSwirl(p, pCenter1, 0.73, sin(t * 0.18) * (0.42 + 0.28 * bass), 0.07 + 0.125 * bass);
+    pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(t * 0.15 + 1.4) * (0.36 + 0.15 * bass), -(0.05 + 0.065 * bass));
     float2 warpedUv = float2(pw.x / max(0.001, aspect) + 0.5, pw.y + 0.5);
 
-    // 四角径向鼓点呼吸：避开屏幕圆角裁切且中心歌词区权重严格为 0，以柔和丝绸吞吐为主、微光提亮为辅
+    // 四角径向低频底鼓呼吸：严格由 32–118Hz 低频鼓组驱动，中心歌词区权重严格为 0
     float2 cornerDelta = (in.uv - float2(0.5)) * 2.0;
     float radialCorner = smoothstep(0.45, 1.20, length(cornerDelta));
     float quadCorner = smoothstep(0.20, 0.84, abs(cornerDelta.x) * abs(cornerDelta.y));
     float cornerMask = clamp(radialCorner * 0.70 + quadCorner * 0.44, 0.0, 1.0);
     float cornerDiag = 0.5 + 0.5 * sin(t * 0.42 + (cornerDelta.x * cornerDelta.y) * 2.2);
-    float cornerBeat = cornerMask * (bass * 0.77 + mid * 0.23) * (0.70 + 0.30 * cornerDiag);
-    warpedUv -= cornerDelta * (cornerBeat * 0.042);
+    float cornerBeat = cornerMask * bass * (0.72 + 0.28 * cornerDiag);
+    warpedUv -= cornerDelta * (cornerBeat * 0.046);
     warpedUv = clamp(warpedUv, float2(0.015), float2(0.985));
 
     float3 c = bgTex.sample(linearSampler, warpedUv).rgb;
@@ -238,11 +236,11 @@ fragment float4 fluidCompositeFragment(
     float totalBlackScrim = clamp(baseScrim + brightGuard + 0.02 * clamp(u.lyricsMode, 0.0, 1.0), 0.04, 0.88);
     c *= (1.0 - totalBlackScrim);
 
-    // 四角随鼓点柔和泛光与微彩度呼吸（一眼可见律动，长时间观看舒适不晃眼）
+    // 四角随纯低频鼓点柔和泛光与微彩度呼吸（一眼可见底鼓律动，长时间观看舒适不晃眼）
     float cornerLuma = dot(c, float3(0.2126, 0.7152, 0.0722));
-    c = clamp(mix(float3(cornerLuma), c, 1.0 + cornerBeat * 0.18), 0.0, 1.0);
-    float cornerLift = cornerBeat * (0.30 + 0.10 * hi);
-    float3 cornerGlow = max(c, float3(0.045)) * (cornerBeat * 0.125);
+    c = clamp(mix(float3(cornerLuma), c, 1.0 + cornerBeat * 0.20), 0.0, 1.0);
+    float cornerLift = cornerBeat * 0.38;
+    float3 cornerGlow = max(c, float3(0.045)) * (cornerBeat * 0.145);
     c = clamp(c * (1.0 + cornerLift) + cornerGlow, 0.0, 1.0);
 
     // 极轻柔底部播控护眼压暗，不吃掉四周与顶部的明亮流光带

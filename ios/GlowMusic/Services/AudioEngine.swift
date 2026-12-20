@@ -29,6 +29,120 @@ struct SystemMusicSnapshot {
     var positionSec: Double
     var durationSec: Double
     var artwork: UIImage?
+    var bpm: Double = 0
+}
+
+/// 播控进度条单调平滑锚点：
+/// - 播放中由硬件单调时钟 `CACurrentMediaTime()` 连续推算位置，彻底消除 AVPlayer 0.25s 与系统联动 0.75s 轮询造成的进度条卡顿；
+/// - 周期校准带 140ms 防抖死区与单调不回退护栏，吸收跨进程 XPC/定时回调抖动，确保每秒严格稳定为 1.000s，不忽快忽慢；
+/// - 切歌、拖动、暂停/缓冲、外部大跳变立即硬对齐。
+struct PlaybackProgressAnchor: Equatable, Sendable {
+    var positionSec: Double
+    var hostTimeSec: Double
+    var durationSec: Double
+    var isAdvancing: Bool
+    var generation: UInt64
+
+    static let zero = PlaybackProgressAnchor(
+        positionSec: 0,
+        hostTimeSec: 0,
+        durationSec: 1,
+        isAdvancing: false,
+        generation: 0
+    )
+
+    /// 按单调时钟推算当前平滑播放秒数
+    func interpolatedTime(at hostNow: Double) -> Double {
+        let dur = max(1.0, durationSec.isFinite ? durationSec : 1.0)
+        let base = max(0.0, min(dur, positionSec.isFinite ? positionSec : 0.0))
+        guard isAdvancing else { return base }
+        let elapsed = max(0.0, hostNow - hostTimeSec)
+        return max(0.0, min(dur, base + elapsed))
+    }
+
+    /// 以同一整数总时长同步切分「已播 / 剩余」秒数，确保左右时间同帧翻转且始终满足 elapsed + remaining == total
+    static func displayTimeComponents(positionSec: Double, durationSec: Double) -> (elapsedSec: Int, remainingSec: Int) {
+        let safeDur = max(0.0, durationSec.isFinite ? durationSec : 0.0)
+        let totalWhole = Int(safeDur.rounded(.down))
+        let clampedPos = max(0.0, min(safeDur, positionSec.isFinite ? positionSec : 0.0))
+        let elapsedWhole = min(totalWhole, max(0, Int((clampedPos + 0.001).rounded(.down))))
+        let remainingWhole = max(0, totalWhole - elapsedWhole)
+        return (elapsedWhole, remainingWhole)
+    }
+
+    /// 吸收高频/低频轮询抖动的平滑校准：小抖动忽略、中漂移轻柔收敛且不回翻整秒、真跳变或状态翻转立刻硬对齐
+    func reconciled(
+        reportedPos: Double,
+        durationSec newDuration: Double,
+        isAdvancing newAdvancing: Bool,
+        hostNow: Double,
+        discontinuity: Bool
+    ) -> PlaybackProgressAnchor {
+        let safeDur = max(1.0, (newDuration.isFinite && newDuration > 0) ? newDuration : self.durationSec)
+        let clampedPos = max(0.0, min(safeDur, reportedPos.isFinite ? reportedPos : 0.0))
+
+        if discontinuity || generation == 0 || newAdvancing != isAdvancing {
+            return PlaybackProgressAnchor(
+                positionSec: clampedPos,
+                hostTimeSec: hostNow,
+                durationSec: safeDur,
+                isAdvancing: newAdvancing,
+                generation: generation &+ 1
+            )
+        }
+
+        if !newAdvancing {
+            if abs(clampedPos - positionSec) > 0.005 || abs(safeDur - durationSec) > 0.05 {
+                return PlaybackProgressAnchor(
+                    positionSec: clampedPos,
+                    hostTimeSec: hostNow,
+                    durationSec: safeDur,
+                    isAdvancing: false,
+                    generation: generation
+                )
+            }
+            return self
+        }
+
+        let predicted = interpolatedTime(at: hostNow)
+        let drift = clampedPos - predicted
+
+        // 140ms 以内属于周期观察器/XPC 常规调度抖动：保持原单调锚点纹丝不动，保证严格 1.000s/秒
+        if abs(drift) <= 0.14 {
+            if abs(safeDur - durationSec) > 0.25 {
+                var updated = self
+                updated.durationSec = safeDur
+                return updated
+            }
+            return self
+        }
+
+        // 超过 650ms 视为真实外部跳转或长缓冲恢复：立即硬对齐
+        if abs(drift) > 0.65 {
+            return PlaybackProgressAnchor(
+                positionSec: clampedPos,
+                hostTimeSec: hostNow,
+                durationSec: safeDur,
+                isAdvancing: true,
+                generation: generation &+ 1
+            )
+        }
+
+        // 140ms..650ms 轻微真实漂移：柔和收敛 35%，且连续播放下绝不跨整秒向后回跳
+        var blended = predicted + drift * 0.35
+        if drift < 0 {
+            let currentWholeFloor = floor(predicted + 0.001)
+            blended = max(currentWholeFloor, blended)
+        }
+        blended = max(0.0, min(safeDur, blended))
+        return PlaybackProgressAnchor(
+            positionSec: blended,
+            hostTimeSec: hostNow,
+            durationSec: safeDur,
+            isAdvancing: true,
+            generation: generation
+        )
+    }
 }
 
 /// 统一原生音频层：
@@ -279,6 +393,7 @@ final class AudioEngine {
         seekGeneration &+= 1
         isSeekingAVPlayer = false
         AudioBeatAnalyzer.shared.markLiveAudioInactive()
+        AudioBeatAnalyzer.shared.setTrackMetadata(bpm: 0)
         stopDemoTimer()
         teardownAVPlayer()
         AudioBeatAnalyzer.shared.markLiveAudioInactive()
@@ -321,6 +436,7 @@ final class AudioEngine {
         seekGeneration &+= 1
         isSeekingAVPlayer = false
         AudioBeatAnalyzer.shared.markLiveAudioInactive()
+        AudioBeatAnalyzer.shared.setTrackMetadata(bpm: 0)
         teardownAVPlayer()
         mode = .demoClock
         self.durationSec = max(1.0, durationSec)
@@ -352,6 +468,7 @@ final class AudioEngine {
         stopDemoTimer()
         teardownAVPlayer()
         AudioBeatAnalyzer.shared.markLiveAudioInactive()
+        AudioBeatAnalyzer.shared.setTrackMetadata(bpm: 0)
         ensureAudioSessionActive()
         mode = .avPlayer
         durationSec = max(1.0, fallbackDurationSec)
@@ -765,6 +882,7 @@ final class AudioEngine {
         AudioBeatAnalyzer.shared.markLiveAudioInactive()
         mode = .systemAppleMusic
         if let snap = snapshot {
+            AudioBeatAnalyzer.shared.setTrackMetadata(bpm: snap.bpm)
             currentTimeSec = snap.positionSec
             if snap.durationSec > 0 {
                 durationSec = snap.durationSec
@@ -1010,7 +1128,7 @@ final class AudioEngine {
                 self?.pollSystemAppleMusicOnce()
             }
         }
-        appleMusicPollTimer?.tolerance = interval * 0.20
+        appleMusicPollTimer?.tolerance = interval * 0.08
     }
 
     private func stopSystemAppleMusicPolling() {
@@ -1044,6 +1162,11 @@ final class AudioEngine {
         }
         var pos = mp.currentPlaybackTime.isFinite ? max(0, mp.currentPlaybackTime) : 0
         let dur = item.playbackDuration.isFinite ? max(1, item.playbackDuration) : 0
+        if playing {
+            // 与 livePlaybackTimeSec 保持一致：补偿 MPMusicPlayerController XPC 跨进程读取微小延迟（~20ms）
+            pos = dur > 0 ? min(dur, pos + 0.020) : (pos + 0.020)
+        }
+        let itemBpm = item.beatsPerMinute > 0 ? Double(item.beatsPerMinute) : 0
         // 非资料库 Apple Music 流媒体曲目 persistentID 可能为 0，组合标题/艺人/时长防漏切歌
         let rawPid = String(item.persistentID)
         let identity = "\(rawPid)|\(title)|\(artist)|\(Int(round(dur)))"
@@ -1081,6 +1204,7 @@ final class AudioEngine {
             durationSec = dur
             isPlaying = playing
             isClockAdvancing = playing
+            AudioBeatAnalyzer.shared.setTrackMetadata(bpm: itemBpm)
         }
         onSystemAppleMusicSnapshot?(SystemMusicSnapshot(
             hasSession: true,
@@ -1091,7 +1215,8 @@ final class AudioEngine {
             album: rawAlbum,
             positionSec: pos,
             durationSec: dur,
-            artwork: artImage
+            artwork: artImage,
+            bpm: itemBpm
         ))
         #endif
     }

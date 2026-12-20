@@ -679,7 +679,23 @@ final class MetalLyricRenderer {
         self.lines = lines
         self.manualGlowGlyphs = manualGlowGlyphs
         self.cachedManualGlowVersion = manualGlowVersion
+        AudioBeatAnalyzer.shared.setEstimatedLyricBPM(AudioBeatAnalyzer.estimateBPMFromLyrics(lines))
         relayout(config: config)
+    }
+
+    /// 根据歌词结构估算当前段落能量（主歌/副歌 1.0，间奏 0.88，前奏/尾奏 0.68），用于系统联动无 PCM 权限时的自然律动起伏
+    private func lyricSectionEnergy(at nowSec: Double, activeLineIndex: Int) -> Double {
+        guard let first = lines.first, let last = lines.last else { return 0.90 }
+        if nowSec < first.startTime - 0.6 || nowSec > last.endTime + 1.5 {
+            return 0.68
+        }
+        if activeLineIndex >= 0 && activeLineIndex < lines.count {
+            let line = lines[activeLineIndex]
+            if nowSec >= line.startTime - 0.8 && nowSec <= line.endTime + 1.2 {
+                return 1.0
+            }
+        }
+        return 0.88
     }
 
     /// 同步长音触发阈值与手动高光标记；因特效片段会整体换行，变化时重新排版并通知调用方同步滚动高度
@@ -2576,9 +2592,12 @@ final class MetalLyricRenderer {
         }
 
         let edgeMaskVec = SIMD4<Float>(Float(edgeTopStart), Float(edgeTopSolid), Float(edgeBotSolid), Float(edgeBotEnd))
+        let sectionEnergy = lyricSectionEnergy(at: nowSec, activeLineIndex: activeLineIndex)
         let beatBands = AudioBeatAnalyzer.shared.sampleFrame(
             dtSec: safeDt,
             timeSec: backdropTimeSec,
+            playbackTimeSec: nowSec,
+            sectionEnergy: sectionEnergy,
             isPlaying: isPlayingBackdrop
         )
         let backdropUniforms = makeFluidUniforms(config: config, beatBands: beatBands)

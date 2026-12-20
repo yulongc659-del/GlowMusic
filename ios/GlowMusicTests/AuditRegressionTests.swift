@@ -1034,6 +1034,198 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertTrue(duetWidths.allSatisfy { $0 <= 338.0 * 0.85 + 1.0 }, "对唱歌曲主唱行宽应受 0.85 系数约束")
     }
 
+    func testPlaybackProgressAnchorSmoothnessAndJitterRejection() {
+        // 1. 模拟系统 Apple Music 0.75s 轮询伴随 ±90ms XPC 抖动：单调锚点应完全吸收小抖动，保证严格 1.000s/秒
+        var anchor = PlaybackProgressAnchor.zero.reconciled(
+            reportedPos: 10.0,
+            durationSec: 238.4,
+            isAdvancing: true,
+            hostNow: 100.0,
+            discontinuity: true
+        )
+        let polls: [(host: Double, reported: Double)] = [
+            (100.75, 10.68), // -70ms XPC 抖动
+            (101.50, 11.59), // +90ms XPC 抖动
+            (102.25, 12.17), // -80ms XPC 抖动
+            (103.00, 13.06), // +60ms XPC 抖动
+        ]
+        for poll in polls {
+            anchor = anchor.reconciled(
+                reportedPos: poll.reported,
+                durationSec: 238.4,
+                isAdvancing: true,
+                hostNow: poll.host,
+                discontinuity: false
+            )
+        }
+        // 小抖动内不重置原单调锚点，任意时刻推算值严格等于真实流逝秒数
+        XCTAssertEqual(anchor.interpolatedTime(at: 103.50), 13.50, accuracy: 1e-6)
+        XCTAssertEqual(anchor.interpolatedTime(at: 104.00), 14.00, accuracy: 1e-6)
+
+        // 2. 中等负向漂移（-0.25s）刚跨过整秒边界时绝不允许显示秒数向后倒跳（14 -> 13）
+        let nudged = anchor.reconciled(
+            reportedPos: 13.80,
+            durationSec: 238.4,
+            isAdvancing: true,
+            hostNow: 104.05,
+            discontinuity: false
+        )
+        XCTAssertGreaterThanOrEqual(nudged.interpolatedTime(at: 104.05), 14.0, "连续播放下轻微负漂移不得回跳上一整秒")
+
+        // 3. 外部大幅拖动（>0.65s）立即硬对齐，暂停时立即冻结
+        let jumped = nudged.reconciled(
+            reportedPos: 45.2,
+            durationSec: 238.4,
+            isAdvancing: true,
+            hostNow: 104.50,
+            discontinuity: false
+        )
+        XCTAssertEqual(jumped.interpolatedTime(at: 104.50), 45.2, accuracy: 1e-6)
+        let paused = jumped.reconciled(
+            reportedPos: 45.7,
+            durationSec: 238.4,
+            isAdvancing: false,
+            hostNow: 105.00,
+            discontinuity: false
+        )
+        XCTAssertEqual(paused.interpolatedTime(at: 112.00), 45.7, accuracy: 1e-6)
+
+        // 4. 非整数总时长（238.4s）下，已播与剩余秒数始终同帧翻转且之和恒等于总整秒数 238
+        for t in [10.0, 10.2, 10.6, 10.95, 11.0, 237.9, 238.4] {
+            let parts = PlaybackProgressAnchor.displayTimeComponents(positionSec: t, durationSec: 238.4)
+            XCTAssertEqual(parts.elapsedSec + parts.remainingSec, 238, "elapsed+remaining 应在任意毫秒严格恒等于总整秒")
+        }
+        let early10 = PlaybackProgressAnchor.displayTimeComponents(positionSec: 10.2, durationSec: 238.4)
+        let late10 = PlaybackProgressAnchor.displayTimeComponents(positionSec: 10.8, durationSec: 238.4)
+        XCTAssertEqual(early10.elapsedSec, late10.elapsedSec)
+        XCTAssertEqual(early10.remainingSec, late10.remainingSec, "同一秒内剩余时间不应提前错拍翻秒")
+    }
+
+    func testAudioSpectrumBeatExtractorIsolatesKickAndRejectsVocals() {
+        func makeSineBuffer(
+            sampleRate: Double,
+            durationSec: Double,
+            components: [(freq: Double, amp: Float)],
+            rampMs: Double = 0
+        ) -> [Float] {
+            let count = max(1, Int(round(sampleRate * durationSec)))
+            let rampSamples = max(0, Int(round(sampleRate * rampMs * 0.001)))
+            var out = [Float](repeating: 0, count: count)
+            for i in 0..<count {
+                let t = Double(i) / sampleRate
+                var s: Float = 0
+                for c in components {
+                    s += c.amp * Float(sin(2.0 * Double.pi * c.freq * t))
+                }
+                if rampSamples > 0 && i < rampSamples {
+                    s *= Float(i) / Float(rampSamples)
+                }
+                out[i] = s
+            }
+            return out
+        }
+
+        // 同时验证 44.1kHz / 48kHz 标准无损与 96kHz Hi-Res FLAC 采样率
+        for sr in [44100.0, 48000.0, 96000.0] {
+            let extractor = AudioSpectrumBeatExtractor(sampleRate: sr)
+            let silence = [Float](repeating: 0, count: Int(sr * 0.06))
+            _ = extractor.processMonoArray(silence)
+
+            // 1. 纯人声（男/女声基频与共振峰 220 / 480 / 1100 Hz，-10 dBFS）：低频鼓组通道必须被强抑制
+            let vocalOnly = makeSineBuffer(
+                sampleRate: sr,
+                durationSec: 0.085,
+                components: [(220.0, 0.22), (480.0, 0.20), (1100.0, 0.14)],
+                rampMs: 3.0
+            )
+            let vocalBands = extractor.processMonoArray(vocalOnly)
+            XCTAssertGreaterThan(vocalBands.mid, 0.50, "人声样本应在中频能量中清晰可见 (sr=\(sr))")
+            XCTAssertLessThan(vocalBands.bass, 0.05, "纯人声不应触发低频鼓组背景律动 (sr=\(sr))")
+
+            // 2. 偏低男声（165Hz + 330Hz，独立起唱 3ms 自然斜坡，消除非真实 1 采样直流阶跃毛刺）同样不应触发低频底鼓
+            let lowMaleExtractor = AudioSpectrumBeatExtractor(sampleRate: sr)
+            let lowMaleVocal = makeSineBuffer(
+                sampleRate: sr,
+                durationSec: 0.085,
+                components: [(165.0, 0.24), (330.0, 0.20)],
+                rampMs: 3.0
+            )
+            let lowMaleBands = lowMaleExtractor.processMonoArray(lowMaleVocal)
+            XCTAssertGreaterThan(lowMaleBands.mid, 0.45, "低沉男声应命中人声中频带 (sr=\(sr))")
+            XCTAssertLessThan(lowMaleBands.bass, 0.04, "低沉男声不应误触发底鼓脉冲 (sr=\(sr))")
+
+            // 3. 在持续人声基础上突然叠加 65Hz 底鼓冲击（真实流行/摇滚混音）：必须清晰利落触发低频鼓点
+            let kickWithVocal = makeSineBuffer(
+                sampleRate: sr,
+                durationSec: 0.055,
+                components: [(65.0, 0.34), (240.0, 0.16), (620.0, 0.14)]
+            )
+            let kickBands = extractor.processMonoArray(kickWithVocal)
+            XCTAssertGreaterThan(kickBands.bass, 0.55, "65Hz 底鼓瞬态应在人声混音中清晰触发 (sr=\(sr))")
+
+            // 4. 底鼓消失回落至纯人声后，低频脉冲迅速回落
+            let afterKickVocal1 = extractor.processMonoArray(vocalOnly)
+            let afterKickVocal2 = extractor.processMonoArray(vocalOnly)
+            XCTAssertLessThan(afterKickVocal2.bass, 0.05, "底鼓消退回纯人声后应立即回落 (sr=\(sr))")
+            XCTAssertLessThanOrEqual(afterKickVocal2.bass, afterKickVocal1.bass + 0.01)
+        }
+    }
+
+    func testAppleMusicFallbackPulseHasClearKickContrastAndTempoEstimation() {
+        // 1. 1 秒内必须存在清晰的底鼓起峰与拍间暗谷对比（彻底告别原先 5.15s 几乎静止的慢正弦）
+        var minBass: Float = 1.0
+        var maxBass: Float = 0.0
+        for step in 0..<100 {
+            let t = Double(step) * 0.01 // 0.00s .. 0.99s
+            let b = AudioBeatAnalyzer.computeAppleFallbackLFO(timeSec: t, bpm: 108.0, sectionEnergy: 1.0)
+            minBass = min(minBass, b.bass)
+            maxBass = max(maxBass, b.bass)
+        }
+        XCTAssertGreaterThan(maxBass, 0.55, "联动兜底底鼓峰值应清晰可见")
+        XCTAssertLessThan(minBass, 0.15, "拍间应有足够暗谷留出律动起伏对比")
+        XCTAssertGreaterThan(maxBass / max(0.01, minBass), 4.0)
+
+        // 2. 曲速折叠：超快曲目自动折半防晃眼
+        XCTAssertEqual(AudioBeatAnalyzer.normalizedVisualBPM(172.0), 86.0, accuracy: 1e-6)
+        XCTAssertEqual(AudioBeatAnalyzer.normalizedVisualBPM(52.0), 104.0, accuracy: 1e-6)
+
+        // 3. 歌词估算曲速：慢抒情 vs 快节奏
+        func makeLines(sylPerLine: Int, lineDur: Double, gap: Double) -> [MetalLyricLine] {
+            var res: [MetalLyricLine] = []
+            var cursor = 1.0
+            for idx in 0..<6 {
+                var syls: [MetalLyricSyllable] = []
+                let step = lineDur / Double(sylPerLine)
+                for s in 0..<sylPerLine {
+                    syls.append(MetalLyricSyllable(
+                        id: "s-\(idx)-\(s)",
+                        text: "字",
+                        startTime: cursor + Double(s) * step,
+                        endTime: cursor + Double(s + 1) * step,
+                        lang: .zh,
+                        hasTrailingSpace: false
+                    ))
+                }
+                res.append(MetalLyricLine(
+                    id: "l-\(idx)",
+                    index: idx,
+                    startTime: cursor,
+                    endTime: cursor + lineDur,
+                    role: .lead,
+                    alignmentRight: false,
+                    translation: nil,
+                    syllables: syls
+                ))
+                cursor += lineDur + gap
+            }
+            return res
+        }
+        let slowBPM = AudioBeatAnalyzer.estimateBPMFromLyrics(makeLines(sylPerLine: 6, lineDur: 4.0, gap: 1.0))
+        let fastBPM = AudioBeatAnalyzer.estimateBPMFromLyrics(makeLines(sylPerLine: 14, lineDur: 2.8, gap: 0.4))
+        XCTAssertLessThan(slowBPM, 92.0)
+        XCTAssertGreaterThan(fastBPM, 112.0)
+    }
+
 }
 
 private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {
