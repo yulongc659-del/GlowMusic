@@ -178,21 +178,21 @@ fragment float4 fluidCompositeFragment(
 
     float bass = clamp(u.audioBass, 0.0, 1.0);
 
-    // 1) 克制的双核心有机 Pinch 扭曲 + 纯低频底鼓形变（杜绝人声中频误拉动画面）
+    // 1) 克制的双核心有机 Pinch 扭曲 + 纯低频底鼓柔和形变（杜绝人声中频误拉动画面）
     float2 pCenter1 = float2(sin(t * 0.15) * 0.18, cos(t * 0.12 + 0.8) * 0.26);
     float2 pCenter2 = float2(cos(t * 0.13 + 2.6) * 0.20, sin(t * 0.16 + 1.9) * 0.28);
-    float2 pw = applyPinchSwirl(p, pCenter1, 0.73, sin(t * 0.18) * (0.42 + 0.28 * bass), 0.07 + 0.125 * bass);
-    pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(t * 0.15 + 1.4) * (0.36 + 0.15 * bass), -(0.05 + 0.065 * bass));
+    float2 pw = applyPinchSwirl(p, pCenter1, 0.73, sin(t * 0.18) * (0.42 + 0.20 * bass), 0.07 + 0.085 * bass);
+    pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(t * 0.15 + 1.4) * (0.36 + 0.10 * bass), -(0.05 + 0.045 * bass));
     float2 warpedUv = float2(pw.x / max(0.001, aspect) + 0.5, pw.y + 0.5);
 
-    // 四角径向低频底鼓呼吸：严格由 32–118Hz 低频鼓组驱动，中心歌词区权重严格为 0
+    // 四角径向低频底鼓呼吸：严格由 32–98Hz 低频鼓组驱动，中心歌词区权重严格为 0
     float2 cornerDelta = (in.uv - float2(0.5)) * 2.0;
     float radialCorner = smoothstep(0.45, 1.20, length(cornerDelta));
     float quadCorner = smoothstep(0.20, 0.84, abs(cornerDelta.x) * abs(cornerDelta.y));
     float cornerMask = clamp(radialCorner * 0.70 + quadCorner * 0.44, 0.0, 1.0);
     float cornerDiag = 0.5 + 0.5 * sin(t * 0.42 + (cornerDelta.x * cornerDelta.y) * 2.2);
     float cornerBeat = cornerMask * bass * (0.72 + 0.28 * cornerDiag);
-    warpedUv -= cornerDelta * (cornerBeat * 0.046);
+    warpedUv -= cornerDelta * (cornerBeat * 0.032);
     warpedUv = clamp(warpedUv, float2(0.015), float2(0.985));
 
     float3 c = bgTex.sample(linearSampler, warpedUv).rgb;
@@ -236,11 +236,11 @@ fragment float4 fluidCompositeFragment(
     float totalBlackScrim = clamp(baseScrim + brightGuard + 0.02 * clamp(u.lyricsMode, 0.0, 1.0), 0.04, 0.88);
     c *= (1.0 - totalBlackScrim);
 
-    // 四角随纯低频鼓点柔和泛光与微彩度呼吸（一眼可见底鼓律动，长时间观看舒适不晃眼）
+    // 四角随纯低频鼓点克制泛光与微彩度呼吸（温润自然，长时间观看舒适不抢戏）
     float cornerLuma = dot(c, float3(0.2126, 0.7152, 0.0722));
-    c = clamp(mix(float3(cornerLuma), c, 1.0 + cornerBeat * 0.20), 0.0, 1.0);
-    float cornerLift = cornerBeat * 0.38;
-    float3 cornerGlow = max(c, float3(0.045)) * (cornerBeat * 0.145);
+    c = clamp(mix(float3(cornerLuma), c, 1.0 + cornerBeat * 0.13), 0.0, 1.0);
+    float cornerLift = cornerBeat * 0.25;
+    float3 cornerGlow = max(c, float3(0.045)) * (cornerBeat * 0.092);
     c = clamp(c * (1.0 + cornerLift) + cornerGlow, 0.0, 1.0);
 
     // 极轻柔底部播控护眼压暗，不吃掉四周与顶部的明亮流光带

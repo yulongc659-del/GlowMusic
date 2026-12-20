@@ -46,13 +46,13 @@ void main() {
   float attack = smoothstep(0.0, 0.085, phase);
   float kickEnv = attack * exp(-max(0.0, phase - 0.065) * 4.9);
   float phraseWave = 0.88 + 0.12 * sin(beatPos * 0.39269908);
-  float bass = clamp(0.03 + 0.77 * kickEnv * barAccent * phraseWave, 0.0, 0.94);
+  float bass = clamp(0.03 + 0.69 * kickEnv * barAccent * phraseWave, 0.0, 0.88);
 
   // 1) Dual-core organic Pinch swirl driven strictly by low-end drum pulse
   vec2 pCenter1 = vec2(sin(t * 0.15) * 0.18, cos(t * 0.12 + 0.8) * 0.26);
   vec2 pCenter2 = vec2(cos(t * 0.13 + 2.6) * 0.20, sin(t * 0.16 + 1.9) * 0.28);
-  vec2 pw = applyPinchSwirl(p, pCenter1, 0.73, sin(t * 0.18) * (0.42 + 0.28 * bass), 0.07 + 0.125 * bass);
-  pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(t * 0.15 + 1.4) * (0.36 + 0.15 * bass), -(0.05 + 0.065 * bass));
+  vec2 pw = applyPinchSwirl(p, pCenter1, 0.73, sin(t * 0.18) * (0.42 + 0.20 * bass), 0.07 + 0.085 * bass);
+  pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(t * 0.15 + 1.4) * (0.36 + 0.10 * bass), -(0.05 + 0.045 * bass));
   vec2 warpedUv = vec2(pw.x / max(0.001, aspect) + 0.5, 1.0 - (pw.y + 0.5));
 
   // Four-corner radial low-end drum beat pulse (strictly zero in center reading zone)
@@ -62,7 +62,7 @@ void main() {
   float cornerMask = clamp(radialCorner * 0.70 + quadCorner * 0.44, 0.0, 1.0);
   float cornerDiag = 0.5 + 0.5 * sin(t * 0.42 + (cornerDelta.x * cornerDelta.y) * 2.2);
   float cornerBeat = cornerMask * bass * (0.72 + 0.28 * cornerDiag);
-  warpedUv -= vec2(cornerDelta.x, -cornerDelta.y) * (cornerBeat * 0.046);
+  warpedUv -= vec2(cornerDelta.x, -cornerDelta.y) * (cornerBeat * 0.032);
   warpedUv = clamp(warpedUv, vec2(0.015), vec2(0.985));
 
   vec3 c = texture(uBackground, warpedUv).rgb;
@@ -108,9 +108,9 @@ void main() {
 
   // Smooth atmospheric swell & gentle vibrance breath in the 4 corners
   float cornerLuma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  c = clamp(mix(vec3(cornerLuma), c, 1.0 + cornerBeat * 0.20), 0.0, 1.0);
-  float cornerLift = cornerBeat * 0.38;
-  vec3 cornerGlow = max(c, vec3(0.045)) * (cornerBeat * 0.145);
+  c = clamp(mix(vec3(cornerLuma), c, 1.0 + cornerBeat * 0.13), 0.0, 1.0);
+  float cornerLift = cornerBeat * 0.25;
+  vec3 cornerGlow = max(c, vec3(0.045)) * (cornerBeat * 0.092);
   c = clamp(c * (1.0 + cornerLift) + cornerGlow, 0.0, 1.0);
 
   // Gentle bottom dock shade without darkening top/side luminous bands

@@ -227,8 +227,8 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         }
 
         let safeDt = Float(max(0.001, min(0.05, dtSec)))
-        // 底鼓瞬态利落起拍（24/s）+ 丝绸余韵回落（5.8/s），既踩准低频鼓点又柔和护眼不频闪
-        let bassRate: Float = targetBass > smoothedBass ? 24.0 : 5.8
+        // 克制丝绸底鼓包络：上升 17.5/s 柔和踩点，回落 4.9/s 温润余韵，长时间观看舒适不抢戏
+        let bassRate: Float = targetBass > smoothedBass ? 17.5 : 4.9
         let midRate: Float = targetMid > smoothedMid ? 14.0 : 5.0
         let hiRate: Float = targetHi > smoothedHi ? 13.0 : 5.0
 
@@ -252,7 +252,7 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
     /// 使用真实 4 拍小节强弱重音 + 快起指数回落底鼓包络，彻底替代原先 5.15 秒慢正弦漂移（视觉无感）
     static func computeAppleFallbackLFO(
         timeSec t: Double,
-        bassAmount: Double = 0.80,
+        bassAmount: Double = 0.72,
         bpm: Double = 104.0,
         sectionEnergy: Double = 1.0
     ) -> Bands {
