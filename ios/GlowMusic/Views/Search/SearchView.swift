@@ -2,14 +2,13 @@ import SwiftUI
 import UIKit
 
 /// 搜索 Tab：
-/// - 顶部搜索栏采用原生液态玻璃胶囊，点击底部液态玻璃搜索按钮同样可一键聚焦并搜索
+/// - 使用系统原生 `.searchable` 与 `Tab(role: .search)` 联动：点击右下角搜索圆钮后，左侧底栏自动收起为上一页圆钮，
+///   右侧自然展开为底部液态玻璃搜索条；先进入搜索浏览页，再次点击底部搜索条才聚焦键盘开始输入
 /// - 未输入关键词时：支持按平台筛选（全部 / 网易云 / QQ 音乐 / 酷狗）浏览精选歌单与官方排行榜
 /// - 输入关键词时：全平台聚合搜索（最佳结果卡 + 匹配歌单横栏 + 单列曲目 + 平台筛选胶囊）
 struct SearchView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
-
-    var searchFocusRequestID: Int = 0
 
     @State private var query: String = ""
     @State private var browsePlatform: BrowsePlatformFilter = .all
@@ -20,9 +19,6 @@ struct SearchView: View {
     @State private var showSettingsSheet: Bool = false
     @State private var searchTask: Task<Void, Never>?
     @State private var skipNextDebouncedSearch: Bool = false
-    @State private var lastFocusActivationAt: CFTimeInterval = 0
-    @State private var lastHandledFocusRequestID: Int = 0
-    @FocusState private var isSearchFieldFocused: Bool
 
     private enum BrowsePlatformFilter: String, CaseIterable, Identifiable {
         case all, netease, qq, kugou
@@ -95,50 +91,42 @@ struct SearchView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        searchBarField
-                            .id("search-bar-anchor")
-
-                        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            if !player.searchHistory.isEmpty {
-                                recentSearchesSection
-                            }
-                            browsePlatformFilterBar
-                            if !displayedRecommendedPlaylists.isEmpty {
-                                recommendedPlaylistsSection
-                            }
-                            officialChartsGrid
-                        } else {
-                            searchResultsSection
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if !player.searchHistory.isEmpty {
+                            recentSearchesSection
                         }
-                    }
-                    .padding(.top, 4)
-                    .padding(.bottom, 130)
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .background(
-                    SearchTabBarRetapObserver {
-                        activateSearchFromBottomButton(scrollProxy: proxy)
-                    }
-                    .frame(width: 0, height: 0)
-                )
-                .onAppear {
-                    if searchFocusRequestID > lastHandledFocusRequestID {
-                        lastHandledFocusRequestID = searchFocusRequestID
-                        activateSearchFromBottomButton(scrollProxy: proxy)
+                        browsePlatformFilterBar
+                        if !displayedRecommendedPlaylists.isEmpty {
+                            recommendedPlaylistsSection
+                        }
+                        officialChartsGrid
+                    } else {
+                        searchResultsSection
                     }
                 }
-                .onChange(of: searchFocusRequestID) { _, newValue in
-                    guard newValue > lastHandledFocusRequestID else { return }
-                    lastHandledFocusRequestID = newValue
-                    activateSearchFromBottomButton(scrollProxy: proxy)
-                }
+                .padding(.top, 8)
+                .padding(.bottom, 130)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("搜索")
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogDetailView(card: card)
+            }
+            .searchable(text: $query, prompt: "艺人、歌曲、歌单以及更多内容")
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .onSubmit(of: .search) {
+                player.recordSearchHistory(query)
+                triggerSearch(immediate: true)
+            }
+            .onChange(of: query) { _, _ in
+                if skipNextDebouncedSearch {
+                    skipNextDebouncedSearch = false
+                    return
+                }
+                triggerSearch(immediate: false)
             }
             .toolbar {
                 // ToolbarItem 原生自带单层液态玻璃圆底，直接放纯图标 Button 避免双层叠玻璃
@@ -167,104 +155,8 @@ struct SearchView: View {
         }
     }
 
-    private func activateSearchFromBottomButton(scrollProxy: ScrollViewProxy) {
-        let now = CACurrentMediaTime()
-        guard now - lastFocusActivationAt > 0.18 else { return }
-        lastFocusActivationAt = now
-
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-            scrollProxy.scrollTo("search-bar-anchor", anchor: .top)
-        }
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isSearchFieldFocused && !trimmed.isEmpty {
-            player.recordSearchHistory(trimmed)
-            triggerSearch(immediate: true)
-            return
-        }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(60))
-            isSearchFieldFocused = true
-        }
-    }
-
-    // MARK: - 顶部液态玻璃搜索栏
-
-    private var searchBarField: some View {
-        let isActive = isSearchFieldFocused || !query.isEmpty
-        return HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(isSearchFieldFocused ? Color.accentColor : .secondary)
-                TextField("艺人、歌曲、歌单以及更多内容", text: $query)
-                    .focused($isSearchFieldFocused)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.search)
-                    .onSubmit {
-                        player.recordSearchHistory(query)
-                        triggerSearch(immediate: true)
-                    }
-                    .onChange(of: query) { _, _ in
-                        if skipNextDebouncedSearch {
-                            skipNextDebouncedSearch = false
-                            return
-                        }
-                        triggerSearch(immediate: false)
-                    }
-
-                if !query.isEmpty {
-                    GlassCircleIconButton(
-                        systemImage: "xmark",
-                        size: 24,
-                        iconFont: .system(size: 10, weight: .bold),
-                        foreground: .secondary
-                    ) {
-                        query = ""
-                        searchResult = nil
-                        searchError = nil
-                    }
-                }
-            }
-            .padding(.horizontal, 15)
-            .padding(.vertical, 12)
-            .contentShape(Capsule())
-            .onTapGesture {
-                isSearchFieldFocused = true
-            }
-            .glassEffect(.regular.interactive(), in: .capsule)
-            .overlay {
-                Capsule()
-                    .strokeBorder(
-                        isSearchFieldFocused ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08),
-                        lineWidth: isSearchFieldFocused ? 1.0 : 0.75
-                    )
-                    .allowsHitTesting(false)
-            }
-
-            if isActive {
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        query = ""
-                        searchResult = nil
-                        searchError = nil
-                        isSearchFieldFocused = false
-                    }
-                } label: {
-                    Text("取消")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .transition(.move(edge: .trailing).combined(with: .opacity))
-            }
-        }
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: isActive)
-        .padding(.horizontal, 16)
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
     // MARK: - 浏览区平台筛选 + 精选歌单（含酷狗歌单）
@@ -414,7 +306,7 @@ struct SearchView: View {
     }
 
     private func applyHistoryKeyword(_ keyword: String) {
-        isSearchFieldFocused = false
+        dismissKeyboard()
         skipNextDebouncedSearch = true
         query = keyword
         player.recordSearchHistory(keyword)
@@ -638,7 +530,7 @@ struct SearchView: View {
 
     private func topResultCard(song: TrackItem, queue: [TrackItem]) -> some View {
         Button {
-            isSearchFieldFocused = false
+            dismissKeyboard()
             player.recordSearchHistory(query)
             player.playTrack(song, inQueue: queue, openFullPlayer: true)
         } label: {
@@ -684,7 +576,7 @@ struct SearchView: View {
         let fav = library.isFavorite(track)
         return HStack(spacing: 12) {
             Button {
-                isSearchFieldFocused = false
+                dismissKeyboard()
                 player.recordSearchHistory(query)
                 player.playTrack(track, inQueue: allSongs, openFullPlayer: true)
             } label: {
@@ -764,92 +656,6 @@ struct SearchView: View {
                 searchError = "搜索请求超时，请检查手机网络后重试。"
             }
             isSearching = false
-        }
-    }
-}
-
-/// 监听已在搜索 Tab 状态下再次点按底部液态玻璃搜索按钮，无侵入触发搜索框聚焦与检索
-private struct SearchTabBarRetapObserver: UIViewControllerRepresentable {
-    let onRetapSearch: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onRetapSearch: onRetapSearch)
-    }
-
-    func makeUIViewController(context: Context) -> ObserverViewController {
-        let vc = ObserverViewController()
-        vc.onAttach = { tabBarController in
-            context.coordinator.attach(to: tabBarController)
-        }
-        return vc
-    }
-
-    func updateUIViewController(_ uiViewController: ObserverViewController, context: Context) {
-        context.coordinator.onRetapSearch = onRetapSearch
-        if let tbc = uiViewController.tabBarController {
-            context.coordinator.attach(to: tbc)
-        }
-    }
-
-    final class ObserverViewController: UIViewController {
-        var onAttach: ((UITabBarController) -> Void)?
-
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            if let tbc = tabBarController {
-                onAttach?(tbc)
-            }
-        }
-    }
-
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var onRetapSearch: () -> Void
-        private weak var attachedView: UIView?
-        private weak var tabBarController: UITabBarController?
-        private var tapRecognizer: UITapGestureRecognizer?
-
-        init(onRetapSearch: @escaping () -> Void) {
-            self.onRetapSearch = onRetapSearch
-        }
-
-        func attach(to tbc: UITabBarController) {
-            self.tabBarController = tbc
-            guard let hostView = tbc.view else { return }
-            if attachedView === hostView { return }
-            if let oldView = attachedView, let oldTap = tapRecognizer {
-                oldView.removeGestureRecognizer(oldTap)
-            }
-            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTabBarTap(_:)))
-            tap.cancelsTouchesInView = false
-            tap.delaysTouchesBegan = false
-            tap.delaysTouchesEnded = false
-            tap.delegate = self
-            hostView.addGestureRecognizer(tap)
-            attachedView = hostView
-            tapRecognizer = tap
-        }
-
-        @objc private func handleTabBarTap(_ recognizer: UITapGestureRecognizer) {
-            guard recognizer.state == .ended,
-                  let tbc = tabBarController,
-                  tbc.selectedIndex == 3,
-                  tbc.presentedViewController == nil,
-                  let hostView = attachedView else { return }
-            let loc = recognizer.location(in: hostView)
-            let bounds = hostView.bounds
-            // 底部液态玻璃独立搜索圆钮位于屏幕右下角 TabBar 区域
-            if loc.x >= bounds.width - 104,
-               loc.y >= bounds.height - 116,
-               loc.y <= bounds.height - 10 {
-                onRetapSearch()
-            }
-        }
-
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool {
-            true
         }
     }
 }
