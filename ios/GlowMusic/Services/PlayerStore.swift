@@ -53,6 +53,8 @@ final class PlayerStore {
     var stageErrorCode: String? = nil
     var stageReady: Bool = false
     var statusBanner: String? = nil
+    /// 最近一次上游音频加载/播放失败错误文案，与正常暂停明确区分 (F21)
+    var playbackErrorText: String? = nil
 
     // MARK: - Dynamic Album Artwork & Colors
     var currentArtworkImage: UIImage? {
@@ -89,6 +91,8 @@ final class PlayerStore {
     var stageRendererBackend: StageRendererBackend = .metal
     var stageRenderProfile: StageRenderProfile = .balanced
     var keepScreenAwakeOnLyrics: Bool = true
+    /// 手机登录凭据默认仅保留在本机 Keychain，不自动同步到桌面桥接（需显式开启）(F12)
+    var syncCredentialsToBridge: Bool = false
 
     // MARK: - Catalog & Official Charts Cache
     var homeShelves: [CatalogShelf] = []
@@ -171,6 +175,11 @@ final class PlayerStore {
         Task(priority: .utility) {
             await NativeLyricsService.shared.prewarmIndexes()
         }
+        // 启动后台清理超出 256 MiB 软限的过期封面磁盘缓存，保护资料库仍在引用的封面 (F19)
+        let referencedArtworkURLs = (library.favorites + library.recent).map(\.artworkUrl)
+        Task(priority: .utility) {
+            _ = await ArtworkCacheActor.shared.pruneDiskCacheIfNeeded(preservingArtworkURLs: referencedArtworkURLs)
+        }
         // 并发检测 Bridge、加载曲库并静默修复历史缺失/失效的 Apple Music 收藏封面
         async let healthTask: Void = refreshBridgeHealthAndSettings()
         async let catalogTask: Void = loadCatalogAndCharts()
@@ -182,6 +191,7 @@ final class PlayerStore {
     func repairMissingLibraryArtworks() async {
         let sf = bridgeSettings.storefront
         var candidates: [TrackItem] = []
+        var pendingBatchUpdates: [(track: TrackItem, artworkUrl: String)] = []
         var seen: Set<String> = []
         let allItems = library.favorites + Array(library.recent.prefix(30))
         for item in allItems {
@@ -196,13 +206,17 @@ final class PlayerStore {
             } else if art.hasPrefix("file://") || art.hasPrefix("local-art://") {
                 if let migrated = ArtworkCacheActor.migratedLocalArtworkSchemeIfPresent(for: art) {
                     if migrated != art {
-                        library.updateArtwork(for: item, artworkUrl: migrated)
+                        pendingBatchUpdates.append((track: item, artworkUrl: migrated))
                     }
                 } else {
                     // 本地缓存文件已不存在，需要从远端补图
                     candidates.append(item)
                 }
             }
+        }
+        if !pendingBatchUpdates.isEmpty {
+            library.updateArtworksBatch(pendingBatchUpdates)
+            pendingBatchUpdates.removeAll()
         }
         guard !candidates.isEmpty else { return }
 
@@ -212,7 +226,7 @@ final class PlayerStore {
                 artist: item.artist,
                 storefront: sf
             ) {
-                library.updateArtwork(for: item, artworkUrl: remoteArt)
+                pendingBatchUpdates.append((track: item, artworkUrl: remoteArt))
                 if currentTrack?.canonicalKey == item.canonicalKey {
                     currentTrack?.artworkUrl = remoteArt
                     if currentArtworkImage == nil {
@@ -220,6 +234,10 @@ final class PlayerStore {
                     }
                 }
             }
+        }
+        if !pendingBatchUpdates.isEmpty {
+            // 合并连续修图更新为单次后台原子写盘，避免主线程连写 25 次 (F22)
+            library.updateArtworksBatch(pendingBatchUpdates)
         }
     }
 
@@ -346,9 +364,12 @@ final class PlayerStore {
     func pollNeteaseQR(key: String) async throws -> QRPollResponse {
         let res = try await NativeNeteaseService.shared.pollQRLogin(key: key)
         if res.loggedIn == true {
-            let cookie = await NativeNeteaseService.shared.savedCookie()
-            if bridgeOnline && !cookie.isEmpty {
-                _ = try? await api.saveNeteaseCookie(cookie)
+            // F12: 仅当用户显式开启跨设备凭据同步时才上传至桌面桥接
+            if syncCredentialsToBridge && bridgeOnline {
+                let cookie = await NativeNeteaseService.shared.savedCookie()
+                if !cookie.isEmpty {
+                    _ = try? await api.saveNeteaseCookie(cookie)
+                }
             }
             await refreshBridgeHealthAndSettings()
         }
@@ -357,7 +378,7 @@ final class PlayerStore {
 
     func saveNeteaseCookie(_ cookie: String) async -> NetEaseAccountInfo {
         let norm = await NativeNeteaseService.shared.saveCookie(cookie)
-        if bridgeOnline && !norm.isEmpty {
+        if syncCredentialsToBridge && bridgeOnline && !norm.isEmpty {
             _ = try? await api.saveNeteaseCookie(norm)
         }
         let info = await NativeNeteaseService.shared.verifyAccount(rawCookie: norm)
@@ -367,7 +388,7 @@ final class PlayerStore {
 
     func logoutNetease() async {
         await NativeNeteaseService.shared.clearCookie()
-        if bridgeOnline {
+        if syncCredentialsToBridge && bridgeOnline {
             try? await api.logoutNetease()
         }
         accounts.netease = .empty
@@ -380,9 +401,11 @@ final class PlayerStore {
     func pollQqQR(key: String) async throws -> QRPollResponse {
         let res = try await NativeQqService.shared.pollQRLogin(key: key)
         if res.loggedIn == true {
-            let cookie = await NativeQqService.shared.savedCookie()
-            if bridgeOnline && !cookie.isEmpty {
-                _ = try? await api.saveQqCookie(cookie)
+            if syncCredentialsToBridge && bridgeOnline {
+                let cookie = await NativeQqService.shared.savedCookie()
+                if !cookie.isEmpty {
+                    _ = try? await api.saveQqCookie(cookie)
+                }
             }
             await refreshBridgeHealthAndSettings()
         }
@@ -391,7 +414,7 @@ final class PlayerStore {
 
     func saveQqCookie(_ cookie: String) async -> QQAccountInfo {
         let saved = await NativeQqService.shared.saveCookie(cookie)
-        if bridgeOnline && !saved.isEmpty {
+        if syncCredentialsToBridge && bridgeOnline && !saved.isEmpty {
             _ = try? await api.saveQqCookie(saved)
         }
         let info = await NativeQqService.shared.verifyAccount(rawCookie: saved)
@@ -401,7 +424,7 @@ final class PlayerStore {
 
     func logoutQq() async {
         await NativeQqService.shared.clearCookie()
-        if bridgeOnline {
+        if syncCredentialsToBridge && bridgeOnline {
             try? await api.logoutQq()
         }
         accounts.qq = .empty
@@ -469,6 +492,7 @@ final class PlayerStore {
         currentLyricContent = ""
         currentTranslationLrc = nil
         lyricSourceLabel = ""
+        playbackErrorText = nil
         library.recordRecent(track)
 
         if openFullPlayer {
@@ -769,8 +793,9 @@ final class PlayerStore {
                 // 歌词就绪瞬间用实时真实音频时钟（及真实出声状态）硬锁相，避免歌词晚到或音频尚在缓冲时错拍
                 sendClockSnapshotToStage(discontinuity: true)
 
-                // 两阶段无阻塞翻译补全：外文逐字词已先一步上屏，后台静默抓网易云中文译文并平滑挂载
-                if backfill && res.fromCache != true {
+                // 两阶段无阻塞翻译补全：外文逐字词已先一步上屏，后台静默抓网易云中文译文并平滑挂载；
+                // F28: 即使命中磁盘缓存，若上次翻译失败且已过重试冷却窗口，也自动后台重试补齐译文
+                if backfill && NativeLyricsService.shouldAttemptTranslationBackfill(for: res, autoBackfill: backfill) {
                     if let updated = await NativeLyricsService.shared.backfillTranslationIfNeeded(
                         response: res,
                         track: track,
@@ -805,9 +830,14 @@ final class PlayerStore {
         let urlStr = track.artworkUrl
         let base = bridgeBaseURL
         let trackKey = track.canonicalKey
+        let needsDataUrl = (stage.backend != .metal)
 
         activeArtworkTask = Task {
-            let result = await ArtworkCacheActor.shared.loadArtwork(urlString: urlStr, bridgeBaseURL: base)
+            let result = await ArtworkCacheActor.shared.loadArtwork(
+                urlString: urlStr,
+                bridgeBaseURL: base,
+                includeDataUrl: needsDataUrl
+            )
             guard !Task.isCancelled, currentTrack?.canonicalKey == trackKey else { return }
             withAnimation(.easeInOut(duration: 0.55)) {
                 self.currentArtworkImage = result.image
@@ -1375,161 +1405,63 @@ final class PlayerStore {
         var id: String { lineKey }
     }
 
-    /// 提取当前歌曲去重后的歌词行（键 1:1 对齐 Codex getManualGlowLines，展示文本保留原句阅读空格）
+    /// 提取当前歌曲去重后的歌词行：直接复用舞台同一套 MetalLyricParser 与 MetalManualGlowResolver，
+    /// 彻底消除正则解析偏差，完美支持嵌套 x-bg 和声、带命名空间前缀 TTML 与繁简切换后的行键一致 (F27)
     func currentParsedLyricLineGroups() -> [ManualGlowLineChoice] {
-        let raw = currentLyricContent
-        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        Self.parseManualGlowLineChoices(
+            content: currentLyricContent,
+            format: currentLyricFormat,
+            scriptMode: chineseScriptMode(for: currentTrack)
+        )
+    }
 
-        var extracted: [String] = []
-        let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isTTML = currentLyricFormat == .ttml || trimmedRaw.hasPrefix("<?xml") || trimmedRaw.contains("<tt ") || raw.contains("<p ")
-        let isYRC = !isTTML && (currentLyricFormat == .yrc || raw.range(of: #"(?m)^\[\d+,\d+\]\(\d+,\d+,\d+\)"#, options: .regularExpression) != nil)
+    nonisolated static func parseManualGlowLineChoices(
+        content: String,
+        format: LyricFormat,
+        scriptMode: ChineseScriptMode = .original
+    ) -> [ManualGlowLineChoice] {
+        let trimmedRaw = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRaw.isEmpty else { return [] }
 
+        let parsed: [MetalLyricLine]
+        let isTTML = format == .ttml || trimmedRaw.hasPrefix("<?xml") || trimmedRaw.contains("<tt") || content.contains("<p ")
+        let isYRC = !isTTML && (format == .yrc || content.range(of: #"(?m)^\[\d+,\d+\]\(\d+,\d+,\d+\)"#, options: .regularExpression) != nil)
         if isTTML {
-            // 与 parseTTML 一致：分离主唱 <p> 与嵌套和声 <span ttm:role="x-bg">，跳过翻译与罗马音
-            let pPattern = #"<p\b[^>]*>([\s\S]*?)</p>"#
-            if let pRegex = try? NSRegularExpression(pattern: pPattern, options: [.caseInsensitive]),
-               let bgRegex = try? NSRegularExpression(pattern: #"<span\b[^>]*role="[^"]*x-bg[^"]*"[^>]*>([\s\S]*?)</span>"#, options: [.caseInsensitive]) {
-                let ns = raw as NSString
-                let matches = pRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
-                for m in matches {
-                    var inner = ns.substring(with: m.range(at: 1))
-                    // 提取嵌套 x-bg 和声行
-                    let innerNS = inner as NSString
-                    let bgMatches = bgRegex.matches(in: inner, range: NSRange(location: 0, length: innerNS.length))
-                    var bgTexts: [String] = []
-                    for bm in bgMatches {
-                        let bgClean = stripTTMLNonLyricSpans(innerNS.substring(with: bm.range(at: 1)))
-                        if !bgClean.isEmpty { bgTexts.append(bgClean) }
-                    }
-                    // 从主唱行中移除 x-bg 后提取主唱歌词
-                    inner = bgRegex.stringByReplacingMatches(
-                        in: inner,
-                        range: NSRange(location: 0, length: innerNS.length),
-                        withTemplate: ""
-                    )
-                    let leadClean = stripTTMLNonLyricSpans(inner)
-                    if !leadClean.isEmpty { extracted.append(leadClean) }
-                    extracted.append(contentsOf: bgTexts)
-                }
-            }
+            parsed = MetalLyricParser.parseTTML(content)
         } else if isYRC {
-            let lineRegex = try? NSRegularExpression(pattern: #"^\[(\d+),(\d+)\](.*)$"#)
-            let tokenRegex = try? NSRegularExpression(pattern: #"\(\d+,\d+,\d+\)([^(]*)"#)
-            let creditRegex = try? NSRegularExpression(pattern: #"^(作词|作曲|编曲|制作人|混音|母带|和声|吉他|贝斯|鼓|录音|出品|统筹|监制|词|曲)\s*[:：]"#)
-
-            for line in raw.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty || trimmed.hasPrefix("{") { continue }
-                let ns = trimmed as NSString
-                guard let lm = lineRegex?.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) else { continue }
-                let lineStartSec = (Double(ns.substring(with: lm.range(at: 1))) ?? 0) * 0.001
-                let body = ns.substring(with: lm.range(at: 3))
-                let bodyNS = body as NSString
-                let tokens = tokenRegex?.matches(in: body, range: NSRange(location: 0, length: bodyNS.length)) ?? []
-                var pieces: [String] = []
-                for tm in tokens {
-                    pieces.append(bodyNS.substring(with: tm.range(at: 1)))
-                }
-                let joined = collapseSpaces(pieces.joined())
-                guard !joined.isEmpty else { continue }
-                let compactNoSpace = joined.replacingOccurrences(of: " ", with: "")
-                if lineStartSec < 12,
-                   creditRegex?.firstMatch(in: compactNoSpace, range: NSRange(location: 0, length: (compactNoSpace as NSString).length)) != nil {
-                    continue
-                }
-                extracted.append(joined)
-            }
+            parsed = MetalLyricParser.parseYRC(content)
         } else {
-            // LRC / Enhanced LRC：与 parseLRC 对齐，按时间排序并跳过同时间戳的第二行翻译
-            let tagRegex = try? NSRegularExpression(pattern: #"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]"#)
-            var entries: [(time: Double, content: String)] = []
-            for line in raw.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty || trimmed.hasPrefix("{") { continue }
-                let ns = trimmed as NSString
-                let matches = tagRegex?.matches(in: trimmed, range: NSRange(location: 0, length: ns.length)) ?? []
-                guard !matches.isEmpty else { continue }
-                var times: [Double] = []
-                var lastEnd = 0
-                for m in matches {
-                    let min = Double(ns.substring(with: m.range(at: 1))) ?? 0
-                    let sec = Double(ns.substring(with: m.range(at: 2))) ?? 0
-                    let fracStr = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : "0"
-                    let padded = fracStr.padding(toLength: 3, withPad: "0", startingAt: 0)
-                    let frac = (Double(padded) ?? 0) * 0.001
-                    times.append(min * 60 + sec + frac)
-                    lastEnd = m.range.location + m.range.length
-                }
-                var content = ns.substring(from: lastEnd)
-                content = content.replacingOccurrences(of: #"<\d{1,2}:\d{2}(?:\.\d{1,3})?>"#, with: "", options: .regularExpression)
-                let cleaned = collapseSpaces(content)
-                guard !cleaned.isEmpty else { continue }
-                for t in times { entries.append((t, cleaned)) }
-            }
-            entries.sort { $0.time < $1.time }
-            var lastTime: Double? = nil
-            var lastHadTrans = false
-            for e in entries {
-                if let prev = lastTime, abs(prev - e.time) < 0.02, !lastHadTrans {
-                    lastHadTrans = true
-                    continue
-                }
-                lastTime = e.time
-                lastHadTrans = false
-                extracted.append(e.content)
+            parsed = MetalLyricParser.parseLRC(content)
+        }
+
+        // 行键始终锚定原文（与 MetalLyricStageHost.loadTrack 在 applyChineseScript 前构建 glowChoices 严格一致）
+        let orderedOriginal = MetalManualGlowResolver.orderedLineChoices(from: parsed)
+        guard scriptMode != .original else {
+            return orderedOriginal.map { item in
+                ManualGlowLineChoice(
+                    lineKey: item.key,
+                    displayText: item.choice.text,
+                    count: item.choice.occurrences.count
+                )
             }
         }
 
-        var order: [String] = []
-        var displayByKey: [String: String] = [:]
-        var counts: [String: Int] = [:]
-        for line in extracted {
-            let key = Self.makeManualGlowLineKey(line)
-            guard !key.isEmpty else { continue }
-            if counts[key] == nil {
-                order.append(key)
-                displayByKey[key] = line
-                counts[key] = 1
-            } else {
-                counts[key, default: 0] += 1
-            }
-        }
-        return order.map { key in
-            ManualGlowLineChoice(
-                lineKey: key,
-                displayText: displayByKey[key] ?? String(key.dropFirst(5)),
-                count: counts[key] ?? 1
+        // 展示文案按当前繁简模式就地转换，行键保持原样，确保切换简繁后手动标记依然精准命中舞台
+        MetalLyricParser.applyChineseScript(to: parsed, mode: scriptMode)
+        return orderedOriginal.map { item in
+            let firstOccLine = item.choice.occurrences.first?.line
+            let display = firstOccLine.map { line in
+                line.syllables
+                    .map { $0.text + ($0.hasTrailingSpace ? " " : "") }
+                    .joined()
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } ?? item.choice.text
+            return ManualGlowLineChoice(
+                lineKey: item.key,
+                displayText: display.isEmpty ? item.choice.text : display,
+                count: item.choice.occurrences.count
             )
         }
-    }
-
-    private func stripTTMLNonLyricSpans(_ rawInner: String) -> String {
-        var inner = rawInner
-        inner = inner.replacingOccurrences(
-            of: #"<span\b[^>]*role="[^"]*(?:x-translation|x-roman)[^"]*"[^>]*>[\s\S]*?</span>"#,
-            with: "",
-            options: .regularExpression
-        )
-        inner = inner.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
-        inner = decodeBasicXMLEntities(inner)
-        return collapseSpaces(inner)
-    }
-
-    private func collapseSpaces(_ s: String) -> String {
-        s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func decodeBasicXMLEntities(_ s: String) -> String {
-        s.replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&#x27;", with: "'")
-            .replacingOccurrences(of: "&nbsp;", with: " ")
     }
 
     // MARK: - Private Wiring
@@ -1537,6 +1469,9 @@ final class PlayerStore {
     private func wireAudioCallbacks() {
         audio.onClockStateChanged = { [weak self] pos, dur, advancing, discontinuity in
             guard let self else { return }
+            if advancing {
+                self.playbackErrorText = nil
+            }
             self.currentTimeSec = pos
             if dur > 0 { self.durationSec = dur }
             if !self.isUserScrubbing {
@@ -1547,6 +1482,14 @@ final class PlayerStore {
                 )
             }
             self.syncNowPlayingMetadata()
+        }
+
+        audio.onPlaybackFailed = { [weak self] reason in
+            guard let self else { return }
+            self.isPlaying = false
+            self.playbackErrorText = reason
+            self.showTransientBanner("音频播放失败：\(reason)")
+            self.sendClockSnapshotToStage(discontinuity: false, explicitAdvancing: false)
         }
 
         audio.onTimeUpdate = { [weak self] pos, dur, playing in
@@ -1653,8 +1596,13 @@ final class PlayerStore {
                 self.pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: nil)
 
                 if let art = snap.artwork {
+                    let needsDataUrl = (self.stage.backend != .metal)
                     Task {
-                        let registered = await ArtworkCacheActor.shared.registerNativeImage(art, key: sysId)
+                        let registered = await ArtworkCacheActor.shared.registerNativeImage(
+                            art,
+                            key: sysId,
+                            includeDataUrl: needsDataUrl
+                        )
                         guard self.currentTrack?.id == sysId else { return }
                         if let localSchemeUrl = registered.fileUrl {
                             self.currentTrack?.artworkUrl = localSchemeUrl
@@ -1665,12 +1613,15 @@ final class PlayerStore {
                             self.albumPalette = registered.palette
                         }
                         self.currentCoverDataUrl = registered.dataUrl
-                        self.pushTrackToStage(track: self.currentTrack ?? track, format: self.currentLyricFormat, content: self.currentLyricContent, translation: self.currentTranslationLrc, coverDataUrl: registered.dataUrl)
+                        if self.stage.backend != .metal {
+                            self.pushTrackToStage(track: self.currentTrack ?? track, format: self.currentLyricFormat, content: self.currentLyricContent, translation: self.currentTranslationLrc, coverDataUrl: registered.dataUrl)
+                        }
                     }
                 } else {
                     // 非资料库流媒体首帧系统未返回封面时，并发用 iTunes 补高清专辑封面 URL
                     let sf = self.bridgeSettings.storefront
                     let base = self.bridgeBaseURL
+                    let needsDataUrl = (self.stage.backend != .metal)
                     Task {
                         if let remoteArt = await NativeMusicHub.shared.lookupItunesArtworkUrl(
                             title: snap.title,
@@ -1680,14 +1631,20 @@ final class PlayerStore {
                             self.library.updateArtwork(for: track, artworkUrl: remoteArt)
                             guard self.currentTrack?.id == sysId, self.currentArtworkImage == nil else { return }
                             self.currentTrack?.artworkUrl = remoteArt
-                            let loaded = await ArtworkCacheActor.shared.loadArtwork(urlString: remoteArt, bridgeBaseURL: base)
+                            let loaded = await ArtworkCacheActor.shared.loadArtwork(
+                                urlString: remoteArt,
+                                bridgeBaseURL: base,
+                                includeDataUrl: needsDataUrl
+                            )
                             guard self.currentTrack?.id == sysId, self.currentArtworkImage == nil, let img = loaded.image else { return }
                             withAnimation(.easeInOut(duration: 0.5)) {
                                 self.currentArtworkImage = img
                                 self.albumPalette = loaded.palette
                             }
                             self.currentCoverDataUrl = loaded.dataUrl
-                            self.pushTrackToStage(track: self.currentTrack ?? track, format: self.currentLyricFormat, content: self.currentLyricContent, translation: self.currentTranslationLrc, coverDataUrl: loaded.dataUrl)
+                            if self.stage.backend != .metal {
+                                self.pushTrackToStage(track: self.currentTrack ?? track, format: self.currentLyricFormat, content: self.currentLyricContent, translation: self.currentTranslationLrc, coverDataUrl: loaded.dataUrl)
+                            }
                         }
                     }
                 }
@@ -1697,8 +1654,13 @@ final class PlayerStore {
             } else if self.audio.mode == .systemAppleMusic {
                 if let art = snap.artwork, let current = self.currentTrack {
                     let currentKey = current.canonicalKey
+                    let needsDataUrl = (self.stage.backend != .metal)
                     Task {
-                        let registered = await ArtworkCacheActor.shared.registerNativeImage(art, key: sysId)
+                        let registered = await ArtworkCacheActor.shared.registerNativeImage(
+                            art,
+                            key: sysId,
+                            includeDataUrl: needsDataUrl
+                        )
                         guard self.currentTrack?.canonicalKey == currentKey else { return }
                         if let localSchemeUrl = registered.fileUrl {
                             // 若当前曲目尚未保存有效远程/本地封面，写入永久 local-art:// 路径供收藏与最近播放持久使用
@@ -1714,7 +1676,9 @@ final class PlayerStore {
                                 self.albumPalette = registered.palette
                             }
                             self.currentCoverDataUrl = registered.dataUrl
-                            self.pushTrackToStage(track: self.currentTrack ?? current, format: self.currentLyricFormat, content: self.currentLyricContent, translation: self.currentTranslationLrc, coverDataUrl: registered.dataUrl)
+                            if self.stage.backend != .metal {
+                                self.pushTrackToStage(track: self.currentTrack ?? current, format: self.currentLyricFormat, content: self.currentLyricContent, translation: self.currentTranslationLrc, coverDataUrl: registered.dataUrl)
+                            }
                         }
                     }
                 }

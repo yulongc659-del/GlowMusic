@@ -431,6 +431,351 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertTrue(hyphenResolved.list[2].isLongNote)
     }
 
+    // MARK: - F12 / F19 / F21 / F22 / F25 / F27 / F28 / F29 / F37 Regressions
+
+    @MainActor
+    func testF12KeychainMigrationReadBackAndBridgeIsolation() async throws {
+        try await withIsolatedStorage { directory, defaults in
+            let backend = TestMemoryCredentialBackend()
+            let store = KeychainCredentialStore(service: "com.glowmusic.test", backend: backend, legacyDefaults: defaults)
+
+            // 1) Legacy plaintext UserDefaults credential migrates to Keychain and removes old key ONLY after read-back verify
+            let legacyKey = "glowmusic.nativeNeteaseCookie.v1"
+            defaults.set("MUSIC_U=test_token_abc; __csrf=xyz", forKey: legacyKey)
+            let migrated = store.readString(account: "netease.cookie.v1", legacyDefaultsKey: legacyKey)
+            XCTAssertEqual(migrated, "MUSIC_U=test_token_abc; __csrf=xyz")
+            XCTAssertNil(defaults.string(forKey: legacyKey), "Legacy plaintext key must be removed after verified migration")
+            XCTAssertEqual(backend.readData(service: "com.glowmusic.test", account: "netease.cookie.v1"),
+                           Data("MUSIC_U=test_token_abc; __csrf=xyz".utf8))
+
+            // 2) If Keychain write fails (e.g. locked device), legacy key must NOT be deleted
+            let legacyQqKey = "glowmusic.nativeQqCookie.v1"
+            defaults.set("uin=12345; qm_keyst=secret", forKey: legacyQqKey)
+            backend.failWrites = true
+            let preserved = store.readString(account: "qq.cookie.v1", legacyDefaultsKey: legacyQqKey)
+            XCTAssertEqual(preserved, "uin=12345; qm_keyst=secret")
+            XCTAssertEqual(defaults.string(forKey: legacyQqKey), "uin=12345; qm_keyst=secret")
+
+            // 3) Logout clears Keychain cleanly
+            backend.failWrites = false
+            store.delete(account: "netease.cookie.v1", legacyDefaultsKey: legacyKey)
+            XCTAssertEqual(store.readString(account: "netease.cookie.v1", legacyDefaultsKey: legacyKey), "")
+
+            // 4) PlayerStore defaults to NOT forwarding device credentials to bridge
+            let player = PlayerStore(library: LibraryStore(storageDirectory: directory))
+            XCTAssertFalse(player.syncCredentialsToBridge)
+        }
+    }
+
+    func testF19ArtworkCacheBudgetDownsampleLazyDataUrlAndDiskPrune() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-f19-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        // 1) Downsampling caps oversized 1200x1200 image to <= 320px before full decode
+        let bigRenderer = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 1200))
+        let bigImg = bigRenderer.image { ctx in
+            UIColor.systemIndigo.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1200, height: 1200))
+        }
+        let bigJpeg = try XCTUnwrap(bigImg.jpegData(compressionQuality: 0.85))
+        let downsampled = try XCTUnwrap(ArtworkCacheActor.decodeDownsampledImage(data: bigJpeg, maxPixelSize: 320))
+        XCTAssertLessThanOrEqual(max(downsampled.size.width * downsampled.scale, downsampled.size.height * downsampled.scale), 322)
+
+        // 2) Bounded LRU budget evicts oldest entries; includeDataUrl=false avoids Base64 encoding
+        let cache = ArtworkCacheActor(
+            imageCostLimitBytes: 2 * 1024 * 1024,
+            diskSoftLimitBytes: 4 * 1024 * 1024,
+            cacheDirectory: tempDir
+        )
+        let tile = UIGraphicsImageRenderer(size: CGSize(width: 512, height: 512)).image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 512, height: 512))
+        }
+        var registeredUrls: [String] = []
+        for idx in 0..<8 {
+            let res = await cache.registerNativeImage(tile, key: "track-\(idx)", includeDataUrl: false)
+            XCTAssertNil(res.dataUrl, "Metal path must skip eager Data URL encoding")
+            if let fileUrl = res.fileUrl { registeredUrls.append(fileUrl) }
+        }
+        let statsAfterLoad = await cache.memoryStats()
+        XCTAssertLessThanOrEqual(statsAfterLoad.imageBytes, 2 * 1024 * 1024)
+        XCTAssertEqual(statsAfterLoad.dataUrlCount, 0)
+
+        // 3) Lazy Data URL encodes on demand when includeDataUrl=true
+        let demoRes = await cache.loadArtwork(urlString: "demo://crimson", bridgeBaseURL: "", includeDataUrl: true)
+        XCTAssertNotNil(demoRes.dataUrl)
+        let statsAfterDataUrl = await cache.memoryStats()
+        XCTAssertEqual(statsAfterDataUrl.dataUrlCount, 1)
+
+        // 4) Memory warning evicts cached images & dataUrls cleanly
+        await cache.handleMemoryWarning()
+        let statsAfterWarning = await cache.memoryStats()
+        XCTAssertEqual(statsAfterWarning.imageBytes, 0)
+        XCTAssertEqual(statsAfterWarning.dataUrlCount, 0)
+
+        // 5) Disk prune preserves library-referenced files even under limit pressure
+        let protectedUrl = try XCTUnwrap(registeredUrls.first)
+        let protectedFile = try XCTUnwrap(ArtworkCacheActor.resolveLocalArtworkURL(for: protectedUrl, in: tempDir))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: protectedFile.path))
+        _ = await cache.pruneDiskCacheIfNeeded(preservingArtworkURLs: [protectedUrl])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: protectedFile.path))
+    }
+
+    @MainActor
+    func testF21AudioFailureSeparatedFromPauseAndStaleEndIgnored() throws {
+        let engine = AudioEngine()
+        var endedCount = 0
+        var failedMessages: [String] = []
+        engine.onTrackEnded = { endedCount += 1 }
+        engine.onPlaybackFailed = { failedMessages.append($0) }
+
+        let urlA = URL(string: "https://example.invalid/a.mp3")!
+        let urlB = URL(string: "https://example.invalid/b.mp3")!
+        engine.loadStream(url: urlA, fallbackDurationSec: 180, autoPlay: true)
+        let sessionA = engine.debugCurrentAVSession()
+        XCTAssertEqual(engine.playbackStatus, .loading)
+
+        engine.loadStream(url: urlB, fallbackDurationSec: 210, autoPlay: true)
+        let sessionB = engine.debugCurrentAVSession()
+        XCTAssertNotEqual(sessionA.sessionGen, sessionB.sessionGen)
+
+        // Stale end notification from track A must NEVER end or skip track B
+        engine.handleAVItemDidPlayToEnd(sessionGen: sessionA.sessionGen, item: sessionA.item)
+        XCTAssertEqual(endedCount, 0)
+
+        // Item failure on track B sets explicit .failed state, clears isPlaying, and does NOT fire onTrackEnded
+        engine.handleAVItemFailure(sessionGen: sessionB.sessionGen, item: sessionB.item, message: "HTTP 403")
+        XCTAssertEqual(engine.playbackStatus, .failed("HTTP 403"))
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertFalse(engine.isClockAdvancing)
+        XCTAssertEqual(failedMessages, ["HTTP 403"])
+        XCTAssertEqual(endedCount, 0)
+
+        // Even if a late end arrives for a failed item, it must NOT advance to next track
+        engine.handleAVItemDidPlayToEnd(sessionGen: sessionB.sessionGen, item: sessionB.item)
+        XCTAssertEqual(endedCount, 0)
+    }
+
+    @MainActor
+    func testF22LibraryStoreQuarantinesCorruptFileRestoresBackupAndCoalescesWrites() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-f22-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let trackA = BuiltInDemoTracks.all[0]
+        let trackB = BuiltInDemoTracks.all[1]
+
+        // Write two distinct versions so library-state.backup.json captures valid prior state
+        let lib1 = LibraryStore(storageDirectory: dir)
+        lib1.toggleFavorite(trackA)
+        lib1.flushPendingWrites()
+        lib1.toggleFavorite(trackB)
+        lib1.flushPendingWrites()
+
+        // Batch artwork update persists cleanly
+        lib1.updateArtworksBatch([
+            (track: trackA, artworkUrl: "https://cdn.example/a.jpg"),
+            (track: trackB, artworkUrl: "https://cdn.example/b.jpg"),
+        ])
+        lib1.flushPendingWrites()
+
+        let mainFile = dir.appendingPathComponent("library-state.json")
+        let backupFile = dir.appendingPathComponent("library-state.backup.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mainFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backupFile.path))
+
+        // Corrupt primary file with truncated JSON; reopening MUST quarantine it & recover from backup
+        let brokenBytes = Data("{\"favorites\":[{\"id\":\"broken".utf8)
+        try brokenBytes.write(to: mainFile, options: .atomic)
+
+        let recovered = LibraryStore(storageDirectory: dir)
+        let quarantined = try XCTUnwrap(recovered.quarantinedCorruptedFileURL)
+        XCTAssertEqual(try Data(contentsOf: quarantined), brokenBytes)
+        XCTAssertNotNil(recovered.lastPersistenceError)
+        XCTAssertTrue(recovered.isFavorite(trackA), "Valid backup must be restored automatically")
+    }
+
+    func testF27ManualGlowEditorReusesStageParserWithNestedBgAndScriptToggle() {
+        let ttml = """
+        <t:tt xmlns:t="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <t:body><t:div>
+            <t:p begin="0s" end="4s"><t:span begin="0s" end="2s">头发</t:span><t:span begin="2s" end="4s">飞扬</t:span><t:span ttm:role="x-bg" begin="1s" end="4s"><t:span begin="1s" end="2.5s">(和声</t:span><t:span begin="2.5s" end="4s">回应)</t:span></t:span></t:p>
+            <t:p begin="5s" end="8s"><t:span begin="5s" end="7s">头发</t:span><t:span begin="7s" end="8s">飞扬</t:span></t:p>
+          </t:div></t:body>
+        </t:tt>
+        """
+        let stageLines = MetalLyricParser.parseTTML(ttml)
+        let stageChoices = MetalManualGlowResolver.buildLineChoices(from: stageLines)
+        let editorChoices = PlayerStore.parseManualGlowLineChoices(content: ttml, format: .ttml, scriptMode: .traditional)
+
+        XCTAssertEqual(editorChoices.count, 2)
+        // Nested x-bg span with inner spans must not be truncated by regex and keys must match stage 1:1
+        for choice in editorChoices {
+            XCTAssertNotNil(stageChoices[choice.lineKey], "Editor lineKey \(choice.lineKey) must exist in stage glowChoices")
+        }
+        XCTAssertEqual(editorChoices[0].count, 2)
+        XCTAssertEqual(editorChoices[0].lineKey, "text:头发飞扬")
+        XCTAssertNotEqual(editorChoices[0].displayText, "头发飞扬", "Display text reflects Traditional Chinese while preserving canonical lineKey")
+    }
+
+    func testF28TranslationBackfillRetryWindow() {
+        let englishXml = "<tt><body><div><p begin=\"0s\" end=\"3s\"><span begin=\"0s\" end=\"3s\">Hello darkness my old friend</span></p></div></body></tt>"
+        let failedCached = AutoLyricsResponse(
+            found: true,
+            fromCache: true,
+            source: "AMLL TTML",
+            sourceId: "amll",
+            format: .ttml,
+            syllableSynced: true,
+            translationBackfilled: false,
+            translationStatus: "failed",
+            translationAttemptedAt: 1000,
+            translationRetryAfter: 1600,
+            content: englishXml
+        )
+        // Before retry window expires: do not spam NetEase
+        XCTAssertFalse(NativeLyricsService.shouldAttemptTranslationBackfill(for: failedCached, autoBackfill: true, nowSec: 1200))
+        // After retry window expires: automatically retry translation backfill even for cached response!
+        XCTAssertTrue(NativeLyricsService.shouldAttemptTranslationBackfill(for: failedCached, autoBackfill: true, nowSec: 1605))
+
+        var available = failedCached
+        available.translationStatus = "available"
+        available.translationBackfilled = true
+        XCTAssertFalse(NativeLyricsService.shouldAttemptTranslationBackfill(for: available, autoBackfill: true, nowSec: 9999))
+    }
+
+    func testF37AllCooldownMirrorProbeRotatesEarliestExpiringAndIgnoresCancel() async {
+        let clock = MutableTestClock(now: Date(timeIntervalSince1970: 1_000))
+        let service = NativeLyricsService(nowProvider: { clock.now })
+        let a = URL(string: "https://a.example/lyric.ttml")!
+        let b = URL(string: "https://b.example/lyric.ttml")!
+        let c = URL(string: "https://c.example/lyric.ttml")!
+        let d = URL(string: "https://d.example/lyric.ttml")!
+
+        // Cancelled error must NEVER cool down host D
+        await service.recordHostTransportFailure(d, error: URLError(.cancelled))
+        let withD = await service.selectMirrorTargets(from: [d])
+        XCTAssertEqual(withD.targets, [d])
+        XCTAssertNil(withD.probeHost)
+
+        // Cool down A (t=1000 -> 1180), B (t=1010 -> 1190), C (t=1020 -> 1200)
+        await service.recordHostTransportFailure(a, error: URLError(.timedOut))
+        clock.advance(by: 10)
+        await service.recordHostTransportFailure(b, error: URLError(.timedOut))
+        clock.advance(by: 10)
+        await service.recordHostTransportFailure(c, error: URLError(.timedOut))
+        clock.advance(by: 10) // t=1030
+
+        // First probe chooses earliest-expiring host A; concurrent caller must NOT pile up another probe
+        let probe1 = await service.selectMirrorTargets(from: [a, b, c])
+        XCTAssertEqual(probe1.targets, [a])
+        XCTAssertEqual(probe1.probeHost, "a.example")
+
+        let concurrent = await service.selectMirrorTargets(from: [a, b, c])
+        XCTAssertTrue(concurrent.targets.isEmpty, "Single-flight probe must block duplicate concurrent probes")
+
+        // Probe A fails -> rotates behind C; next probe selects B (not stuck on A!)
+        await service.finishMirrorProbe(host: "a.example", succeeded: false)
+        let probe2 = await service.selectMirrorTargets(from: [a, b, c])
+        XCTAssertEqual(probe2.targets, [b])
+        XCTAssertEqual(probe2.probeHost, "b.example")
+
+        // Probe B succeeds -> ONLY B recovers while A and C remain cooling down
+        await service.finishMirrorProbe(host: "b.example", succeeded: true)
+        let afterRecovery = await service.selectMirrorTargets(from: [a, b, c])
+        XCTAssertEqual(afterRecovery.targets, [b])
+        XCTAssertNil(afterRecovery.probeHost)
+    }
+
+    @MainActor
+    func testF25AndF29DeferredDrawableAndCoverModeScrollSnap() throws {
+        // F29: snapToActiveLine lands directly on target line with zero velocity and exact Apple blur profile
+        let scroll = MetalCascadeSpringScrollEngine()
+        let lineYs = [0.0, 80, 160, 240, 320, 400, 480]
+        scroll.reset(lineLayoutYs: lineYs, viewportHeight: 800, totalContentHeight: 900)
+        scroll.snapToActiveLine(activeLineIndex: 4, lineLayoutYs: lineYs, config: .default, interludeFocus: nil)
+        XCTAssertEqual(scroll.states[4].vy, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(scroll.states[4].blur, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(scroll.states[3].blur, 3.0, accuracy: 1e-9)
+        XCTAssertEqual(scroll.states[5].blur, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(scroll.states[6].blur, 3.0, accuracy: 1e-9)
+        XCTAssertFalse(scroll.hasActiveMotion)
+
+        // F25: Rendering into an offscreen MTKView with nil drawable must never leak inflightSemaphore slots
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Requires Metal device")
+        }
+        let renderer = try MetalLyricRenderer(device: device, colorPixelFormat: .bgra8Unorm)
+        _ = renderer.resize(cssWidth: 390, cssHeight: 844, drawableWidth: 780, drawableHeight: 1688, config: .default)
+        let offscreenView = MTKView(frame: .zero, device: device)
+        for frame in 0..<10 {
+            renderer.renderFrame(
+                in: offscreenView,
+                nowSec: Double(frame) * 0.1,
+                elapsedPerfSec: Double(frame) * 0.016,
+                dtSec: 0.016,
+                activeLineIndex: 0,
+                scrollEngine: scroll,
+                config: .default,
+                showLyricsLayer: false,
+                isPlayingBackdrop: true
+            )
+        }
+        XCTAssertEqual(renderer.skippedInflightFrames, 0, "Deferred drawable must never leak inflightSemaphore slots")
+        XCTAssertEqual(renderer.skippedDrawableFrames, 10)
+    }
+
+}
+
+private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+    var failWrites = false
+
+    func readData(service: String, account: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage["\(service)|\(account)"]
+    }
+
+    func writeData(_ data: Data, service: String, account: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if failWrites { return false }
+        storage["\(service)|\(account)"] = data
+        return true
+    }
+
+    func deleteData(service: String, account: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeValue(forKey: "\(service)|\(account)")
+        return true
+    }
+}
+
+private final class MutableTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(now: Date) {
+        self.current = now
+    }
+
+    var now: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        current = current.addingTimeInterval(seconds)
+    }
 }
 
 private enum SystemPlaybackBoundary: String {

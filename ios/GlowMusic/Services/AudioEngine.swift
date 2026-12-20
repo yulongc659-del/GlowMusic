@@ -9,6 +9,16 @@ enum PlaybackSourceMode: String {
     case systemAppleMusic
 }
 
+/// 明确分离播放意图、实际推进与错误态，避免音频加载失败与用户正常暂停混淆 (F21)
+enum AudioPlaybackStatus: Equatable {
+    case idle
+    case loading
+    case playing
+    case paused
+    case stalled
+    case failed(String)
+}
+
 struct SystemMusicSnapshot {
     var hasSession: Bool
     var isPlaying: Bool
@@ -33,6 +43,8 @@ final class AudioEngine {
     /// 歌词权威时钟边沿回调（livePos, dur, isClockAdvancing, discontinuity）
     var onClockStateChanged: ((Double, Double, Bool, Bool) -> Void)?
     var onTrackEnded: (() -> Void)?
+    /// 上游音频加载/播放失败回调（不触发 onTrackEnded，避免静默误切歌）(F21)
+    var onPlaybackFailed: ((String) -> Void)?
     var onRemoteCommand: ((String, Double?) -> Void)?
     var onSystemAppleMusicSnapshot: ((SystemMusicSnapshot) -> Void)?
 
@@ -41,14 +53,19 @@ final class AudioEngine {
     private(set) var isPlaying: Bool = false
     /// 真实出声时钟是否在推进（AVPlayer 下严格等于 timeControlStatus == .playing）
     private(set) var isClockAdvancing: Bool = false
+    /// 细粒度播放状态机（区分 loading / playing / paused / stalled / failed）(F21)
+    private(set) var playbackStatus: AudioPlaybackStatus = .idle
     private(set) var currentTimeSec: Double = 0
     private(set) var durationSec: Double = 0
     private(set) var volume: Float = 0.85
 
     private var player: AVPlayer?
+    private var currentAVItem: AVPlayerItem?
     private var timeObserverToken: Any?
     private var timeControlStatusObserver: NSKeyValueObservation?
+    private var itemStatusObserver: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
+    private var failedToEndObserver: NSObjectProtocol?
     private var stallObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var seekGeneration: Int = 0
@@ -342,6 +359,7 @@ final class AudioEngine {
         isPlaying = autoPlay
         // 关键：在 AVPlayer 真正进入 timeControlStatus == .playing 之前绝不让歌词时钟抢跑
         isClockAdvancing = false
+        playbackStatus = autoPlay ? .loading : .paused
 
         // 关键：开启精确时长与采样表解析，并为直连 CDN 注入 Referer/Cookie 及精准 MIME（修复无损 FLAC 跳转错位）
         var options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: true]
@@ -358,17 +376,49 @@ final class AudioEngine {
         avPlayer.volume = volume
         avPlayer.automaticallyWaitsToMinimizeStalling = true
         self.player = avPlayer
+        self.currentAVItem = item
+        let sessionGen = self.playbackSessionId
+
+        // 监听 AVPlayerItem.status 失败分支，确保损坏/403/断网直链明确报错而非静默停成“假暂停” (F21)
+        itemStatusObserver = item.observe(\.status, options: [.new]) { [weak self, weak avPlayer, weak item] observedItem, _ in
+            Task { @MainActor in
+                guard let self,
+                      self.mode == .avPlayer,
+                      self.playbackSessionId == sessionGen,
+                      self.player === avPlayer,
+                      self.currentAVItem === item,
+                      observedItem.status == .failed else { return }
+                let msg = observedItem.error?.localizedDescription ?? "音频流加载失败"
+                self.handleAVItemFailure(sessionGen: sessionGen, item: item, message: msg)
+            }
+        }
 
         // 实时 KVO 监听真实出声状态（.playing / .waitingToPlayAtSpecifiedRate / .paused）
-        timeControlStatusObserver = avPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] observedPlayer, _ in
+        timeControlStatusObserver = avPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self, weak item] observedPlayer, _ in
             Task { @MainActor in
-                guard let self, self.mode == .avPlayer, self.player === observedPlayer else { return }
+                guard let self,
+                      self.mode == .avPlayer,
+                      self.playbackSessionId == sessionGen,
+                      self.player === observedPlayer,
+                      self.currentAVItem === item else { return }
                 if let itemDur = observedPlayer.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 1 {
                     self.durationSec = itemDur
                 }
                 let advancingNow = (observedPlayer.timeControlStatus == .playing) && !self.isSeekingAVPlayer
                 let changed = (advancingNow != self.isClockAdvancing)
                 self.isClockAdvancing = advancingNow
+                switch observedPlayer.timeControlStatus {
+                case .playing:
+                    self.playbackStatus = .playing
+                case .waitingToPlayAtSpecifiedRate:
+                    if case .failed = self.playbackStatus { break }
+                    self.playbackStatus = self.isPlaying ? .loading : .paused
+                case .paused:
+                    if case .failed = self.playbackStatus { break }
+                    self.playbackStatus = .paused
+                @unknown default:
+                    break
+                }
                 if observedPlayer.timeControlStatus == .paused && !self.isSeekingAVPlayer {
                     // 系统外部暂停（如耳机摘下/中断）同步回用户播放态
                     if observedPlayer.rate == 0 && self.isPlaying && observedPlayer.currentItem?.status == .readyToPlay {
@@ -387,6 +437,7 @@ final class AudioEngine {
                             try? await Task.sleep(for: .milliseconds(350))
                             guard let self,
                                   self.mode == .avPlayer,
+                                  self.playbackSessionId == sessionGen,
                                   self.player === observedPlayer,
                                   self.seekGeneration == gen,
                                   self.isClockAdvancing,
@@ -400,11 +451,16 @@ final class AudioEngine {
             }
         }
 
-        // 0.25s（4Hz）足够让进度条与倒计时平滑更新，逐字推进完全由 WebGL2 内部高精度时钟独立完成，较 0.10s 减少 60% 主线程唤醒
+        // 0.25s（4Hz）足够让进度条与倒计时平滑更新，逐字推进完全由高精度时钟独立完成
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
-        timeObserverToken = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
+        timeObserverToken = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak avPlayer, weak item] _ in
             Task { @MainActor in
-                guard let self, self.mode == .avPlayer, self.player === avPlayer else { return }
+                guard let self,
+                      self.mode == .avPlayer,
+                      self.playbackSessionId == sessionGen,
+                      self.player === avPlayer,
+                      self.currentAVItem === item,
+                      let avPlayer else { return }
                 if let itemDur = avPlayer.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 1 {
                     self.durationSec = itemDur
                 }
@@ -420,15 +476,26 @@ final class AudioEngine {
             }
         }
 
+        // 结束通知严格核对 mode、playbackSessionId 与 item 身份，彻底杜绝旧歌迟到结束通知误切新歌 (F21)
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak item] _ in
             Task { @MainActor in
-                guard let self else { return }
-                self.isClockAdvancing = false
-                self.onTrackEnded?()
+                self?.handleAVItemDidPlayToEnd(sessionGen: sessionGen, item: item)
+            }
+        }
+
+        failedToEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self, weak item] notification in
+            let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            let msg = err?.localizedDescription ?? "音频流中断，未能播放完成"
+            Task { @MainActor in
+                self?.handleAVItemFailure(sessionGen: sessionGen, item: item, message: msg)
             }
         }
 
@@ -436,9 +503,13 @@ final class AudioEngine {
             forName: .AVPlayerItemPlaybackStalled,
             object: item,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak item] _ in
             Task { @MainActor in
-                guard let self, self.mode == .avPlayer else { return }
+                guard let self,
+                      self.mode == .avPlayer,
+                      self.playbackSessionId == sessionGen,
+                      self.currentAVItem === item else { return }
+                self.playbackStatus = .stalled
                 if self.isClockAdvancing {
                     self.isClockAdvancing = false
                     let live = self.livePlaybackTimeSec()
@@ -1060,9 +1131,46 @@ final class AudioEngine {
         }
     }
 
+    /// 暴露给单测和通知回调复用：校验当前会话与 item 后再提交错误态，绝不触发正常播完切歌 (F21)
+    func handleAVItemFailure(sessionGen: UInt64, item: AVPlayerItem?, message: String) {
+        guard mode == .avPlayer,
+              playbackSessionId == sessionGen,
+              let item,
+              currentAVItem === item else { return }
+        if case .failed = playbackStatus { return }
+        isPlaying = false
+        isClockAdvancing = false
+        playbackStatus = .failed(message)
+        let live = livePlaybackTimeSec()
+        currentTimeSec = live
+        onTimeUpdate?(live, durationSec, false)
+        onClockStateChanged?(live, durationSec, false, false)
+        onPlaybackFailed?(message)
+    }
+
+    /// 暴露给单测和通知回调复用：校验当前会话与 item 身份，拦截旧曲迟到播完通知与失败 item 误跳下一首 (F21)
+    func handleAVItemDidPlayToEnd(sessionGen: UInt64, item: AVPlayerItem?) {
+        guard mode == .avPlayer,
+              playbackSessionId == sessionGen,
+              let item,
+              currentAVItem === item,
+              item.status != .failed else { return }
+        if case .failed = playbackStatus { return }
+        isClockAdvancing = false
+        playbackStatus = .paused
+        onTrackEnded?()
+    }
+
+    /// 供自动化测试读取当前 AVPlayer 会话代次与当前 item 引用，以注入迟到/失败事件 (F21)
+    func debugCurrentAVSession() -> (sessionGen: UInt64, item: AVPlayerItem?) {
+        (playbackSessionId, currentAVItem)
+    }
+
     private func teardownAVPlayer() {
         timeControlStatusObserver?.invalidate()
         timeControlStatusObserver = nil
+        itemStatusObserver?.invalidate()
+        itemStatusObserver = nil
         if let token = timeObserverToken, let p = player {
             p.removeTimeObserver(token)
         }
@@ -1071,11 +1179,16 @@ final class AudioEngine {
             NotificationCenter.default.removeObserver(endObserver)
         }
         endObserver = nil
+        if let failedToEndObserver {
+            NotificationCenter.default.removeObserver(failedToEndObserver)
+        }
+        failedToEndObserver = nil
         if let stallObserver {
             NotificationCenter.default.removeObserver(stallObserver)
         }
         stallObserver = nil
         player?.pause()
         player = nil
+        currentAVItem = nil
     }
 }

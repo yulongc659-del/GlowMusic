@@ -24,10 +24,12 @@ actor NativeQqService {
     private static let defaultUA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private static let cookieDefaultsKey = "glowmusic.nativeQqCookie.v1"
+    private static let cookieKeychainAccount = "qq.cookie.v1"
 
     private let session: URLSession
     private let manualRedirectSession: URLSession
     private let redirectDelegate = NoRedirectSessionDelegate()
+    private let credentials: KeychainCredentialStore
 
     private struct QrSession {
         var mode: String // "qq" | "wx"
@@ -37,7 +39,7 @@ actor NativeQqService {
     }
     private var qrSessions: [String: QrSession] = [:]
 
-    init() {
+    init(credentials: KeychainCredentialStore = .shared) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies = false
         cfg.httpCookieAcceptPolicy = .never
@@ -46,26 +48,27 @@ actor NativeQqService {
         cfg.waitsForConnectivity = false
         self.session = URLSession(configuration: cfg)
         self.manualRedirectSession = URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
+        self.credentials = credentials
     }
 
     // MARK: - Cookie Persistence & Field Parsing
 
     func savedCookie() -> String {
-        UserDefaults.standard.string(forKey: Self.cookieDefaultsKey) ?? ""
+        credentials.readString(account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
     }
 
     func saveCookie(_ raw: String) -> String {
         let cleaned = Self.sanitizeRawCookie(raw)
         if cleaned.isEmpty {
-            UserDefaults.standard.removeObject(forKey: Self.cookieDefaultsKey)
+            credentials.delete(account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
         } else {
-            UserDefaults.standard.set(cleaned, forKey: Self.cookieDefaultsKey)
+            credentials.writeString(cleaned, account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
         }
         return cleaned
     }
 
     func clearCookie() {
-        UserDefaults.standard.removeObject(forKey: Self.cookieDefaultsKey)
+        credentials.delete(account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
     }
 
     struct CookieFields {

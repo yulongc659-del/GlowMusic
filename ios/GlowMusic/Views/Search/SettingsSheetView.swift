@@ -19,6 +19,8 @@ struct SettingsSheetView: View {
     @State private var showQRSheet: Bool = false
     @State private var qrSavedHint: String?
     @State private var qrPollTask: Task<Void, Never>?
+    /// F30: 扫码登录单飞会话令牌，任何切平台/重开/离场立即递增，屏蔽迟到网络回调改写新页面状态
+    @State private var qrSessionToken: UInt64 = 0
 
     @State private var showLibraryImport = false
     @State private var showLibraryExport = false
@@ -459,6 +461,9 @@ struct SettingsSheetView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+            .onDisappear {
+                cancelQR()
+            }
         }
     }
 
@@ -547,6 +552,7 @@ struct SettingsSheetView: View {
 
     private func startNeteaseQRLogin() {
         cancelQR()
+        let token = qrSessionToken
         qrTitle = "网易云音乐 App 扫码"
         qrStatusText = "正在生成二维码..."
         qrSavedHint = nil
@@ -555,6 +561,7 @@ struct SettingsSheetView: View {
         qrPollTask = Task {
             do {
                 let start = try await player.startNeteaseQR()
+                guard !Task.isCancelled, qrSessionToken == token else { return }
                 guard start.ok, let key = start.unikey, let dataUrl = start.qrDataUrl,
                       let img = decodeBase64Image(dataUrl) else {
                     qrStatusText = start.error ?? "生成二维码失败，请检查网络连接"
@@ -565,9 +572,10 @@ struct SettingsSheetView: View {
                 qrStatusText = start.message ?? "请使用网易云音乐 App 扫描二维码（可保存相册扫码）"
                 for _ in 0..<120 {
                     try? await Task.sleep(for: .milliseconds(1500))
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, qrSessionToken == token else { return }
                     // 切到外部 App 从相册扫码时后台网络可能短暂中断，忽略瞬时网络异常继续轮询
                     guard let poll = try? await player.pollNeteaseQR(key: key) else { continue }
+                    guard !Task.isCancelled, qrSessionToken == token else { return }
                     qrStatusText = poll.message ?? "等待扫码..."
                     if poll.code == 800 { return }
                     if poll.loggedIn == true {
@@ -576,7 +584,11 @@ struct SettingsSheetView: View {
                         return
                     }
                 }
+                if !Task.isCancelled && qrSessionToken == token {
+                    qrStatusText = "二维码已超时，请重新生成"
+                }
             } catch {
+                guard !Task.isCancelled, qrSessionToken == token else { return }
                 qrStatusText = "获取二维码失败：\(error.localizedDescription)"
             }
         }
@@ -584,6 +596,7 @@ struct SettingsSheetView: View {
 
     private func startQqQRLogin(mode: String) {
         cancelQR()
+        let token = qrSessionToken
         qrTitle = mode == "wx" ? "微信扫码登录 QQ 音乐" : "手机 QQ 扫码登录 QQ 音乐"
         qrStatusText = "正在生成二维码..."
         qrSavedHint = nil
@@ -592,6 +605,7 @@ struct SettingsSheetView: View {
         qrPollTask = Task {
             do {
                 let start = try await player.startQqQR(mode: mode)
+                guard !Task.isCancelled, qrSessionToken == token else { return }
                 guard start.ok, let key = start.key, let dataUrl = start.qrDataUrl,
                       let img = decodeBase64Image(dataUrl) else {
                     qrStatusText = start.error ?? "生成二维码失败，请检查网络连接"
@@ -601,8 +615,9 @@ struct SettingsSheetView: View {
                 qrStatusText = start.message ?? (mode == "wx" ? "请用微信扫描二维码" : "请用手机 QQ 扫描二维码")
                 for _ in 0..<120 {
                     try? await Task.sleep(for: .milliseconds(1500))
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, qrSessionToken == token else { return }
                     guard let poll = try? await player.pollQqQR(key: key) else { continue }
+                    guard !Task.isCancelled, qrSessionToken == token else { return }
                     qrStatusText = poll.message ?? "等待确认..."
                     if poll.code == 800 { return }
                     if poll.loggedIn == true {
@@ -611,7 +626,11 @@ struct SettingsSheetView: View {
                         return
                     }
                 }
+                if !Task.isCancelled && qrSessionToken == token {
+                    qrStatusText = "二维码已超时，请重新生成"
+                }
             } catch {
+                guard !Task.isCancelled, qrSessionToken == token else { return }
                 qrStatusText = "获取二维码失败：\(error.localizedDescription)"
             }
         }
@@ -619,6 +638,7 @@ struct SettingsSheetView: View {
 
     private func startKugouQRLogin() {
         cancelQR()
+        let token = qrSessionToken
         qrTitle = "酷狗概念版 App 扫码"
         qrStatusText = "正在生成酷狗概念版二维码..."
         qrSavedHint = nil
@@ -627,6 +647,7 @@ struct SettingsSheetView: View {
         qrPollTask = Task {
             do {
                 let start = try await player.startKugouQR()
+                guard !Task.isCancelled, qrSessionToken == token else { return }
                 guard start.ok, let key = start.key, let dataUrl = start.qrDataUrl,
                       let img = decodeBase64Image(dataUrl) else {
                     qrStatusText = start.error ?? "生成二维码失败，请检查网络连接"
@@ -637,8 +658,9 @@ struct SettingsSheetView: View {
                 qrStatusText = start.message ?? "请使用「酷狗概念版」App 扫一扫登录"
                 for _ in 0..<120 {
                     try? await Task.sleep(for: .milliseconds(1500))
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, qrSessionToken == token else { return }
                     guard let poll = try? await player.pollKugouQR(key: key) else { continue }
+                    guard !Task.isCancelled, qrSessionToken == token else { return }
                     qrStatusText = poll.message ?? "等待酷狗概念版扫码..."
                     if poll.code == 800 { return }
                     if poll.loggedIn == true {
@@ -647,13 +669,18 @@ struct SettingsSheetView: View {
                         return
                     }
                 }
+                if !Task.isCancelled && qrSessionToken == token {
+                    qrStatusText = "二维码已超时，请重新生成"
+                }
             } catch {
+                guard !Task.isCancelled, qrSessionToken == token else { return }
                 qrStatusText = "获取二维码失败：\(error.localizedDescription)"
             }
         }
     }
 
     private func cancelQR() {
+        qrSessionToken &+= 1
         qrPollTask?.cancel()
         qrPollTask = nil
         qrImage = nil

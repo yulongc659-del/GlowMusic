@@ -813,6 +813,32 @@ final class MetalManualGlowResolver {
         return choices
     }
 
+    /// 供手动高光编辑器与舞台共用同一套解析行键，严格保持首次出现顺序且完全支持嵌套和声与带前缀 TTML (F27)
+    static func orderedLineChoices(from lines: [MetalLyricLine]) -> [(key: String, choice: LineChoice)] {
+        var order: [String] = []
+        var choices: [String: LineChoice] = [:]
+        for (idx, line) in lines.enumerated() {
+            if line.id.hasPrefix("placeholder-") { continue }
+            let text = line.syllables.map(syllableText).joined()
+            let normalized = normalize(text)
+            if normalized.isEmpty { continue }
+            let key = textKeyPrefix + normalized
+            if var existing = choices[key] {
+                existing.occurrences.append(Occurrence(line: line, text: text, index: idx))
+                choices[key] = existing
+            } else {
+                order.append(key)
+                choices[key] = LineChoice(
+                    text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    occurrences: [Occurrence(line: line, text: text, index: idx)]
+                )
+            }
+        }
+        return order.compactMap { key in
+            choices[key].map { (key: key, choice: $0) }
+        }
+    }
+
     static func resolveGlyphs(
         choices: [String: LineChoice],
         marks: [ManualGlowMark]

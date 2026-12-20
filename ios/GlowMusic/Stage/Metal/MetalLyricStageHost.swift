@@ -95,6 +95,9 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     private var currentPalette: MetalExtractedPalette?
     private var currentArtworkImage: UIImage?
     private var showLyricsLayer: Bool = false
+    /// F29: 封面稳态隐藏歌词层时暂停滚动弹簧积分，恢复时按当前媒体时刻一次重锚定
+    private var isLyricsScrollSuspended: Bool = false
+    private(set) var scrollStepCount: Int = 0
     private weak var panGesture: UIPanGestureRecognizer?
     private weak var tapGesture: UITapGestureRecognizer?
     private weak var pressHighlightGesture: MetalPressHighlightGestureRecognizer?
@@ -851,36 +854,64 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         }
 
         let nowSec = clock.getTime(nowSec: nowPerfSec)
-        let selection = r.resolveActiveLine(nowSec: nowSec, allowLookahead: clock.isPlaying && !scroll.isScrubbing)
-        let activeLineIndex = selection.index
-        if let tap = pendingTap {
-            let tappedFinished = tap.lineIndex < lines.count
-                && activeLineIndex > tap.lineIndex
-                && nowSec >= lines[tap.lineIndex].endTime
-            if nowPerfSec >= tap.expiresAt || tappedFinished {
-                pendingTap = nil
+
+        // F29: 封面模式且歌词层已完全淡出、无手势交互时，停止选行/间奏布局与逐行弹簧积分，显著降低封面态 CPU 功耗
+        let canSuspendLyricsScroll = !showLyricsLayer
+            && !r.isShowingLyricsContent
+            && !isTouchingPan
+            && abs(inertiaVelocityPtPerSec) <= 12
+            && !scroll.isBrowsing
+            && !scroll.isScrubbing
+            && pendingTap == nil
+
+        let effectiveActiveLine: Int
+        if canSuspendLyricsScroll {
+            isLyricsScrollSuspended = true
+            effectiveActiveLine = lastObservedActiveLine
+        } else {
+            let selection = r.resolveActiveLine(nowSec: nowSec, allowLookahead: clock.isPlaying && !scroll.isScrubbing)
+            let activeLineIndex = selection.index
+            if let tap = pendingTap {
+                let tappedFinished = tap.lineIndex < lines.count
+                    && activeLineIndex > tap.lineIndex
+                    && nowSec >= lines[tap.lineIndex].endTime
+                if nowPerfSec >= tap.expiresAt || tappedFinished {
+                    pendingTap = nil
+                }
+            }
+            effectiveActiveLine = pendingTap?.lineIndex ?? activeLineIndex
+            if !scroll.isBrowsing && effectiveActiveLine != lastObservedActiveLine {
+                lastObservedActiveLine = effectiveActiveLine
+                isScrollingDownMode = false
+            }
+
+            let layout: MetalLyricRenderer.PlaybackLyricLayout? = pendingTap != nil ? nil : r.getPlaybackLayout(nowSec: nowSec)
+            let targetLineYs = layout?.lineYs ?? r.lineDocYs
+            if isLyricsScrollSuspended {
+                // 从封面模式切回歌词模式首帧直接瞬时锚定到当前演唱句，不闪现旧位置
+                isLyricsScrollSuspended = false
+                scroll.snapToActiveLine(
+                    activeLineIndex: effectiveActiveLine,
+                    lineLayoutYs: targetLineYs,
+                    config: config,
+                    interludeFocus: layout?.focus
+                )
+            } else {
+                scroll.step(
+                    dtSec: dtSec,
+                    nowPerfSec: nowPerfSec,
+                    activeLineIndex: effectiveActiveLine,
+                    lineLayoutYs: targetLineYs,
+                    config: config,
+                    interludeFocus: layout?.focus,
+                    visibleTopY: topInsetPx,
+                    visibleBottomY: max(topInsetPx + 80.0, currentViewHeight - displayedBottomInsetPx),
+                    transitionGapSec: selection.transitionGapSec,
+                    isWordSynced: r.isWordSyncedTrack
+                )
+                scrollStepCount &+= 1
             }
         }
-        let effectiveActiveLine = pendingTap?.lineIndex ?? activeLineIndex
-        if !scroll.isBrowsing && effectiveActiveLine != lastObservedActiveLine {
-            lastObservedActiveLine = effectiveActiveLine
-            // 对齐原版 0x98ef38：自动换行滚动后重置下翻浏览态，使全屏底部唤出热区恢复生效
-            isScrollingDownMode = false
-        }
-
-        let layout: MetalLyricRenderer.PlaybackLyricLayout? = pendingTap != nil ? nil : r.getPlaybackLayout(nowSec: nowSec)
-        scroll.step(
-            dtSec: dtSec,
-            nowPerfSec: nowPerfSec,
-            activeLineIndex: effectiveActiveLine,
-            lineLayoutYs: layout?.lineYs ?? r.lineDocYs,
-            config: config,
-            interludeFocus: layout?.focus,
-            visibleTopY: topInsetPx,
-            visibleBottomY: max(topInsetPx + 80.0, currentViewHeight - displayedBottomInsetPx),
-            transitionGapSec: selection.transitionGapSec,
-            isWordSynced: r.isWordSyncedTrack
-        )
 
         r.renderFrame(
             in: view,

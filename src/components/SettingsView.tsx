@@ -103,21 +103,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const pollTimerRef = useRef<number | null>(null);
   const qqPollTimerRef = useRef<number | null>(null);
-  const qqPollBusyRef = useRef(false);
+  const neQrSessionRef = useRef(0);
+  const qqQrSessionRef = useRef(0);
 
   const stopQrPolling = () => {
+    neQrSessionRef.current += 1;
     if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
+      window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
   };
 
   const stopQqQrPolling = () => {
+    qqQrSessionRef.current += 1;
     if (qqPollTimerRef.current !== null) {
-      window.clearInterval(qqPollTimerRef.current);
+      window.clearTimeout(qqPollTimerRef.current);
       qqPollTimerRef.current = null;
     }
-    qqPollBusyRef.current = false;
   };
 
   useEffect(
@@ -128,12 +130,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     []
   );
 
+  // F30: 单飞串行轮询（响应返回后再调度下一次）+ 会话令牌校验，杜绝并发堆积与旧会话回写新界面
   const handleStartQr = async () => {
     stopQrPolling();
+    const session = neQrSessionRef.current;
     setQrLoading(true);
     setQrStatusText('正在向网易云申请登录二维码…');
     try {
       const res = await startNeteaseQr();
+      if (neQrSessionRef.current !== session) return;
       if (!res.ok || !res.unikey || !res.qrDataUrl) {
         setQrStatusText(res.error || '生成二维码失败');
         setQrLoading(false);
@@ -146,25 +151,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setQrLoading(false);
 
       const unikey = res.unikey;
-      pollTimerRef.current = window.setInterval(async () => {
-        try {
-          const poll = await pollNeteaseQr(unikey);
-          setQrCodeNum(poll.code);
-          setQrStatusText(poll.message);
-          if (poll.code === 803) {
-            stopQrPolling();
-            setQrDataUrl('');
-            setQrUnikey('');
-            setNeMsg(poll.account?.message || '网易云扫码登录成功！');
-            await onRefreshAccounts();
-          } else if (poll.code === 800) {
-            stopQrPolling();
-          }
-        } catch {
-          // keep polling briefly
+      let attempts = 0;
+      const scheduleNext = () => {
+        if (neQrSessionRef.current !== session) return;
+        if (attempts >= 120) {
+          stopQrPolling();
+          setQrStatusText('二维码已超时，请重新生成');
+          return;
         }
-      }, 2200);
+        pollTimerRef.current = window.setTimeout(async () => {
+          pollTimerRef.current = null;
+          if (neQrSessionRef.current !== session) return;
+          attempts += 1;
+          try {
+            const poll = await pollNeteaseQr(unikey);
+            if (neQrSessionRef.current !== session) return;
+            setQrCodeNum(poll.code);
+            setQrStatusText(poll.message);
+            if (poll.code === 803) {
+              stopQrPolling();
+              setQrDataUrl('');
+              setQrUnikey('');
+              setNeMsg(poll.account?.message || '网易云扫码登录成功！');
+              await onRefreshAccounts();
+              return;
+            }
+            if (poll.code === 800) {
+              stopQrPolling();
+              return;
+            }
+          } catch {
+            // keep polling briefly
+          }
+          scheduleNext();
+        }, 2200);
+      };
+      scheduleNext();
     } catch (err) {
+      if (neQrSessionRef.current !== session) return;
       setQrStatusText((err as Error).message || '请求二维码失败');
       setQrLoading(false);
     }
@@ -200,12 +224,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleStartQqQr = async (mode: 'qq' | 'wx') => {
     stopQqQrPolling();
+    const session = qqQrSessionRef.current;
     setQqQrMode(mode);
     setQqQrLoading(true);
     setQqMsg('');
     setQqQrStatusText(mode === 'wx' ? '正在申请微信登录二维码…' : '正在申请手机 QQ 登录二维码…');
     try {
       const res = await startQqQr(mode);
+      if (qqQrSessionRef.current !== session) return;
       if (!res.ok || !res.key || !res.qrDataUrl) {
         setQqQrStatusText(res.error || '生成二维码失败');
         setQqQrLoading(false);
@@ -218,29 +244,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setQqQrLoading(false);
 
       const sessionKey = res.key;
-      qqPollTimerRef.current = window.setInterval(async () => {
-        if (qqPollBusyRef.current) return;
-        qqPollBusyRef.current = true;
-        try {
-          const poll = await pollQqQr(sessionKey);
-          setQqQrCodeNum(poll.code);
-          setQqQrStatusText(poll.message);
-          if (poll.code === 803) {
-            stopQqQrPolling();
-            setQqQrDataUrl('');
-            setQqQrKey('');
-            setQqMsg(poll.account?.message || 'QQ 音乐扫码登录成功！');
-            await onRefreshAccounts();
-          } else if (poll.code === 800) {
-            stopQqQrPolling();
-          }
-        } catch {
-          // keep polling briefly
-        } finally {
-          qqPollBusyRef.current = false;
+      let attempts = 0;
+      const scheduleNext = () => {
+        if (qqQrSessionRef.current !== session) return;
+        if (attempts >= 120) {
+          stopQqQrPolling();
+          setQqQrStatusText('二维码已超时，请重新生成');
+          return;
         }
-      }, 2200);
+        qqPollTimerRef.current = window.setTimeout(async () => {
+          qqPollTimerRef.current = null;
+          if (qqQrSessionRef.current !== session) return;
+          attempts += 1;
+          try {
+            const poll = await pollQqQr(sessionKey);
+            if (qqQrSessionRef.current !== session) return;
+            setQqQrCodeNum(poll.code);
+            setQqQrStatusText(poll.message);
+            if (poll.code === 803) {
+              stopQqQrPolling();
+              setQqQrDataUrl('');
+              setQqQrKey('');
+              setQqMsg(poll.account?.message || 'QQ 音乐扫码登录成功！');
+              await onRefreshAccounts();
+              return;
+            }
+            if (poll.code === 800) {
+              stopQqQrPolling();
+              return;
+            }
+          } catch {
+            // keep polling briefly
+          }
+          scheduleNext();
+        }, 2200);
+      };
+      scheduleNext();
     } catch (err) {
+      if (qqQrSessionRef.current !== session) return;
       setQqQrStatusText((err as Error).message || '请求二维码失败');
       setQqQrLoading(false);
     }

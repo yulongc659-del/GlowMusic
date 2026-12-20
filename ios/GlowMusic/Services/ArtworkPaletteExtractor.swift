@@ -1,84 +1,244 @@
 import CryptoKit
 import Foundation
+import ImageIO
 import SwiftUI
 import UIKit
 
 /// 封面下载缓存、内置演示封面生成、以及基于专辑封面的 6 色暗丝绒调色板提取器
+/// (F19: 有界解码字节预算 + 下采样解码 + 同键并发合并 + Web Data URL 按需延迟编码 + 磁盘软限清理)
 actor ArtworkCacheActor {
     static let shared = ArtworkCacheActor()
 
-    private var imageCache: [String: UIImage] = [:]
-    private var dataUrlCache: [String: String] = [:]
-    private var paletteCache: [String: AlbumPalette] = [:]
+    static let defaultImageCostLimitBytes: Int = 48 * 1024 * 1024 // 48 MiB 解码预算
+    static let defaultDiskSoftLimitBytes: Int64 = 256 * 1024 * 1024 // 256 MiB 磁盘软限
+    private static let maxPaletteEntries = 256
+    private static let maxDataUrlEntries = 32
+
+    private struct CachedImageEntry {
+        let image: UIImage
+        let byteCost: Int
+        var lastAccessTick: UInt64
+    }
+
+    private struct CachedPaletteEntry {
+        let palette: AlbumPalette
+        var lastAccessTick: UInt64
+    }
+
+    private struct CachedDataUrlEntry {
+        let dataUrl: String
+        var lastAccessTick: UInt64
+    }
+
+    private let imageCostLimitBytes: Int
+    private let diskSoftLimitBytes: Int64
+    private let cacheDirectory: URL
+    private var accessTick: UInt64 = 0
+    private var currentImageCostBytes: Int = 0
+
+    private var imageCache: [String: CachedImageEntry] = [:]
+    private var paletteCache: [String: CachedPaletteEntry] = [:]
+    private var dataUrlCache: [String: CachedDataUrlEntry] = [:]
+    private var inflightLoads: [String: Task<(UIImage?, AlbumPalette), Never>] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    init(
+        imageCostLimitBytes: Int = ArtworkCacheActor.defaultImageCostLimitBytes,
+        diskSoftLimitBytes: Int64 = ArtworkCacheActor.defaultDiskSoftLimitBytes,
+        cacheDirectory: URL = ArtworkCacheActor.artworkCacheDirectory
+    ) {
+        self.imageCostLimitBytes = max(1024 * 1024, imageCostLimitBytes)
+        self.diskSoftLimitBytes = max(4 * 1024 * 1024, diskSoftLimitBytes)
+        self.cacheDirectory = cacheDirectory
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { await self?.handleMemoryWarning() }
+        }
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func handleMemoryWarning() {
+        imageCache.removeAll()
+        dataUrlCache.removeAll()
+        currentImageCostBytes = 0
+    }
+
+    func memoryStats() -> (imageCount: Int, imageBytes: Int, paletteCount: Int, dataUrlCount: Int) {
+        (imageCache.count, currentImageCostBytes, paletteCache.count, dataUrlCache.count)
+    }
 
     func cachedImage(for key: String) -> UIImage? {
-        imageCache[key]
+        guard var entry = imageCache[key] else { return nil }
+        accessTick &+= 1
+        entry.lastAccessTick = accessTick
+        imageCache[key] = entry
+        return entry.image
     }
 
     func cachedPalette(for key: String) -> AlbumPalette? {
-        paletteCache[key]
+        guard var entry = paletteCache[key] else { return nil }
+        accessTick &+= 1
+        entry.lastAccessTick = accessTick
+        paletteCache[key] = entry
+        return entry.palette
+    }
+
+    private func storeImage(_ image: UIImage, for key: String) {
+        let cost = Self.decodedByteCost(of: image)
+        if let existing = imageCache[key] {
+            currentImageCostBytes = max(0, currentImageCostBytes - existing.byteCost)
+        }
+        accessTick &+= 1
+        imageCache[key] = CachedImageEntry(image: image, byteCost: cost, lastAccessTick: accessTick)
+        currentImageCostBytes += cost
+        evictImagesIfNeeded(keepingKey: key)
+    }
+
+    private func evictImagesIfNeeded(keepingKey protectedKey: String) {
+        guard currentImageCostBytes > imageCostLimitBytes else { return }
+        let sorted = imageCache
+            .filter { $0.key != protectedKey }
+            .sorted { $0.value.lastAccessTick < $1.value.lastAccessTick }
+        for (key, entry) in sorted {
+            if currentImageCostBytes <= imageCostLimitBytes { break }
+            imageCache.removeValue(forKey: key)
+            currentImageCostBytes = max(0, currentImageCostBytes - entry.byteCost)
+        }
+    }
+
+    private func storePalette(_ palette: AlbumPalette, for key: String) {
+        accessTick &+= 1
+        paletteCache[key] = CachedPaletteEntry(palette: palette, lastAccessTick: accessTick)
+        if paletteCache.count > Self.maxPaletteEntries {
+            let overflow = paletteCache.count - Self.maxPaletteEntries
+            let victims = paletteCache.sorted { $0.value.lastAccessTick < $1.value.lastAccessTick }.prefix(overflow)
+            for (k, _) in victims where k != key {
+                paletteCache.removeValue(forKey: k)
+            }
+        }
+    }
+
+    private func storeDataUrl(_ dataUrl: String, for key: String) {
+        accessTick &+= 1
+        dataUrlCache[key] = CachedDataUrlEntry(dataUrl: dataUrl, lastAccessTick: accessTick)
+        if dataUrlCache.count > Self.maxDataUrlEntries {
+            let overflow = dataUrlCache.count - Self.maxDataUrlEntries
+            let victims = dataUrlCache.sorted { $0.value.lastAccessTick < $1.value.lastAccessTick }.prefix(overflow)
+            for (k, _) in victims where k != key {
+                dataUrlCache.removeValue(forKey: k)
+            }
+        }
+    }
+
+    private func cachedOrEncodedDataUrl(for image: UIImage?, key: String, includeDataUrl: Bool) -> String? {
+        guard includeDataUrl else { return nil }
+        if var existing = dataUrlCache[key] {
+            accessTick &+= 1
+            existing.lastAccessTick = accessTick
+            dataUrlCache[key] = existing
+            return existing.dataUrl
+        }
+        guard let image, let encoded = Self.encodeDataUrl(image) else { return nil }
+        storeDataUrl(encoded, for: key)
+        return encoded
+    }
+
+    nonisolated static func decodedByteCost(of image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        let w = max(1, Int((image.size.width * image.scale).rounded()))
+        let h = max(1, Int((image.size.height * image.scale).rounded()))
+        return w * h * 4
+    }
+
+    /// 使用 ImageIO 在解码前直接下采样，防止 3000×3000 原图产生 36MiB 瞬时像素峰值 (F19)
+    nonisolated static func decodeDownsampledImage(data: Data, maxPixelSize: Int = 640) -> UIImage? {
+        let cfData = data as CFData
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithData(cfData, sourceOpts as CFDictionary) {
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+        return UIImage(data: data)
     }
 
     func loadArtwork(
         urlString: String,
-        bridgeBaseURL: String
+        bridgeBaseURL: String,
+        includeDataUrl: Bool = false,
+        maxPixelSize: Int = 640
     ) async -> (image: UIImage?, dataUrl: String?, palette: AlbumPalette) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return (nil, nil, .defaultDarkVelvet)
         }
 
-        if let img = imageCache[trimmed], let pal = paletteCache[trimmed] {
-            return (img, dataUrlCache[trimmed], pal)
+        if let img = cachedImage(for: trimmed), let pal = cachedPalette(for: trimmed) {
+            let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
+            return (img, dataUrl, pal)
         }
 
         if trimmed.hasPrefix("demo://") {
             let img = Self.renderDemoArtwork(scheme: trimmed)
             let pal = Self.extractPalette(from: img)
-            let dataUrl = Self.encodeDataUrl(img)
-            imageCache[trimmed] = img
-            paletteCache[trimmed] = pal
-            if let dataUrl { dataUrlCache[trimmed] = dataUrl }
+            storeImage(img, for: trimmed)
+            storePalette(pal, for: trimmed)
+            let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
             return (img, dataUrl, pal)
         }
 
         if trimmed.hasPrefix("data:image/"),
            let commaIdx = trimmed.firstIndex(of: ",") {
             let b64 = String(trimmed[trimmed.index(after: commaIdx)...])
-            if let data = Data(base64Encoded: b64), let img = UIImage(data: data) {
+            if let data = Data(base64Encoded: b64),
+               let img = Self.decodeDownsampledImage(data: data, maxPixelSize: maxPixelSize) {
                 let pal = Self.extractPalette(from: img)
-                imageCache[trimmed] = img
-                paletteCache[trimmed] = pal
-                dataUrlCache[trimmed] = trimmed
-                return (img, trimmed, pal)
+                storeImage(img, for: trimmed)
+                storePalette(pal, for: trimmed)
+                if includeDataUrl { storeDataUrl(trimmed, for: trimmed) }
+                return (img, includeDataUrl ? trimmed : nil, pal)
             }
         }
 
         // 1) 永久沙盒无关本地封面路径：local-art://art-<hash>.jpg（覆盖安装 IPA 更换沙盒 UUID 后仍 100% 有效）
         if trimmed.hasPrefix("local-art://"),
-           let fileURL = Self.resolveLocalArtworkURL(for: trimmed),
+           let fileURL = Self.resolveLocalArtworkURL(for: trimmed, in: cacheDirectory),
            let data = try? Data(contentsOf: fileURL),
-           let img = UIImage(data: data) {
+           let img = Self.decodeDownsampledImage(data: data, maxPixelSize: maxPixelSize) {
             let pal = Self.extractPalette(from: img)
-            let dataUrl = Self.encodeDataUrl(img)
-            imageCache[trimmed] = img
-            paletteCache[trimmed] = pal
-            if let dataUrl { dataUrlCache[trimmed] = dataUrl }
+            storeImage(img, for: trimmed)
+            storePalette(pal, for: trimmed)
+            let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
             return (img, dataUrl, pal)
         }
 
         // 2) 兼容历史旧版绝对 file:// 路径：若旧沙盒 UUID 已失效，自动按文件名重定向到当前沙盒 artwork-cache 目录
         if trimmed.hasPrefix("file://") {
             let candidateURL = URL(string: trimmed)
-            let fallbackURL = Self.resolveLocalArtworkURL(for: trimmed)
+            let fallbackURL = Self.resolveLocalArtworkURL(for: trimmed, in: cacheDirectory)
             let data = candidateURL.flatMap { try? Data(contentsOf: $0) }
                 ?? fallbackURL.flatMap { try? Data(contentsOf: $0) }
-            if let data, let img = UIImage(data: data) {
+            if let data, let img = Self.decodeDownsampledImage(data: data, maxPixelSize: maxPixelSize) {
                 let pal = Self.extractPalette(from: img)
-                let dataUrl = Self.encodeDataUrl(img)
-                imageCache[trimmed] = img
-                paletteCache[trimmed] = pal
-                if let dataUrl { dataUrlCache[trimmed] = dataUrl }
+                storeImage(img, for: trimmed)
+                storePalette(pal, for: trimmed)
+                let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
                 return (img, dataUrl, pal)
             }
             return (nil, nil, .defaultDarkVelvet)
@@ -98,46 +258,136 @@ actor ArtworkCacheActor {
             return (nil, nil, .defaultDarkVelvet)
         }
 
-        do {
-            var req = URLRequest(url: url, timeoutInterval: 10)
-            req.cachePolicy = .returnCacheDataElseLoad
-            let host = (url.host ?? "").lowercased()
-            if host.contains("qq.com") || host.contains("gtimg.cn") || host.contains("qpic.cn") {
-                req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-            } else if host.contains("126.net") || host.contains("163.com") {
-                req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        // 同键并发请求去重：避免同一封面被列表与播放器同时重复拉取与解码 (F19)
+        let inflightKey = "\(url.absoluteString)|\(maxPixelSize)"
+        let sharedTask: Task<(UIImage?, AlbumPalette), Never>
+        if let existing = inflightLoads[inflightKey] {
+            sharedTask = existing
+        } else {
+            let task = Task<(UIImage?, AlbumPalette), Never> {
+                do {
+                    var req = URLRequest(url: url, timeoutInterval: 10)
+                    req.cachePolicy = .returnCacheDataElseLoad
+                    let host = (url.host ?? "").lowercased()
+                    if host.contains("qq.com") || host.contains("gtimg.cn") || host.contains("qpic.cn") {
+                        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+                    } else if host.contains("126.net") || host.contains("163.com") {
+                        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+                    }
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                          let img = Self.decodeDownsampledImage(data: data, maxPixelSize: maxPixelSize) else {
+                        return (nil, .defaultDarkVelvet)
+                    }
+                    let pal = Self.extractPalette(from: img)
+                    return (img, pal)
+                } catch {
+                    return (nil, .defaultDarkVelvet)
+                }
             }
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let img = UIImage(data: data) else {
-                return (nil, nil, .defaultDarkVelvet)
-            }
-            let pal = Self.extractPalette(from: img)
-            let dataUrl = Self.encodeDataUrl(img)
-            imageCache[trimmed] = img
-            paletteCache[trimmed] = pal
-            if let dataUrl { dataUrlCache[trimmed] = dataUrl }
-            return (img, dataUrl, pal)
-        } catch {
+            inflightLoads[inflightKey] = task
+            sharedTask = task
+        }
+
+        let (img, pal) = await sharedTask.value
+        if inflightLoads[inflightKey] == sharedTask {
+            inflightLoads.removeValue(forKey: inflightKey)
+        }
+        guard let img else {
             return (nil, nil, .defaultDarkVelvet)
+        }
+        storeImage(img, for: trimmed)
+        storePalette(pal, for: trimmed)
+        let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
+        return (img, dataUrl, pal)
+    }
+
+    nonisolated static func downsampleImageIfNeeded(_ image: UIImage, maxPixelSize: Int = 640) -> UIImage {
+        let pxW = image.cgImage.map { CGFloat($0.width) } ?? (image.size.width * image.scale)
+        let pxH = image.cgImage.map { CGFloat($0.height) } ?? (image.size.height * image.scale)
+        let maxSide = max(pxW, pxH)
+        let limit = CGFloat(max(64, maxPixelSize))
+        guard maxSide > limit, pxW > 0, pxH > 0 else { return image }
+        let ratio = limit / maxSide
+        let targetSize = CGSize(width: max(1, (pxW * ratio).rounded()), height: max(1, (pxH * ratio).rounded()))
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: fmt)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
     }
 
-    func registerNativeImage(_ image: UIImage, key: String) -> (dataUrl: String?, palette: AlbumPalette, fileUrl: String?) {
-        let pal = Self.extractPalette(from: image)
-        let dataUrl = Self.encodeDataUrl(image)
-        imageCache[key] = image
-        paletteCache[key] = pal
-        if let dataUrl { dataUrlCache[key] = dataUrl }
+    func registerNativeImage(
+        _ image: UIImage,
+        key: String,
+        includeDataUrl: Bool = false
+    ) -> (dataUrl: String?, palette: AlbumPalette, fileUrl: String?) {
+        // F19: 系统原生大图先按 640px 上限下采样再缓存，避免 3× 视网膜 / 3000px 原图单张占用 9~36 MiB
+        let sized = Self.downsampleImageIfNeeded(image, maxPixelSize: 640)
+        let pal = Self.extractPalette(from: sized)
+        storeImage(sized, for: key)
+        storePalette(pal, for: key)
+        let dataUrl = cachedOrEncodedDataUrl(for: sized, key: key, includeDataUrl: includeDataUrl)
 
         // 将系统 Apple Music 封面落盘缓存，供主页「最近播放」与资料库直接展示高清封面
-        let fileUrl = saveImageToDisk(image, key: key)
+        let fileUrl = saveImageToDisk(sized, key: key)
         if let fileUrl {
-            imageCache[fileUrl] = image
-            paletteCache[fileUrl] = pal
-            if let dataUrl { dataUrlCache[fileUrl] = dataUrl }
+            storeImage(sized, for: fileUrl)
+            storePalette(pal, for: fileUrl)
+            if let dataUrl { storeDataUrl(dataUrl, for: fileUrl) }
         }
         return (dataUrl, pal, fileUrl)
+    }
+
+    /// 清理超出磁盘软限的旧本地封面，并始终保护仍在资料库（收藏/最近播放）中被引用的文件 (F19)
+    @discardableResult
+    func pruneDiskCacheIfNeeded(preservingArtworkURLs referencedUrls: [String]) -> Int {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var preservedNames = Set<String>()
+        for raw in referencedUrls {
+            if let url = Self.resolveLocalArtworkURL(for: raw, in: cacheDirectory) {
+                preservedNames.insert(url.lastPathComponent)
+            }
+        }
+        struct DiskEntry {
+            let url: URL
+            let name: String
+            let size: Int64
+            let modDate: Date
+        }
+        var entries: [DiskEntry] = []
+        var totalBytes: Int64 = 0
+        for file in items where file.lastPathComponent.hasPrefix("art-") {
+            let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let sz = Int64(values?.fileSize ?? 0)
+            totalBytes += sz
+            entries.append(DiskEntry(
+                url: file,
+                name: file.lastPathComponent,
+                size: sz,
+                modDate: values?.contentModificationDate ?? .distantPast
+            ))
+        }
+        guard totalBytes > diskSoftLimitBytes else { return 0 }
+        var removed = 0
+        for entry in entries.sorted(by: { $0.modDate < $1.modDate }) {
+            if totalBytes <= diskSoftLimitBytes { break }
+            if preservedNames.contains(entry.name) { continue }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                totalBytes = max(0, totalBytes - entry.size)
+                removed += 1
+            }
+        }
+        return removed
     }
 
     nonisolated static var artworkCacheDirectory: URL {
@@ -147,17 +397,20 @@ actor ArtworkCacheActor {
     }
 
     /// 将 `local-art://<name>` 或历史旧版 `file://.../artwork-cache/<name>` 解析为当前沙盒内的真实本地文件 URL
-    nonisolated static func resolveLocalArtworkURL(for rawUrl: String) -> URL? {
+    nonisolated static func resolveLocalArtworkURL(
+        for rawUrl: String,
+        in directory: URL = artworkCacheDirectory
+    ) -> URL? {
         let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("local-art://") {
             let name = String(trimmed.dropFirst("local-art://".count))
             guard !name.isEmpty, !name.contains("/") else { return nil }
-            return artworkCacheDirectory.appendingPathComponent(name)
+            return directory.appendingPathComponent(name)
         }
         if trimmed.hasPrefix("file://"), let url = URL(string: trimmed) {
             let name = url.lastPathComponent
             if name.hasPrefix("art-") && name.hasSuffix(".jpg") {
-                return artworkCacheDirectory.appendingPathComponent(name)
+                return directory.appendingPathComponent(name)
             }
         }
         return nil
@@ -173,7 +426,7 @@ actor ArtworkCacheActor {
     }
 
     private func saveImageToDisk(_ image: UIImage, key: String) -> String? {
-        let dir = Self.artworkCacheDirectory
+        let dir = cacheDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let hash = SHA256.hash(data: Data(key.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
         let fileName = "art-\(hash).jpg"

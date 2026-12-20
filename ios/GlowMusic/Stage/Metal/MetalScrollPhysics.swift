@@ -227,6 +227,72 @@ final class MetalCascadeSpringScrollEngine {
         self.pressTracks = Array(repeating: LinePressTrack(), count: lineLayoutYs.count)
     }
 
+    /// 封面模式切回歌词模式时瞬时锚定到当前活跃行，跳过中间全部积分步且绝不闪现旧位置 (F29)
+    func snapToActiveLine(
+        activeLineIndex: Int,
+        lineLayoutYs: [Double],
+        config: EngineConfigModel,
+        interludeFocus: MetalInterludeScrollFocus? = nil
+    ) {
+        let count = lineLayoutYs.count
+        guard count > 0 else { return }
+        if states.count != count {
+            reset(
+                lineLayoutYs: lineLayoutYs,
+                viewportHeight: viewportHeight,
+                totalContentHeight: totalContentHeight,
+                firstLineDocY: firstLineDocY,
+                actualContentBottom: actualContentBottom
+            )
+        }
+        let safeActive = max(0, min(count - 1, activeLineIndex))
+        let anchorY = viewportHeight * anchorYRatio
+        let focusScrollY = lineLayoutYs[safeActive] - anchorY
+        self.activeLineIndex = safeActive
+        self.lastAnchorLineIndex = safeActive
+        self.lastFocusedScrollY = focusScrollY
+        self.browseOffsetY = focusScrollY
+        self.scrubScrollOffsetY = focusScrollY
+        self.focusInitialized = true
+        self.isTapTransition = false
+        self.tapTransitionTargetLine = -1
+        self.interludeGapPx = interludeFocus?.gapPx ?? 0
+
+        let maxBlurPt = Self.maxAppleBlurPt(config: config)
+        for i in 0..<count {
+            let y = lineLayoutYs[i] - focusScrollY
+            let lineDist = abs(i - safeActive)
+            var targetBlur = 0.0
+            var targetOpacity = 1.0
+            var targetScale = 1.0
+            if lineDist > 0 {
+                let profile = (i < safeActive) ? Self.sungLyricFocus : Self.upcomingLyricFocus
+                let focus = profile[min(lineDist, profile.count) - 1]
+                targetBlur = maxBlurPt * focus.blurFraction
+                targetOpacity = focus.opacity
+                targetScale = max(0.955, 1.0 - Double(lineDist) * 0.011)
+            }
+            if let interludeFocus {
+                let relative = i - interludeFocus.nextLineIndex
+                let profile = (relative < 0) ? Self.sungLyricFocus : Self.upcomingLyricFocus
+                let dist = relative < 0 ? -relative : (relative + 1)
+                let focus = profile[min(dist, profile.count) - 1]
+                let weight = interludeFocus.weight
+                targetBlur += (maxBlurPt * focus.blurFraction - targetBlur) * weight
+                targetOpacity += (focus.opacity - targetOpacity) * weight
+                targetScale += (max(0.955, 1.0 - Double(dist) * 0.011) - targetScale) * weight
+            }
+            states[i].y = y
+            states[i].vy = 0
+            states[i].targetY = y
+            states[i].delayedTargetY = y
+            states[i].activateAtSec = 0
+            states[i].blur = targetBlur
+            states[i].opacity = targetOpacity
+            states[i].scale = targetScale
+        }
+    }
+
     func updateLayoutMetrics(
         lineLayoutYs: [Double],
         viewportHeight: Double,

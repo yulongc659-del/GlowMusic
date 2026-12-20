@@ -1942,6 +1942,10 @@ final class MetalLyricRenderer {
 
     // MARK: - 120Hz 单帧 Metal 渲染管线
 
+    /// F25: 记录因槽位繁忙或无可用 drawable 而跳过的帧计数，便于真机性能诊断
+    private(set) var skippedInflightFrames: Int = 0
+    private(set) var skippedDrawableFrames: Int = 0
+
     func renderFrame(
         in view: MTKView,
         nowSec: Double,
@@ -1957,15 +1961,15 @@ final class MetalLyricRenderer {
         let frameMetric = StagePerformance.begin("Frame CPU")
         defer { StagePerformance.end("Frame CPU", frameMetric) }
 
-        let drawableMetric = StagePerformance.begin("Drawable Acquire")
-        let currentDrawable = view.currentDrawable
-        let currentPass = currentDrawable == nil ? nil : view.currentRenderPassDescriptor
-        StagePerformance.end("Drawable Acquire", drawableMetric)
-        guard let drawable = currentDrawable, let screenPassDesc = currentPass else { return }
-
+        // F25: 先做有界槽位等待并完成实例构建与离屏 Pass，最后提交主屏 Pass 前再获取 currentDrawable，
+        // 避免 GPU 繁忙时主线程过早长时间占用 CAMetalDrawable
         let waitMetric = StagePerformance.begin("Inflight Wait")
-        inflightSemaphore.wait()
+        let waitResult = inflightSemaphore.wait(timeout: .now() + .milliseconds(50))
         StagePerformance.end("Inflight Wait", waitMetric)
+        guard waitResult == .success else {
+            skippedInflightFrames &+= 1
+            return
+        }
         let ringIdx = bufferRingIndex
         bufferRingIndex = (bufferRingIndex + 1) % 3
 
@@ -2009,14 +2013,16 @@ final class MetalLyricRenderer {
         let drawLyrics = lyricsLayerAlpha > 0.002
         // 仅在需要绘制歌词层时才在前台活动帧烘焙字形景深模糊，封面模式零字形 GPU 开销
         let bakedAtlasBlur = drawLyrics ? atlas.encodeBlurBakeIfNeeded(cmd: cmd) : false
-        cmd.addCompletedHandler { [weak self] completedBuffer in
+        // F25: 强持有局部 semaphore 引用，确保即使渲染器在 GPU 回调前被释放也能归还计数，杜绝 DispatchSemaphore 析构崩溃
+        let sem = inflightSemaphore
+        cmd.addCompletedHandler { [weak self, sem] completedBuffer in
             if samplePerformance { StagePerformance.recordGPUFrame(completedBuffer) }
             if bakedAtlasBlur && completedBuffer.status != .completed {
                 DispatchQueue.main.async {
                     self?.atlas.markBlurBakeFailed()
                 }
             }
-            self?.inflightSemaphore.signal()
+            sem.signal()
         }
 
         // 1. 调色板平滑交叉渐变（供无封面回退背景与长音染色高光使用）
@@ -2319,8 +2325,19 @@ final class MetalLyricRenderer {
         }
 
         // =====================================================================
-        // PASS 2: 单次主屏幕合成（Pinch 扭曲 + 3 步色彩控制背景 + Apple 轮廓外光 + 歌词）
+        // PASS 2: 延后到此处再获取 currentDrawable，最小化主屏目标占用窗口 (F25)
         // =====================================================================
+        let drawableMetric = StagePerformance.begin("Drawable Acquire")
+        let currentDrawable = view.currentDrawable
+        let currentPass = currentDrawable == nil ? nil : view.currentRenderPassDescriptor
+        StagePerformance.end("Drawable Acquire", drawableMetric)
+        guard let drawable = currentDrawable, let screenPassDesc = currentPass else {
+            skippedDrawableFrames &+= 1
+            // 无论是否已编码离屏模糊/流体 Pass，统一 commit 让 completedHandler 安全归还 inflightSemaphore 且不丢烘焙结果
+            cmd.commit()
+            return
+        }
+
         screenPassDesc.colorAttachments[0].loadAction = .dontCare
         screenPassDesc.colorAttachments[0].storeAction = .store
         if let enc = cmd.makeRenderCommandEncoder(descriptor: screenPassDesc) {

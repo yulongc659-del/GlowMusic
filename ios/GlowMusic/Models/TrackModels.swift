@@ -618,6 +618,10 @@ struct AutoLyricsResponse: Codable {
     var format: LyricFormat?
     var syllableSynced: Bool?
     var translationBackfilled: Bool?
+    /// 翻译补全状态（"available" / "unavailable" / "failed" / "notNeeded"）与重试窗口时间戳 (F28)
+    var translationStatus: String?
+    var translationAttemptedAt: Double?
+    var translationRetryAfter: Double?
     var instrumental: Bool?
     var content: String?
     var translationLrc: String?

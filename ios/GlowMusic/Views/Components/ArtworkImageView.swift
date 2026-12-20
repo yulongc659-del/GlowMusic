@@ -36,18 +36,31 @@ struct ArtworkImageView: View {
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .task(id: urlString) {
-                guard preloadedImage == nil else { return }
+            .task(id: "\(urlString)|\(bridgeBaseURL)|\(preloadedImage != nil)") {
+                // F30: 纳入 bridgeBaseURL 与 preloadedImage 状态；切 URL 立即清旧图，并在每次 await 后校验取消避免高速滚动闪图
+                guard preloadedImage == nil else {
+                    loadedImage = nil
+                    return
+                }
                 let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else {
                     loadedImage = nil
                     return
                 }
                 if let cached = await ArtworkCacheActor.shared.cachedImage(for: trimmed) {
+                    guard !Task.isCancelled else { return }
                     loadedImage = cached
                     return
                 }
-                let result = await ArtworkCacheActor.shared.loadArtwork(urlString: trimmed, bridgeBaseURL: bridgeBaseURL)
+                guard !Task.isCancelled else { return }
+                loadedImage = nil
+                let result = await ArtworkCacheActor.shared.loadArtwork(
+                    urlString: trimmed,
+                    bridgeBaseURL: bridgeBaseURL,
+                    includeDataUrl: false,
+                    maxPixelSize: 320
+                )
+                guard !Task.isCancelled else { return }
                 loadedImage = result.image
             }
     }

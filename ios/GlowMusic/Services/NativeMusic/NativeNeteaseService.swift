@@ -16,10 +16,12 @@ actor NativeNeteaseService {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private static let placeholderPicId = "5639395138885805"
     private static let cookieDefaultsKey = "glowmusic.nativeNeteaseCookie.v1"
+    private static let cookieKeychainAccount = "netease.cookie.v1"
 
     private let session: URLSession
+    private let credentials: KeychainCredentialStore
 
-    init() {
+    init(credentials: KeychainCredentialStore = .shared) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies = false
         cfg.httpCookieAcceptPolicy = .never
@@ -27,26 +29,27 @@ actor NativeNeteaseService {
         cfg.timeoutIntervalForResource = 16
         cfg.waitsForConnectivity = false
         self.session = URLSession(configuration: cfg)
+        self.credentials = credentials
     }
 
     // MARK: - Cookie Persistence & Normalization
 
     func savedCookie() -> String {
-        UserDefaults.standard.string(forKey: Self.cookieDefaultsKey) ?? ""
+        credentials.readString(account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
     }
 
     func saveCookie(_ raw: String) -> String {
         let norm = Self.normalizeCookie(raw)
         if norm.isEmpty {
-            UserDefaults.standard.removeObject(forKey: Self.cookieDefaultsKey)
+            credentials.delete(account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
         } else {
-            UserDefaults.standard.set(norm, forKey: Self.cookieDefaultsKey)
+            credentials.writeString(norm, account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
         }
         return norm
     }
 
     func clearCookie() {
-        UserDefaults.standard.removeObject(forKey: Self.cookieDefaultsKey)
+        credentials.delete(account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
     }
 
     static func hasMusicU(_ cookie: String) -> Bool {

@@ -76,10 +76,16 @@ actor NativeLyricsService {
     private var amLyricsByNormTitle: [String: [Int]] = [:]
     private var amLyricsLoadingTask: Task<[AmLyricsEntry], Never>?
     private var itunesCache: [String: ItunesIdentity] = [:]
-    /// 不可达/超时主机的短暂冷却表（仅记录网络传输级失败，不记录 HTTP 404），避免单点被墙拖慢每首歌 6~20 秒
+    /// 不可达/超时主机的短暂冷却表（仅记录网络传输级失败，不记录 HTTP 404 或主动取消），避免单点被墙拖慢每首歌 6~20 秒 (F37)
     private var failedHostUntil: [String: Date] = [:]
+    /// 全主机冷却期间单飞试探锁：同一时刻仅允许一个试探请求，避免并发打满同一故障源 (F37)
+    private var activeProbeHost: String?
+    private let nowProvider: @Sendable () -> Date
 
-    init() {
+    init(
+        cacheDirectory: URL? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 6
         cfg.timeoutIntervalForResource = 12
@@ -87,12 +93,18 @@ actor NativeLyricsService {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpAdditionalHeaders = ["User-Agent": Self.defaultUA]
         self.session = URLSession(configuration: cfg)
+        self.nowProvider = nowProvider
 
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = appSupport.appendingPathComponent("GlowMusic/native-lyrics-cache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.cacheDir = dir
+        if let cacheDirectory {
+            try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            self.cacheDir = cacheDirectory
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            let dir = appSupport.appendingPathComponent("GlowMusic/native-lyrics-cache", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            self.cacheDir = dir
+        }
     }
 
     /// 启动时静默预热 TTML 索引到内存与哈希表，避免首次切歌被索引下载/解码阻塞
@@ -158,6 +170,7 @@ actor NativeLyricsService {
         let cacheURL = cacheURLForQuery(
             normTitle: norm.title,
             normArtist: norm.artist,
+            normAlbum: norm.album,
             durationSec: durationSec,
             pref: pref,
             sf: sf,
@@ -436,7 +449,9 @@ actor NativeLyricsService {
         return finalRes
     }
 
-    /// 两阶段无阻塞翻译补全：首帧先立即展示逐字原词，再在后台静默补齐网易云中文翻译并写入磁盘缓存
+    /// 两阶段无阻塞翻译补全（F28）：
+    /// - 首次网络波动失败时记录较短重试冷却（10 分钟），确认无译文记录 24 小时冷却；
+    /// - 下次播放命中原文缓存且已过重试时间窗口时，可自动后台重试一次补齐中文翻译，不再永久锁死缺译缓存。
     func backfillTranslationIfNeeded(
         response: AutoLyricsResponse,
         track: TrackItem,
@@ -444,7 +459,8 @@ actor NativeLyricsService {
         storefront: StorefrontCode,
         autoBackfillTranslation: Bool
     ) async -> AutoLyricsResponse? {
-        guard responseNeedsTranslationBackfill(response, autoBackfill: autoBackfillTranslation),
+        let nowSec = nowProvider().timeIntervalSince1970
+        guard Self.shouldAttemptTranslationBackfill(for: response, autoBackfill: autoBackfillTranslation, nowSec: nowSec),
               let xml = response.content, !xml.isEmpty else {
             return nil
         }
@@ -457,7 +473,7 @@ actor NativeLyricsService {
             album: norm.album,
             duration: max(0, track.durationSec)
         )
-        let tLrc = await fetchNetEaseTranslationLrc(queries: [songQuery])
+        let fetchResult = await fetchNetEaseTranslationLrcWithStatus(queries: [songQuery])
         guard !Task.isCancelled else { return nil }
 
         let trackIdParam: String
@@ -471,6 +487,7 @@ actor NativeLyricsService {
         let cacheURL = cacheURLForQuery(
             normTitle: norm.title,
             normArtist: norm.artist,
+            normAlbum: norm.album,
             durationSec: track.durationSec,
             pref: sourcePref,
             sf: storefront.rawValue.lowercased(),
@@ -478,23 +495,65 @@ actor NativeLyricsService {
             autoBackfillTranslation: autoBackfillTranslation
         )
 
-        if !tLrc.isEmpty {
-            let filled = NativeLyricsMatcher.backfillTtmlTranslationsFromLrc(xml, translationLrc: tLrc)
+        let attemptedAt = nowProvider().timeIntervalSince1970
+        if !fetchResult.lrc.isEmpty {
+            let filled = NativeLyricsMatcher.backfillTtmlTranslationsFromLrc(xml, translationLrc: fetchResult.lrc)
             if filled.attachedCount > 0 {
                 var updated = response
                 updated.content = filled.xml
-                updated.source = (updated.source ?? "") + " + 网易云译"
+                if !(updated.source ?? "").contains("网易云译") {
+                    updated.source = (updated.source ?? "") + " + 网易云译"
+                }
                 updated.translationBackfilled = true
+                updated.translationStatus = "available"
+                updated.translationAttemptedAt = attemptedAt
+                updated.translationRetryAfter = nil
                 writeCachedResponse(updated, to: cacheURL)
                 return updated
             }
         }
-        // 未找到可用翻译也把原词落盘，下次播放直接秒命中缓存
-        writeCachedResponse(response, to: cacheURL)
+        // 保留原文缓存供下次秒出词，同时单列翻译失败/无译状态与重试冷却，恢复联网后可自动补齐 (F28)
+        var cachedOriginal = response
+        cachedOriginal.translationAttemptedAt = attemptedAt
+        if fetchResult.hadTransportError {
+            cachedOriginal.translationStatus = "failed"
+            cachedOriginal.translationRetryAfter = attemptedAt + 600 // 网络故障 10 分钟后允许重试
+        } else {
+            cachedOriginal.translationStatus = "unavailable"
+            cachedOriginal.translationRetryAfter = attemptedAt + 86_400 // 确实无译文 24 小时后再复查
+        }
+        writeCachedResponse(cachedOriginal, to: cacheURL)
         return nil
     }
 
+    /// 判断是否应对当前歌词（含磁盘缓存命中）执行后台补译：已到重试冷却期且原文仍缺译文时返回 true (F28)
+    nonisolated static func shouldAttemptTranslationBackfill(
+        for res: AutoLyricsResponse,
+        autoBackfill: Bool,
+        nowSec: Double = Date().timeIntervalSince1970
+    ) -> Bool {
+        guard responseNeedsTranslationBackfillStatic(res, autoBackfill: autoBackfill) else {
+            return false
+        }
+        if res.fromCache == true {
+            if res.translationStatus == "available" { return false }
+            if let retryAfter = res.translationRetryAfter {
+                return nowSec >= retryAfter
+            }
+            // 旧版无 translationStatus 的缓存允许在到期/重新播放时补查一次
+            return true
+        }
+        if let retryAfter = res.translationRetryAfter {
+            return nowSec >= retryAfter
+        }
+        return true
+    }
+
     private func responseNeedsTranslationBackfill(_ res: AutoLyricsResponse, autoBackfill: Bool) -> Bool {
+        Self.responseNeedsTranslationBackfillStatic(res, autoBackfill: autoBackfill)
+    }
+
+    private nonisolated static func responseNeedsTranslationBackfillStatic(_ res: AutoLyricsResponse, autoBackfill: Bool) -> Bool {
         guard autoBackfill,
               res.found,
               res.translationBackfilled != true,
@@ -513,6 +572,7 @@ actor NativeLyricsService {
     private func cacheURLForQuery(
         normTitle: String,
         normArtist: String,
+        normAlbum: String = "",
         durationSec: Double,
         pref: LyricSourcePref,
         sf: String,
@@ -520,7 +580,9 @@ actor NativeLyricsService {
         autoBackfillTranslation: Bool
     ) -> URL {
         let durBucket = durationSec > 10 ? Int(round(durationSec / 4.0)) : 0
-        let rawKey = "\(Self.cacheVersion)|\(pref.rawValue)|\(sf)|\(trackId)|\(autoBackfillTranslation ? "1" : "0")|\(NativeLyricsMatcher.normalize(normTitle))|\(NativeLyricsMatcher.normalize(normArtist))|\(durBucket)"
+        // 缺少平台 ID 时纳入标准化专辑名，避免录音室版与现场版同名曲缓存互串 (F28)
+        let albumHint = trackId.isEmpty ? NativeLyricsMatcher.normalize(normAlbum) : ""
+        let rawKey = "\(Self.cacheVersion)|\(pref.rawValue)|\(sf)|\(trackId)|\(autoBackfillTranslation ? "1" : "0")|\(NativeLyricsMatcher.normalize(normTitle))|\(NativeLyricsMatcher.normalize(normArtist))|\(albumHint)|\(durBucket)"
         return cacheFileURL(forKey: rawKey)
     }
 
@@ -869,20 +931,76 @@ actor NativeLyricsService {
     }
 
     private func isHostCoolingDown(_ url: URL) -> Bool {
+        let now = nowProvider()
         guard let host = url.host?.lowercased(), let until = failedHostUntil[host] else { return false }
-        if Date() < until { return true }
+        if now < until { return true }
         failedHostUntil.removeValue(forKey: host)
         return false
     }
 
-    private func recordHostTransportFailure(_ url: URL, error: Error) {
-        guard let host = url.host?.lowercased(),
-              let urlErr = error as? URLError else { return }
+    func recordHostTransportFailure(_ url: URL, error: Error) {
+        // 主动取消绝不计入主机网络故障冷却 (F37)
+        guard !Task.isCancelled,
+              let host = url.host?.lowercased(),
+              let urlErr = error as? URLError,
+              urlErr.code != .cancelled else { return }
+        let now = nowProvider()
         switch urlErr.code {
         case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed, .secureConnectionFailed:
-            failedHostUntil[host] = Date().addingTimeInterval(180)
+            failedHostUntil[host] = now.addingTimeInterval(180)
         default:
             break
+        }
+    }
+
+    /// 按主机去重并选出本轮竞速目标（F37）：
+    /// - 有未冷却主机时全部参与竞速；
+    /// - 全部主机冷却时不再固定死磕 parsed[0]，而是选择「冷却最早到期」的单个主机做单飞试探；
+    /// - 试探失败后为该主机设置短冷却并顺延排到队尾，保证下一轮自动轮换到其他已恢复主机。
+    func selectMirrorTargets(from parsed: [URL]) -> (targets: [URL], probeHost: String?) {
+        var uniqueByHost: [URL] = []
+        var seenHosts = Set<String>()
+        for url in parsed {
+            let host = (url.host ?? url.absoluteString).lowercased()
+            if seenHosts.insert(host).inserted {
+                uniqueByHost.append(url)
+            }
+        }
+        guard !uniqueByHost.isEmpty else { return ([], nil) }
+
+        let healthy = uniqueByHost.filter { !isHostCoolingDown($0) }
+        if !healthy.isEmpty {
+            return (healthy, nil)
+        }
+
+        // 全部主机均在冷却中：同一时刻只允许一个试探请求，避免多首并发查词集中轰炸同一主机
+        if activeProbeHost != nil {
+            return ([], nil)
+        }
+        let chosen = uniqueByHost.min { lhs, rhs in
+            let lUntil = failedHostUntil[(lhs.host ?? "").lowercased()] ?? .distantPast
+            let rUntil = failedHostUntil[(rhs.host ?? "").lowercased()] ?? .distantPast
+            return lUntil < rUntil
+        } ?? uniqueByHost[0]
+        let chosenHost = (chosen.host ?? chosen.absoluteString).lowercased()
+        activeProbeHost = chosenHost
+        return ([chosen], chosenHost)
+    }
+
+    func finishMirrorProbe(host: String, succeeded: Bool) {
+        if activeProbeHost == host {
+            activeProbeHost = nil
+        }
+        if succeeded {
+            failedHostUntil.removeValue(forKey: host)
+        } else {
+            // 试探仍失败时推迟该主机到当前最晚冷却之后（短轮换冷却 ≥ 30s），让下一轮自动轮换到其他主机
+            let now = nowProvider()
+            let maxOtherUntil = failedHostUntil
+                .filter { $0.key != host }
+                .values
+                .max() ?? now
+            failedHostUntil[host] = max(now.addingTimeInterval(30), maxOtherUntil.addingTimeInterval(5))
         }
     }
 
@@ -945,12 +1063,24 @@ actor NativeLyricsService {
         throw URLError(.cannotParseResponse)
     }
 
-    /// 并发竞速拉取多镜像文本：首个返回有效非空内容即刻取消其余镜像，且自动跳过近期超时的失联域名
+    /// 并发竞速拉取多镜像文本：首个返回有效非空内容即刻取消其余镜像，自动跳过近期超时主机并在全冷却时单飞轮换试探 (F37)
     private func fetchTextWithMirrors(_ urlStrings: [String], timeout: TimeInterval = 3.5) async -> String {
         let parsed = urlStrings.compactMap { URL(string: $0) }
         guard !parsed.isEmpty else { return "" }
-        let preferred = parsed.filter { !isHostCoolingDown($0) }
-        let targets = preferred.isEmpty ? [parsed[0]] : preferred
+        let selection = selectMirrorTargets(from: parsed)
+        let targets = selection.targets
+        guard !targets.isEmpty else { return "" }
+
+        if let probeHost = selection.probeHost {
+            var succeeded = false
+            defer { finishMirrorProbe(host: probeHost, succeeded: succeeded) }
+            if let data = try? await requestData(url: targets[0], headers: ["User-Agent": "GlowMusic/2.6"], timeout: timeout),
+               let txt = String(data: data, encoding: .utf8), !txt.isEmpty {
+                succeeded = true
+                return txt
+            }
+            return ""
+        }
         if targets.count == 1 {
             if let data = try? await requestData(url: targets[0], headers: ["User-Agent": "GlowMusic/2.6"], timeout: timeout),
                let txt = String(data: data, encoding: .utf8), !txt.isEmpty {
@@ -2452,6 +2582,12 @@ actor NativeLyricsService {
     // MARK: - Cross-Source NetEase Chinese Translation Backfill
 
     private func fetchNetEaseTranslationLrc(queries: [LyricSongQuery]) async -> String {
+        await fetchNetEaseTranslationLrcWithStatus(queries: queries).lrc
+    }
+
+    private func fetchNetEaseTranslationLrcWithStatus(queries: [LyricSongQuery]) async -> (lrc: String, hadTransportError: Bool) {
+        let neteaseHost = "music.163.com"
+        let beforeFailureUntil = failedHostUntil[neteaseHost]
         for song in queries {
             if Task.isCancelled { break }
             guard let plan = NativeLyricsMatcher.tcrrrySearchPlans(song: song).first else { continue }
@@ -2466,11 +2602,13 @@ actor NativeLyricsService {
                 if Task.isCancelled { break }
                 if let payload = await fetchNeteaseLyrics(id: cand.id, songDuration: song.duration),
                    !payload.translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return payload.translation
+                    return (payload.translation, false)
                 }
             }
         }
-        return ""
+        let afterFailureUntil = failedHostUntil[neteaseHost]
+        let hadTransportError = afterFailureUntil != nil && afterFailureUntil != beforeFailureUntil
+        return ("", hadTransportError)
     }
 
     private func detectLyricFormat(_ content: String) -> String {

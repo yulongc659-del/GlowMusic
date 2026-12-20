@@ -445,6 +445,7 @@ export const PhoneStage = React.memo(
         let fpsLastMs = lastPerfMs;
         let currentFps = 60;
         let lastTelemetryMs = 0;
+        let lastPausedTickMs = 0;
         let lastActiveLine = -1;
         let lastBloomState = true;
         let lastConfigSig = '';
@@ -454,6 +455,17 @@ export const PhoneStage = React.memo(
           lastPerfMs = nowMs;
           const elapsedSec = (nowMs - startPerfMs) * 0.001;
 
+          // F29: 视觉暂停态避免反复双采样时钟，仅按 4Hz 节流同步底层播放进度供外部小控件使用
+          if (pausedVisualRef.current) {
+            if (nowMs - lastPausedTickMs >= 250) {
+              lastPausedTickMs = nowMs;
+              const rawPausedSec = clock.getRawTime(nowMs);
+              onClockTickRef.current?.(rawPausedSec, durationRef.current);
+            }
+            rafId = window.requestAnimationFrame(frame);
+            return;
+          }
+
           const cfg = configRef.current;
           const rawSec = clock.getRawTime(nowMs);
           const lyricSec = clock.getTime(nowMs);
@@ -461,11 +473,6 @@ export const PhoneStage = React.memo(
           const scrollEngine = scrollEngineRef.current;
 
           onClockTickRef.current?.(rawSec, durationRef.current);
-
-          if (pausedVisualRef.current) {
-            rafId = window.requestAnimationFrame(frame);
-            return;
-          }
 
           fpsFrames++;
           if (nowMs - fpsLastMs >= 450) {

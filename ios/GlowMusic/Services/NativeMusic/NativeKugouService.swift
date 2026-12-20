@@ -15,6 +15,7 @@ actor NativeKugouService {
     private static let defaultUA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
 
     private static let sessionDefaultsKey = "glowmusic.nativeKugouSession.v1"
+    private static let sessionKeychainAccount = "kugou.session.v1"
     private static let midDefaultsKey = "glowmusic.nativeKugouMid.v1"
     private static let dfidDefaultsKey = "glowmusic.nativeKugouDfid.v1"
 
@@ -27,8 +28,9 @@ actor NativeKugouService {
     }
 
     private let session: URLSession
+    private let credentials: KeychainCredentialStore
 
-    init() {
+    init(credentials: KeychainCredentialStore = .shared) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies = false
         cfg.httpCookieAcceptPolicy = .never
@@ -36,6 +38,7 @@ actor NativeKugouService {
         cfg.timeoutIntervalForResource = 16
         cfg.waitsForConnectivity = false
         self.session = URLSession(configuration: cfg)
+        self.credentials = credentials
     }
 
     // MARK: - Device Identity & Credential Persistence
@@ -64,7 +67,7 @@ actor NativeKugouService {
     }
 
     func loadSession() -> StoredSession? {
-        guard let data = UserDefaults.standard.data(forKey: Self.sessionDefaultsKey),
+        guard let data = credentials.readData(account: Self.sessionKeychainAccount, legacyDefaultsKey: Self.sessionDefaultsKey),
               let decoded = try? JSONDecoder().decode(StoredSession.self, from: data),
               !decoded.token.isEmpty, !decoded.userid.isEmpty else {
             return nil
@@ -74,7 +77,7 @@ actor NativeKugouService {
 
     private func persistSession(_ sess: StoredSession) {
         if let data = try? JSONEncoder().encode(sess) {
-            UserDefaults.standard.set(data, forKey: Self.sessionDefaultsKey)
+            credentials.writeData(data, account: Self.sessionKeychainAccount, legacyDefaultsKey: Self.sessionDefaultsKey)
         }
         if !sess.dfid.isEmpty && sess.dfid != "-" {
             UserDefaults.standard.set(sess.dfid, forKey: Self.dfidDefaultsKey)
@@ -82,7 +85,7 @@ actor NativeKugouService {
     }
 
     func clearSession() {
-        UserDefaults.standard.removeObject(forKey: Self.sessionDefaultsKey)
+        credentials.delete(account: Self.sessionKeychainAccount, legacyDefaultsKey: Self.sessionDefaultsKey)
     }
 
     /// 解析手动输入的酷狗概念版凭证（支持 `token=...; userid=...` / `t=...; uid=...` / JSON）
