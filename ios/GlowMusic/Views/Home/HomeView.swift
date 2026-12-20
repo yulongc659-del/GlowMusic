@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 主页：Apple Music 风格大标题 + 离线 TTML 验收演示 + 最近播放 + 平台精选
+/// 主页：大标题 + 最近播放 + 多平台精选推荐（网易云 / QQ 音乐 / 酷狗）
 struct HomeView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
@@ -9,8 +9,6 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 26) {
-                    demoVerificationSection
-
                     if !library.recent.isEmpty {
                         recentPlaysSection
                     }
@@ -26,63 +24,6 @@ struct HomeView: View {
             }
             .refreshable {
                 await player.bootstrap()
-            }
-        }
-    }
-
-    // MARK: - 离线 TTML 验收演示
-
-    private var demoVerificationSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("逐字引擎快速验收")
-                    .font(.title3.bold())
-                Spacer()
-                Text("离线可用")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 16)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
-                    ForEach(BuiltInDemoTracks.all) { track in
-                        Button {
-                            player.showLyrics = true
-                            player.playTrack(track, inQueue: BuiltInDemoTracks.all, openFullPlayer: true)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 8) {
-                                ZStack(alignment: .bottomTrailing) {
-                                    ArtworkImageView(
-                                        urlString: track.artworkUrl,
-                                        cornerRadius: 14,
-                                        bridgeBaseURL: player.bridgeBaseURL
-                                    )
-                                    .frame(width: 164, height: 164)
-
-                                    Image(systemName: "play.fill")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 34, height: 34)
-                                        .glassEffect(.regular.interactive(), in: .circle)
-                                        .padding(10)
-                                }
-
-                                Text(track.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(track.album)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(width: 164, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 16)
             }
         }
     }
@@ -127,24 +68,32 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - 精选推荐（来自 Bridge）
+    // MARK: - 精选推荐（网易云 / QQ 音乐 / 酷狗）
 
     private var curatedCatalogSection: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack {
+            VStack(alignment: .leading, spacing: 10) {
                 Text("为你推荐")
                     .font(.title3.bold())
-                Spacer()
-                HStack(spacing: 10) {
-                    GlassFilterChip(title: "网易云", isSelected: player.catalogBackend == "netease") {
-                        player.switchHomeCatalogBackend("netease")
+                    .padding(.horizontal, 16)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        GlassFilterChip(title: "网易云", isSelected: player.catalogBackend == "netease") {
+                            player.switchHomeCatalogBackend("netease")
+                        }
+                        GlassFilterChip(title: "QQ 音乐", isSelected: player.catalogBackend == "qq") {
+                            player.switchHomeCatalogBackend("qq")
+                        }
+                        GlassFilterChip(title: "酷狗", isSelected: player.catalogBackend == "kugou") {
+                            player.switchHomeCatalogBackend("kugou")
+                        }
                     }
-                    GlassFilterChip(title: "QQ 音乐", isSelected: player.catalogBackend == "qq") {
-                        player.switchHomeCatalogBackend("qq")
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 2)
                 }
+                .scrollClipDisabled()
             }
-            .padding(.horizontal, 16)
 
             if player.isLoadingCatalog && player.homeShelves.isEmpty {
                 HStack {

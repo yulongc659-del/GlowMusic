@@ -23,13 +23,13 @@ struct MiniPlayerBarView: View {
     }
 
     var body: some View {
-        if let track = player.currentTrack {
-            let artSize: CGFloat = isInlineCompact ? 28 : 32
-            let artCorner: CGFloat = isInlineCompact ? 6 : 7
+        let artSize: CGFloat = isInlineCompact ? 28 : 32
+        let artCorner: CGFloat = isInlineCompact ? 6 : 7
 
+        if let track = player.currentTrack {
             HStack(spacing: isInlineCompact ? 8 : 10) {
                 Button {
-                    // 直接交由 iOS 26 原生 .navigationTransition(.zoom) 接管 120Hz 液态玻璃展开动画
+                    // 直接交由原生 .navigationTransition(.zoom) 接管 120Hz 液态玻璃展开动画
                     player.isPlayerExpanded = true
                 } label: {
                     HStack(spacing: isInlineCompact ? 8 : 10) {
@@ -78,6 +78,40 @@ struct MiniPlayerBarView: View {
                         player.nextTrack()
                     }
                     .accessibilityLabel("下一首")
+                }
+            }
+            .padding(.leading, isInlineCompact ? 10 : 12)
+            .padding(.trailing, isInlineCompact ? 8 : 10)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        } else {
+            HStack(spacing: isInlineCompact ? 8 : 10) {
+                RoundedRectangle(cornerRadius: artCorner, style: .continuous)
+                    .fill(primaryInk.opacity(0.08))
+                    .frame(width: artSize, height: artSize)
+                    .overlay {
+                        Image(systemName: "music.note")
+                            .font(.system(size: isInlineCompact ? 13 : 15, weight: .semibold))
+                            .foregroundStyle(secondaryInk)
+                    }
+
+                Text("未在播放")
+                    .font(.system(size: isInlineCompact ? 13 : 14, weight: .semibold))
+                    .foregroundStyle(secondaryInk)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: isInlineCompact ? 2 : 4) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: isInlineCompact ? 16 : 17, weight: .semibold))
+                        .foregroundStyle(secondaryInk.opacity(0.45))
+                        .frame(width: isInlineCompact ? 32 : 36, height: isInlineCompact ? 32 : 36)
+
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: isInlineCompact ? 15 : 16, weight: .semibold))
+                        .foregroundStyle(secondaryInk.opacity(0.45))
+                        .frame(width: isInlineCompact ? 32 : 36, height: isInlineCompact ? 32 : 36)
                 }
             }
             .padding(.leading, isInlineCompact ? 10 : 12)

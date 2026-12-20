@@ -1,14 +1,18 @@
 import SwiftUI
+import UIKit
 
-/// 搜索 Tab（参考原版 Apple Music 截图 2）：
-/// - 右上角设置按钮采用原生 iOS 26 液态玻璃圆钮，承载完整播放器设置
-/// - 未输入关键词时：双列彩色大圆角视觉卡片网格展示官方排行榜（网易云 + QQ 音乐官方榜）
-/// - 输入关键词时：全平台聚合搜索（最佳结果卡 + 单列曲目 + 平台筛选胶囊）
+/// 搜索 Tab：
+/// - 顶部搜索栏采用原生液态玻璃胶囊，点击底部液态玻璃搜索按钮同样可一键聚焦并搜索
+/// - 未输入关键词时：支持按平台筛选（全部 / 网易云 / QQ 音乐 / 酷狗）浏览精选歌单与官方排行榜
+/// - 输入关键词时：全平台聚合搜索（最佳结果卡 + 匹配歌单横栏 + 单列曲目 + 平台筛选胶囊）
 struct SearchView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
 
+    var searchFocusRequestID: Int = 0
+
     @State private var query: String = ""
+    @State private var browsePlatform: BrowsePlatformFilter = .all
     @State private var sourceFilter: SearchSourceFilter = .all
     @State private var searchResult: CatalogSearchResult?
     @State private var isSearching: Bool = false
@@ -16,7 +20,22 @@ struct SearchView: View {
     @State private var showSettingsSheet: Bool = false
     @State private var searchTask: Task<Void, Never>?
     @State private var skipNextDebouncedSearch: Bool = false
+    @State private var lastFocusActivationAt: CFTimeInterval = 0
+    @State private var lastHandledFocusRequestID: Int = 0
     @FocusState private var isSearchFieldFocused: Bool
+
+    private enum BrowsePlatformFilter: String, CaseIterable, Identifiable {
+        case all, netease, qq, kugou
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .all: return "全部"
+            case .netease: return "网易云"
+            case .qq: return "QQ 音乐"
+            case .kugou: return "酷狗"
+            }
+        }
+    }
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 12),
@@ -37,49 +56,92 @@ struct SearchView: View {
         [Color(hex: "#263238"), Color(hex: "#10171B")],
     ]
 
-    /// 当 Bridge 未返回榜单时提供的官方真实榜单卡片（连上 Bridge 后自动替换/点开拉取真实歌单）
-    private var displayedCharts: [CatalogCard] {
+    /// 当曲库尚未返回榜单时提供的三平台官方默认榜单卡片（点开直接手机直连拉取真实歌单）
+    private var allCharts: [CatalogCard] {
         if !player.officialCharts.isEmpty {
             return player.officialCharts
         }
         return [
             CatalogCard(id: "19723756", kind: "ne-playlist", backend: "netease", title: "飙升榜", subtitle: "网易云官方 · 每日更新", badge: "网易云", artworkUrl: ""),
-            CatalogCard(id: "3778678", kind: "ne-playlist", backend: "netease", title: "热歌榜", subtitle: "网易云官方 · 热门单曲", badge: "网易云", artworkUrl: ""),
-            CatalogCard(id: "3779629", kind: "ne-playlist", backend: "netease", title: "新歌榜", subtitle: "网易云官方 · 新歌速递", badge: "网易云", artworkUrl: ""),
-            CatalogCard(id: "2884035", kind: "ne-playlist", backend: "netease", title: "原创榜", subtitle: "网易云官方 · 原创音乐", badge: "网易云", artworkUrl: ""),
             CatalogCard(id: "26", kind: "qq-toplist", backend: "qq", title: "QQ 巅峰热歌榜", subtitle: "QQ 音乐官方 · 每日更新", badge: "QQ 音乐", artworkUrl: ""),
+            CatalogCard(id: "8888", kind: "kg-toplist", backend: "kugou", title: "酷狗 TOP500", subtitle: "酷狗官方 · 每日更新", badge: "酷狗榜", artworkUrl: ""),
+            CatalogCard(id: "3778678", kind: "ne-playlist", backend: "netease", title: "热歌榜", subtitle: "网易云官方 · 热门单曲", badge: "网易云", artworkUrl: ""),
             CatalogCard(id: "4", kind: "qq-toplist", backend: "qq", title: "流行指数榜", subtitle: "QQ 音乐官方 · 热度飙升", badge: "QQ 音乐", artworkUrl: ""),
+            CatalogCard(id: "6666", kind: "kg-toplist", backend: "kugou", title: "酷狗 飙升榜", subtitle: "酷狗官方 · 实时蹿升", badge: "酷狗榜", artworkUrl: ""),
+            CatalogCard(id: "3779629", kind: "ne-playlist", backend: "netease", title: "新歌榜", subtitle: "网易云官方 · 新歌速递", badge: "网易云", artworkUrl: ""),
             CatalogCard(id: "27", kind: "qq-toplist", backend: "qq", title: "QQ 巅峰新歌榜", subtitle: "QQ 音乐官方 · 新歌首发", badge: "QQ 音乐", artworkUrl: ""),
-            CatalogCard(id: "62", kind: "qq-toplist", backend: "qq", title: "飙升榜", subtitle: "QQ 音乐官方 · 实时蹿升", badge: "QQ 音乐", artworkUrl: ""),
-            CatalogCard(id: "3", kind: "qq-toplist", backend: "qq", title: "欧美榜", subtitle: "QQ 音乐官方 · 欧美流行", badge: "QQ 音乐", artworkUrl: ""),
-            CatalogCard(id: "16", kind: "qq-toplist", backend: "qq", title: "韩国榜", subtitle: "QQ 音乐官方 · K-Pop", badge: "QQ 音乐", artworkUrl: ""),
+            CatalogCard(id: "31308", kind: "kg-toplist", backend: "kugou", title: "酷狗 内地榜", subtitle: "酷狗官方 · 华语热歌", badge: "酷狗榜", artworkUrl: ""),
+            CatalogCard(id: "2884035", kind: "ne-playlist", backend: "netease", title: "原创榜", subtitle: "网易云官方 · 原创音乐", badge: "网易云", artworkUrl: ""),
         ]
+    }
+
+    private var displayedCharts: [CatalogCard] {
+        switch browsePlatform {
+        case .all: return allCharts
+        case .netease: return allCharts.filter { $0.backend == "netease" }
+        case .qq: return allCharts.filter { $0.backend == "qq" }
+        case .kugou: return allCharts.filter { $0.backend == "kugou" }
+        }
+    }
+
+    private var displayedRecommendedPlaylists: [CatalogCard] {
+        switch browsePlatform {
+        case .all: return player.recommendedPlaylists
+        case .netease: return player.recommendedPlaylists.filter { $0.backend == "netease" }
+        case .qq: return player.recommendedPlaylists.filter { $0.backend == "qq" }
+        case .kugou: return player.recommendedPlaylists.filter { $0.backend == "kugou" }
+        }
     }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    searchBarField
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        searchBarField
+                            .id("search-bar-anchor")
 
-                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        if !player.searchHistory.isEmpty {
-                            recentSearchesSection
+                        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if !player.searchHistory.isEmpty {
+                                recentSearchesSection
+                            }
+                            browsePlatformFilterBar
+                            if !displayedRecommendedPlaylists.isEmpty {
+                                recommendedPlaylistsSection
+                            }
+                            officialChartsGrid
+                        } else {
+                            searchResultsSection
                         }
-                        officialChartsGrid
-                    } else {
-                        searchResultsSection
+                    }
+                    .padding(.top, 4)
+                    .padding(.bottom, 130)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .background(
+                    SearchTabBarRetapObserver {
+                        activateSearchFromBottomButton(scrollProxy: proxy)
+                    }
+                    .frame(width: 0, height: 0)
+                )
+                .onAppear {
+                    if searchFocusRequestID > lastHandledFocusRequestID {
+                        lastHandledFocusRequestID = searchFocusRequestID
+                        activateSearchFromBottomButton(scrollProxy: proxy)
                     }
                 }
-                .padding(.top, 4)
-                .padding(.bottom, 130)
+                .onChange(of: searchFocusRequestID) { _, newValue in
+                    guard newValue > lastHandledFocusRequestID else { return }
+                    lastHandledFocusRequestID = newValue
+                    activateSearchFromBottomButton(scrollProxy: proxy)
+                }
             }
             .navigationTitle("搜索")
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogDetailView(card: card)
             }
             .toolbar {
-                // iOS 26+ ToolbarItem 原生自带单层液态玻璃圆底，直接放纯图标 Button 避免双层叠玻璃
+                // ToolbarItem 原生自带单层液态玻璃圆底，直接放纯图标 Button 避免双层叠玻璃
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showSettingsSheet = true
@@ -105,49 +167,177 @@ struct SearchView: View {
         }
     }
 
-    // MARK: - Apple Music 同款搜索栏
+    private func activateSearchFromBottomButton(scrollProxy: ScrollViewProxy) {
+        let now = CACurrentMediaTime()
+        guard now - lastFocusActivationAt > 0.18 else { return }
+        lastFocusActivationAt = now
+
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+            scrollProxy.scrollTo("search-bar-anchor", anchor: .top)
+        }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isSearchFieldFocused && !trimmed.isEmpty {
+            player.recordSearchHistory(trimmed)
+            triggerSearch(immediate: true)
+            return
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            isSearchFieldFocused = true
+        }
+    }
+
+    // MARK: - 顶部液态玻璃搜索栏
 
     private var searchBarField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("艺人、歌曲、歌词以及更多内容", text: $query)
-                .focused($isSearchFieldFocused)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .onSubmit {
-                    player.recordSearchHistory(query)
-                    triggerSearch(immediate: true)
-                }
-                .onChange(of: query) { _, _ in
-                    if skipNextDebouncedSearch {
-                        skipNextDebouncedSearch = false
-                        return
+        let isActive = isSearchFieldFocused || !query.isEmpty
+        return HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(isSearchFieldFocused ? Color.accentColor : .secondary)
+                TextField("艺人、歌曲、歌单以及更多内容", text: $query)
+                    .focused($isSearchFieldFocused)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .onSubmit {
+                        player.recordSearchHistory(query)
+                        triggerSearch(immediate: true)
                     }
-                    triggerSearch(immediate: false)
-                }
+                    .onChange(of: query) { _, _ in
+                        if skipNextDebouncedSearch {
+                            skipNextDebouncedSearch = false
+                            return
+                        }
+                        triggerSearch(immediate: false)
+                    }
 
-            if !query.isEmpty {
-                GlassCircleIconButton(
-                    systemImage: "xmark",
-                    size: 24,
-                    iconFont: .system(size: 10, weight: .bold),
-                    foreground: .secondary
-                ) {
-                    query = ""
-                    searchResult = nil
-                    searchError = nil
+                if !query.isEmpty {
+                    GlassCircleIconButton(
+                        systemImage: "xmark",
+                        size: 24,
+                        iconFont: .system(size: 10, weight: .bold),
+                        foreground: .secondary
+                    ) {
+                        query = ""
+                        searchResult = nil
+                        searchError = nil
+                    }
                 }
             }
+            .padding(.horizontal, 15)
+            .padding(.vertical, 12)
+            .contentShape(Capsule())
+            .onTapGesture {
+                isSearchFieldFocused = true
+            }
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        isSearchFieldFocused ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08),
+                        lineWidth: isSearchFieldFocused ? 1.0 : 0.75
+                    )
+                    .allowsHitTesting(false)
+            }
+
+            if isActive {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        query = ""
+                        searchResult = nil
+                        searchError = nil
+                        isSearchFieldFocused = false
+                    }
+                } label: {
+                    Text("取消")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(.tertiarySystemFill))
-        )
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: isActive)
         .padding(.horizontal, 16)
+    }
+
+    // MARK: - 浏览区平台筛选 + 精选歌单（含酷狗歌单）
+
+    private var browsePlatformFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(BrowsePlatformFilter.allCases) { item in
+                    GlassFilterChip(title: item.label, isSelected: browsePlatform == item) {
+                        browsePlatform = item
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 2)
+        }
+        .scrollClipDisabled()
+    }
+
+    private var recommendedPlaylistsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("精选歌单")
+                    .font(.title3.bold())
+                Spacer()
+                Text(browsePlatform == .all ? "网易云 · QQ · 酷狗" : browsePlatform.label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    ForEach(Array(displayedRecommendedPlaylists.prefix(16))) { card in
+                        NavigationLink(value: card) {
+                            VStack(alignment: .leading, spacing: 7) {
+                                ZStack(alignment: .topLeading) {
+                                    ArtworkImageView(
+                                        urlString: card.artworkUrl,
+                                        cornerRadius: 12,
+                                        bridgeBaseURL: player.bridgeBaseURL
+                                    )
+                                    .frame(width: 142, height: 142)
+
+                                    let platformTag = playlistPlatformTag(for: card)
+                                    if !platformTag.isEmpty {
+                                        Text(platformTag)
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(Capsule().fill(Color.black.opacity(0.45)))
+                                            .padding(8)
+                                    }
+                                }
+
+                                Text(card.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(card.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 142, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
     }
 
     // MARK: - 最近搜索历史（原生液态玻璃胶囊 + 单条/一键清除）
@@ -231,7 +421,16 @@ struct SearchView: View {
         triggerSearch(immediate: true)
     }
 
-    // MARK: - 官方排行榜双列彩色视觉卡片网格（参考截图 2）
+    private func playlistPlatformTag(for card: CatalogCard) -> String {
+        switch card.backend {
+        case "netease": return "网易云歌单"
+        case "qq": return "QQ 歌单"
+        case "kugou": return "酷狗歌单"
+        default: return card.badge ?? ""
+        }
+    }
+
+    // MARK: - 官方排行榜双列彩色视觉卡片网格
 
     private var officialChartsGrid: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -239,11 +438,9 @@ struct SearchView: View {
                 Text("官方排行榜")
                     .font(.title3.bold())
                 Spacer()
-                if !player.bridgeOnline {
-                    Text("连接 Bridge 后可点开榜单")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text("手机直连可播")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 16)
 
@@ -353,8 +550,13 @@ struct SearchView: View {
                 .padding(.top, 24)
             } else {
                 let songs = filteredSongs
+                let playlists = filteredPlaylists
                 if let topSong = songs.first {
                     topResultCard(song: topSong, queue: songs)
+                }
+
+                if !playlists.isEmpty {
+                    searchPlaylistsSection(playlists)
                 }
 
                 if !songs.isEmpty {
@@ -364,8 +566,8 @@ struct SearchView: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                } else {
-                    Text("没有找到匹配的歌曲")
+                } else if playlists.isEmpty {
+                    Text("没有找到匹配的歌曲或歌单")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
@@ -383,6 +585,54 @@ struct SearchView: View {
         case .qq: return res.byPlatform?.qq?.songs ?? res.songs.filter { $0.backend == "qq" }
         case .kugou: return res.byPlatform?.kugou?.songs ?? res.songs.filter { $0.backend == "kugou" }
         case .itunes: return res.byPlatform?.itunes?.songs ?? res.songs.filter { $0.backend == "itunes" }
+        }
+    }
+
+    private var filteredPlaylists: [CatalogCard] {
+        guard let res = searchResult else { return [] }
+        switch sourceFilter {
+        case .all: return res.playlists
+        case .netease: return res.byPlatform?.netease?.playlists ?? res.playlists.filter { $0.backend == "netease" }
+        case .qq: return res.byPlatform?.qq?.playlists ?? res.playlists.filter { $0.backend == "qq" }
+        case .kugou: return res.byPlatform?.kugou?.playlists ?? res.playlists.filter { $0.backend == "kugou" }
+        case .itunes: return []
+        }
+    }
+
+    private func searchPlaylistsSection(_ playlists: [CatalogCard]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("相关歌单")
+                .font(.headline)
+                .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(Array(playlists.prefix(12))) { card in
+                        NavigationLink(value: card) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ArtworkImageView(
+                                    urlString: card.artworkUrl,
+                                    cornerRadius: 12,
+                                    bridgeBaseURL: player.bridgeBaseURL
+                                )
+                                .frame(width: 124, height: 124)
+
+                                Text(card.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(card.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 124, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
         }
     }
 
@@ -514,6 +764,92 @@ struct SearchView: View {
                 searchError = "搜索请求超时，请检查手机网络后重试。"
             }
             isSearching = false
+        }
+    }
+}
+
+/// 监听已在搜索 Tab 状态下再次点按底部液态玻璃搜索按钮，无侵入触发搜索框聚焦与检索
+private struct SearchTabBarRetapObserver: UIViewControllerRepresentable {
+    let onRetapSearch: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onRetapSearch: onRetapSearch)
+    }
+
+    func makeUIViewController(context: Context) -> ObserverViewController {
+        let vc = ObserverViewController()
+        vc.onAttach = { tabBarController in
+            context.coordinator.attach(to: tabBarController)
+        }
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: ObserverViewController, context: Context) {
+        context.coordinator.onRetapSearch = onRetapSearch
+        if let tbc = uiViewController.tabBarController {
+            context.coordinator.attach(to: tbc)
+        }
+    }
+
+    final class ObserverViewController: UIViewController {
+        var onAttach: ((UITabBarController) -> Void)?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            if let tbc = tabBarController {
+                onAttach?(tbc)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onRetapSearch: () -> Void
+        private weak var attachedView: UIView?
+        private weak var tabBarController: UITabBarController?
+        private var tapRecognizer: UITapGestureRecognizer?
+
+        init(onRetapSearch: @escaping () -> Void) {
+            self.onRetapSearch = onRetapSearch
+        }
+
+        func attach(to tbc: UITabBarController) {
+            self.tabBarController = tbc
+            guard let hostView = tbc.view else { return }
+            if attachedView === hostView { return }
+            if let oldView = attachedView, let oldTap = tapRecognizer {
+                oldView.removeGestureRecognizer(oldTap)
+            }
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTabBarTap(_:)))
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesBegan = false
+            tap.delaysTouchesEnded = false
+            tap.delegate = self
+            hostView.addGestureRecognizer(tap)
+            attachedView = hostView
+            tapRecognizer = tap
+        }
+
+        @objc private func handleTabBarTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended,
+                  let tbc = tabBarController,
+                  tbc.selectedIndex == 3,
+                  tbc.presentedViewController == nil,
+                  let hostView = attachedView else { return }
+            let loc = recognizer.location(in: hostView)
+            let bounds = hostView.bounds
+            // 底部液态玻璃独立搜索圆钮位于屏幕右下角 TabBar 区域
+            if loc.x >= bounds.width - 104,
+               loc.y >= bounds.height - 116,
+               loc.y <= bounds.height - 10 {
+                onRetapSearch()
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
         }
     }
 }

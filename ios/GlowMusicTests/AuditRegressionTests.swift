@@ -835,6 +835,110 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(lyricCandidates[1].qqSongId, "102065756")
     }
 
+    @MainActor
+    func testLastPlayedTrackRestoredOnLaunchAndNoDemoTrackWhenEmpty() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-restore-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let defaults = UserDefaults(suiteName: "glow.restore.\(UUID().uuidString)")!
+        let emptyLibrary = LibraryStore(storageDirectory: dir)
+        let emptyPlayer = PlayerStore(library: emptyLibrary, defaults: defaults)
+        XCTAssertNil(emptyPlayer.currentTrack, "无历史播放记录时冷启动不应展示内置验收演示曲")
+        XCTAssertFalse(emptyPlayer.isPlaying)
+
+        let recentTrack = TrackItem(
+            id: "qq:0039MnYb0qxYhV",
+            rawId: "0039MnYb0qxYhV",
+            backend: "qq",
+            title: "晴天",
+            artist: "周杰伦",
+            album: "叶惠美",
+            durationSec: 269,
+            artworkUrl: "https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg"
+        )
+        emptyLibrary.recordRecent(recentTrack)
+
+        let restoredPlayer = PlayerStore(library: emptyLibrary, defaults: defaults)
+        XCTAssertEqual(restoredPlayer.currentTrack?.canonicalKey, recentTrack.canonicalKey, "冷启动底部液态玻璃应自动停留在最近一次听的歌")
+        XCTAssertFalse(restoredPlayer.isPlaying)
+        XCTAssertTrue(restoredPlayer.isCurrentTrackPendingLoad)
+    }
+
+    func testKugouPlaylistsRanksAndPlaylistSongParsing() {
+        let homePlaylists = NativeKugouService.parseHomePlaylistsPayload([
+            "plist": [
+                "list": [
+                    "info": [[
+                        "specialid": 8268942,
+                        "specialname": "2026伤感情歌大全",
+                        "playcount": 144783129,
+                        "songcount": 418,
+                        "imgurl": "http://imgessl.kugou.com/soft/collection/{size}/20250116/test.jpg",
+                        "intro": "精选情歌",
+                    ]],
+                ],
+            ],
+        ])
+        XCTAssertEqual(homePlaylists.count, 1)
+        XCTAssertEqual(homePlaylists[0].id, "8268942")
+        XCTAssertEqual(homePlaylists[0].kind, "kg-playlist")
+        XCTAssertEqual(homePlaylists[0].backend, "kugou")
+        XCTAssertEqual(homePlaylists[0].artworkUrl, "https://imgessl.kugou.com/soft/collection/480/20250116/test.jpg")
+
+        let searchPlaylists = NativeKugouService.parseSearchPlaylistsPayload([
+            "data": [
+                "lists": [[
+                    "specialid": 6025092,
+                    "specialname": "<em>晴天</em>经典歌单",
+                    "nickname": "听歌达人",
+                    "song_count": 88,
+                    "img": "http://c1.kgimg.com/custom/150/20250815/cover.jpg",
+                ]],
+            ],
+        ])
+        XCTAssertEqual(searchPlaylists.count, 1)
+        XCTAssertEqual(searchPlaylists[0].title, "晴天经典歌单")
+        XCTAssertEqual(searchPlaylists[0].subtitle, "by 听歌达人")
+        XCTAssertEqual(searchPlaylists[0].artworkUrl, "https://c1.kgimg.com/custom/400/20250815/cover.jpg")
+
+        let ranks = NativeKugouService.parseRankListPayload([
+            "data": [
+                "info": [[
+                    "rankid": 8888,
+                    "rankname": "TOP500",
+                    "update_frequency": "每天",
+                    "imgurl": "http://imge.kugou.com/mcommon/{size}/20241219/top500.png",
+                ]],
+            ],
+        ])
+        XCTAssertEqual(ranks.count, 1)
+        XCTAssertEqual(ranks[0].id, "8888")
+        XCTAssertEqual(ranks[0].kind, "kg-toplist")
+        XCTAssertEqual(ranks[0].title, "酷狗 TOP500")
+        XCTAssertEqual(ranks[0].artworkUrl, "https://imge.kugou.com/mcommon/480/20241219/top500.png")
+
+        let song = NativeKugouService.parseSong([
+            "hash": "471493CD2ABE54BFFB6E7DE039E44E4D",
+            "320hash": "865FC8D64AA81AFB864533E1B1F502C0",
+            "sqhash": "2F1D94B84B28EA09B00E1C7A5099BE16",
+            "filename": "格雷西西西 - 我们没熬到冬天",
+            "album_id": "216206025",
+            "album_audio_id": 990965829,
+            "duration": 242,
+            "privilege": 8,
+            "trans_param": ["union_cover": "http://imge.kugou.com/stdmusic/{size}/20261124/cover.jpg"],
+        ])
+        XCTAssertNotNil(song)
+        XCTAssertEqual(song?.title, "我们没熬到冬天")
+        XCTAssertEqual(song?.artist, "格雷西西西")
+        XCTAssertEqual(song?.kugouHqHash, "865fc8d64aa81afb864533e1b1f502c0")
+        XCTAssertEqual(song?.kugouSqHash, "2f1d94b84b28ea09b00e1c7a5099be16")
+        XCTAssertEqual(song?.kugouAlbumAudioId, "990965829")
+        XCTAssertEqual(song?.artworkUrl, "https://imge.kugou.com/stdmusic/480/20261124/cover.jpg")
+    }
+
 }
 
 private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {

@@ -184,7 +184,7 @@ actor NativeMusicHub {
             let kg = await NativeKugouService.shared.searchCatalog(query: q)
             return CatalogSearchResult(
                 backend: "kugou",
-                songs: kg.songs ?? [], playlists: [], albums: [], artists: [],
+                songs: kg.songs ?? [], playlists: kg.playlists ?? [], albums: [], artists: [],
                 byPlatform: CatalogSearchPlatformBuckets(netease: nil, qq: nil, kugou: kg, itunes: nil)
             )
         case .itunes:
@@ -217,10 +217,20 @@ actor NativeMusicHub {
                 if i < kgSongs.count { mergedSongs.append(kgSongs[i]) }
                 if i < itSongs.count { mergedSongs.append(itSongs[i]) }
             }
+            let nePlaylists = ne.playlists ?? []
+            let qqPlaylists = qq.playlists ?? []
+            let kgPlaylists = kg.playlists ?? []
+            var mergedPlaylists: [CatalogCard] = []
+            let maxPl = max(nePlaylists.count, max(qqPlaylists.count, kgPlaylists.count))
+            for i in 0..<maxPl {
+                if i < nePlaylists.count { mergedPlaylists.append(nePlaylists[i]) }
+                if i < qqPlaylists.count { mergedPlaylists.append(qqPlaylists[i]) }
+                if i < kgPlaylists.count { mergedPlaylists.append(kgPlaylists[i]) }
+            }
             return CatalogSearchResult(
                 backend: "all",
                 songs: mergedSongs,
-                playlists: (ne.playlists ?? []) + (qq.playlists ?? []),
+                playlists: mergedPlaylists,
                 albums: (ne.albums ?? []) + (qq.albums ?? []),
                 artists: (ne.artists ?? []) + (qq.artists ?? []),
                 byPlatform: CatalogSearchPlatformBuckets(netease: ne, qq: qq, kugou: kg, itunes: it)
@@ -229,6 +239,9 @@ actor NativeMusicHub {
     }
 
     func fetchCatalogDetail(backend: String, kind: String, id: String, title: String = "") async throws -> CatalogDetail {
+        if backend == "kugou" || kind.hasPrefix("kg-") {
+            return try await NativeKugouService.shared.fetchDetail(kind: kind, id: id, titleHint: title)
+        }
         if backend == "qq" || kind.hasPrefix("qq-") {
             return try await NativeQqService.shared.fetchDetail(kind: kind, id: id, titleHint: title)
         }

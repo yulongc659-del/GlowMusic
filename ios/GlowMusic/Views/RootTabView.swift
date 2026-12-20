@@ -14,10 +14,23 @@ struct RootTabView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedTab: AppTab = .home
+    @State private var searchFocusRequestID: Int = 0
     @State private var zoomPresenter = ZoomPlayerPresenter()
 
+    private var tabSelectionBinding: Binding<AppTab> {
+        Binding(
+            get: { selectedTab },
+            set: { newTab in
+                if newTab == .search {
+                    searchFocusRequestID &+= 1
+                }
+                selectedTab = newTab
+            }
+        )
+    }
+
     var body: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: tabSelectionBinding) {
             Tab(AppTab.home.title, systemImage: AppTab.home.systemImage, value: AppTab.home) {
                 HomeView()
             }
@@ -30,8 +43,8 @@ struct RootTabView: View {
                 LibraryView(selectedTab: $selectedTab)
             }
 
-            Tab(AppTab.search.title, systemImage: AppTab.search.systemImage, value: AppTab.search) {
-                SearchView()
+            Tab(AppTab.search.title, systemImage: AppTab.search.systemImage, value: AppTab.search, role: .search) {
+                SearchView(searchFocusRequestID: searchFocusRequestID)
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)

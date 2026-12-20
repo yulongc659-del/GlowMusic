@@ -306,12 +306,233 @@ actor NativeKugouService {
         )
     }
 
-    // MARK: - Search Catalog (Concept Edition)
+    // MARK: - Home Shelves (Curated Playlists, Official Charts & TOP500)
+
+    func fetchHome() async -> [CatalogShelf] {
+        async let playlistsTask = fetchRecommendedPlaylists(limit: 16)
+        async let ranksTask = fetchOfficialRankCards(limit: 12)
+        async let hotTracksTask = fetchRankSongs(rankId: "8888", limit: 12)
+
+        let (playlists, ranks, hotTracks) = await (playlistsTask, ranksTask, hotTracksTask)
+        var shelves: [CatalogShelf] = []
+
+        if !playlists.isEmpty {
+            shelves.append(CatalogShelf(
+                id: "kg-rec-playlists",
+                title: "酷狗音乐 · 为你推荐歌单",
+                subtitle: "精选热门歌单 · 手机直连播放",
+                layout: "hero",
+                items: playlists,
+                tracks: nil
+            ))
+        }
+
+        if !hotTracks.isEmpty {
+            shelves.append(CatalogShelf(
+                id: "kg-hot-songs",
+                title: "酷狗 TOP500 热歌精选",
+                subtitle: "实时热歌榜单 · 支持 KRC 逐字歌词",
+                layout: "tracks",
+                items: nil,
+                tracks: hotTracks
+            ))
+        }
+
+        if !ranks.isEmpty {
+            shelves.append(CatalogShelf(
+                id: "kg-toplists",
+                title: "酷狗官方排行榜",
+                subtitle: "TOP500 · 飙升榜 · 内地榜 · 新歌榜",
+                layout: "cards",
+                items: ranks,
+                tracks: nil
+            ))
+        }
+
+        return shelves
+    }
+
+    private func fetchRecommendedPlaylists(limit: Int) async -> [CatalogCard] {
+        guard let url = URL(string: "https://m.kugou.com/plist/index&json=true") else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        return Array(Self.parseHomePlaylistsPayload(json).prefix(limit))
+    }
+
+    private func fetchOfficialRankCards(limit: Int) async -> [CatalogCard] {
+        if let json = await requestMobileCdnGateway(
+            path: "/api/v3/rank/list",
+            extraParams: [
+                "plat": "0",
+                "showtype": "2",
+                "parentid": "0",
+                "apiver": "6",
+                "area_code": "1",
+                "withsong": "0",
+                "version": "9108",
+            ]
+        ) {
+            let cards = Self.parseRankListPayload(json)
+            if !cards.isEmpty {
+                return Array(cards.prefix(limit))
+            }
+        }
+        // 二级兜底：m.kugou.com 官方榜单列表
+        if let url = URL(string: "https://m.kugou.com/rank/list&json=true") {
+            var req = URLRequest(url: url, timeoutInterval: 8)
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await session.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return Array(Self.parseRankListPayload(json).prefix(limit))
+            }
+        }
+        return []
+    }
+
+    private func fetchRankSongs(rankId: String, limit: Int) async -> [TrackItem] {
+        if let json = await requestMobileCdnGateway(
+            path: "/api/v3/rank/song",
+            extraParams: [
+                "ranktype": "1",
+                "plat": "0",
+                "pagesize": "\(limit)",
+                "area_code": "1",
+                "page": "1",
+                "rankid": rankId,
+                "with_res_tag": "0",
+                "version": "9108",
+            ]
+        ),
+        let list = (json["data"] as? [String: Any])?["info"] as? [[String: Any]] {
+            let parsed = list.compactMap { Self.parseSong($0) }
+            if !parsed.isEmpty { return parsed }
+        }
+        if let url = URL(string: "https://m.kugou.com/rank/info/?rankid=\(rankId)&page=1&json=true") {
+            var req = URLRequest(url: url, timeoutInterval: 8)
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await session.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let list = (json["songs"] as? [String: Any])?["list"] as? [[String: Any]] {
+                return list.compactMap { Self.parseSong($0) }
+            }
+        }
+        return []
+    }
+
+    func fetchDetail(kind: String, id: String, titleHint: String = "") async throws -> CatalogDetail {
+        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { throw URLError(.badURL) }
+
+        if kind == "kg-toplist" || kind == "kugou-toplist" {
+            let tracks = await fetchRankSongs(rankId: cleanId, limit: 60)
+            let art = tracks.first(where: { !$0.artworkUrl.isEmpty })?.artworkUrl ?? ""
+            return CatalogDetail(
+                id: cleanId,
+                kind: "kg-toplist",
+                backend: "kugou",
+                title: titleHint.isEmpty ? "酷狗官方榜" : titleHint,
+                subtitle: "酷狗官方排行榜 · \(tracks.count) 首歌曲",
+                description: "",
+                artworkUrl: art,
+                tracks: tracks
+            )
+        }
+
+        // kg-playlist: 并发拉取歌单元信息（m.kugou）与完整曲目列表（gateway special/song，含 320/SQ hash）
+        async let metaTask: [String: Any]? = {
+            guard let url = URL(string: "https://m.kugou.com/plist/list/\(cleanId)?json=true") else { return nil }
+            var req = URLRequest(url: url, timeoutInterval: 8)
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await self.session.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return obj
+        }()
+
+        async let gwSongsTask = requestMobileCdnGateway(
+            path: "/api/v3/special/song",
+            extraParams: [
+                "specialid": cleanId,
+                "page": "1",
+                "pagesize": "80",
+                "plat": "0",
+                "version": "9108",
+            ]
+        )
+
+        let (metaJson, gwSongsJson) = await (metaTask, gwSongsTask)
+        let infoList = ((metaJson?["info"] as? [String: Any])?["list"] as? [String: Any]) ?? [:]
+        let rawTitle = Self.stripHtmlTags((infoList["specialname"] as? String) ?? "")
+        let title = rawTitle.isEmpty ? (titleHint.isEmpty ? "酷狗歌单" : titleHint) : rawTitle
+        let creator = Self.stripHtmlTags((infoList["nickname"] as? String) ?? (infoList["username"] as? String) ?? "")
+        let intro = Self.stripHtmlTags((infoList["intro"] as? String) ?? "")
+        let cover = Self.upgradeHttps((infoList["imgurl"] as? String) ?? "")
+
+        var rawSongs = ((gwSongsJson?["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+        if rawSongs.isEmpty {
+            rawSongs = (((metaJson?["list"] as? [String: Any])?["list"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+        }
+        let tracks = rawSongs.compactMap { Self.parseSong($0, fallbackArt: cover) }
+        let finalCover = cover.isEmpty ? (tracks.first(where: { !$0.artworkUrl.isEmpty })?.artworkUrl ?? "") : cover
+        let subtitle = creator.isEmpty ? "酷狗精选歌单 · \(tracks.count) 首歌曲" : "by \(creator) · \(tracks.count) 首歌曲"
+
+        return CatalogDetail(
+            id: cleanId,
+            kind: "kg-playlist",
+            backend: "kugou",
+            title: title,
+            subtitle: subtitle,
+            description: intro,
+            artworkUrl: finalCover,
+            tracks: tracks
+        )
+    }
+
+    private func requestMobileCdnGateway(path: String, extraParams: [String: String]) async -> [String: Any]? {
+        let ts = Int64(Date().timeIntervalSince1970)
+        let mid = deviceMid()
+        let dfid = deviceDfid()
+        var params = extraParams
+        params["dfid"] = dfid
+        params["mid"] = mid
+        params["uuid"] = "-"
+        params["appid"] = "\(Self.liteAppid)"
+        params["clientver"] = "\(Self.liteClientver)"
+        params["clienttime"] = "\(ts)"
+        params["signature"] = Self.signatureAndroid(params)
+
+        guard let url = Self.buildURL("https://gateway.kugou.com\(path)", params: params) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
+        req.setValue("mobilecdn.kugou.com", forHTTPHeaderField: "x-router")
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return json
+    }
+
+    // MARK: - Search Catalog (Concept Edition: Songs + Playlists)
 
     func searchCatalog(query: String, limit: Int = 20) async -> CatalogSearchBucket {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: []) }
 
+        async let songsTask = searchSongs(query: q, limit: limit)
+        async let playlistsTask = searchPlaylists(query: q, limit: 10)
+        let (songs, playlists) = await (songsTask, playlistsTask)
+        return CatalogSearchBucket(songs: songs, playlists: playlists, albums: [], artists: [])
+    }
+
+    private func searchSongs(query q: String, limit: Int) async -> [TrackItem] {
         let ts = Int64(Date().timeIntervalSince1970)
         let mid = deviceMid()
         let dfid = deviceDfid()
@@ -339,7 +560,7 @@ actor NativeKugouService {
         params["signature"] = Self.signatureAndroid(params)
 
         guard let url = Self.buildURL("https://gateway.kugou.com/v2/search/song", params: params) else {
-            return CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: [])
+            return []
         }
         var req = URLRequest(url: url, timeoutInterval: 10)
         Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
@@ -350,11 +571,50 @@ actor NativeKugouService {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let d = json["data"] as? [String: Any],
               let lists = d["lists"] as? [[String: Any]] else {
-            return CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: [])
+            return []
         }
 
-        let songs = lists.compactMap { Self.parseSong($0) }
-        return CatalogSearchBucket(songs: songs, playlists: [], albums: [], artists: [])
+        return lists.compactMap { Self.parseSong($0) }
+    }
+
+    private func searchPlaylists(query q: String, limit: Int) async -> [CatalogCard] {
+        let ts = Int64(Date().timeIntervalSince1970)
+        let mid = deviceMid()
+        let dfid = deviceDfid()
+        let sess = loadSession()
+        var params: [String: String] = [
+            "dfid": dfid,
+            "mid": mid,
+            "uuid": "-",
+            "appid": "\(Self.liteAppid)",
+            "clientver": "\(Self.liteClientver)",
+            "clienttime": "\(ts)",
+            "keyword": q,
+            "page": "1",
+            "pagesize": "\(limit)",
+            "platform": "AndroidFilter",
+            "iscorrection": "1",
+            "area_code": "1",
+        ]
+        if let sess {
+            params["token"] = sess.token
+            params["userid"] = sess.userid
+        }
+        params["signature"] = Self.signatureAndroid(params)
+
+        guard let url = Self.buildURL("https://gateway.kugou.com/v1/search/special", params: params) else {
+            return []
+        }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
+        req.setValue("complexsearch.kugou.com", forHTTPHeaderField: "x-router")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        return Self.parseSearchPlaylistsPayload(json)
     }
 
     // MARK: - Audio Stream Resolver (v5/url)
@@ -530,6 +790,7 @@ actor NativeKugouService {
     private static func upgradeHttps(_ raw: String) -> String {
         let u = raw
             .replacingOccurrences(of: "{size}", with: "480")
+            .replacingOccurrences(of: "/custom/150/", with: "/custom/400/")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !u.isEmpty else { return "" }
         if u.hasPrefix("http://") { return "https://" + u.dropFirst(7) }
@@ -543,28 +804,163 @@ actor NativeKugouService {
         ).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func parseSong(_ v: [String: Any]) -> TrackItem? {
+    static func parseHomePlaylistsPayload(_ json: [String: Any]) -> [CatalogCard] {
+        let info = (((json["plist"] as? [String: Any])?["list"] as? [String: Any])?["info"] as? [[String: Any]])
+            ?? ((json["data"] as? [String: Any])?["info"] as? [[String: Any]])
+            ?? []
+        var seen = Set<String>()
+        return info.compactMap { item -> CatalogCard? in
+            guard let idVal = item["specialid"] else { return nil }
+            let id = "\(idVal)".trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, id != "0", seen.insert(id).inserted else { return nil }
+            let title = stripHtmlTags((item["specialname"] as? String) ?? "")
+            guard !title.isEmpty else { return nil }
+            let nick = stripHtmlTags((item["nickname"] as? String) ?? (item["username"] as? String) ?? "")
+            let intro = stripHtmlTags((item["intro"] as? String) ?? "")
+            let songCount = (item["songcount"] as? Int) ?? (item["song_count"] as? Int) ?? Int("\(item["songcount"] ?? "")")
+            let playCount = (item["playcount"] as? Int64) ?? Int64("\(item["playcount"] ?? "")") ?? 0
+            let subtitle: String
+            if !nick.isEmpty {
+                subtitle = "by \(nick)"
+            } else if playCount >= 10_000 {
+                let wan = Double(playCount) / 10_000.0
+                subtitle = String(format: "%.1f 万播放 · 酷狗歌单", wan)
+            } else if !intro.isEmpty {
+                subtitle = intro
+            } else {
+                subtitle = "酷狗精选歌单"
+            }
+            let art = upgradeHttps((item["imgurl"] as? String) ?? (item["img"] as? String) ?? "")
+            return CatalogCard(
+                id: id,
+                kind: "kg-playlist",
+                backend: "kugou",
+                title: title,
+                subtitle: subtitle,
+                description: intro.isEmpty ? nil : intro,
+                badge: "酷狗歌单",
+                artworkUrl: art,
+                trackCount: songCount,
+                appleMusicUrl: nil
+            )
+        }
+    }
+
+    static func parseSearchPlaylistsPayload(_ json: [String: Any]) -> [CatalogCard] {
+        let lists = ((json["data"] as? [String: Any])?["lists"] as? [[String: Any]])
+            ?? ((json["data"] as? [String: Any])?["info"] as? [[String: Any]])
+            ?? []
+        var seen = Set<String>()
+        return lists.compactMap { item -> CatalogCard? in
+            guard let idVal = item["specialid"] else { return nil }
+            let id = "\(idVal)".trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, id != "0", seen.insert(id).inserted else { return nil }
+            let title = stripHtmlTags((item["specialname"] as? String) ?? "")
+            guard !title.isEmpty else { return nil }
+            let nick = stripHtmlTags((item["nickname"] as? String) ?? (item["username"] as? String) ?? "")
+            let songCount = (item["song_count"] as? Int) ?? (item["songcount"] as? Int) ?? Int("\(item["song_count"] ?? "")")
+            let subtitle = nick.isEmpty ? "酷狗歌单" : "by \(nick)"
+            let art = upgradeHttps((item["imgurl"] as? String) ?? (item["img"] as? String) ?? "")
+            return CatalogCard(
+                id: id,
+                kind: "kg-playlist",
+                backend: "kugou",
+                title: title,
+                subtitle: subtitle,
+                description: nil,
+                badge: "酷狗歌单",
+                artworkUrl: art,
+                trackCount: songCount,
+                appleMusicUrl: nil
+            )
+        }
+    }
+
+    static func parseRankListPayload(_ json: [String: Any]) -> [CatalogCard] {
+        let list = ((json["data"] as? [String: Any])?["info"] as? [[String: Any]])
+            ?? ((json["rank"] as? [String: Any])?["list"] as? [[String: Any]])
+            ?? []
+        var seen = Set<String>()
+        return list.compactMap { item -> CatalogCard? in
+            guard let idVal = item["rankid"] else { return nil }
+            let id = "\(idVal)".trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, id != "0", seen.insert(id).inserted else { return nil }
+            let rawName = stripHtmlTags((item["rankname"] as? String) ?? "")
+            guard !rawName.isEmpty else { return nil }
+            let title = rawName.hasPrefix("酷狗") ? rawName : "酷狗 \(rawName)"
+            let freq = stripHtmlTags((item["update_frequency"] as? String) ?? "")
+            let art = upgradeHttps(
+                (item["imgurl"] as? String)
+                    ?? (item["banner_9"] as? String)
+                    ?? (item["album_img_9"] as? String)
+                    ?? ""
+            )
+            return CatalogCard(
+                id: id,
+                kind: "kg-toplist",
+                backend: "kugou",
+                title: title,
+                subtitle: freq.isEmpty ? "酷狗官方榜" : "酷狗官方 · \(freq)更新",
+                description: nil,
+                badge: "酷狗榜",
+                artworkUrl: art,
+                trackCount: nil,
+                appleMusicUrl: nil
+            )
+        }
+    }
+
+    static func parseSong(_ v: [String: Any], fallbackArt: String = "") -> TrackItem? {
         let hash = ((v["FileHash"] as? String) ?? (v["hash"] as? String) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        let rawTitle = (v["SongName"] as? String) ?? (v["OriSongName"] as? String) ?? ""
-        let title = stripHtmlTags(rawTitle)
-        guard !hash.isEmpty, !title.isEmpty else { return nil }
+        guard !hash.isEmpty else { return nil }
 
-        let artistRaw = (v["SingerName"] as? String) ?? ""
-        let artist = stripHtmlTags(artistRaw).replacingOccurrences(of: "、", with: " / ")
-        let album = stripHtmlTags((v["AlbumName"] as? String) ?? "")
-        let durSec = Double((v["Duration"] as? Int) ?? Int("\(v["Duration"] ?? "0")") ?? 0)
-        let img = upgradeHttps((v["Image"] as? String) ?? "")
+        let filename = stripHtmlTags((v["filename"] as? String) ?? "")
+        var title = stripHtmlTags((v["SongName"] as? String) ?? (v["OriSongName"] as? String) ?? (v["songname"] as? String) ?? "")
+        var artist = stripHtmlTags((v["SingerName"] as? String) ?? "").replacingOccurrences(of: "、", with: " / ")
 
-        let hqHash = ((v["HQFileHash"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let sqHash = ((v["SQFileHash"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let albumId = v["AlbumID"].map { "\($0)" }
-        let mixSongId = (v["MixSongID"] ?? v["Audioid"]).map { "\($0)" }
+        if artist.isEmpty, let authors = v["authors"] as? [[String: Any]] {
+            artist = authors.compactMap {
+                let n = stripHtmlTags(($0["author_name"] as? String) ?? ($0["name"] as? String) ?? "")
+                return n.isEmpty ? nil : n
+            }.joined(separator: " / ")
+        }
+        if (title.isEmpty || artist.isEmpty), let sep = filename.range(of: " - ") {
+            let left = String(filename[..<sep.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(filename[sep.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if artist.isEmpty { artist = left.replacingOccurrences(of: "、", with: " / ") }
+            if title.isEmpty { title = right }
+        }
+        if title.isEmpty { title = filename }
+        guard !title.isEmpty else { return nil }
+
+        let album = stripHtmlTags((v["AlbumName"] as? String) ?? (v["remark"] as? String) ?? "")
+        let durSec = Double(
+            (v["Duration"] as? Int)
+                ?? (v["duration"] as? Int)
+                ?? Int("\(v["Duration"] ?? v["duration"] ?? "0")")
+                ?? 0
+        )
+        let transParam = v["trans_param"] as? [String: Any]
+        let rawImg = (v["Image"] as? String)
+            ?? (v["album_sizable_cover"] as? String)
+            ?? (transParam?["union_cover"] as? String)
+            ?? fallbackArt
+        let img = upgradeHttps(rawImg)
+
+        let hqHash = ((v["HQFileHash"] as? String) ?? (v["320hash"] as? String) ?? (v["hash_high"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let sqHash = ((v["SQFileHash"] as? String) ?? (v["sqhash"] as? String) ?? (v["hash_super"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let albumId = (v["AlbumID"] ?? v["album_id"]).map { "\($0)" }
+        let mixSongId = (v["MixSongID"] ?? v["album_audio_id"] ?? v["Audioid"] ?? v["audio_id"]).map { "\($0)" }
 
         var traits: [String] = []
         if !sqHash.isEmpty { traits.append("lossless") }
-        let priv = (v["Privilege"] as? Int) ?? (v["AlbumPrivilege"] as? Int) ?? 0
+        let priv = (v["Privilege"] as? Int) ?? (v["privilege"] as? Int) ?? (v["AlbumPrivilege"] as? Int) ?? 0
         if priv >= 8 { traits.append("vip") }
 
         return TrackItem(
