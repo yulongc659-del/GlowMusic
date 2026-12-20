@@ -20,7 +20,8 @@ actor NativeQqService {
 
     private static let referer = "https://y.qq.com/"
     private static let musicuURL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
-    private static let placeholderAlbumMid = "000MkMni19ClKG"
+    private static let publicSearchHosts = ["shc6.y.qq.com", "shc.y.qq.com"]
+    private static let placeholderAlbumMid = "00000000000000"
     private static let defaultUA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private static let cookieDefaultsKey = "glowmusic.nativeQqCookie.v1"
@@ -575,84 +576,258 @@ actor NativeQqService {
         guard !q.isEmpty else { return CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: []) }
         let cookie = savedCookie()
 
-        let body: [String: Any] = [
-            "s_song": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 0, "num_per_page": 20, "page_num": 1, "grp": 1]],
-            "s_art": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 1, "num_per_page": 8, "page_num": 1]],
-            "s_alb": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 2, "num_per_page": 10, "page_num": 1, "grp": 1]],
-            "s_pl": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 3, "num_per_page": 10, "page_num": 1]],
-        ]
-        let json = (try? await qqMusicu(body, cookie: cookie)) ?? [:]
+        var songs: [TrackItem] = []
+        var artists: [CatalogCard] = []
+        var albums: [CatalogCard] = []
+        var playlists: [CatalogCard] = []
 
-        var songs = (((((json["s_song"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["song"] as? [String: Any])?["list"] as? [[String: Any]] ?? [])
-            .compactMap { Self.parseSong($0) }
-
-        // 游客模式 DoSearchForQQMusicDesktop 返回 2001 时自动降级到 c.y.qq.com 公开搜歌接口
-        if songs.isEmpty {
-            var comp = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp")!
-            comp.queryItems = [
-                URLQueryItem(name: "format", value: "json"),
-                URLQueryItem(name: "p", value: "1"),
-                URLQueryItem(name: "n", value: "20"),
-                URLQueryItem(name: "w", value: q),
+        // 仅在存在已登录 Cookie 时先尝试桌面端 musicu 聚合搜索；无 Cookie 时跳过无效往返，直接走 shc6/shc 公开检索通道
+        if !cookie.isEmpty {
+            let body: [String: Any] = [
+                "s_song": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 0, "num_per_page": 20, "page_num": 1, "grp": 1]],
+                "s_art": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 1, "num_per_page": 8, "page_num": 1]],
+                "s_alb": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 2, "num_per_page": 10, "page_num": 1, "grp": 1]],
+                "s_pl": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 3, "num_per_page": 10, "page_num": 1]],
             ]
-            if let url = comp.url {
-                var req = URLRequest(url: url, timeoutInterval: 7)
-                req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
-                req.setValue(Self.referer, forHTTPHeaderField: "Referer")
-                if let (data, resp) = try? await session.data(for: req),
-                   (resp as? HTTPURLResponse)?.statusCode == 200,
-                   let cpObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let list = ((cpObj["data"] as? [String: Any])?["song"] as? [String: Any])?["list"] as? [[String: Any]] {
-                    songs = list.compactMap { Self.parseSong($0) }
-                }
+            if let json = try? await qqMusicu(body, cookie: cookie, timeout: 5) {
+                songs = Self.parseSearchSongsPayload(json)
+                artists = Self.parseSearchArtistsPayload(json)
+                albums = Self.parseSearchAlbumsPayload(json)
+                playlists = Self.parseSearchPlaylistsPayload(json)
             }
         }
 
-        let artists = (((((json["s_art"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["singer"] as? [String: Any])?["list"] as? [[String: Any]] ?? [])
-            .compactMap { v -> CatalogCard? in
-                let mid = ((v["singerMID"] as? String) ?? (v["singerMid"] as? String) ?? (v["singer_mid"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !mid.isEmpty else { return nil }
-                let pic = Self.upgradeHttps((v["singerPic"] as? String) ?? (v["singer_pic"] as? String) ?? "")
-                return CatalogCard(
-                    id: mid, kind: "qq-artist", backend: "qq",
-                    title: NativeLyricsCrypto.decodeEntities((v["singerName"] as? String) ?? (v["singer_name"] as? String) ?? ""),
-                    subtitle: "QQ 音乐艺人", description: nil, badge: "艺人",
-                    artworkUrl: pic.isEmpty ? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg" : pic,
-                    trackCount: nil, appleMusicUrl: nil
-                )
-            }
+        // DoSearchForQQMusicDesktop 现已对未签名/游客请求返回过滤空列表，且 c.y.qq.com/soso 返回 HTTP 500；
+        // 对任何空分桶并发拉取 shc6.y.qq.com / shc.y.qq.com 公开检索通道（单曲 / 艺人 / 专辑 / 歌单）
+        let needSongs = songs.isEmpty
+        let needArtists = artists.isEmpty
+        let needAlbums = albums.isEmpty
+        let needPlaylists = playlists.isEmpty
 
-        let albums = (((((json["s_alb"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["album"] as? [String: Any])?["list"] as? [[String: Any]] ?? [])
-            .compactMap { v -> CatalogCard? in
-                let mid = ((v["albumMID"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !mid.isEmpty else { return nil }
-                let pic = Self.upgradeHttps((v["albumPic"] as? String) ?? "")
-                return CatalogCard(
-                    id: mid, kind: "qq-album", backend: "qq",
-                    title: NativeLyricsCrypto.decodeEntities((v["albumName"] as? String) ?? ""),
-                    subtitle: NativeLyricsCrypto.decodeEntities((v["singerName"] as? String) ?? "QQ 音乐专辑"),
-                    description: nil, badge: "专辑",
-                    artworkUrl: pic.isEmpty ? Self.albumCover(mid) : pic,
-                    trackCount: nil, appleMusicUrl: nil
-                )
-            }
+        if needSongs || needArtists || needAlbums || needPlaylists {
+            async let pubSongs: [TrackItem] = needSongs ? fetchPublicSearchSongs(query: q) : songs
+            async let pubArtists: [CatalogCard] = needArtists ? fetchPublicSearchArtists(query: q) : artists
+            async let pubAlbums: [CatalogCard] = needAlbums ? fetchPublicSearchAlbums(query: q) : albums
+            async let pubPlaylists: [CatalogCard] = needPlaylists ? fetchPublicSearchPlaylists(query: q) : playlists
 
-        let playlists = (((((json["s_pl"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["songlist"] as? [String: Any])?["list"] as? [[String: Any]] ?? [])
-            .compactMap { v -> CatalogCard? in
-                guard let idVal = v["dissid"] else { return nil }
-                let id = "\(idVal)"
-                guard !id.isEmpty else { return nil }
-                return CatalogCard(
-                    id: id, kind: "qq-playlist", backend: "qq",
-                    title: NativeLyricsCrypto.decodeEntities((v["dissname"] as? String) ?? ""),
-                    subtitle: NativeLyricsCrypto.decodeEntities(((v["creator"] as? [String: Any])?["name"] as? String) ?? "QQ 歌单"),
-                    description: nil, badge: "歌单",
-                    artworkUrl: Self.upgradeHttps((v["imgurl"] as? String) ?? ""),
-                    trackCount: nil, appleMusicUrl: nil
-                )
-            }
+            let (rSongs, rArtists, rAlbums, rPlaylists) = await (pubSongs, pubArtists, pubAlbums, pubPlaylists)
+            if songs.isEmpty { songs = rSongs }
+            if artists.isEmpty { artists = rArtists }
+            if albums.isEmpty { albums = rAlbums }
+            if playlists.isEmpty { playlists = rPlaylists }
+        }
 
         return CatalogSearchBucket(songs: songs, playlists: playlists, albums: albums, artists: artists)
+    }
+
+    private func fetchPublicSearchSongs(query q: String) async -> [TrackItem] {
+        var urls: [URL] = []
+        for host in Self.publicSearchHosts {
+            if let u = Self.buildSearchURL(host: host, path: "/soso/fcgi-bin/client_search_cp", query: [
+                ("new_json", "1"), ("p", "1"), ("n", "20"), ("w", q),
+                ("format", "json"), ("inCharset", "utf8"), ("outCharset", "utf-8"),
+            ]) {
+                urls.append(u)
+            }
+        }
+        if let legacy = Self.buildSearchURL(host: Self.publicSearchHosts[0], path: "/soso/fcgi-bin/search_for_qq_cp", query: [
+            ("format", "json"), ("p", "1"), ("n", "20"), ("w", q),
+            ("inCharset", "utf8"), ("outCharset", "utf-8"),
+        ]) {
+            urls.append(legacy)
+        }
+        for url in urls {
+            if let obj = await fetchPublicJSON(url: url, timeout: 6) {
+                let parsed = Self.parseSearchSongsPayload(obj)
+                if !parsed.isEmpty { return parsed }
+            }
+        }
+        return []
+    }
+
+    private func fetchPublicSearchArtists(query q: String) async -> [CatalogCard] {
+        for host in Self.publicSearchHosts {
+            guard let url = Self.buildSearchURL(host: host, path: "/soso/fcgi-bin/client_search_cp", query: [
+                ("new_json", "1"), ("t", "9"), ("p", "1"), ("n", "8"), ("w", q),
+                ("format", "json"), ("inCharset", "utf8"), ("outCharset", "utf-8"),
+            ]) else { continue }
+            if let obj = await fetchPublicJSON(url: url, timeout: 6) {
+                let parsed = Self.parseSearchArtistsPayload(obj)
+                if !parsed.isEmpty { return parsed }
+            }
+        }
+        // 二级兜底：smartbox_new.fcg 艺人联想接口
+        if let smartURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/splcloud/fcgi-bin/smartbox_new.fcg", query: [
+            ("format", "json"), ("inCharset", "utf8"), ("outCharset", "utf-8"), ("key", q),
+        ]),
+        let obj = await fetchPublicJSON(url: smartURL, timeout: 5) {
+            return Self.parseSearchArtistsPayload(obj)
+        }
+        return []
+    }
+
+    private func fetchPublicSearchAlbums(query q: String) async -> [CatalogCard] {
+        for host in Self.publicSearchHosts {
+            guard let url = Self.buildSearchURL(host: host, path: "/soso/fcgi-bin/client_search_cp", query: [
+                ("new_json", "1"), ("t", "8"), ("p", "1"), ("n", "10"), ("w", q),
+                ("format", "json"), ("inCharset", "utf8"), ("outCharset", "utf-8"),
+            ]) else { continue }
+            if let obj = await fetchPublicJSON(url: url, timeout: 6) {
+                let parsed = Self.parseSearchAlbumsPayload(obj)
+                if !parsed.isEmpty { return parsed }
+            }
+        }
+        return []
+    }
+
+    private func fetchPublicSearchPlaylists(query q: String) async -> [CatalogCard] {
+        for host in Self.publicSearchHosts {
+            guard let url = Self.buildSearchURL(host: host, path: "/soso/fcgi-bin/client_music_search_songlist", query: [
+                ("remoteplace", "txt.yqq.playlist"),
+                ("query", q),
+                ("page_no", "0"),
+                ("num_per_page", "10"),
+                ("inCharset", "utf8"),
+                ("outCharset", "utf-8"),
+                ("format", "json"),
+            ]) else { continue }
+            if let obj = await fetchPublicJSON(url: url, timeout: 6) {
+                let parsed = Self.parseSearchPlaylistsPayload(obj)
+                if !parsed.isEmpty { return parsed }
+            }
+        }
+        return []
+    }
+
+    private func fetchPublicJSON(url: URL, timeout: TimeInterval = 6) async -> [String: Any]? {
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(Self.referer, forHTTPHeaderField: "Referer")
+        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        return Self.decodeQQJSONObject(from: data)
+    }
+
+    private static func buildSearchURL(host: String, path: String, query: [(String, String)]) -> URL? {
+        var comp = URLComponents()
+        comp.scheme = "https"
+        comp.host = host
+        comp.path = path
+        comp.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) }
+        return comp.url
+    }
+
+    static func decodeQQJSONObject(from data: Data) -> [String: Any]? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        guard var text = NativeLyricsCrypto.decodeTextUTF8OrGBK(data)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            return nil
+        }
+        if text.hasPrefix("\u{FEFF}") {
+            text.removeFirst()
+        }
+        // 兼容偶发 JSONP 包装 callback({...})
+        if !text.hasPrefix("{"),
+           let open = text.firstIndex(of: "("),
+           let close = text.lastIndex(of: ")"),
+           open < close {
+            text = String(text[text.index(after: open)..<close]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let utf8 = text.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: utf8) as? [String: Any]
+    }
+
+    private static func cleanSearchText(_ raw: String) -> String {
+        let stripped = raw.replacingOccurrences(of: #"</?em>"#, with: "", options: [.regularExpression, .caseInsensitive])
+        return NativeLyricsCrypto.decodeEntities(stripped).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func parseSearchSongsPayload(_ root: [String: Any]) -> [TrackItem] {
+        let list =
+            ((((root["s_song"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["song"] as? [String: Any])?["list"] as? [[String: Any]]
+            ?? ((root["data"] as? [String: Any])?["song"] as? [String: Any])?["list"] as? [[String: Any]]
+            ?? []
+        return list.compactMap { Self.parseSong($0) }
+    }
+
+    static func parseSearchArtistsPayload(_ root: [String: Any]) -> [CatalogCard] {
+        let list =
+            ((((root["s_art"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["singer"] as? [String: Any])?["list"] as? [[String: Any]]
+            ?? ((root["data"] as? [String: Any])?["singer"] as? [String: Any])?["list"] as? [[String: Any]]
+            ?? ((root["data"] as? [String: Any])?["singer"] as? [String: Any])?["itemlist"] as? [[String: Any]]
+            ?? []
+        var seen = Set<String>()
+        return list.compactMap { v -> CatalogCard? in
+            let mid = ((v["singerMID"] as? String) ?? (v["singerMid"] as? String) ?? (v["singer_mid"] as? String) ?? (v["mid"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !mid.isEmpty, seen.insert(mid).inserted else { return nil }
+            let pic = Self.upgradeHttps((v["singerPic"] as? String) ?? (v["singer_pic"] as? String) ?? (v["pic"] as? String) ?? "")
+            let name = Self.cleanSearchText((v["singerName"] as? String) ?? (v["singer_name"] as? String) ?? (v["name"] as? String) ?? "")
+            guard !name.isEmpty else { return nil }
+            return CatalogCard(
+                id: mid, kind: "qq-artist", backend: "qq",
+                title: name,
+                subtitle: "QQ 音乐艺人", description: nil, badge: "艺人",
+                artworkUrl: pic.isEmpty ? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg" : pic,
+                trackCount: nil, appleMusicUrl: nil
+            )
+        }
+    }
+
+    static func parseSearchAlbumsPayload(_ root: [String: Any]) -> [CatalogCard] {
+        let list =
+            ((((root["s_alb"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["album"] as? [String: Any])?["list"] as? [[String: Any]]
+            ?? ((root["data"] as? [String: Any])?["album"] as? [String: Any])?["list"] as? [[String: Any]]
+            ?? ((root["data"] as? [String: Any])?["album"] as? [String: Any])?["itemlist"] as? [[String: Any]]
+            ?? []
+        var seen = Set<String>()
+        return list.compactMap { v -> CatalogCard? in
+            let mid = ((v["albumMID"] as? String) ?? (v["mid"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !mid.isEmpty, seen.insert(mid).inserted else { return nil }
+            let pic = Self.upgradeHttps((v["albumPic"] as? String) ?? (v["pic"] as? String) ?? "")
+            let title = Self.cleanSearchText((v["albumName"] as? String) ?? (v["name"] as? String) ?? "")
+            guard !title.isEmpty else { return nil }
+            let singer = Self.cleanSearchText((v["singerName"] as? String) ?? (v["singer"] as? String) ?? "")
+            return CatalogCard(
+                id: mid, kind: "qq-album", backend: "qq",
+                title: title,
+                subtitle: singer.isEmpty ? "QQ 音乐专辑" : singer,
+                description: nil, badge: "专辑",
+                artworkUrl: pic.isEmpty ? Self.albumCover(mid) : pic,
+                trackCount: nil, appleMusicUrl: nil
+            )
+        }
+    }
+
+    static func parseSearchPlaylistsPayload(_ root: [String: Any]) -> [CatalogCard] {
+        let list =
+            ((((root["s_pl"] as? [String: Any])?["data"] as? [String: Any])?["body"] as? [String: Any])?["songlist"] as? [String: Any])?["list"] as? [[String: Any]]
+            ?? (root["data"] as? [String: Any])?["list"] as? [[String: Any]]
+            ?? []
+        var seen = Set<String>()
+        return list.compactMap { v -> CatalogCard? in
+            guard let idVal = v["dissid"] else { return nil }
+            let id = "\(idVal)".trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else { return nil }
+            let title = Self.cleanSearchText((v["dissname"] as? String) ?? "")
+            guard !title.isEmpty else { return nil }
+            let creator = Self.cleanSearchText(((v["creator"] as? [String: Any])?["name"] as? String) ?? "")
+            return CatalogCard(
+                id: id, kind: "qq-playlist", backend: "qq",
+                title: title,
+                subtitle: creator.isEmpty ? "QQ 歌单" : creator,
+                description: nil, badge: "歌单",
+                artworkUrl: Self.upgradeHttps((v["imgurl"] as? String) ?? ""),
+                trackCount: nil, appleMusicUrl: nil
+            )
+        }
     }
 
     func fetchDetail(kind: String, id: String, titleHint: String = "") async throws -> CatalogDetail {

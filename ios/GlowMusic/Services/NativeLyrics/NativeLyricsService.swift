@@ -45,6 +45,10 @@ actor NativeLyricsService {
         "https://music.163.com/api/song/lyric": "https://music.163.com/",
         "https://interface.music.163.com/eapi/cloudsearch/pc": "https://music.163.com/",
         "https://interface.music.163.com/eapi/song/lyric/v1": "https://music.163.com/",
+        "https://shc6.y.qq.com/soso/fcgi-bin/client_search_cp": "https://y.qq.com/",
+        "https://shc.y.qq.com/soso/fcgi-bin/client_search_cp": "https://y.qq.com/",
+        "https://shc6.y.qq.com/soso/fcgi-bin/search_for_qq_cp": "https://y.qq.com/",
+        "https://shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp": "https://y.qq.com/",
         "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp": "https://y.qq.com/",
         "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg": "https://c.y.qq.com/",
         "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg": "https://y.qq.com/",
@@ -1965,38 +1969,79 @@ actor NativeLyricsService {
 
     // MARK: - Provider: QQ Music (QRC + LRC)
 
+    private static let qqSearchEndpoints: [(base: String, newJson: Bool)] = [
+        ("https://shc6.y.qq.com/soso/fcgi-bin/client_search_cp", true),
+        ("https://shc.y.qq.com/soso/fcgi-bin/client_search_cp", true),
+        ("https://shc6.y.qq.com/soso/fcgi-bin/search_for_qq_cp", false),
+    ]
+
     private func searchQqSongs(keyword: String) async -> [LyricSearchCandidate] {
-        guard let url = buildURL("https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp", query: [
-            ("format", "json"), ("p", "1"), ("n", "\(Self.searchLimit)"), ("w", keyword),
-        ]),
-        let root = try? await requestJSONObject(url: url, timeout: 4.0) as? [String: Any],
-        let data = root["data"] as? [String: Any],
-        let songObj = data["song"] as? [String: Any],
-        let list = songObj["list"] as? [[String: Any]] else { return [] }
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        for endpoint in Self.qqSearchEndpoints {
+            if Task.isCancelled { return [] }
+            var query: [(String, String)] = [
+                ("format", "json"),
+                ("inCharset", "utf8"),
+                ("outCharset", "utf-8"),
+                ("p", "1"),
+                ("n", "\(Self.searchLimit)"),
+                ("w", trimmed),
+            ]
+            if endpoint.newJson {
+                query.insert(("new_json", "1"), at: 0)
+            }
+            guard let url = buildURL(endpoint.base, query: query),
+                  let root = try? await requestJSONObject(url: url, timeout: 4.0) as? [String: Any] else {
+                continue
+            }
+            let candidates = Self.parseQqSearchCandidates(from: root)
+            if !candidates.isEmpty {
+                return candidates
+            }
+        }
+        return []
+    }
+
+    static func parseQqSearchCandidates(from root: [String: Any]) -> [LyricSearchCandidate] {
+        guard let data = root["data"] as? [String: Any],
+              let songObj = data["song"] as? [String: Any],
+              let list = songObj["list"] as? [[String: Any]] else { return [] }
 
         var seen = Set<String>()
         var out: [LyricSearchCandidate] = []
         for (idx, item) in list.enumerated() {
-            let mid = ((item["songmid"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let mid = ((item["mid"] as? String) ?? (item["songmid"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !mid.isEmpty, mid != "0", seen.insert(mid).inserted else { continue }
-            let rawTitle = (item["songname"] as? String) ?? (item["songorig"] as? String) ?? ""
+            let rawTitle = (item["name"] as? String)
+                ?? (item["title"] as? String)
+                ?? (item["songname"] as? String)
+                ?? (item["songorig"] as? String)
+                ?? ""
             let title = NativeLyricsCrypto.cleanSongText(rawTitle)
             var artist = ""
             if let singers = item["singer"] as? [[String: Any]] {
-                artist = singers.compactMap { NativeLyricsCrypto.cleanSongText(($0["name"] as? String) ?? "") }
-                    .filter { !$0.isEmpty }
-                    .joined(separator: ", ")
+                artist = singers.compactMap {
+                    NativeLyricsCrypto.cleanSongText(($0["name"] as? String) ?? ($0["title"] as? String) ?? "")
+                }
+                .filter { !$0.isEmpty }
+                .joined(separator: ", ")
             }
             if artist.isEmpty {
                 artist = NativeLyricsCrypto.cleanSongText((item["singername"] as? String) ?? "")
             }
             guard !title.isEmpty, !artist.isEmpty else { continue }
-            let album = NativeLyricsCrypto.cleanSongText((item["albumname"] as? String) ?? "")
+            let albumObj = item["album"] as? [String: Any]
+            let album = NativeLyricsCrypto.cleanSongText(
+                (albumObj?["name"] as? String)
+                    ?? (albumObj?["title"] as? String)
+                    ?? (item["albumname"] as? String)
+                    ?? ""
+            )
             let dur = (item["interval"] as? Double) ?? Double(item["interval"] as? Int ?? 0)
-            let songId: String?
-            if let num = item["songid"] as? Int64, num > 0 { songId = String(num) }
-            else if let str = item["songid"] as? String, str.allSatisfy(\.isNumber), !str.isEmpty { songId = str }
-            else { songId = nil }
+            let songId = Self.extractPositiveQqNumericId(item["id"] ?? item["songid"])
 
             out.append(LyricSearchCandidate(
                 id: mid, title: title, artist: artist, album: album,
@@ -2004,6 +2049,19 @@ actor NativeLyricsService {
             ))
         }
         return out
+    }
+
+    private static func extractPositiveQqNumericId(_ raw: Any?) -> String? {
+        if let num = raw as? Int64, num > 0 { return String(num) }
+        if let num = raw as? Int, num > 0 { return String(num) }
+        if let num = raw as? NSNumber, num.int64Value > 0 { return String(num.int64Value) }
+        if let str = raw as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed.allSatisfy(\.isNumber), trimmed != "0" {
+                return trimmed
+            }
+        }
+        return nil
     }
 
     private func fetchQqLyrics(candidate: LyricSearchCandidate) async -> RawLyricPayload? {

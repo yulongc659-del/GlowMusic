@@ -40,6 +40,10 @@ const REFERRERS = new Map([
   ['https://music.163.com/api/song/lyric', 'https://music.163.com/'],
   ['https://interface.music.163.com/eapi/cloudsearch/pc', 'https://music.163.com/'],
   ['https://interface.music.163.com/eapi/song/lyric/v1', 'https://music.163.com/'],
+  ['https://shc6.y.qq.com/soso/fcgi-bin/client_search_cp', 'https://y.qq.com/'],
+  ['https://shc.y.qq.com/soso/fcgi-bin/client_search_cp', 'https://y.qq.com/'],
+  ['https://shc6.y.qq.com/soso/fcgi-bin/search_for_qq_cp', 'https://y.qq.com/'],
+  ['https://shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp', 'https://y.qq.com/'],
   ['https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp', 'https://y.qq.com/'],
   ['https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg', 'https://c.y.qq.com/'],
   ['https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg', 'https://y.qq.com/'],
@@ -131,7 +135,11 @@ function cleanSongText(value) {
 
 /* ==================== QQ Music (QRC) ==================== */
 
-const QQ_SEARCH = 'https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp';
+const QQ_SEARCH_ENDPOINTS = [
+  { base: 'https://shc6.y.qq.com/soso/fcgi-bin/client_search_cp', extra: { new_json: '1' } },
+  { base: 'https://shc.y.qq.com/soso/fcgi-bin/client_search_cp', extra: { new_json: '1' } },
+  { base: 'https://shc6.y.qq.com/soso/fcgi-bin/search_for_qq_cp', extra: {} },
+];
 const QQ_RICH = 'https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg';
 const QQ_PLAIN = 'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg';
 const QRC_LINE = /^\[(\d+),(\d+)\](.*)$/;
@@ -254,32 +262,56 @@ function parseJsonBytes(bytes) {
   }
 }
 
-async function searchQqSongs(requestJSON, keyword, signal) {
-  checkAbort(signal);
-  const url = apiURL(QQ_SEARCH, { format: 'json', p: '1', n: String(SEARCH_LIMIT), w: keyword.trim() });
-  const data = await requestJSON(url, { signal, headers: { Accept: 'application/json' } });
+export function parseQqSearchCandidates(data) {
   const songs = data?.data?.song?.list;
   if (!Array.isArray(songs)) return [];
   const seen = new Set();
   return songs.flatMap((song, searchIndex) => {
-    const id = qqSongMid(song?.songmid);
-    const title = cleanSongText(song?.songname || song?.songorig);
+    const id = qqSongMid(song?.mid || song?.songmid);
+    const title = cleanSongText(song?.name || song?.title || song?.songname || song?.songorig);
     const artist = qqSingerNames(song?.singer) || cleanSongText(song?.singername);
     if (!id || !title || !artist || seen.has(id)) return [];
     seen.add(id);
-    const richId = qqSongId(song?.songid);
+    const richId = qqSongId(song?.id ?? song?.songid);
+    const album = cleanSongText(song?.album?.name || song?.album?.title || song?.albumname);
     return [
       {
         id,
         title,
         artist,
-        album: cleanSongText(song?.albumname),
+        album,
         duration: positive(song?.interval),
         searchIndex,
         ...(richId ? { extra: { songId: richId } } : {}),
       },
     ];
   });
+}
+
+async function searchQqSongs(requestJSON, keyword, signal) {
+  checkAbort(signal);
+  const q = text(keyword).trim();
+  if (!q) return [];
+  for (const endpoint of QQ_SEARCH_ENDPOINTS) {
+    checkAbort(signal);
+    const url = apiURL(endpoint.base, {
+      ...endpoint.extra,
+      format: 'json',
+      inCharset: 'utf8',
+      outCharset: 'utf-8',
+      p: '1',
+      n: String(SEARCH_LIMIT),
+      w: q,
+    });
+    try {
+      const data = await requestJSON(url, { signal, headers: { Accept: 'application/json' } });
+      const candidates = parseQqSearchCandidates(data);
+      if (candidates.length > 0) return candidates;
+    } catch (err) {
+      if (signal?.aborted || err?.name === 'AbortError') throw err;
+    }
+  }
+  return [];
 }
 
 async function fetchQqLyrics(requestJSON, candidate, signal) {

@@ -728,6 +728,113 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(renderer.skippedDrawableFrames, 10)
     }
 
+    func testIssue4QqPublicSearchAndLyricCandidateParsing() {
+        let newJsonSongsPayload: [String: Any] = [
+            "code": 0,
+            "data": [
+                "song": [
+                    "list": [
+                        [
+                            "id": 97773,
+                            "mid": "0039MnYb0qxYhV",
+                            "name": "晴天",
+                            "title": "晴天",
+                            "interval": 269,
+                            "singer": [["id": 4558, "mid": "0025NhlN2yWrP4", "name": "周杰伦"]],
+                            "album": ["id": 8220, "mid": "000MkMni19ClKG", "name": "叶惠美"],
+                            "file": ["media_mid": "003Qui1q2u1Zho", "size_flac": 29123456],
+                            "pay": ["pay_play": 1],
+                        ],
+                        [
+                            "songid": 102065756,
+                            "songmid": "002Zkt5S2z8egx",
+                            "songname": "七里香",
+                            "interval": 299,
+                            "singer": [["name": "周杰伦"]],
+                            "albummid": "003DFqvG192p2A",
+                            "albumname": "七里香",
+                            "strMediaMid": "002Zkt5S2z8egx",
+                        ],
+                    ],
+                ],
+            ],
+        ]
+
+        let songs = NativeQqService.parseSearchSongsPayload(newJsonSongsPayload)
+        XCTAssertEqual(songs.count, 2)
+        XCTAssertEqual(songs[0].id, "qq:0039MnYb0qxYhV")
+        XCTAssertEqual(songs[0].qqSongId, "97773")
+        XCTAssertEqual(songs[0].mediaMid, "003Qui1q2u1Zho")
+        XCTAssertEqual(songs[0].album, "叶惠美")
+        XCTAssertEqual(songs[0].artworkUrl, "https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg")
+        XCTAssertEqual(songs[1].id, "qq:002Zkt5S2z8egx")
+        XCTAssertEqual(songs[1].qqSongId, "102065756")
+
+        let artistsT9 = NativeQqService.parseSearchArtistsPayload([
+            "data": [
+                "singer": [
+                    "list": [[
+                        "singerMID": "0025NhlN2yWrP4",
+                        "singerName": "<em>周杰伦</em>",
+                        "singerPic": "http://y.gtimg.cn/music/photo_new/T001R150x150M0000025NhlN2yWrP4.jpg",
+                    ]],
+                ],
+            ],
+        ])
+        XCTAssertEqual(artistsT9.count, 1)
+        XCTAssertEqual(artistsT9[0].id, "0025NhlN2yWrP4")
+        XCTAssertEqual(artistsT9[0].title, "周杰伦")
+        XCTAssertTrue(artistsT9[0].artworkUrl.hasPrefix("https://"))
+
+        let artistsSmartbox = NativeQqService.parseSearchArtistsPayload([
+            "data": [
+                "singer": [
+                    "itemlist": [[
+                        "mid": "004Ya5GP1ckXTA",
+                        "name": "晴天姐妹",
+                        "pic": "http://y.gtimg.cn/music/photo_new/T001R150x150M000004Ya5GP1ckXTA_3.jpg",
+                    ]],
+                ],
+            ],
+        ])
+        XCTAssertEqual(artistsSmartbox.count, 1)
+        XCTAssertEqual(artistsSmartbox[0].id, "004Ya5GP1ckXTA")
+
+        let albums = NativeQqService.parseSearchAlbumsPayload([
+            "data": [
+                "album": [
+                    "list": [[
+                        "albumMID": "000MkMni19ClKG",
+                        "albumName": "叶惠美",
+                        "singerName": "周杰伦",
+                        "albumPic": "http://y.gtimg.cn/music/photo_new/T002R180x180M000000MkMni19ClKG_5.jpg",
+                    ]],
+                ],
+            ],
+        ])
+        XCTAssertEqual(albums.count, 1)
+        XCTAssertEqual(albums[0].id, "000MkMni19ClKG")
+        XCTAssertEqual(albums[0].subtitle, "周杰伦")
+
+        let jsonpData = Data(#"MusicJsonCallback({"code":0,"data":{"list":[{"dissid":"7526057833","dissname":"<em>晴天</em> &amp; 怀旧","imgurl":"http://music-file.y.qq.com/a.jpg","creator":{"name":"小雨天气"}}]}})"#.utf8)
+        let decoded = NativeQqService.decodeQQJSONObject(from: jsonpData)
+        XCTAssertNotNil(decoded)
+        let playlists = NativeQqService.parseSearchPlaylistsPayload(decoded ?? [:])
+        XCTAssertEqual(playlists.count, 1)
+        XCTAssertEqual(playlists[0].id, "7526057833")
+        XCTAssertEqual(playlists[0].title, "晴天 & 怀旧")
+        XCTAssertEqual(playlists[0].subtitle, "小雨天气")
+        XCTAssertEqual(playlists[0].artworkUrl, "https://music-file.y.qq.com/a.jpg")
+
+        let lyricCandidates = NativeLyricsService.parseQqSearchCandidates(from: newJsonSongsPayload)
+        XCTAssertEqual(lyricCandidates.count, 2)
+        XCTAssertEqual(lyricCandidates[0].id, "0039MnYb0qxYhV")
+        XCTAssertEqual(lyricCandidates[0].qqSongId, "97773")
+        XCTAssertEqual(lyricCandidates[0].album, "叶惠美")
+        XCTAssertEqual(lyricCandidates[1].id, "002Zkt5S2z8egx")
+        XCTAssertEqual(lyricCandidates[1].qqSongId, "102065756")
+    }
+
 }
 
 private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {

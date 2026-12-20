@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 
 const QQ_REFERER = 'https://y.qq.com/';
 const QQ_MUSICU_URL = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
-const QQ_PLACEHOLDER_ALBUM_MID = '000MkMni19ClKG';
+const QQ_PUBLIC_SEARCH_HOSTS = ['shc6.y.qq.com', 'shc.y.qq.com'];
+const QQ_PLACEHOLDER_ALBUM_MID = '00000000000000';
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -697,110 +698,306 @@ export async function fetchQqHome(cookie = '') {
   return { backend: 'qq', shelves };
 }
 
-export async function searchQqCatalog(query, cookie = '') {
-  const q = String(query || '').trim();
-  if (!q) return { songs: [], playlists: [], albums: [], artists: [] };
+function cleanSearchText(s) {
+  return decodeHtmlEntities(String(s || '').replace(/<\/?em>/gi, '')).trim();
+}
 
-  const json = await qqMusicu(
-    {
-      s_song: {
-        module: 'music.search.SearchCgiService',
-        method: 'DoSearchForQQMusicDesktop',
-        param: { query: q, search_type: 0, num_per_page: 20, page_num: 1, grp: 1 },
-      },
-      s_art: {
-        module: 'music.search.SearchCgiService',
-        method: 'DoSearchForQQMusicDesktop',
-        param: { query: q, search_type: 1, num_per_page: 8, page_num: 1 },
-      },
-      s_alb: {
-        module: 'music.search.SearchCgiService',
-        method: 'DoSearchForQQMusicDesktop',
-        param: { query: q, search_type: 2, num_per_page: 10, page_num: 1, grp: 1 },
-      },
-      s_pl: {
-        module: 'music.search.SearchCgiService',
-        method: 'DoSearchForQQMusicDesktop',
-        param: { query: q, search_type: 3, num_per_page: 10, page_num: 1 },
-      },
-    },
-    cookie
-  );
-
-  let songs = (json?.s_song?.data?.body?.song?.list || []).map((v) => parseQqSong(v)).filter(Boolean);
-
-  // Guest-mode fallback when DoSearchForQQMusicDesktop returns code 2001 without a QQ cookie
-  if (songs.length === 0) {
+export function decodeQqJsonBytes(bytes) {
+  let rawText = '';
+  try {
+    rawText = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
     try {
-      const cpUrl = `https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?${new URLSearchParams({
-        format: 'json',
-        p: '1',
-        n: '20',
-        w: q,
-      })}`;
-      const cpResp = await fetch(cpUrl, {
-        headers: { 'User-Agent': DEFAULT_UA, Referer: QQ_REFERER },
-        signal: AbortSignal.timeout(7000),
-      });
-      if (cpResp.ok) {
-        const cpJson = await cpResp.json();
-        songs = (cpJson?.data?.song?.list || []).map((v) => parseQqSong(v)).filter(Boolean);
-      }
+      rawText = new TextDecoder('gb18030').decode(bytes);
     } catch {
-      // ignore fallback search failure
+      rawText = new TextDecoder('utf-8').decode(bytes);
     }
   }
-  const artists = (json?.s_art?.data?.body?.singer?.list || [])
+  let trimmed = rawText.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return null;
+  if (!trimmed.startsWith('{')) {
+    const open = trimmed.indexOf('(');
+    const close = trimmed.lastIndexOf(')');
+    if (open >= 0 && close > open) {
+      trimmed = trimmed.slice(open + 1, close).trim();
+    }
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchQqPublicJson(urls, timeoutMs = 6000) {
+  for (const url of urls) {
+    try {
+      const resp = await fetch(url, {
+        headers: {
+          'User-Agent': DEFAULT_UA,
+          Referer: QQ_REFERER,
+          Accept: 'application/json, text/plain, */*',
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!resp.ok) continue;
+      const parsed = decodeQqJsonBytes(new Uint8Array(await resp.arrayBuffer()));
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      // try next mirror
+    }
+  }
+  return null;
+}
+
+export function parseQqSearchSongsPayload(json) {
+  const list = json?.s_song?.data?.body?.song?.list || json?.data?.song?.list || [];
+  return list.map((v) => parseQqSong(v)).filter(Boolean);
+}
+
+export function parseQqSearchArtistsPayload(json) {
+  const list =
+    json?.s_art?.data?.body?.singer?.list ||
+    json?.data?.singer?.list ||
+    json?.data?.singer?.itemlist ||
+    [];
+  const seen = new Set();
+  return list
     .map((v) => {
-      const mid = String(v?.singerMID || v?.singerMid || v?.singer_mid || '').trim();
-      if (!mid) return null;
+      const mid = String(v?.singerMID || v?.singerMid || v?.singer_mid || v?.mid || '').trim();
+      const name = cleanSearchText(v?.singerName || v?.singer_name || v?.name || '');
+      if (!mid || !name || seen.has(mid)) return null;
+      seen.add(mid);
       return {
         id: mid,
         kind: 'qq-artist',
         backend: 'qq',
-        title: decodeHtmlEntities(v.singerName || v.singer_name || ''),
+        title: name,
         subtitle: 'QQ 音乐艺人',
         badge: '艺人',
         artworkUrl:
-          upgradeHttps(v.singerPic || v.singer_pic || '') ||
+          upgradeHttps(v?.singerPic || v?.singer_pic || v?.pic || '') ||
           `https://y.gtimg.cn/music/photo_new/T001R300x300M000${mid}.jpg`,
       };
     })
     .filter(Boolean);
+}
 
-  const albums = (json?.s_alb?.data?.body?.album?.list || [])
+export function parseQqSearchAlbumsPayload(json) {
+  const list =
+    json?.s_alb?.data?.body?.album?.list ||
+    json?.data?.album?.list ||
+    json?.data?.album?.itemlist ||
+    [];
+  const seen = new Set();
+  return list
     .map((v) => {
-      const mid = String(v?.albumMID || '').trim();
-      if (!mid) return null;
+      const mid = String(v?.albumMID || v?.mid || '').trim();
+      const title = cleanSearchText(v?.albumName || v?.name || '');
+      if (!mid || !title || seen.has(mid)) return null;
+      seen.add(mid);
+      const singer = cleanSearchText(v?.singerName || v?.singer || '');
       return {
         id: mid,
         kind: 'qq-album',
         backend: 'qq',
-        title: decodeHtmlEntities(v.albumName || ''),
-        subtitle: decodeHtmlEntities(v.singerName || 'QQ 音乐专辑'),
+        title,
+        subtitle: singer || 'QQ 音乐专辑',
         badge: '专辑',
-        artworkUrl: upgradeHttps(v.albumPic || '') || qqAlbumCover(mid),
+        artworkUrl: upgradeHttps(v?.albumPic || v?.pic || '') || qqAlbumCover(mid),
       };
     })
     .filter(Boolean);
+}
 
-  const playlists = (json?.s_pl?.data?.body?.songlist?.list || [])
+export function parseQqSearchPlaylistsPayload(json) {
+  const list = json?.s_pl?.data?.body?.songlist?.list || json?.data?.list || [];
+  const seen = new Set();
+  return list
     .map((v) => {
       const id = String(v?.dissid || '').trim();
-      if (!id) return null;
+      const title = cleanSearchText(v?.dissname || '');
+      if (!id || !title || seen.has(id)) return null;
+      seen.add(id);
+      const creator = cleanSearchText(v?.creator?.name || '');
       return {
         id,
         kind: 'qq-playlist',
         backend: 'qq',
-        title: decodeHtmlEntities(v.dissname || ''),
-        subtitle: decodeHtmlEntities(v.creator?.name || 'QQ 歌单'),
+        title,
+        subtitle: creator || 'QQ 歌单',
         badge: '歌单',
-        artworkUrl: upgradeHttps(v.imgurl || ''),
+        artworkUrl: upgradeHttps(v?.imgurl || ''),
       };
     })
     .filter(Boolean);
+}
 
-  return { songs, playlists, albums, artists };
+async function fetchPublicQqSearchSongs(q) {
+  const urls = [
+    ...QQ_PUBLIC_SEARCH_HOSTS.map(
+      (host) =>
+        `https://${host}/soso/fcgi-bin/client_search_cp?${new URLSearchParams({
+          new_json: '1',
+          p: '1',
+          n: '20',
+          w: q,
+          format: 'json',
+          inCharset: 'utf8',
+          outCharset: 'utf-8',
+        })}`
+    ),
+    `https://${QQ_PUBLIC_SEARCH_HOSTS[0]}/soso/fcgi-bin/search_for_qq_cp?${new URLSearchParams({
+      format: 'json',
+      p: '1',
+      n: '20',
+      w: q,
+      inCharset: 'utf8',
+      outCharset: 'utf-8',
+    })}`,
+  ];
+  for (const url of urls) {
+    const json = await fetchQqPublicJson([url]);
+    if (json) {
+      const parsed = parseQqSearchSongsPayload(json);
+      if (parsed.length > 0) return parsed;
+    }
+  }
+  return [];
+}
+
+async function fetchPublicQqSearchArtists(q) {
+  for (const host of QQ_PUBLIC_SEARCH_HOSTS) {
+    const url = `https://${host}/soso/fcgi-bin/client_search_cp?${new URLSearchParams({
+      new_json: '1',
+      t: '9',
+      p: '1',
+      n: '8',
+      w: q,
+      format: 'json',
+      inCharset: 'utf8',
+      outCharset: 'utf-8',
+    })}`;
+    const json = await fetchQqPublicJson([url]);
+    if (json) {
+      const parsed = parseQqSearchArtistsPayload(json);
+      if (parsed.length > 0) return parsed;
+    }
+  }
+  const smartJson = await fetchQqPublicJson(
+    [
+      `https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?${new URLSearchParams({
+        format: 'json',
+        inCharset: 'utf8',
+        outCharset: 'utf-8',
+        key: q,
+      })}`,
+    ],
+    5000
+  );
+  return smartJson ? parseQqSearchArtistsPayload(smartJson) : [];
+}
+
+async function fetchPublicQqSearchAlbums(q) {
+  for (const host of QQ_PUBLIC_SEARCH_HOSTS) {
+    const url = `https://${host}/soso/fcgi-bin/client_search_cp?${new URLSearchParams({
+      new_json: '1',
+      t: '8',
+      p: '1',
+      n: '10',
+      w: q,
+      format: 'json',
+      inCharset: 'utf8',
+      outCharset: 'utf-8',
+    })}`;
+    const json = await fetchQqPublicJson([url]);
+    if (json) {
+      const parsed = parseQqSearchAlbumsPayload(json);
+      if (parsed.length > 0) return parsed;
+    }
+  }
+  return [];
+}
+
+async function fetchPublicQqSearchPlaylists(q) {
+  for (const host of QQ_PUBLIC_SEARCH_HOSTS) {
+    const url = `https://${host}/soso/fcgi-bin/client_music_search_songlist?${new URLSearchParams({
+      remoteplace: 'txt.yqq.playlist',
+      query: q,
+      page_no: '0',
+      num_per_page: '10',
+      inCharset: 'utf8',
+      outCharset: 'utf-8',
+      format: 'json',
+    })}`;
+    const json = await fetchQqPublicJson([url]);
+    if (json) {
+      const parsed = parseQqSearchPlaylistsPayload(json);
+      if (parsed.length > 0) return parsed;
+    }
+  }
+  return [];
+}
+
+export async function searchQqCatalog(query, cookie = '') {
+  const q = String(query || '').trim();
+  if (!q) return { songs: [], playlists: [], albums: [], artists: [] };
+
+  let songs = [];
+  let artists = [];
+  let albums = [];
+  let playlists = [];
+
+  if (String(cookie || '').trim()) {
+    try {
+      const json = await qqMusicu(
+        {
+          s_song: {
+            module: 'music.search.SearchCgiService',
+            method: 'DoSearchForQQMusicDesktop',
+            param: { query: q, search_type: 0, num_per_page: 20, page_num: 1, grp: 1 },
+          },
+          s_art: {
+            module: 'music.search.SearchCgiService',
+            method: 'DoSearchForQQMusicDesktop',
+            param: { query: q, search_type: 1, num_per_page: 8, page_num: 1 },
+          },
+          s_alb: {
+            module: 'music.search.SearchCgiService',
+            method: 'DoSearchForQQMusicDesktop',
+            param: { query: q, search_type: 2, num_per_page: 10, page_num: 1, grp: 1 },
+          },
+          s_pl: {
+            module: 'music.search.SearchCgiService',
+            method: 'DoSearchForQQMusicDesktop',
+            param: { query: q, search_type: 3, num_per_page: 10, page_num: 1 },
+          },
+        },
+        cookie,
+        5000
+      );
+      songs = parseQqSearchSongsPayload(json);
+      artists = parseQqSearchArtistsPayload(json);
+      albums = parseQqSearchAlbumsPayload(json);
+      playlists = parseQqSearchPlaylistsPayload(json);
+    } catch {
+      // fall through to public shc6/shc endpoints
+    }
+  }
+
+  const [pubSongs, pubArtists, pubAlbums, pubPlaylists] = await Promise.all([
+    songs.length === 0 ? fetchPublicQqSearchSongs(q) : Promise.resolve(songs),
+    artists.length === 0 ? fetchPublicQqSearchArtists(q) : Promise.resolve(artists),
+    albums.length === 0 ? fetchPublicQqSearchAlbums(q) : Promise.resolve(albums),
+    playlists.length === 0 ? fetchPublicQqSearchPlaylists(q) : Promise.resolve(playlists),
+  ]);
+
+  return {
+    songs: songs.length ? songs : pubSongs,
+    playlists: playlists.length ? playlists : pubPlaylists,
+    albums: albums.length ? albums : pubAlbums,
+    artists: artists.length ? artists : pubArtists,
+  };
 }
 
 export async function fetchQqDetail(kind, id, titleHint = '', cookie = '') {
