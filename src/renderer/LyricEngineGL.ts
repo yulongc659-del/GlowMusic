@@ -89,7 +89,10 @@ interface MeasuredLyricSpan {
 interface LyricWrapGroup {
   englishWord: boolean;
   items: MeasuredLyricSpan[];
+  isAtomicEffect?: boolean;
 }
+
+type EffectWrapTag = string | null;
 
 interface LyricRow {
   items: (MeasuredLyricSpan & { leadTracking: number })[];
@@ -236,28 +239,245 @@ function countRowUnits(spans: readonly MeasuredLyricSpan[]): number {
   return units;
 }
 
-function wrapLyricRows(
+function measureGroupWidth(
+  items: readonly MeasuredLyricSpan[],
+  measureLeadTracking: (previous: MeasuredLyricSpan | undefined, next: MeasuredLyricSpan) => number
+): number {
+  if (!items.length) return 0;
+  let width = items[0].width;
+  for (let i = 1; i < items.length; i++) {
+    width += items[i - 1].trailSpace + measureLeadTracking(items[i - 1], items[i]) + items[i].width;
+  }
+  return width;
+}
+
+function measureRowGroupsWidth(
+  rowGroups: readonly LyricWrapGroup[],
+  measureLeadTracking: (previous: MeasuredLyricSpan | undefined, next: MeasuredLyricSpan) => number
+): number {
+  let total = 0;
+  let prevItem: MeasuredLyricSpan | undefined;
+  for (const group of rowGroups) {
+    for (const item of group.items) {
+      if (prevItem) {
+        total += prevItem.trailSpace + measureLeadTracking(prevItem, item);
+      }
+      total += item.width;
+      prevItem = item;
+    }
+  }
+  return total;
+}
+
+function getEffectTagForChar(
+  syl: LyricSyllable,
+  char: LaidOutChar,
+  glyphsBySyllable: ReadonlyMap<string, (LongNoteGlyph | undefined)[]>,
+  autoUnitIds: Map<LongNoteUnit, number>,
+  manualGlyphs?: ManualGlowGlyphs
+): EffectWrapTag {
+  if (/^\s+$/u.test(char.char)) return null;
+  const effect = glyphsBySyllable.get(syl.id)?.[char.indexInSyllable];
+  if (effect) {
+    let id = autoUnitIds.get(effect.unit);
+    if (id === undefined) {
+      id = autoUnitIds.size + 1;
+      autoUnitIds.set(effect.unit, id);
+    }
+    return `auto:${id}`;
+  }
+  const marked = manualGlyphs?.get(syl);
+  if (marked === true || marked?.has(char.indexInSyllable)) {
+    return 'manual';
+  }
+  return null;
+}
+
+function applyEffectWrapGrouping(
+  groups: readonly LyricWrapGroup[],
+  maxWidth: number,
+  glyphsBySyllable: ReadonlyMap<string, (LongNoteGlyph | undefined)[]>,
+  manualGlyphs: ManualGlowGlyphs | undefined,
+  measureLeadTracking: (previous: MeasuredLyricSpan | undefined, next: MeasuredLyricSpan) => number
+): LyricWrapGroup[] {
+  const autoUnitIds = new Map<LongNoteUnit, number>();
+  const tagged: { group: LyricWrapGroup; tag: EffectWrapTag }[] = [];
+
+  for (const group of groups) {
+    if (group.englishWord) {
+      let dominantTag: EffectWrapTag = null;
+      let mixed = false;
+      for (const item of group.items) {
+        for (const ch of item.chars) {
+          if (/^[\s\p{Punctuation}\p{Mark}\p{Format}]+$/u.test(ch.char)) continue;
+          const t = getEffectTagForChar(item.syl, ch, glyphsBySyllable, autoUnitIds, manualGlyphs);
+          if (dominantTag === null) dominantTag = t;
+          else if (dominantTag !== t) {
+            mixed = true;
+            break;
+          }
+        }
+        if (mixed) break;
+      }
+      tagged.push({ group, tag: mixed ? null : dominantTag });
+      continue;
+    }
+
+    for (const span of group.items) {
+      if (!span.chars.length) continue;
+      let runStart = 0;
+      let runTag = getEffectTagForChar(span.syl, span.chars[0], glyphsBySyllable, autoUnitIds, manualGlyphs);
+      for (let idx = 1; idx < span.chars.length; idx++) {
+        const ch = span.chars[idx];
+        let t: EffectWrapTag;
+        if (/^\s+$/u.test(ch.char)) {
+          t = null;
+        } else if (CLOSING_PUNCTUATION.test(ch.char)) {
+          t = runTag;
+        } else {
+          t = getEffectTagForChar(span.syl, ch, glyphsBySyllable, autoUnitIds, manualGlyphs);
+        }
+        if (t !== runTag) {
+          tagged.push({
+            group: { englishWord: false, items: [sliceMeasuredLyricSpan(span, runStart, idx)] },
+            tag: runTag,
+          });
+          runStart = idx;
+          runTag = t;
+        }
+      }
+      tagged.push({
+        group: { englishWord: false, items: [sliceMeasuredLyricSpan(span, runStart, span.chars.length)] },
+        tag: runTag,
+      });
+    }
+  }
+
+  const result: LyricWrapGroup[] = [];
+  let i = 0;
+  while (i < tagged.length) {
+    const tag = tagged[i].tag;
+    if (!tag) {
+      result.push(tagged[i].group);
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < tagged.length && tagged[j].tag === tag) j++;
+
+    let end = j;
+    if (
+      end < tagged.length &&
+      tagged[end].tag === null &&
+      (tagged[end - 1].group.items.at(-1)?.trailSpace ?? 0) === 0 &&
+      tagged[end].group.items.length === 1 &&
+      tagged[end].group.items[0].chars.every((ch) => CLOSING_PUNCTUATION.test(ch.char))
+    ) {
+      end++;
+    }
+
+    if (end - i >= 2) {
+      const mergedItems: MeasuredLyricSpan[] = [];
+      for (let k = i; k < end; k++) mergedItems.push(...tagged[k].group.items);
+      if (measureGroupWidth(mergedItems, measureLeadTracking) <= maxWidth) {
+        result.push({ englishWord: false, items: mergedItems, isAtomicEffect: true });
+        i = end;
+        continue;
+      }
+    }
+
+    for (let k = i; k < j; k++) result.push(tagged[k].group);
+    i = j;
+  }
+  return result;
+}
+
+function applyPushOutLineBreakStrategy(
+  rowGroups: LyricWrapGroup[][],
+  maxWidth: number,
+  measureLeadTracking: (previous: MeasuredLyricSpan | undefined, next: MeasuredLyricSpan) => number
+): void {
+  if (rowGroups.length < 2) return;
+  const prevIdx = rowGroups.length - 2;
+  const lastIdx = rowGroups.length - 1;
+  const prevRow = rowGroups[prevIdx];
+  const lastRow = rowGroups[lastIdx];
+  if (prevRow.length < 3 || !lastRow.length) return;
+
+  let lastNonLatinVisible = 0;
+  let lastLatinVisible = 0;
+  for (const g of lastRow) {
+    for (const item of g.items) {
+      for (const ch of item.chars) {
+        if (/^[\s\p{Punctuation}\p{Mark}\p{Format}]+$/u.test(ch.char)) continue;
+        if (/[\p{Script=Latin}\p{ASCII}]/u.test(ch.char)) lastLatinVisible++;
+        else lastNonLatinVisible++;
+      }
+    }
+  }
+
+  // Case 1: 中/日/韩孤字（末行仅 1 个非拉丁可见字）
+  if (lastNonLatinVisible === 1 && lastLatinVisible === 0 && prevRow.length >= 4) {
+    for (let split = prevRow.length - 1; split >= 2; split--) {
+      if ((prevRow[split - 1].items.at(-1)?.trailSpace ?? 0) <= 0) continue;
+      const candidatePrev = prevRow.slice(0, split);
+      const candidateLast = [...prevRow.slice(split), ...lastRow];
+      const candidateLastW = measureRowGroupsWidth(candidateLast, measureLeadTracking);
+      const candidatePrevW = measureRowGroupsWidth(candidatePrev, measureLeadTracking);
+      if (candidateLastW <= maxWidth && candidatePrevW >= maxWidth * 0.3) {
+        rowGroups[prevIdx] = candidatePrev;
+        rowGroups[lastIdx] = candidateLast;
+        return;
+      }
+    }
+    const split = prevRow.length - 1;
+    const candidateLast = [prevRow[split], ...lastRow];
+    if (measureRowGroupsWidth(candidateLast, measureLeadTracking) <= maxWidth) {
+      rowGroups[prevIdx] = prevRow.slice(0, split);
+      rowGroups[lastIdx] = candidateLast;
+    }
+    return;
+  }
+
+  // Case 2: 英文短孤词（末行仅 1 个短词且宽 < 30% 行宽）
+  if (lastRow.length === 1 && lastRow[0].englishWord && lastLatinVisible > 0 && lastLatinVisible <= 6) {
+    const lastW = measureRowGroupsWidth(lastRow, measureLeadTracking);
+    if (lastW < maxWidth * 0.3) {
+      const split = prevRow.length - 1;
+      const candidatePrev = prevRow.slice(0, split);
+      const candidateLast = [prevRow[split], ...lastRow];
+      const candidateLastW = measureRowGroupsWidth(candidateLast, measureLeadTracking);
+      const candidatePrevW = measureRowGroupsWidth(candidatePrev, measureLeadTracking);
+      if (candidatePrev.length >= 2 && candidateLastW <= maxWidth && candidatePrevW >= maxWidth * 0.35) {
+        rowGroups[prevIdx] = candidatePrev;
+        rowGroups[lastIdx] = candidateLast;
+      }
+    }
+  }
+}
+
+export function wrapLyricRows(
   groups: readonly LyricWrapGroup[],
   maxWidth: number,
   measureLeadTracking: (previous: MeasuredLyricSpan | undefined, next: MeasuredLyricSpan) => number,
   maxRowUnits = Infinity
 ): LyricRow[] {
-  const rows: LyricRow[] = [];
+  const rowGroups: LyricWrapGroup[][] = [];
   const limitCharacters = Number.isFinite(maxRowUnits);
-  let row: LyricRow = { items: [], totalWidth: 0 };
+  let currentGroups: LyricWrapGroup[] = [];
+  let currentWidth = 0;
+  let lastSpanInRow: MeasuredLyricSpan | undefined;
   let usedUnits = 0;
 
   for (const group of groups) {
     const { items } = group;
-    let width = items[0].width;
-    for (let i = 1; i < items.length; i++) {
-      width += items[i - 1].trailSpace + measureLeadTracking(items[i - 1], items[i]) + items[i].width;
-    }
+    if (!items.length) continue;
+    const width = measureGroupWidth(items, measureLeadTracking);
 
-    // Keep a word whole unless it cannot fit on an empty row.
+    // Keep a word or atomic effect whole unless it cannot fit on an empty row.
     const groupUnits = limitCharacters ? countRowUnits(items) : 0;
-    let parts = [items];
-    if ((group.englishWord || limitCharacters) && (width > maxWidth || groupUnits > maxRowUnits)) {
+    let parts: LyricWrapGroup[] = [group];
+    if (!group.isAtomicEffect && (group.englishWord || limitCharacters) && (width > maxWidth || groupUnits > maxRowUnits)) {
       parts = [];
       for (const span of items) {
         let start = 0;
@@ -271,42 +491,65 @@ function wrapLyricRows(
             units += nextUnits;
             end++;
           }
-          parts.push([sliceMeasuredLyricSpan(span, start, end)]);
+          parts.push({ englishWord: group.englishWord, items: [sliceMeasuredLyricSpan(span, start, end)] });
           start = end;
         }
       }
     }
 
     for (const part of parts) {
-      const partWidth = part === items ? width : part[0].width;
-      const previous = row.items.at(-1);
-      const lead = measureLeadTracking(previous, part[0]);
-      const partUnits = part === items ? groupUnits : limitCharacters ? countRowUnits(part) : 0;
-      const spaceUnits = limitCharacters && previous?.trailSpace &&
-        (group.englishWord || rowUnits(previous.chars[previous.chars.length - 1]) === 0.5) ? 0.5 : 0;
-      if (row.items.length > 0 &&
-          (row.totalWidth + lead + partWidth > maxWidth || usedUnits + spaceUnits + partUnits > maxRowUnits)) {
-        rows.push(row);
-        row = { items: [], totalWidth: 0 };
+      const firstItem = part.items[0];
+      if (!firstItem) continue;
+      const partWidth = measureGroupWidth(part.items, measureLeadTracking);
+      const lead = measureLeadTracking(lastSpanInRow, firstItem);
+      const partUnits = limitCharacters ? countRowUnits(part.items) : 0;
+      const spaceUnits = limitCharacters && lastSpanInRow?.trailSpace &&
+        (part.englishWord || rowUnits(lastSpanInRow.chars[lastSpanInRow.chars.length - 1]) === 0.5) ? 0.5 : 0;
+      if (currentGroups.length > 0 &&
+          (currentWidth + lead + partWidth > maxWidth || usedUnits + spaceUnits + partUnits > maxRowUnits)) {
+        rowGroups.push(currentGroups);
+        currentGroups = [];
+        currentWidth = 0;
+        lastSpanInRow = undefined;
         usedUnits = 0;
       }
-      usedUnits += partUnits + (row.items.length ? spaceUnits : 0);
-      for (const item of part) {
+      usedUnits += partUnits + (currentGroups.length ? spaceUnits : 0);
+      currentGroups.push(part);
+      for (const item of part.items) {
+        const lt = measureLeadTracking(lastSpanInRow, item);
+        currentWidth += lt + item.width + item.trailSpace;
+        lastSpanInRow = item;
+      }
+    }
+  }
+
+  if (currentGroups.length > 0) {
+    rowGroups.push(currentGroups);
+  }
+
+  applyPushOutLineBreakStrategy(rowGroups, maxWidth, measureLeadTracking);
+
+  const rows: LyricRow[] = [];
+  for (const rg of rowGroups) {
+    const row: LyricRow = { items: [], totalWidth: 0 };
+    for (const group of rg) {
+      for (const item of group.items) {
         const leadTracking = measureLeadTracking(row.items.at(-1), item);
         row.items.push({ ...item, leadTracking });
         row.totalWidth += leadTracking + item.width + item.trailSpace;
       }
     }
-  }
-
-  if (row.items.length > 0) {
-    const last = row.items[row.items.length - 1];
-    row.totalWidth -= last.trailSpace;
-    last.trailSpace = 0;
-    rows.push(row);
+    const last = row.items.at(-1);
+    if (last) {
+      row.totalWidth -= last.trailSpace;
+      last.trailSpace = 0;
+      rows.push(row);
+    }
   }
   return rows;
 }
+
+export { applyEffectWrapGrouping };
 
 interface LaidOutTransChar {
   char: string;
@@ -1234,12 +1477,11 @@ export class LyricEngineGL {
     if (sig === this.cachedLongNoteSig && manualGlowGlyphs === this.cachedManualGlowGlyphs) return false;
     this.cachedLongNoteSig = sig;
     this.cachedManualGlowGlyphs = manualGlowGlyphs;
-    for (const item of this.laidOut) {
-      const resolved = resolveLineLongNoteUnits(item.line, config);
-      layoutLongNotes(item.syllables, resolved.map, manualGlowGlyphs);
-      item.unitList = resolved.list;
+    if (this.lines.length > 0) {
+      this.relayout(config);
+      return true;
     }
-    return true;
+    return false;
   }
 
   /**
@@ -1276,14 +1518,17 @@ export class LyricEngineGL {
     let latestVocalEndSec = 0;
     let cursorY = 12;
 
+    const songHasMultipleVocalists = this.lines.some((l) => l.role !== 'backing' && l.alignment === 'right');
+
     for (const line of this.lines) {
       const isBacking = line.role === 'backing';
       const isRightAligned = line.alignment ? line.alignment === 'right' : isBacking;
       const fontSize = isBacking ? backingFontSize : leadFontSize;
       const fontWeight = 700;
       const lineHeight = fontSize * (isBacking ? 1.24 : mobileTypography ? 1.25 : 1.18);
-      // Leave a small inner margin on phones so the last syllable has room at the wrap edge.
-      const maxWidthForLine = isBacking ? maxLineWidth * 0.86 : mobileTypography ? maxLineWidth - 6 : maxLineWidth;
+      // 对齐 vocalGroupWidthCoefficient = 0.85：单人主唱 100%，多人对唱及和声行 85%
+      const widthCoefficient = isBacking || songHasMultipleVocalists ? 0.85 : 1.0;
+      const maxWidthForLine = maxLineWidth * widthCoefficient;
       const resolved = resolveLineLongNoteUnits(line, config);
       // Reserve space for words that can trigger at any supported threshold.
       // Adjusting the threshold during playback then leaves the layout in place.
@@ -1395,9 +1640,7 @@ export class LyricEngineGL {
         }
       }
 
-      const groups = groupLyricsForWrap(spans);
-      const wrapGroups = mobileTypography ? groupMobileWrapItems(groups, ctx, fontSize) : groups;
-      const rows = wrapLyricRows(wrapGroups, maxWidthForLine, (last, next) => {
+      const measureLeadTracking = (last: MeasuredLyricSpan | undefined, next: MeasuredLyricSpan): number => {
         // Geometry within a timed span already includes its kerning and tracking.
         if (!last || last.syl === next.syl || last.trailSpace > 0) return 0;
         const lastChar = last.chars[last.chars.length - 1];
@@ -1411,7 +1654,18 @@ export class LyricEngineGL {
           ? measureEnglishPairTracking(
             ctx, lastChar.char, firstChar.char, last.width - lastChar.offsetX + firstChar.offsetX, englishTrackingLimit)
           : 0;
-      }, mobileTypography ? 10 : Infinity);
+      };
+
+      const groups = groupLyricsForWrap(spans);
+      const baseWrapGroups = mobileTypography ? groupMobileWrapItems(groups, ctx, fontSize) : groups;
+      const wrapGroups = applyEffectWrapGrouping(
+        baseWrapGroups,
+        maxWidthForLine,
+        resolved.map,
+        this.cachedManualGlowGlyphs,
+        measureLeadTracking
+      );
+      const rows = wrapLyricRows(wrapGroups, maxWidthForLine, measureLeadTracking, Infinity);
 
       const sweepWordMeta = resolveSweepWordInfo(line);
       const syllables: LaidOutSyllable[] = [];
@@ -1855,7 +2109,9 @@ export class LyricEngineGL {
 
     const frameStart = beginStageMeasure('frame.cpu');
     const manualGlowGlyphs = params.manualGlowGlyphs;
-    this.syncLongNoteConfig(config, manualGlowGlyphs?.size ? manualGlowGlyphs : undefined);
+    if (this.syncLongNoteConfig(config, manualGlowGlyphs?.size ? manualGlowGlyphs : undefined)) {
+      scrollEngine.updateLayoutMetrics(this.getLineDocYs(), this.cssHeight, this.getTotalContentHeight());
+    }
 
     // Advance backdrop time & smooth artwork crossfade
     const safeDt = Math.min(0.05, Math.max(0.001, dtSec));

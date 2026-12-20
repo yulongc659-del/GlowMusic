@@ -939,6 +939,101 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(song?.artworkUrl, "https://imge.kugou.com/stdmusic/480/20261124/cover.jpg")
     }
 
+    func testLyricWrapDuetWidthPushOutAndAtomicEffectGrouping() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable in test environment")
+        }
+        let renderer = try MetalLyricRenderer(device: device, colorPixelFormat: .bgra8Unorm)
+        var config = EngineConfigModel.default
+        config.zhTriggerMode = .phrase
+
+        func makeZhLine(id: String, text: String, durations: [Double], rightAligned: Bool? = nil) -> MetalLyricLine {
+            var syls: [MetalLyricSyllable] = []
+            var t = 0.0
+            for ch in text {
+                if ch == " " {
+                    if let last = syls.last { last.hasTrailingSpace = true }
+                    continue
+                }
+                let d = syls.count < durations.count ? durations[syls.count] : 0.2
+                syls.append(MetalLyricSyllable(
+                    id: "\(id)-s\(syls.count)",
+                    text: String(ch),
+                    startTime: t,
+                    endTime: t + d,
+                    lang: .zh,
+                    hasTrailingSpace: false
+                ))
+                t += d
+            }
+            return MetalLyricLine(
+                id: id,
+                index: 0,
+                startTime: 0,
+                endTime: t,
+                role: .lead,
+                alignmentRight: rightAligned,
+                syllables: syls
+            )
+        }
+
+        // 1. 402pt 竖屏（maxLineWidth = 338pt）：手动标记「而我在等你」时整体换行，不再出现「而我在等 / 你」
+        let mobileLayout = MetalStageLayout(
+            contentLeftPx: 0,
+            contentWidthPx: 402,
+            showTranslation: false,
+            mobileTypography: true,
+            widescreen: false
+        )
+        _ = renderer.resize(cssWidth: 402, cssHeight: 874, drawableWidth: 804, drawableHeight: 1748, config: config)
+        _ = renderer.setStageLayout(mobileLayout, config: config)
+
+        let qhcLine = makeZhLine(id: "qhc", text: "天青色等烟雨 而我在等你", durations: Array(repeating: 0.2, count: 11))
+        renderer.setLines([qhcLine], config: config, manualGlowGlyphs: [:], manualGlowVersion: 1)
+        let rowsPlain = renderer.debugRowTexts(at: 0)
+        XCTAssertEqual(rowsPlain.count, 2)
+        XCTAssertNotEqual(rowsPlain.last, "你", "开启 .pushOut 后不应出现单字孤行")
+
+        // 实时添加手动高光「而我在等你」并通过 syncLongNoteConfig 触发重排
+        var manual: [ObjectIdentifier: MetalManualGlowMarkState] = [:]
+        for syl in qhcLine.syllables.dropFirst(6) {
+            manual[ObjectIdentifier(syl)] = .all
+        }
+        let didRelayout = renderer.syncLongNoteConfig(config, manualGlowGlyphs: manual, manualGlowVersion: 2)
+        XCTAssertTrue(didRelayout)
+        XCTAssertEqual(renderer.debugRowTexts(at: 0), ["天青色等烟雨", "而我在等你"], "手动特效片段应整体换行，不跨行拆断")
+
+        // 2. 自然触发长音特效「而我在等你」同样整体换行（5字 4.0s >= 3.60s 门槛）
+        var unitConfig = config
+        unitConfig.zhTriggerMode = .unit
+        let autoLine = makeZhLine(
+            id: "qhc-auto",
+            text: "天青色等烟雨 而我在等你",
+            durations: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.8, 0.8, 0.8, 0.8, 0.8]
+        )
+        renderer.setLines([autoLine], config: unitConfig, manualGlowGlyphs: [:], manualGlowVersion: 3)
+        XCTAssertEqual(renderer.debugRowTexts(at: 0), ["天青色等烟雨", "而我在等你"], "自然触发特效片段同样应整体换行")
+
+        // 3. 整行手动特效超过单行宽度时仍正常折行且不溢出
+        var fullLineManual: [ObjectIdentifier: MetalManualGlowMarkState] = [:]
+        for syl in qhcLine.syllables { fullLineManual[ObjectIdentifier(syl)] = .all }
+        renderer.setLines([qhcLine], config: config, manualGlowGlyphs: fullLineManual, manualGlowVersion: 4)
+        XCTAssertEqual(renderer.debugRowTexts(at: 0).count, 2)
+        XCTAssertTrue(renderer.debugRowWidths(at: 0).allSatisfy { $0 <= 338.5 })
+
+        // 4. 多人对唱（存在右对齐主唱行）时主唱行自动套用 0.85 行宽系数
+        let soloLine = makeZhLine(id: "solo", text: "有没有谁救救我救救我", durations: Array(repeating: 0.2, count: 10), rightAligned: false)
+        renderer.setLines([soloLine], config: config, manualGlowGlyphs: [:], manualGlowVersion: 5)
+        let soloRowCount = renderer.debugRowTexts(at: 0).count
+
+        let duetLeft = makeZhLine(id: "duet-l", text: "有没有谁救救我救救我", durations: Array(repeating: 0.2, count: 10), rightAligned: false)
+        let duetRight = makeZhLine(id: "duet-r", text: "救救我", durations: [0.2, 0.2, 0.2], rightAligned: true)
+        renderer.setLines([duetLeft, duetRight], config: config, manualGlowGlyphs: [:], manualGlowVersion: 6)
+        let duetWidths = renderer.debugRowWidths(at: 0)
+        XCTAssertGreaterThanOrEqual(renderer.debugRowTexts(at: 0).count, soloRowCount)
+        XCTAssertTrue(duetWidths.allSatisfy { $0 <= 338.0 * 0.85 + 1.0 }, "对唱歌曲主唱行宽应受 0.85 系数约束")
+    }
+
 }
 
 private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {

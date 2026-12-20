@@ -606,14 +606,32 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
     func updateConfig(_ newConfig: EngineConfigModel) {
         config = newConfig
-        renderer?.syncLongNoteConfig(config, manualGlowGlyphs: manualGlowGlyphs, manualGlowVersion: manualGlowVersion)
+        if let r = renderer,
+           r.syncLongNoteConfig(config, manualGlowGlyphs: manualGlowGlyphs, manualGlowVersion: manualGlowVersion) {
+            scroll.updateLayoutMetrics(
+                lineLayoutYs: r.lineDocYs,
+                viewportHeight: currentViewHeight,
+                totalContentHeight: r.totalContentHeight,
+                firstLineDocY: r.firstLineDocY,
+                actualContentBottom: r.actualContentBottom
+            )
+        }
         wakeInteractive(duration: 1.2)
     }
 
     func updateManualGlowMarks(_ marksByTrack: [String: [ManualGlowMark]]) {
         manualGlowBackup = marksByTrack
         syncManualGlowGlyphs()
-        renderer?.syncLongNoteConfig(config, manualGlowGlyphs: manualGlowGlyphs, manualGlowVersion: manualGlowVersion)
+        if let r = renderer,
+           r.syncLongNoteConfig(config, manualGlowGlyphs: manualGlowGlyphs, manualGlowVersion: manualGlowVersion) {
+            scroll.updateLayoutMetrics(
+                lineLayoutYs: r.lineDocYs,
+                viewportHeight: currentViewHeight,
+                totalContentHeight: r.totalContentHeight,
+                firstLineDocY: r.firstLineDocY,
+                actualContentBottom: r.actualContentBottom
+            )
+        }
         wakeInteractive(duration: 1.2)
     }
 

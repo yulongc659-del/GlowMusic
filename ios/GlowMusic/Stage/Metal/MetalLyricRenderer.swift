@@ -169,6 +169,12 @@ final class MetalLyricRenderer {
     private struct LyricWrapGroup {
         let englishWord: Bool
         var items: [MeasuredLyricSpan]
+        var isAtomicEffect: Bool = false
+    }
+
+    private enum EffectWrapTag: Equatable {
+        case auto(ObjectIdentifier)
+        case manual
     }
 
     private struct LyricRow {
@@ -676,17 +682,19 @@ final class MetalLyricRenderer {
         relayout(config: config)
     }
 
-    func syncLongNoteConfig(_ config: EngineConfigModel, manualGlowGlyphs: [ObjectIdentifier: MetalManualGlowMarkState], manualGlowVersion: Int) {
+    /// 同步长音触发阈值与手动高光标记；因特效片段会整体换行，变化时重新排版并通知调用方同步滚动高度
+    @discardableResult
+    func syncLongNoteConfig(_ config: EngineConfigModel, manualGlowGlyphs: [ObjectIdentifier: MetalManualGlowMarkState], manualGlowVersion: Int) -> Bool {
         let sig = longNoteLayoutSignature(config)
-        if sig == cachedLongNoteSig && manualGlowVersion == cachedManualGlowVersion { return }
+        if sig == cachedLongNoteSig && manualGlowVersion == cachedManualGlowVersion { return false }
         cachedLongNoteSig = sig
         cachedManualGlowVersion = manualGlowVersion
         self.manualGlowGlyphs = manualGlowGlyphs
-        for item in laidOut {
-            let resolved = MetalLongNoteEngine.resolveLineLongNoteUnits(line: item.line, config: config)
-            layoutLongNotes(syllables: item.syllables, glyphsBySyllable: resolved.map, manualGlyphs: manualGlowGlyphs)
-            item.unitList = resolved.list
+        if !lines.isEmpty {
+            relayout(config: config)
+            return true
         }
+        return false
     }
 
     // MARK: - 离屏 RenderTarget 管理
@@ -881,33 +889,260 @@ final class MetalLyricRenderer {
         return units
     }
 
+    private func measureGroupWidth(
+        _ items: [MeasuredLyricSpan],
+        measureLeadTracking: (MeasuredLyricSpan?, MeasuredLyricSpan) -> Double
+    ) -> Double {
+        guard !items.isEmpty else { return 0 }
+        var width = items[0].width
+        if items.count > 1 {
+            for i in 1..<items.count {
+                width += items[i - 1].trailSpace + measureLeadTracking(items[i - 1], items[i]) + items[i].width
+            }
+        }
+        return width
+    }
+
+    private func measureRowGroupsWidth(
+        _ rowGroups: [LyricWrapGroup],
+        measureLeadTracking: (MeasuredLyricSpan?, MeasuredLyricSpan) -> Double
+    ) -> Double {
+        var total = 0.0
+        var prevItem: MeasuredLyricSpan? = nil
+        for group in rowGroups {
+            for item in group.items {
+                if let prev = prevItem {
+                    total += prev.trailSpace + measureLeadTracking(prev, item)
+                }
+                total += item.width
+                prevItem = item
+            }
+        }
+        return total
+    }
+
+    private func effectTagForChar(
+        syl: MetalLyricSyllable,
+        char: LaidOutChar,
+        glyphsBySyllable: [String: [Int: MetalLongNoteGlyphRef]],
+        manualGlyphs: [ObjectIdentifier: MetalManualGlowMarkState]
+    ) -> EffectWrapTag? {
+        if MetalUnicode.isWhitespaceOnly(char.char) { return nil }
+        if let effect = glyphsBySyllable[syl.id]?[char.indexInSyllable] {
+            return .auto(ObjectIdentifier(effect.unit))
+        }
+        if let marked = manualGlyphs[ObjectIdentifier(syl)], marked.contains(char.indexInSyllable) {
+            return .manual
+        }
+        return nil
+    }
+
+    /// 将触发特效（自然长音或手动标记）的连续片段打包为不可跨行拆断的原子折行组；
+    /// 若整段特效本身超过单行可用宽度（如整行手动特效），则保持原有拆词组不强行溢出。
+    private func applyEffectWrapGrouping(
+        groups: [LyricWrapGroup],
+        maxWidth: Double,
+        glyphsBySyllable: [String: [Int: MetalLongNoteGlyphRef]],
+        manualGlyphs: [ObjectIdentifier: MetalManualGlowMarkState],
+        measureLeadTracking: (MeasuredLyricSpan?, MeasuredLyricSpan) -> Double
+    ) -> [LyricWrapGroup] {
+        var tagged: [(group: LyricWrapGroup, tag: EffectWrapTag?)] = []
+
+        for group in groups {
+            if group.englishWord {
+                var dominantTag: EffectWrapTag? = nil
+                var mixed = false
+                for item in group.items {
+                    for ch in item.chars where !MetalUnicode.isPunctuationMarkOrFormatOnly(ch.char) && !MetalUnicode.isWhitespaceOnly(ch.char) {
+                        let t = effectTagForChar(syl: item.syl, char: ch, glyphsBySyllable: glyphsBySyllable, manualGlyphs: manualGlyphs)
+                        if dominantTag == nil {
+                            dominantTag = t
+                        } else if dominantTag != t {
+                            mixed = true
+                            break
+                        }
+                    }
+                    if mixed { break }
+                }
+                tagged.append((group, mixed ? nil : dominantTag))
+                continue
+            }
+
+            // 非英文词组（尤其是多字音节）：若内部跨过特效边界则先按字符切齐，避免把无特效前字绑进特效段
+            for span in group.items {
+                guard !span.chars.isEmpty else { continue }
+                var runStart = 0
+                var runTag = effectTagForChar(syl: span.syl, char: span.chars[0], glyphsBySyllable: glyphsBySyllable, manualGlyphs: manualGlyphs)
+                for idx in 1..<span.chars.count {
+                    let ch = span.chars[idx]
+                    let t: EffectWrapTag?
+                    if MetalUnicode.isWhitespaceOnly(ch.char) {
+                        t = nil
+                    } else if MetalUnicode.isPunctuationMarkOrFormatOnly(ch.char),
+                              let first = ch.char.first,
+                              Self.closingPunctuationSet.contains(first) {
+                        t = runTag
+                    } else {
+                        t = effectTagForChar(syl: span.syl, char: ch, glyphsBySyllable: glyphsBySyllable, manualGlyphs: manualGlyphs)
+                    }
+                    if t != runTag {
+                        let sliced = sliceMeasuredSpan(span, start: runStart, end: idx)
+                        tagged.append((LyricWrapGroup(englishWord: false, items: [sliced]), runTag))
+                        runStart = idx
+                        runTag = t
+                    }
+                }
+                let tail = sliceMeasuredSpan(span, start: runStart, end: span.chars.count)
+                tagged.append((LyricWrapGroup(englishWord: false, items: [tail]), runTag))
+            }
+        }
+
+        var result: [LyricWrapGroup] = []
+        var i = 0
+        while i < tagged.count {
+            guard let tag = tagged[i].tag else {
+                result.append(tagged[i].group)
+                i += 1
+                continue
+            }
+            var j = i + 1
+            while j < tagged.count && tagged[j].tag == tag {
+                j += 1
+            }
+
+            // 若特效段末尾紧贴无空格后置标点（如逗号/句号/感叹号），合并吸收以免标点孤立折行
+            var end = j
+            if end < tagged.count,
+               tagged[end].tag == nil,
+               let prevLast = tagged[end - 1].group.items.last,
+               prevLast.trailSpace == 0,
+               tagged[end].group.items.count == 1,
+               tagged[end].group.items[0].chars.allSatisfy({ ch in
+                   ch.char.first.map { Self.closingPunctuationSet.contains($0) } ?? false
+               }) {
+                end += 1
+            }
+
+            if end - i >= 2 {
+                var mergedItems: [MeasuredLyricSpan] = []
+                for k in i..<end {
+                    mergedItems.append(contentsOf: tagged[k].group.items)
+                }
+                let runWidth = measureGroupWidth(mergedItems, measureLeadTracking: measureLeadTracking)
+                if runWidth <= maxWidth {
+                    result.append(LyricWrapGroup(englishWord: false, items: mergedItems, isAtomicEffect: true))
+                    i = end
+                    continue
+                }
+            }
+
+            for k in i..<j {
+                result.append(tagged[k].group)
+            }
+            i = j
+        }
+        return result
+    }
+
+    /// 对齐系统 TextKit `.pushOut` 防孤字/避头尾策略：
+    /// 1) 末行仅剩 1 个孤立汉字/全角字时，优先在上一行尾部空格处整体下推，否则下推 1 个相邻字组；
+    /// 2) 英文末行仅剩 1 个短孤词时，从上一行末尾下推 1 个词使两行更均衡；
+    /// 3) 始终不拆分英文整词与原子特效段，且严格保证下推后不超出 `maxWidth`。
+    private func applyPushOutLineBreakStrategy(
+        _ rowGroups: inout [[LyricWrapGroup]],
+        maxWidth: Double,
+        measureLeadTracking: (MeasuredLyricSpan?, MeasuredLyricSpan) -> Double
+    ) {
+        guard rowGroups.count >= 2 else { return }
+        let prevIdx = rowGroups.count - 2
+        let lastIdx = rowGroups.count - 1
+        let prevRow = rowGroups[prevIdx]
+        let lastRow = rowGroups[lastIdx]
+        guard prevRow.count >= 3, !lastRow.isEmpty else { return }
+
+        var lastNonLatinVisible = 0
+        var lastLatinVisible = 0
+        for g in lastRow {
+            for item in g.items {
+                for ch in item.chars {
+                    if MetalUnicode.isWhitespaceOnly(ch.char) || MetalUnicode.isPunctuationMarkOrFormatOnly(ch.char) {
+                        continue
+                    }
+                    if MetalUnicode.isLatinOrASCII(ch.char) {
+                        lastLatinVisible += 1
+                    } else {
+                        lastNonLatinVisible += 1
+                    }
+                }
+            }
+        }
+
+        // Case 1: 中/日/韩孤字（末行仅剩 1 个非拉丁可见字，如「天青色等烟雨 而我在等 / 你」）
+        if lastNonLatinVisible == 1 && lastLatinVisible == 0 && prevRow.count >= 4 {
+            // 优先在上一行尾部空格边界处整体下推（如把「而我在等」整体推到下一行与「你」组成「而我在等你」）
+            for split in stride(from: prevRow.count - 1, through: 2, by: -1) {
+                guard (prevRow[split - 1].items.last?.trailSpace ?? 0) > 0 else { continue }
+                let moved = Array(prevRow[split...])
+                let candidateLast = moved + lastRow
+                let candidateLastW = measureRowGroupsWidth(candidateLast, measureLeadTracking: measureLeadTracking)
+                let candidatePrev = Array(prevRow[..<split])
+                let candidatePrevW = measureRowGroupsWidth(candidatePrev, measureLeadTracking: measureLeadTracking)
+                if candidateLastW <= maxWidth && candidatePrevW >= maxWidth * 0.30 {
+                    rowGroups[prevIdx] = candidatePrev
+                    rowGroups[lastIdx] = candidateLast
+                    return
+                }
+            }
+
+            // 无合适空格边界时，下推上一行最后 1 个完整组，消除单字孤行
+            let split = prevRow.count - 1
+            let candidateLast = [prevRow[split]] + lastRow
+            if measureRowGroupsWidth(candidateLast, measureLeadTracking: measureLeadTracking) <= maxWidth {
+                rowGroups[prevIdx] = Array(prevRow[..<split])
+                rowGroups[lastIdx] = candidateLast
+            }
+            return
+        }
+
+        // Case 2: 英文短孤词（末行仅剩 1 个短词且宽 < 30% 行宽）
+        if lastRow.count == 1 && lastRow[0].englishWord && lastLatinVisible > 0 && lastLatinVisible <= 6 {
+            let lastW = measureRowGroupsWidth(lastRow, measureLeadTracking: measureLeadTracking)
+            if lastW < maxWidth * 0.30 {
+                let split = prevRow.count - 1
+                let candidatePrev = Array(prevRow[..<split])
+                let candidateLast = [prevRow[split]] + lastRow
+                let candidateLastW = measureRowGroupsWidth(candidateLast, measureLeadTracking: measureLeadTracking)
+                let candidatePrevW = measureRowGroupsWidth(candidatePrev, measureLeadTracking: measureLeadTracking)
+                if candidatePrev.count >= 2 && candidateLastW <= maxWidth && candidatePrevW >= maxWidth * 0.35 {
+                    rowGroups[prevIdx] = candidatePrev
+                    rowGroups[lastIdx] = candidateLast
+                }
+            }
+        }
+    }
+
     private func wrapLyricRows(
         groups: [LyricWrapGroup],
         maxWidth: Double,
         measureLeadTracking: (MeasuredLyricSpan?, MeasuredLyricSpan) -> Double,
         maxRowUnits: Double
     ) -> [LyricRow] {
-        var rows: [LyricRow] = []
+        var rowGroups: [[LyricWrapGroup]] = []
         let limitCharacters = maxRowUnits.isFinite
-        var row = LyricRow(items: [], totalWidth: 0)
+        var currentGroups: [LyricWrapGroup] = []
+        var currentWidth = 0.0
+        var lastSpanInRow: MeasuredLyricSpan? = nil
         var usedUnits = 0.0
 
         for group in groups {
             let items = group.items
             guard !items.isEmpty else { continue }
-            var width = items[0].width
-            if items.count > 1 {
-                for i in 1..<items.count {
-                    width += items[i - 1].trailSpace + measureLeadTracking(items[i - 1], items[i]) + items[i].width
-                }
-            }
+            let width = measureGroupWidth(items, measureLeadTracking: measureLeadTracking)
 
             let groupUnits = limitCharacters ? countRowUnits(items) : 0
-            var parts: [[MeasuredLyricSpan]] = [items]
-            var isOriginalSinglePart = true
+            var parts: [LyricWrapGroup] = [group]
 
-            if (group.englishWord || limitCharacters) && (width > maxWidth || groupUnits > maxRowUnits) {
-                isOriginalSinglePart = false
+            if !group.isAtomicEffect && (group.englishWord || limitCharacters) && (width > maxWidth || groupUnits > maxRowUnits) {
                 parts = []
                 for span in items {
                     var start = 0
@@ -922,40 +1157,61 @@ final class MetalLyricRenderer {
                             units += nextUnits
                             end += 1
                         }
-                        parts.append([sliceMeasuredSpan(span, start: start, end: end)])
+                        parts.append(LyricWrapGroup(englishWord: group.englishWord, items: [sliceMeasuredSpan(span, start: start, end: end)]))
                         start = end
                     }
                 }
             }
 
             for part in parts {
-                let partWidth = isOriginalSinglePart ? width : part[0].width
-                let previous = row.items.last
-                let lead = measureLeadTracking(previous, part[0])
-                let partUnits = isOriginalSinglePart ? groupUnits : (limitCharacters ? countRowUnits(part) : 0)
-                let prevIsHalf = previous.flatMap { $0.chars.last }.map { rowUnits($0) == 0.5 } ?? false
-                let spaceUnits: Double = (limitCharacters && (previous?.trailSpace ?? 0) > 0 && (group.englishWord || prevIsHalf)) ? 0.5 : 0
+                guard let firstItem = part.items.first else { continue }
+                let partWidth = measureGroupWidth(part.items, measureLeadTracking: measureLeadTracking)
+                let lead = measureLeadTracking(lastSpanInRow, firstItem)
+                let partUnits = limitCharacters ? countRowUnits(part.items) : 0
+                let prevIsHalf = lastSpanInRow.flatMap { $0.chars.last }.map { rowUnits($0) == 0.5 } ?? false
+                let spaceUnits: Double = (limitCharacters && (lastSpanInRow?.trailSpace ?? 0) > 0 && (part.englishWord || prevIsHalf)) ? 0.5 : 0
 
-                if !row.items.isEmpty &&
-                    (row.totalWidth + lead + partWidth > maxWidth || usedUnits + spaceUnits + partUnits > maxRowUnits) {
-                    rows.append(row)
-                    row = LyricRow(items: [], totalWidth: 0)
+                if !currentGroups.isEmpty &&
+                    (currentWidth + lead + partWidth > maxWidth || usedUnits + spaceUnits + partUnits > maxRowUnits) {
+                    rowGroups.append(currentGroups)
+                    currentGroups = []
+                    currentWidth = 0
+                    lastSpanInRow = nil
                     usedUnits = 0
                 }
-                usedUnits += partUnits + (row.items.isEmpty ? 0 : spaceUnits)
-                for item in part {
+                usedUnits += partUnits + (currentGroups.isEmpty ? 0 : spaceUnits)
+                currentGroups.append(part)
+                for item in part.items {
+                    let lt = measureLeadTracking(lastSpanInRow, item)
+                    currentWidth += lt + item.width + item.trailSpace
+                    lastSpanInRow = item
+                }
+            }
+        }
+
+        if !currentGroups.isEmpty {
+            rowGroups.append(currentGroups)
+        }
+
+        applyPushOutLineBreakStrategy(&rowGroups, maxWidth: maxWidth, measureLeadTracking: measureLeadTracking)
+
+        var rows: [LyricRow] = []
+        rows.reserveCapacity(rowGroups.count)
+        for rg in rowGroups {
+            var row = LyricRow(items: [], totalWidth: 0)
+            for group in rg {
+                for item in group.items {
                     let lt = measureLeadTracking(row.items.last, item)
                     item.leadTracking = lt
                     row.items.append(item)
                     row.totalWidth += lt + item.width + item.trailSpace
                 }
             }
-        }
-
-        if let last = row.items.last {
-            row.totalWidth -= last.trailSpace
-            last.trailSpace = 0
-            rows.append(row)
+            if let last = row.items.last {
+                row.totalWidth -= last.trailSpace
+                last.trailSpace = 0
+                rows.append(row)
+            }
         }
         return rows
     }
@@ -1108,13 +1364,17 @@ final class MetalLyricRenderer {
         var latestVocalEndSec = 0.0
         var cursorY = 12.0
 
+        let songHasMultipleVocalists = lines.contains { $0.role != .backing && $0.alignmentRight == true }
+
         for line in lines {
             let isBacking = (line.role == .backing)
             let isRightAligned = line.alignmentRight ?? isBacking
             let fontSize = isBacking ? backingFontSize : leadFontSize
             let fontWeight = 700
             let lineHeight = fontSize * (isBacking ? 1.24 : (mobileTypography ? 1.25 : 1.18))
-            let maxWidthForLine = isBacking ? (maxLineWidth * 0.86) : (mobileTypography ? (maxLineWidth - 6.0) : maxLineWidth)
+            // 对齐 vocalGroupWidthCoefficient = 0.85：单人主唱占满可用宽度的 100%，多人对唱及和声行占 85%
+            let widthCoefficient = (isBacking || songHasMultipleVocalists) ? 0.85 : 1.0
+            let maxWidthForLine = maxLineWidth * widthCoefficient
 
             let resolved = MetalLongNoteEngine.resolveLineLongNoteUnits(line: line, config: config)
             let englishTrackingGlyphs: [String: [Int: MetalLongNoteGlyphRef]]?
@@ -1231,34 +1491,43 @@ final class MetalLyricRenderer {
                 }
             }
 
+            let leadTrackingMeasurer: (MeasuredLyricSpan?, MeasuredLyricSpan) -> Double = { last, next in
+                guard let last, last.syl !== next.syl, last.trailSpace == 0 else { return 0 }
+                guard let lastChar = last.chars.last, let firstChar = next.chars.first else { return 0 }
+                if self.needsHanTracking(left: lastChar, rightChar: firstChar.char, rightHan: firstChar.han) {
+                    return (lastChar.han && firstChar.han) ? hanTracking : mixedHanTracking
+                }
+                let firstWord = englishTrackingGlyphs?[next.syl.id]?[firstChar.indexInSyllable]?.unit
+                let prevWord = englishTrackingGlyphs?[last.syl.id]?[lastChar.indexInSyllable]?.unit
+                if let fw = firstWord, fw.lang == .en, fw === prevWord {
+                    return self.measureEnglishPairTracking(
+                        left: lastChar.char,
+                        right: firstChar.char,
+                        advance: last.width - lastChar.offsetX + firstChar.offsetX,
+                        limit: englishTrackingLimit,
+                        fontSize: fontSize,
+                        fontWeight: fontWeight
+                    )
+                }
+                return 0
+            }
+
             let groups = groupLyricsForWrap(spans)
-            let wrapGroups = mobileTypography
+            let baseWrapGroups = mobileTypography
                 ? groupMobileWrapItems(groups: groups, fontSize: fontSize, fontWeight: fontWeight)
                 : groups
+            let wrapGroups = applyEffectWrapGrouping(
+                groups: baseWrapGroups,
+                maxWidth: maxWidthForLine,
+                glyphsBySyllable: resolved.map,
+                manualGlyphs: manualGlowGlyphs,
+                measureLeadTracking: leadTrackingMeasurer
+            )
             let rows = wrapLyricRows(
                 groups: wrapGroups,
                 maxWidth: maxWidthForLine,
-                measureLeadTracking: { last, next in
-                    guard let last, last.syl !== next.syl, last.trailSpace == 0 else { return 0 }
-                    guard let lastChar = last.chars.last, let firstChar = next.chars.first else { return 0 }
-                    if self.needsHanTracking(left: lastChar, rightChar: firstChar.char, rightHan: firstChar.han) {
-                        return (lastChar.han && firstChar.han) ? hanTracking : mixedHanTracking
-                    }
-                    let firstWord = englishTrackingGlyphs?[next.syl.id]?[firstChar.indexInSyllable]?.unit
-                    let prevWord = englishTrackingGlyphs?[last.syl.id]?[lastChar.indexInSyllable]?.unit
-                    if let fw = firstWord, fw.lang == .en, fw === prevWord {
-                        return self.measureEnglishPairTracking(
-                            left: lastChar.char,
-                            right: firstChar.char,
-                            advance: last.width - lastChar.offsetX + firstChar.offsetX,
-                            limit: englishTrackingLimit,
-                            fontSize: fontSize,
-                            fontWeight: fontWeight
-                        )
-                    }
-                    return 0
-                },
-                maxRowUnits: mobileTypography ? 10.0 : Double.infinity
+                measureLeadTracking: leadTrackingMeasurer,
+                maxRowUnits: Double.infinity
             )
 
             let sweepWordMeta = MetalLongNoteEngine.resolveSweepWordInfo(line: line)
@@ -1624,6 +1893,40 @@ final class MetalLyricRenderer {
 
     func findActiveLineIndex(nowSec: Double, allowLookahead: Bool = true) -> Int {
         resolveActiveLine(nowSec: nowSec, allowLookahead: allowLookahead).index
+    }
+
+    /// 供自动化测试检查折行后每一视觉行的纯文本序列（按 `rowY` 分组）
+    func debugRowTexts(at lineIndex: Int) -> [String] {
+        guard lineIndex >= 0 && lineIndex < laidOut.count else { return [] }
+        let item = laidOut[lineIndex]
+        var rows: [(y: Double, text: String)] = []
+        for syl in item.syllables {
+            let chunk = syl.chars.map(\.char).joined() + (syl.spaceWidth > 0 ? " " : "")
+            if let idx = rows.firstIndex(where: { abs($0.y - syl.rowY) < 0.5 }) {
+                rows[idx].text += chunk
+            } else {
+                rows.append((syl.rowY, chunk))
+            }
+        }
+        return rows.map { $0.text.trimmingCharacters(in: .whitespaces) }
+    }
+
+    /// 供自动化测试检查折行后每一视觉行的实际渲染宽度
+    func debugRowWidths(at lineIndex: Int) -> [Double] {
+        guard lineIndex >= 0 && lineIndex < laidOut.count else { return [] }
+        let item = laidOut[lineIndex]
+        var rows: [(y: Double, minX: Double, maxX: Double)] = []
+        for syl in item.syllables {
+            let left = syl.x
+            let right = syl.x + syl.width
+            if let idx = rows.firstIndex(where: { abs($0.y - syl.rowY) < 0.5 }) {
+                rows[idx].minX = min(rows[idx].minX, left)
+                rows[idx].maxX = max(rows[idx].maxX, right)
+            } else {
+                rows.append((syl.rowY, left, right))
+            }
+        }
+        return rows.map { max(0, $0.maxX - $0.minX) }
     }
 
     func hitTestLine(y: Double, x: Double?, springStates: [MetalLineSpringState]) -> Int {
