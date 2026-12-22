@@ -14,6 +14,7 @@ struct RootTabView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedTab: AppTab = .home
+    @State private var hasRunStartupBootstrap: Bool = false
     @State private var zoomPresenter = ZoomPlayerPresenter()
 
     var body: some View {
@@ -49,6 +50,8 @@ struct RootTabView: View {
             )
         }
         .task {
+            guard !hasRunStartupBootstrap else { return }
+            hasRunStartupBootstrap = true
             player.stage.prewarmIfNeeded()
             #if DEBUG
             applyDebugLaunchArgumentsIfNeeded()

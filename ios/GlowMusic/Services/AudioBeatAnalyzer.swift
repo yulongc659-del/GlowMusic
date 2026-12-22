@@ -4,10 +4,13 @@ import MediaToolbox
 import os
 
 /// 音频低频鼓组实时分析与系统联动节拍双轨引擎：
-/// - 直连流 / 本地音频（网易云 / QQ / 酷狗 / 本地，走 AVPlayer）：通过官方公开 `MTAudioProcessingTap` + 双精度 6 阶巴特沃斯分频（36dB/oct）
-///   在 44.1 / 48 / 96 / 192 kHz 全采样率下精准隔离 32–102Hz 低频底鼓与贝斯瞬态，并叠加 190–2800Hz 人声主导抑制门限，杜绝人声误触发；
-/// - Apple Music DRM 系统音源 / 离线演示：采用节拍感低频底鼓脉冲模型（优先读取 `MPMediaItem.beatsPerMinute`，
-///   缺失时按已同步歌词节奏自动估算曲速并随主歌/间奏动态起伏），让联动歌曲同样拥有清晰、克制、不晃眼的四角低频律动。
+/// - 直连流 / 本地音频（网易云 / QQ / 酷狗 / 本地，走 AVPlayer）：
+///   1) 通过官方公开 `MTAudioProcessingTap` + 双精度 3 级零振铃 78Hz 低通（36dB/oct）精准隔离 32–78Hz 真实底鼓瞬态；
+///   2) 叠加 130–2800Hz 人声谐波主导抑制、低音同起抑制与持续低音衰减，彻底拦截 E2/G2/A2 低男声清唱与持续贝斯长音误触发；
+///   3) 利用 `MTAudioProcessingTapGetSourceAudio` 返回的 `CMTimeRange` 媒体时间戳写入 160 帧环形时间缓冲（1.6s），
+///      渲染时按当前真实可听 `rawAudioSec` 精确对齐读取，彻底消除 AVPlayer / CoreAudio / AirPods 预缓冲导致的视觉抢拍。
+/// - Apple Music DRM 系统音源 / 离线演示：严格对齐纯音频时钟 `rawAudioSec`（不受 +100ms 歌词提前量与用户偏移影响），
+///   优先读取 `MPMediaItem.beatsPerMinute`，缺失时按歌词节奏估算曲速并锚定首句起唱相位。
 final class AudioBeatAnalyzer: @unchecked Sendable {
     static let shared = AudioBeatAnalyzer()
 
@@ -20,6 +23,15 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         static let zero = Bands(bass: 0, mid: 0, hi: 0, isLive: false)
     }
 
+    private struct TimedFrame {
+        var mediaTimeSec: Double = -.infinity
+        var bass: Float = 0
+        var mid: Float = 0
+        var hi: Float = 0
+    }
+
+    private static let ringCapacity = 160 // 160 × 10ms = 1.60 秒前瞻时间缓冲，完整覆盖本地/蓝牙音频管线延迟
+
     private struct LiveState {
         var bass: Float = 0
         var mid: Float = 0
@@ -28,6 +40,32 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         var activeGeneration: UInt64 = 0
         var externalBPM: Double = 0
         var estimatedLyricBPM: Double = 0
+        var beatPhaseAnchorSec: Double = 0
+
+        // 零分配固定容量时间戳环形缓冲（音频线程写、渲染线程按 rawAudioSec 精准查表）
+        var ring: [TimedFrame] = Array(repeating: TimedFrame(), count: AudioBeatAnalyzer.ringCapacity)
+        var ringWriteIndex: Int = 0
+        var ringCount: Int = 0
+        var lastPushedMediaTimeSec: Double = -.infinity
+
+        mutating func resetRing() {
+            ringWriteIndex = 0
+            ringCount = 0
+            lastPushedMediaTimeSec = -.infinity
+        }
+
+        mutating func appendTimedFrame(mediaTimeSec: Double, bass: Float, mid: Float, hi: Float) {
+            if lastPushedMediaTimeSec.isFinite && mediaTimeSec + 0.08 < lastPushedMediaTimeSec {
+                // 用户拖动/跳转回退：清空旧未来缓冲，防止残留旧鼓点串入
+                resetRing()
+            }
+            ring[ringWriteIndex] = TimedFrame(mediaTimeSec: mediaTimeSec, bass: bass, mid: mid, hi: hi)
+            ringWriteIndex = (ringWriteIndex + 1) % AudioBeatAnalyzer.ringCapacity
+            if ringCount < AudioBeatAnalyzer.ringCapacity {
+                ringCount += 1
+            }
+            lastPushedMediaTimeSec = mediaTimeSec
+        }
     }
 
     private let stateLock = OSAllocatedUnfairLock(initialState: LiveState())
@@ -45,6 +83,7 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
             st.mid = 0
             st.hi = 0
             st.updatedAtSec = -.infinity
+            st.resetRing()
         }
     }
 
@@ -56,12 +95,19 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         }
     }
 
-    /// 写入由当前已同步歌词估算的曲速（仅在无音频 PCM Tap 且无曲目 BPM 元数据时生效）
-    func setEstimatedLyricBPM(_ bpm: Double) {
-        let sanitized = (bpm.isFinite && bpm >= 60.0 && bpm <= 160.0) ? bpm : 0
+    /// 写入由当前已同步歌词估算的曲速与首句起唱相位锚点（仅在无音频 PCM Tap 时生效）
+    func setEstimatedLyricTiming(bpm: Double, phaseAnchorSec: Double = 0) {
+        let sanitizedBpm = (bpm.isFinite && bpm >= 60.0 && bpm <= 160.0) ? bpm : 0
+        let sanitizedAnchor = (phaseAnchorSec.isFinite && phaseAnchorSec >= 0) ? phaseAnchorSec : 0
         stateLock.withLock { st in
-            st.estimatedLyricBPM = sanitized
+            st.estimatedLyricBPM = sanitizedBpm
+            st.beatPhaseAnchorSec = sanitizedAnchor
         }
+    }
+
+    /// 兼容旧接口：仅更新歌词估算曲速
+    func setEstimatedLyricBPM(_ bpm: Double) {
+        setEstimatedLyricTiming(bpm: bpm, phaseAnchorSec: 0)
     }
 
     /// 将任意曲速折叠至视觉舒适的底鼓律动区间 [72 .. 138] BPM（超快曲目自动半拍呼吸，避免频闪）
@@ -73,7 +119,7 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         return max(72.0, min(138.0, bpm))
     }
 
-    /// 从已解析歌词的字词密度/句间距确定性估算曲速（零网络、零随机，抒情慢歌偏缓、动感快歌偏 brisk）
+    /// 从已解析歌词的字词密度/句间距确定性估算曲速（零网络、零随机，抒情慢歌偏缓、动感快歌偏快）
     static func estimateBPMFromLyrics(_ lines: [MetalLyricLine]) -> Double {
         guard lines.count >= 3 else { return 0 }
 
@@ -121,6 +167,7 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
             st.mid = 0
             st.hi = 0
             st.updatedAtSec = -.infinity
+            st.resetRing()
             return st.activeGeneration
         }
 
@@ -166,10 +213,20 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         }
     }
 
-    fileprivate func pushLiveSample(generation: UInt64, bass: Float, mid: Float, hi: Float, nowSec: Double) {
+    /// 写入带精准媒体时间戳的 10ms 低频帧（内部与自动化测试共用）
+    func pushTimedLiveFrame(
+        generation: UInt64,
+        mediaTimeSec: Double?,
+        bass: Float,
+        mid: Float,
+        hi: Float,
+        nowSec: Double
+    ) {
         stateLock.withLock { st in
             guard st.activeGeneration == generation else { return }
-            // 短窗口峰值保持衰减：防止 4096-frame 大缓冲内的短暂底鼓瞬态在下一渲染帧读取前被静默尾部覆盖
+            if let mt = mediaTimeSec, mt.isFinite, mt >= 0 {
+                st.appendTimedFrame(mediaTimeSec: mt, bass: bass, mid: mid, hi: hi)
+            }
             let dt = st.updatedAtSec.isFinite ? max(0.0, min(0.5, nowSec - st.updatedAtSec)) : 0.5
             let heldBass = st.bass * Float(exp(-8.5 * dt))
             st.bass = max(heldBass, bass)
@@ -179,22 +236,88 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         }
     }
 
+    /// 供自动化测试获取当前有效会话代次以注入带时间戳的实时音频帧
+    func debugActiveGeneration() -> UInt64 {
+        stateLock.withLock { $0.activeGeneration }
+    }
+
     /// 每帧在渲染线程调用（零分配、纳秒级锁读取），返回平滑后的三频段 [0..1] 能量
+    /// - `playbackTimeSec`：必须传入纯音频时钟 `rawAudioSec`（不含 +0.10s 歌词提前量与用户偏移）
     func sampleFrame(
         dtSec: Double,
         timeSec: Double,
         playbackTimeSec: Double? = nil,
         sectionEnergy: Double = 1.0,
-        isPlaying: Bool
+        isPlaying: Bool,
+        nowPerfSec: Double = CACurrentMediaTime()
     ) -> Bands {
-        let now = CACurrentMediaTime()
-        let live = stateLock.withLock { st -> (bass: Float, mid: Float, hi: Float, active: Bool, bpm: Double) in
-            let age = now - st.updatedAtSec
-            let fresh = age < 0.45
-            let decayedBass = fresh ? (st.bass * Float(exp(-6.5 * max(0.0, age)))) : 0
+        let live = stateLock.withLock { st -> (bass: Float, mid: Float, hi: Float, active: Bool, bpm: Double, phaseAnchor: Double) in
+            let age = nowPerfSec - st.updatedAtSec
+            let fresh = age < 0.75
             let chosenRawBpm = st.externalBPM > 0 ? st.externalBPM : st.estimatedLyricBPM
             let visualBpm = Self.normalizedVisualBPM(chosenRawBpm)
-            return (decayedBass, st.mid, st.hi, fresh, visualBpm)
+            let phaseAnchor = st.beatPhaseAnchorSec
+
+            guard fresh else {
+                return (0, 0, 0, false, visualBpm, phaseAnchor)
+            }
+
+            // 优先使用 CMTimeRange 媒体时间戳环形缓冲与当前可听 rawAudioSec 精确对齐（彻底抵消 AVPlayer/AirPods 预缓冲抢拍）
+            if st.ringCount > 0, let rawSec = playbackTimeSec, rawSec.isFinite, rawSec >= 0 {
+                // 补偿约 18ms 视觉平滑器起拍延迟，让四角亮起峰值精准落在人耳听到底鼓的瞬间
+                let queryTime = rawSec + 0.018
+                var earliest = Double.infinity
+                var latest = -Double.infinity
+                var hasWindowHit = false
+                var windowBass: Float = 0
+                var windowMid: Float = 0
+                var windowHi: Float = 0
+                var nearestDist = Double.infinity
+                var nearestFrame = TimedFrame()
+
+                for i in 0..<st.ringCount {
+                    let f = st.ring[i]
+                    guard f.mediaTimeSec.isFinite else { continue }
+                    if f.mediaTimeSec < earliest { earliest = f.mediaTimeSec }
+                    if f.mediaTimeSec > latest { latest = f.mediaTimeSec }
+
+                    let diff = f.mediaTimeSec - queryTime
+                    if diff >= -0.032 && diff <= 0.018 {
+                        if !hasWindowHit || f.bass >= windowBass {
+                            windowBass = f.bass
+                            windowMid = f.mid
+                            windowHi = f.hi
+                            hasWindowHit = true
+                        }
+                    }
+                    let absDiff = abs(diff)
+                    if absDiff < nearestDist {
+                        nearestDist = absDiff
+                        nearestFrame = f
+                    }
+                }
+
+                if hasWindowHit {
+                    return (windowBass, windowMid, windowHi, true, visualBpm, phaseAnchor)
+                }
+                if queryTime < earliest - 0.04 {
+                    // Tap 正在解码未来预缓冲帧，当前听觉时刻尚未到达该批鼓点 -> 静候对齐，绝不提前抢闪
+                    return (0, 0, 0, true, visualBpm, phaseAnchor)
+                }
+                if nearestDist <= 0.10 {
+                    let decay = Float(exp(-7.5 * nearestDist))
+                    return (nearestFrame.bass * decay, nearestFrame.mid, nearestFrame.hi, true, visualBpm, phaseAnchor)
+                }
+                // 超出环形缓冲尾部说明刚发生大幅跳转或流尚未恢复，按新鲜度平滑衰减
+                if age < 0.25 {
+                    let decayed = st.bass * Float(exp(-8.0 * max(0.0, age)))
+                    return (decayed, st.mid, st.hi, true, visualBpm, phaseAnchor)
+                }
+                return (0, 0, 0, true, visualBpm, phaseAnchor)
+            }
+
+            let decayedBass = st.bass * Float(exp(-6.5 * max(0.0, age)))
+            return (decayedBass, st.mid, st.hi, true, visualBpm, phaseAnchor)
         }
 
         let targetBass: Float
@@ -213,12 +336,13 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
             targetHi = live.hi
             isLiveNow = true
         } else {
-            // 系统 Apple Music DRM 音源 / 离线演示：采用节拍感低频底鼓脉冲模型（同步歌曲时钟与曲速）
+            // 系统 Apple Music DRM 音源 / 离线演示：采用纯音频时钟 rawAudioSec + 首句起唱相位锚点的四拍低频律动
             let beatClock = (playbackTimeSec?.isFinite == true) ? (playbackTimeSec ?? timeSec) : timeSec
             let lfo = Self.computeAppleFallbackLFO(
                 timeSec: beatClock,
                 bpm: live.bpm,
-                sectionEnergy: sectionEnergy
+                sectionEnergy: sectionEnergy,
+                phaseAnchorSec: live.phaseAnchor
             )
             targetBass = lfo.bass
             targetMid = lfo.mid
@@ -249,22 +373,25 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
     }
 
     /// 系统联动 / 无 PCM 权限场景的节拍低频底鼓脉冲模型：
-    /// 使用真实 4 拍小节强弱重音 + 快起指数回落底鼓包络，彻底替代原先 5.15 秒慢正弦漂移（视觉无感）
+    /// 严格基于纯音频时钟（不含歌词提前量与用户偏移），并按首句起唱相位对齐小节呼吸
     static func computeAppleFallbackLFO(
         timeSec t: Double,
         bassAmount: Double = 0.72,
         bpm: Double = 104.0,
-        sectionEnergy: Double = 1.0
+        sectionEnergy: Double = 1.0,
+        phaseAnchorSec: Double = 0.0
     ) -> Bands {
         let safeT = t.isFinite ? max(0.0, t) : 0.0
         let effBPM = normalizedVisualBPM(bpm)
         let energy = max(0.35, min(1.05, sectionEnergy.isFinite ? sectionEnergy : 1.0))
 
-        let beatPos = safeT * (effBPM / 60.0)
-        let beatIndex = Int(floor(beatPos)) & 3
+        let anchor = (phaseAnchorSec.isFinite && phaseAnchorSec > 0) ? phaseAnchorSec : 0.0
+        let beatPos = (safeT - anchor) * (effBPM / 60.0)
+        let floored = Int(floor(beatPos))
+        let beatIndex = ((floored % 4) + 4) % 4
         let phase = beatPos - floor(beatPos)
 
-        // 真实底鼓包络：前 8% 快速顺滑起拍，随后指数回落留出拍间呼吸暗谷
+        // 真实底鼓包络：前 8.5% 快速顺滑起拍，随后指数回落留出拍间呼吸暗谷
         let attackT = max(0.0, min(1.0, phase / 0.085))
         let attack = attackT * attackT * (3.0 - 2.0 * attackT)
         let decay = exp(-max(0.0, phase - 0.065) * 4.9)
@@ -278,7 +405,6 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         let bassFloor = 0.03 * energy
         let lfoBass = bassFloor + (bassAmount - 0.03) * kickEnv * barAccent * phraseWave * energy
 
-        // 伴随的轻柔中高频氛围余波（不干扰纯低频主脉动）
         let sMid = 0.5 * (sin(beatPos * 1.5707963268 + 0.6) + 1.0)
         let lfoMid = (0.08 + 0.28 * pow(sMid, 1.4)) * energy
         let sHi = 0.5 * (sin(beatPos * 3.1415926536 + 1.2) + 1.0)
@@ -293,7 +419,7 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
     }
 }
 
-// MARK: - 可单测零分配 6 阶巴特沃斯低频底鼓隔离与人声抑制 DSP 核心（全采样率 44.1 / 48 / 96 / 192 kHz 恒定 32–102Hz 截止）
+// MARK: - 可单测零分配 6 阶零振铃底鼓隔离 + 低男声谐波抑噪 + 持续低音衰减 DSP 核心
 
 /// 双精度 Direct Form II Transposed 二阶 IIR 滤波器（在 96/192kHz 高采样率低截止频点下保持 53-bit 绝对数值稳定）
 private struct BiquadSection {
@@ -351,7 +477,7 @@ private struct BiquadSection {
 }
 
 final class AudioSpectrumBeatExtractor {
-    /// 支持 44.1 / 48 / 96 / 192 kHz 全采样率：6 阶 36dB/oct 陡峭分频彻底切开 32–102Hz 底鼓与 165Hz+ 男女主唱人声
+    /// 支持 44.1 / 48 / 96 / 192 kHz 全采样率：32–78Hz 6 阶零振铃底鼓核心 + 130–2800Hz 人声谐波抑噪
     var sampleRate: Double {
         didSet {
             let clamped = (sampleRate.isFinite && sampleRate >= 8000.0) ? sampleRate : 44100.0
@@ -363,18 +489,19 @@ final class AudioSpectrumBeatExtractor {
 
     private var configuredSampleRate: Double = 0
 
-    // 低频底鼓支路：2 阶 32Hz 高通（去直流/次声）+ 6 阶 102Hz 巴特沃斯低通（36dB/oct 砖墙阻断人声基频）
+    // 低频底鼓支路：2 阶 32Hz 高通（去直流/次声）+ 3 级串联 78Hz 零振铃低通（36dB/oct）
+    // 55–65Hz 真底鼓充分保留；E2(82Hz) -10.4dB、G2(98Hz) -16.3dB、A2(110Hz) -20.9dB、C3(131Hz) -28.6dB
     private var kickHP = BiquadSection()
     private var kickLP1 = BiquadSection()
     private var kickLP2 = BiquadSection()
     private var kickLP3 = BiquadSection()
 
-    // 人声中频参考支路（190–2800Hz）与高频空气感支路（3500Hz+）
+    // 人声谐波/共振峰参考支路（130–2800Hz，完整捕捉 E2/G2/A2 低男声 2/3/4 次谐波与主唱人声）
     private var vocalHP = BiquadSection()
     private var vocalLP = BiquadSection()
     private var hiHP = BiquadSection()
 
-    // ~10ms 能量帧累积器（与采样率解耦，确保 44.1/48/96kHz 拥有完全一致的时间包络响应）
+    // 固定 10ms 能量帧累积器（与采样率解耦）
     private var frameHopSamples: Int = 441
     private var accSamples: Int = 0
     private var accKickSq: Double = 0
@@ -383,7 +510,7 @@ final class AudioSpectrumBeatExtractor {
 
     private var fastKickEnv: Float = 0
     private var slowKickFloor: Float = 0.04
-    private var prevKickNorm: Float = 0
+    private var fastVocalEnv: Float = 0
     private var latestBands: AudioBeatAnalyzer.Bands = .zero
 
     init(sampleRate: Double = 44100.0) {
@@ -396,14 +523,11 @@ final class AudioSpectrumBeatExtractor {
         frameHopSamples = max(128, Int(round(sr * 0.010))) // 固定 10ms 分析窗
 
         let butterQ2 = 0.7071067811865476
-        // 3 级串联二阶零振铃低通（fc=98Hz，36dB/oct 滚降，零谐振尖峰，彻底消除人声爆破音与突变步进振铃）：
-        // 65Hz 底鼓通过率 ~89% (-1.0dB)，165Hz 低男声衰减 -28.5dB，220Hz 人声衰减 -42dB
         kickHP = BiquadSection.highPass(sampleRate: sr, cutoffHz: 32.0, q: butterQ2)
-        kickLP1 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 98.0, q: butterQ2)
-        kickLP2 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 98.0, q: butterQ2)
-        kickLP3 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 98.0, q: butterQ2)
+        kickLP1 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 78.0, q: butterQ2)
+        kickLP2 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 78.0, q: butterQ2)
+        kickLP3 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 78.0, q: butterQ2)
 
-        // 人声全频段参考（130–2800Hz，完整覆盖低沉男声基频至女声泛音）
         vocalHP = BiquadSection.highPass(sampleRate: sr, cutoffHz: 130.0, q: butterQ2)
         vocalLP = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 2800.0, q: butterQ2)
         hiHP = BiquadSection.highPass(sampleRate: sr, cutoffHz: 3500.0, q: butterQ2)
@@ -428,18 +552,26 @@ final class AudioSpectrumBeatExtractor {
         accHiSq = 0
         fastKickEnv = 0
         slowKickFloor = 0.04
-        prevKickNorm = 0
+        fastVocalEnv = 0
         latestBands = .zero
     }
 
-    /// 零分配处理连续单声道采样流，在回调窗口内保留最高清的底鼓瞬态峰值
-    func processMonoSamples(_ samples: UnsafePointer<Float>, count: Int) -> AudioBeatAnalyzer.Bands {
+    /// 零分配处理连续单声道采样流；每完成一个 10ms 帧即通过 `onFrame` 回传精准媒体时间戳与频段能量
+    @discardableResult
+    func processMonoSamples(
+        _ samples: UnsafePointer<Float>,
+        count: Int,
+        startMediaTimeSec: Double? = nil,
+        onFrame: ((Double?, AudioBeatAnalyzer.Bands) -> Void)? = nil
+    ) -> AudioBeatAnalyzer.Bands {
         guard count > 0 else { return latestBands }
 
         var producedFrame = false
         var best = AudioBeatAnalyzer.Bands.zero
         let hop = frameHopSamples
         let chunkDecay: Float = expf(-0.010 / 0.045)
+        let invSr = 1.0 / max(8000.0, configuredSampleRate)
+        let validStartTime = (startMediaTimeSec?.isFinite == true && (startMediaTimeSec ?? -1) >= 0) ? startMediaTimeSec : nil
 
         for i in 0..<count {
             let x = Double(samples[i])
@@ -465,6 +597,12 @@ final class AudioSpectrumBeatExtractor {
                 accVocalSq = 0
                 accHiSq = 0
                 latestBands = frameBands
+
+                if let onFrame {
+                    let frameTime = validStartTime.map { $0 + Double(i + 1) * invSr }
+                    onFrame(frameTime, frameBands)
+                }
+
                 if !producedFrame {
                     best = frameBands
                     producedFrame = true
@@ -482,7 +620,7 @@ final class AudioSpectrumBeatExtractor {
         return latestBands
     }
 
-    /// 供自动化测试直接注入 Float 数组验证 48kHz / 96kHz 低频底鼓识别与纯人声抑制效果
+    /// 供自动化测试直接注入 Float 数组验证低频底鼓识别、低音男声（E2/G2/A2）抑制与持续贝斯衰减
     func processMonoArray(_ samples: [Float]) -> AudioBeatAnalyzer.Bands {
         samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return .zero }
@@ -500,37 +638,56 @@ final class AudioSpectrumBeatExtractor {
         let vocalDb = Float(20.0 * log10(max(1e-7, vocalRms)))
         let hiDb = Float(20.0 * log10(max(1e-7, hiRms)))
 
-        // 归一化对数响度（正弦 RMS 相比峰值低 3dB：-10dBFS 峰值 ≈ -13dB RMS）
-        let kickNorm = max(0.0, min(1.0, (kickDb + 42.0) / 32.0))
+        // 78Hz 低通对 55–65Hz 真底鼓存在约 3~5dB 过渡衰减，这里加回 +3dB 标定补偿，保证真底鼓满动态
+        let kickNorm = max(0.0, min(1.0, (kickDb + 45.0) / 32.0))
         let rawMid = max(0.0, min(1.0, (vocalDb + 46.0) / 36.0))
         let rawHi = max(0.0, min(1.0, (hiDb + 52.0) / 40.0))
 
-        // 人声主导抑制门限：纯人声/清唱/低沉男声时 32–102Hz 经 36dB/oct 衰减后远低于人声带（relDb < -18dB）
+        // 1) 谐波/人声主导抑制门限：
+        //    E2(82Hz)/G2(98Hz)/A2(110Hz) 低男声因 78Hz 36dB/oct 陡降且 2/3/4 次谐波全落入 130–2800Hz，
+        //    relDb 通常低于 -8.5dB ~ -20dB；真实 55–65Hz 底鼓冲击时 relDb 显著跃升至 -4dB 以上。
         let relDb = kickDb - vocalDb
-        let gateT = max(0.0, min(1.0, (relDb - (-17.0)) / 12.0))
+        let gateT = max(0.0, min(1.0, (relDb - (-12.5)) / 10.0))
         let gateSmooth = gateT * gateT * (3.0 - 2.0 * gateT)
-        let vocalGate: Float = 0.02 + 0.98 * gateSmooth
+        let vocalGate: Float = 0.01 + 0.99 * gateSmooth
 
-        // 固定 10ms 步长的快/慢低频包络跟踪器（18ms 抗爆破音迅捷起拍、65ms 利落收尾）
+        // 2) 固定 10ms 步长的快/慢低频包络与人声同步起音跟踪
         let dtSec: Float = 0.010
-        let prevFast = fastKickEnv
-        let fastAlpha = 1.0 - expf(-dtSec / (kickNorm > fastKickEnv ? 0.018 : 0.065))
+        let prevFastKick = fastKickEnv
+        let prevFastVocal = fastVocalEnv
+
+        let fastAlpha = 1.0 - expf(-dtSec / (kickNorm > fastKickEnv ? 0.018 : 0.062))
         fastKickEnv += (kickNorm - fastKickEnv) * fastAlpha
 
-        let slowAlpha = 1.0 - expf(-dtSec / (kickNorm > slowKickFloor ? 0.42 : 0.22))
+        // 上升时间常数收紧至 115ms：任何持续长音（低男声长音、持续贝斯独奏）在 ~200–350ms 内迅速融入基底归零，
+        // 同时 40–90ms 的真实底鼓敲击仍保持大幅瞬态差值
+        let slowAlpha = 1.0 - expf(-dtSec / (kickNorm > slowKickFloor ? 0.115 : 0.24))
         slowKickFloor += (kickNorm - slowKickFloor) * slowAlpha
 
-        let excess = max(0.0, fastKickEnv - slowKickFloor * 0.78)
-        // 用滤波后快包络的斜率提取鼓点起音，天然滤除 <10ms 的人声爆破音与相位拼接毛刺
-        let riseDelta = max(0.0, fastKickEnv - prevFast)
-        prevKickNorm = kickNorm
+        let vocalAlpha = 1.0 - expf(-dtSec / (rawMid > fastVocalEnv ? 0.020 : 0.070))
+        fastVocalEnv += (rawMid - fastVocalEnv) * vocalAlpha
 
-        let excessPunch = powf(min(1.0, excess * 2.50), 0.85)
-        let attackPunch = powf(min(1.0, riseDelta * 4.20), 0.82)
+        let kickRise = max(0.0, fastKickEnv - prevFastKick)
+        let vocalRise = max(0.0, fastVocalEnv - prevFastVocal)
 
-        // 绝大部分驱动力来自真实 32–102Hz 鼓点瞬态（excess + rise），仅保留 16% 温和低频余韵
-        let rawPulse = fastKickEnv * 0.16 + excessPunch * 0.60 + attackPunch * 0.48
-        let bass = max(0.0, min(0.95, vocalGate * rawPulse))
+        // 3) 谐波同起抑制：若中频人声谐波与低频同步跃起且低频并不占优（relDb < -4.5dB），判定为低男声起唱而非底鼓
+        let coOnsetDamping: Float
+        if relDb < -4.5 && vocalRise > kickRise * 0.45 && vocalRise > 0.015 {
+            coOnsetDamping = 0.22
+        } else {
+            coOnsetDamping = 1.0
+        }
+
+        // 4) 纯瞬态驱动：基底乘数 >= 1.03 + 0.012 死区，并对 10ms 窗在 70–100Hz 产生的微弱 RMS 拍频涟漪加 0.018 斜率死区，
+        //    确保任何持续低音/长音稳态下彻底归零，只有真正敲击瞬态才点亮四角
+        let excess = max(0.0, fastKickEnv - slowKickFloor * 1.03 - 0.012)
+        let cleanRise = max(0.0, kickRise - 0.018)
+        let transientGate = min(1.0, (excess * 4.8) + (cleanRise * 8.5))
+        let excessPunch = powf(min(1.0, excess * 3.35), 0.85)
+        let attackPunch = powf(min(1.0, cleanRise * 4.90), 0.82)
+
+        let rawPulse = (fastKickEnv * 0.10 * transientGate) + excessPunch * 0.62 + attackPunch * 0.50
+        let bass = max(0.0, min(0.95, vocalGate * coOnsetDamping * rawPulse))
 
         return AudioBeatAnalyzer.Bands(
             bass: bass,
@@ -555,7 +712,11 @@ private final class AudioTapDSPContext {
         self.generation = generation
     }
 
-    func analyze(bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
+    func analyze(
+        bufferList: UnsafeMutablePointer<AudioBufferList>,
+        frameCount: Int,
+        startMediaTimeSec: Double?
+    ) {
         guard frameCount > 0 else { return }
         let abl = UnsafeMutableAudioBufferListPointer(bufferList)
         guard !abl.isEmpty else { return }
@@ -597,18 +758,34 @@ private final class AudioTapDSPContext {
         }
 
         guard actualFrames > 0 else { return }
-        let bands = monoScratch.withUnsafeBufferPointer { buf -> AudioBeatAnalyzer.Bands in
+        let nowPerf = CACurrentMediaTime()
+        let analyzerRef = analyzer
+        let gen = generation
+        var pushedAnyFrame = false
+        let fallbackBands = monoScratch.withUnsafeBufferPointer { buf -> AudioBeatAnalyzer.Bands in
             guard let base = buf.baseAddress else { return .zero }
-            return extractor.processMonoSamples(base, count: actualFrames)
+            return extractor.processMonoSamples(base, count: actualFrames, startMediaTimeSec: startMediaTimeSec) { frameTime, frameBands in
+                pushedAnyFrame = true
+                analyzerRef.pushTimedLiveFrame(
+                    generation: gen,
+                    mediaTimeSec: frameTime,
+                    bass: frameBands.bass,
+                    mid: frameBands.mid,
+                    hi: frameBands.hi,
+                    nowSec: nowPerf
+                )
+            }
         }
-
-        analyzer.pushLiveSample(
-            generation: generation,
-            bass: bands.bass,
-            mid: bands.mid,
-            hi: bands.hi,
-            nowSec: CACurrentMediaTime()
-        )
+        if !pushedAnyFrame {
+            analyzerRef.pushTimedLiveFrame(
+                generation: gen,
+                mediaTimeSec: startMediaTimeSec,
+                bass: fallbackBands.bass,
+                mid: fallbackBands.mid,
+                hi: fallbackBands.hi,
+                nowSec: nowPerf
+            )
+        }
     }
 }
 
@@ -665,7 +842,12 @@ private func audioTapProcess(
     guard status == noErr else { return }
     let frames = Int(numberFramesOut.pointee)
     guard frames > 0 else { return }
+    let startMediaSec: Double? = {
+        guard timeRange.start.isValid, !timeRange.start.isIndefinite else { return nil }
+        let sec = timeRange.start.seconds
+        return (sec.isFinite && sec >= 0) ? sec : nil
+    }()
     let storage = MTAudioProcessingTapGetStorage(tap)
     let ctx = Unmanaged<AudioTapDSPContext>.fromOpaque(storage).takeUnretainedValue()
-    ctx.analyze(bufferList: bufferListInOut, frameCount: frames)
+    ctx.analyze(bufferList: bufferListInOut, frameCount: frames, startMediaTimeSec: startMediaSec)
 }

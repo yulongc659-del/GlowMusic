@@ -17,6 +17,8 @@ actor ArtworkCacheActor {
     private struct CachedImageEntry {
         let image: UIImage
         let byteCost: Int
+        let pixelMaxSide: Int
+        let isFullSourceResolution: Bool
         var lastAccessTick: UInt64
     }
 
@@ -39,7 +41,7 @@ actor ArtworkCacheActor {
     private var imageCache: [String: CachedImageEntry] = [:]
     private var paletteCache: [String: CachedPaletteEntry] = [:]
     private var dataUrlCache: [String: CachedDataUrlEntry] = [:]
-    private var inflightLoads: [String: Task<(UIImage?, AlbumPalette), Never>] = [:]
+    private var inflightLoads: [String: Task<(UIImage?, AlbumPalette, Bool), Never>] = [:]
     private var memoryWarningObserver: NSObjectProtocol?
 
     init(
@@ -75,8 +77,11 @@ actor ArtworkCacheActor {
         (imageCache.count, currentImageCostBytes, paletteCache.count, dataUrlCache.count)
     }
 
-    func cachedImage(for key: String) -> UIImage? {
+    func cachedImage(for key: String, minPixelSize: Int = 0) -> UIImage? {
         guard var entry = imageCache[key] else { return nil }
+        if minPixelSize > 0 && !entry.isFullSourceResolution && entry.pixelMaxSide < minPixelSize {
+            return nil
+        }
         accessTick &+= 1
         entry.lastAccessTick = accessTick
         imageCache[key] = entry
@@ -91,13 +96,36 @@ actor ArtworkCacheActor {
         return entry.palette
     }
 
-    private func storeImage(_ image: UIImage, for key: String) {
-        let cost = Self.decodedByteCost(of: image)
-        if let existing = imageCache[key] {
+    private func storeImage(_ image: UIImage, for key: String, isFullSourceResolution: Bool = false) {
+        let newMaxSide = Self.imagePixelMaxSide(of: image)
+        if var existing = imageCache[key] {
+            // 严禁列表小图（320px）反向覆盖播放页大图（640/800px）；允许大图升级替换小图
+            if newMaxSide < existing.pixelMaxSide {
+                accessTick &+= 1
+                existing.lastAccessTick = accessTick
+                imageCache[key] = existing
+                return
+            }
+            if newMaxSide == existing.pixelMaxSide && existing.isFullSourceResolution && !isFullSourceResolution {
+                accessTick &+= 1
+                existing.lastAccessTick = accessTick
+                imageCache[key] = existing
+                return
+            }
             currentImageCostBytes = max(0, currentImageCostBytes - existing.byteCost)
+            if newMaxSide > existing.pixelMaxSide {
+                dataUrlCache.removeValue(forKey: key)
+            }
         }
+        let cost = Self.decodedByteCost(of: image)
         accessTick &+= 1
-        imageCache[key] = CachedImageEntry(image: image, byteCost: cost, lastAccessTick: accessTick)
+        imageCache[key] = CachedImageEntry(
+            image: image,
+            byteCost: cost,
+            pixelMaxSide: newMaxSide,
+            isFullSourceResolution: isFullSourceResolution,
+            lastAccessTick: accessTick
+        )
         currentImageCostBytes += cost
         evictImagesIfNeeded(keepingKey: key)
     }
@@ -160,22 +188,46 @@ actor ArtworkCacheActor {
         return w * h * 4
     }
 
-    /// 使用 ImageIO 在解码前直接下采样，防止 3000×3000 原图产生 36MiB 瞬时像素峰值 (F19)
-    nonisolated static func decodeDownsampledImage(data: Data, maxPixelSize: Int = 640) -> UIImage? {
+    nonisolated static func imagePixelMaxSide(of image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, max(cg.width, cg.height))
+        }
+        let w = Int((image.size.width * image.scale).rounded())
+        let h = Int((image.size.height * image.scale).rounded())
+        return max(1, max(w, h))
+    }
+
+    /// 使用 ImageIO 在解码前直接下采样，同时返回是否已达到原图满分辨率（避免小原图反复触发高清重解） (F19)
+    nonisolated static func decodeDownsampledImageWithMeta(data: Data, maxPixelSize: Int = 640) -> (image: UIImage, isFullSource: Bool)? {
         let cfData = data as CFData
         let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        let clampedLimit = max(64, maxPixelSize)
         if let source = CGImageSourceCreateWithData(cfData, sourceOpts as CFDictionary) {
+            var sourceMaxSide: Int = 0
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                let pw = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+                let ph = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+                sourceMaxSide = max(pw, ph)
+            }
             let thumbOpts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+                kCGImageSourceThumbnailMaxPixelSize: clampedLimit,
             ]
             if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
-                return UIImage(cgImage: cgImage)
+                let img = UIImage(cgImage: cgImage)
+                let decodedMax = max(cgImage.width, cgImage.height)
+                let isFull = (sourceMaxSide > 0) ? (decodedMax >= sourceMaxSide) : (decodedMax < clampedLimit)
+                return (img, isFull)
             }
         }
-        return UIImage(data: data)
+        guard let fallback = UIImage(data: data) else { return nil }
+        return (fallback, true)
+    }
+
+    nonisolated static func decodeDownsampledImage(data: Data, maxPixelSize: Int = 640) -> UIImage? {
+        decodeDownsampledImageWithMeta(data: data, maxPixelSize: maxPixelSize)?.image
     }
 
     func loadArtwork(
@@ -189,7 +241,7 @@ actor ArtworkCacheActor {
             return (nil, nil, .defaultDarkVelvet)
         }
 
-        if let img = cachedImage(for: trimmed), let pal = cachedPalette(for: trimmed) {
+        if let img = cachedImage(for: trimmed, minPixelSize: maxPixelSize), let pal = cachedPalette(for: trimmed) {
             let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
             return (img, dataUrl, pal)
         }
@@ -197,7 +249,7 @@ actor ArtworkCacheActor {
         if trimmed.hasPrefix("demo://") {
             let img = Self.renderDemoArtwork(scheme: trimmed)
             let pal = Self.extractPalette(from: img)
-            storeImage(img, for: trimmed)
+            storeImage(img, for: trimmed, isFullSourceResolution: true)
             storePalette(pal, for: trimmed)
             let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
             return (img, dataUrl, pal)
@@ -207,12 +259,12 @@ actor ArtworkCacheActor {
            let commaIdx = trimmed.firstIndex(of: ",") {
             let b64 = String(trimmed[trimmed.index(after: commaIdx)...])
             if let data = Data(base64Encoded: b64),
-               let img = Self.decodeDownsampledImage(data: data, maxPixelSize: maxPixelSize) {
-                let pal = Self.extractPalette(from: img)
-                storeImage(img, for: trimmed)
+               let decoded = Self.decodeDownsampledImageWithMeta(data: data, maxPixelSize: maxPixelSize) {
+                let pal = Self.extractPalette(from: decoded.image)
+                storeImage(decoded.image, for: trimmed, isFullSourceResolution: decoded.isFullSource)
                 storePalette(pal, for: trimmed)
                 if includeDataUrl { storeDataUrl(trimmed, for: trimmed) }
-                return (img, includeDataUrl ? trimmed : nil, pal)
+                return (decoded.image, includeDataUrl ? trimmed : nil, pal)
             }
         }
 
@@ -220,12 +272,12 @@ actor ArtworkCacheActor {
         if trimmed.hasPrefix("local-art://"),
            let fileURL = Self.resolveLocalArtworkURL(for: trimmed, in: cacheDirectory),
            let data = try? Data(contentsOf: fileURL),
-           let img = Self.decodeDownsampledImage(data: data, maxPixelSize: maxPixelSize) {
-            let pal = Self.extractPalette(from: img)
-            storeImage(img, for: trimmed)
+           let decoded = Self.decodeDownsampledImageWithMeta(data: data, maxPixelSize: maxPixelSize) {
+            let pal = Self.extractPalette(from: decoded.image)
+            storeImage(decoded.image, for: trimmed, isFullSourceResolution: decoded.isFullSource)
             storePalette(pal, for: trimmed)
-            let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
-            return (img, dataUrl, pal)
+            let dataUrl = cachedOrEncodedDataUrl(for: decoded.image, key: trimmed, includeDataUrl: includeDataUrl)
+            return (decoded.image, dataUrl, pal)
         }
 
         // 2) 兼容历史旧版绝对 file:// 路径：若旧沙盒 UUID 已失效，自动按文件名重定向到当前沙盒 artwork-cache 目录
@@ -234,12 +286,12 @@ actor ArtworkCacheActor {
             let fallbackURL = Self.resolveLocalArtworkURL(for: trimmed, in: cacheDirectory)
             let data = candidateURL.flatMap { try? Data(contentsOf: $0) }
                 ?? fallbackURL.flatMap { try? Data(contentsOf: $0) }
-            if let data, let img = Self.decodeDownsampledImage(data: data, maxPixelSize: maxPixelSize) {
-                let pal = Self.extractPalette(from: img)
-                storeImage(img, for: trimmed)
+            if let data, let decoded = Self.decodeDownsampledImageWithMeta(data: data, maxPixelSize: maxPixelSize) {
+                let pal = Self.extractPalette(from: decoded.image)
+                storeImage(decoded.image, for: trimmed, isFullSourceResolution: decoded.isFullSource)
                 storePalette(pal, for: trimmed)
-                let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
-                return (img, dataUrl, pal)
+                let dataUrl = cachedOrEncodedDataUrl(for: decoded.image, key: trimmed, includeDataUrl: includeDataUrl)
+                return (decoded.image, dataUrl, pal)
             }
             return (nil, nil, .defaultDarkVelvet)
         }
@@ -260,11 +312,11 @@ actor ArtworkCacheActor {
 
         // 同键并发请求去重：避免同一封面被列表与播放器同时重复拉取与解码 (F19)
         let inflightKey = "\(url.absoluteString)|\(maxPixelSize)"
-        let sharedTask: Task<(UIImage?, AlbumPalette), Never>
+        let sharedTask: Task<(UIImage?, AlbumPalette, Bool), Never>
         if let existing = inflightLoads[inflightKey] {
             sharedTask = existing
         } else {
-            let task = Task<(UIImage?, AlbumPalette), Never> {
+            let task = Task<(UIImage?, AlbumPalette, Bool), Never> {
                 do {
                     var req = URLRequest(url: url, timeoutInterval: 10)
                     req.cachePolicy = .returnCacheDataElseLoad
@@ -276,30 +328,31 @@ actor ArtworkCacheActor {
                     }
                     let (data, resp) = try await URLSession.shared.data(for: req)
                     guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                          let img = Self.decodeDownsampledImage(data: data, maxPixelSize: maxPixelSize) else {
-                        return (nil, .defaultDarkVelvet)
+                          let decoded = Self.decodeDownsampledImageWithMeta(data: data, maxPixelSize: maxPixelSize) else {
+                        return (nil, .defaultDarkVelvet, false)
                     }
-                    let pal = Self.extractPalette(from: img)
-                    return (img, pal)
+                    let pal = Self.extractPalette(from: decoded.image)
+                    return (decoded.image, pal, decoded.isFullSource)
                 } catch {
-                    return (nil, .defaultDarkVelvet)
+                    return (nil, .defaultDarkVelvet, false)
                 }
             }
             inflightLoads[inflightKey] = task
             sharedTask = task
         }
 
-        let (img, pal) = await sharedTask.value
+        let (img, pal, isFullSource) = await sharedTask.value
         if inflightLoads[inflightKey] == sharedTask {
             inflightLoads.removeValue(forKey: inflightKey)
         }
         guard let img else {
             return (nil, nil, .defaultDarkVelvet)
         }
-        storeImage(img, for: trimmed)
+        storeImage(img, for: trimmed, isFullSourceResolution: isFullSource)
         storePalette(pal, for: trimmed)
-        let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
-        return (img, dataUrl, pal)
+        let bestImg = cachedImage(for: trimmed) ?? img
+        let dataUrl = cachedOrEncodedDataUrl(for: bestImg, key: trimmed, includeDataUrl: includeDataUrl)
+        return (bestImg, dataUrl, pal)
     }
 
     nonisolated static func downsampleImageIfNeeded(_ image: UIImage, maxPixelSize: Int = 640) -> UIImage {
@@ -327,14 +380,14 @@ actor ArtworkCacheActor {
         // F19: 系统原生大图先按 640px 上限下采样再缓存，避免 3× 视网膜 / 3000px 原图单张占用 9~36 MiB
         let sized = Self.downsampleImageIfNeeded(image, maxPixelSize: 640)
         let pal = Self.extractPalette(from: sized)
-        storeImage(sized, for: key)
+        storeImage(sized, for: key, isFullSourceResolution: true)
         storePalette(pal, for: key)
         let dataUrl = cachedOrEncodedDataUrl(for: sized, key: key, includeDataUrl: includeDataUrl)
 
         // 将系统 Apple Music 封面落盘缓存，供主页「最近播放」与资料库直接展示高清封面
         let fileUrl = saveImageToDisk(sized, key: key)
         if let fileUrl {
-            storeImage(sized, for: fileUrl)
+            storeImage(sized, for: fileUrl, isFullSourceResolution: true)
             storePalette(pal, for: fileUrl)
             if let dataUrl { storeDataUrl(dataUrl, for: fileUrl) }
         }

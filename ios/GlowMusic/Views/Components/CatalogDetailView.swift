@@ -7,18 +7,20 @@ struct CatalogDetailView: View {
     @Environment(LibraryStore.self) private var library
 
     @State private var detail: CatalogDetail?
-    @State private var isLoading = true
+    @State private var loadedKey: String = ""
+    @State private var isLoading = false
     @State private var errorMessage: String?
 
     var body: some View {
+        let activeDetail = detail ?? player.cachedCatalogDetail(for: card)
         ScrollView {
             VStack(spacing: 20) {
-                headerSection
+                headerSection(activeDetail: activeDetail)
 
-                if isLoading {
+                if isLoading && (activeDetail?.tracks.isEmpty ?? true) {
                     ProgressView("正在加载曲目列表...")
                         .padding(.top, 32)
-                } else if let errorMessage {
+                } else if let errorMessage, (activeDetail?.tracks.isEmpty ?? true) {
                     VStack(spacing: 14) {
                         Image(systemName: "wifi.exclamationmark")
                             .font(.largeTitle)
@@ -28,20 +30,23 @@ struct CatalogDetailView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                         GlassCapsuleActionButton(title: "重新加载", systemImage: "arrow.clockwise") {
-                            Task { await loadDetail() }
+                            Task { await loadDetail(force: true) }
                         }
                     }
                     .padding(.top, 28)
-                } else if let tracks = detail?.tracks, !tracks.isEmpty {
+                } else if let tracks = activeDetail?.tracks, !tracks.isEmpty {
                     LazyVStack(spacing: 2) {
                         ForEach(Array(tracks.enumerated()), id: \.element.canonicalKey) { index, track in
                             trackRow(track: track, index: index, allTracks: tracks)
                         }
                     }
                     .padding(.horizontal, 16)
-                } else {
+                } else if loadedKey == card.compositeKey {
                     Text("该榜单暂未返回曲目")
                         .foregroundStyle(.secondary)
+                        .padding(.top, 32)
+                } else {
+                    ProgressView("正在加载曲目列表...")
                         .padding(.top, 32)
                 }
             }
@@ -49,32 +54,36 @@ struct CatalogDetailView: View {
         }
         .navigationTitle(card.title)
         .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            await loadDetail(force: true)
+        }
         .task(id: card.compositeKey) {
-            await loadDetail()
+            await loadDetail(force: false)
         }
     }
 
-    private var headerSection: some View {
+    private func headerSection(activeDetail: CatalogDetail?) -> some View {
         VStack(spacing: 14) {
             ArtworkImageView(
-                urlString: detail?.artworkUrl.isEmpty == false ? (detail?.artworkUrl ?? card.artworkUrl) : card.artworkUrl,
+                urlString: activeDetail?.artworkUrl.isEmpty == false ? (activeDetail?.artworkUrl ?? card.artworkUrl) : card.artworkUrl,
                 cornerRadius: 18,
-                bridgeBaseURL: player.bridgeBaseURL
+                bridgeBaseURL: player.bridgeBaseURL,
+                maxPixelSize: 640
             )
             .frame(width: 210, height: 210)
             .shadow(color: .black.opacity(0.22), radius: 20, y: 10)
 
             VStack(spacing: 4) {
-                Text(detail?.title.isEmpty == false ? (detail?.title ?? card.title) : card.title)
+                Text(activeDetail?.title.isEmpty == false ? (activeDetail?.title ?? card.title) : card.title)
                     .font(.title2.bold())
                     .multilineTextAlignment(.center)
-                Text(detail?.subtitle.isEmpty == false ? (detail?.subtitle ?? card.subtitle) : card.subtitle)
+                Text(activeDetail?.subtitle.isEmpty == false ? (activeDetail?.subtitle ?? card.subtitle) : card.subtitle)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 24)
 
-            if let tracks = detail?.tracks, !tracks.isEmpty {
+            if let tracks = activeDetail?.tracks, !tracks.isEmpty {
                 GlassEffectContainer(spacing: 14) {
                     HStack(spacing: 14) {
                         GlassCapsuleActionButton(
@@ -152,18 +161,41 @@ struct CatalogDetailView: View {
         .padding(.vertical, 6)
     }
 
-    private func loadDetail() async {
-        isLoading = true
+    private func loadDetail(force: Bool) async {
+        let key = card.compositeKey
+        if !force {
+            if loadedKey == key, let existing = detail, !existing.tracks.isEmpty {
+                return
+            }
+            if let cached = player.cachedCatalogDetail(for: card), !cached.tracks.isEmpty {
+                detail = cached
+                loadedKey = key
+                errorMessage = nil
+                isLoading = false
+                return
+            }
+        }
+        let hadTracks = !(detail?.tracks.isEmpty ?? true)
+        if !hadTracks {
+            isLoading = true
+        }
         errorMessage = nil
         do {
-            detail = try await player.fetchCatalogDetail(
+            let fetched = try await player.fetchCatalogDetail(
                 backend: card.backend,
                 kind: card.kind,
                 id: card.id,
-                title: card.title
+                title: card.title,
+                forceRefresh: force
             )
+            guard !Task.isCancelled else { return }
+            detail = fetched
+            loadedKey = key
         } catch {
-            errorMessage = "无法加载该榜单详情，请检查网络后重试。"
+            guard !Task.isCancelled else { return }
+            if !hadTracks {
+                errorMessage = "无法加载该榜单详情，请检查网络后重试。"
+            }
         }
         isLoading = false
     }

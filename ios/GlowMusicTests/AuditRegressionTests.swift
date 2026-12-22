@@ -1226,6 +1226,176 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertGreaterThan(fastBPM, 112.0)
     }
 
+    func testArtworkCacheUpgradesLowResAndBlocksDowngrade() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-art-upgrade-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        // 构造 1200x1200 高清封面文件
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        let bigImg = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 1200), format: fmt).image { ctx in
+            UIColor.systemOrange.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1200, height: 1200))
+        }
+        let bigUrl = tempDir.appendingPathComponent("cover-hd.jpg")
+        try XCTUnwrap(bigImg.jpegData(compressionQuality: 0.9)).write(to: bigUrl, options: .atomic)
+
+        let cache = ArtworkCacheActor(cacheDirectory: tempDir)
+
+        // 1. 列表先以 320px 加载缩略图
+        let thumb = await cache.loadArtwork(urlString: bigUrl.absoluteString, bridgeBaseURL: "", maxPixelSize: 320)
+        let thumbPx = ArtworkCacheActor.imagePixelMaxSide(of: try XCTUnwrap(thumb.image))
+        XCTAssertLessThanOrEqual(thumbPx, 322)
+
+        // 2. 进入全屏播放器以 640px 请求同一 URL：必须升级为高清大图，绝不能直接返回 320px 模糊缓存
+        let hd = await cache.loadArtwork(urlString: bigUrl.absoluteString, bridgeBaseURL: "", maxPixelSize: 640)
+        let hdPx = ArtworkCacheActor.imagePixelMaxSide(of: try XCTUnwrap(hd.image))
+        XCTAssertGreaterThanOrEqual(hdPx, 600, "播放页请求高清封面时必须升级替换列表 320px 缓存")
+
+        // 3. 回到列表再次以 320px 请求：禁止用小图覆盖已缓存的高清大图
+        _ = await cache.loadArtwork(urlString: bigUrl.absoluteString, bridgeBaseURL: "", maxPixelSize: 320)
+        let cachedAfterListOpt = await cache.cachedImage(for: bigUrl.absoluteString, minPixelSize: 640)
+        let cachedAfterList = try XCTUnwrap(cachedAfterListOpt)
+        XCTAssertGreaterThanOrEqual(ArtworkCacheActor.imagePixelMaxSide(of: cachedAfterList), 600, "列表小图不得降级覆盖已有高清缓存")
+
+        // 4. 原图本身仅 200x200 时应标记为原图满分辨率，后续请求 640px 可直接命中缓存
+        let smallImg = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 200), format: fmt).image { ctx in
+            UIColor.systemCyan.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+        }
+        let smallUrl = tempDir.appendingPathComponent("cover-small.jpg")
+        try XCTUnwrap(smallImg.jpegData(compressionQuality: 0.9)).write(to: smallUrl, options: .atomic)
+        _ = await cache.loadArtwork(urlString: smallUrl.absoluteString, bridgeBaseURL: "", maxPixelSize: 320)
+        let smallHit = await cache.cachedImage(for: smallUrl.absoluteString, minPixelSize: 640)
+        XCTAssertNotNil(smallHit, "本身小于阈值的原图应视为满分辨率命中缓存")
+    }
+
+    func testLyricClockOffsetDoesNotShiftRawAudioBeatClock() {
+        var fakeNow = 100.0
+        let clock = MetalPlaybackClock(nowProvider: { fakeNow })
+        clock.loadExternal(durationSec: 200.0, initialPositionSec: 12.0, isPlaying: true)
+        clock.setTimeOffset(0.35)
+
+        fakeNow = 101.0
+        let rawSec = clock.getRawTime(nowSec: fakeNow)
+        let lyricSec = clock.lyricTime(fromRawSec: rawSec)
+
+        XCTAssertEqual(rawSec, 13.0, accuracy: 1e-6, "纯音频基准时钟不应掺入 +100ms 提前量或用户歌词偏移")
+        XCTAssertEqual(lyricSec, 13.0 + MetalPlaybackClock.nativeLyricLeadSec + 0.35, accuracy: 1e-6)
+    }
+
+    func testAudioTapRingBufferAlignsPreBufferedKickToAudibleRawTime() {
+        let analyzer = AudioBeatAnalyzer()
+        let gen = analyzer.debugActiveGeneration()
+        let perfNow = 500.0
+
+        // 模拟 AVPlayer MTAudioProcessingTap 提前 300ms 解码：10.00..10.28 静默，10.30 出现清晰底鼓，10.34..10.45 回落
+        for step in 0..<46 {
+            let mt = 10.00 + Double(step) * 0.01
+            let bass: Float = (step >= 30 && step <= 33) ? 0.90 : 0.0
+            analyzer.pushTimedLiveFrame(
+                generation: gen,
+                mediaTimeSec: mt,
+                bass: bass,
+                mid: 0.2,
+                hi: 0.1,
+                nowSec: perfNow
+            )
+        }
+
+        // 1. 当前听觉时刻仅 10.05s（距底鼓还有 250ms）：绝不能提前抢闪
+        var earlyPeak: Float = 0
+        for step in 0..<8 {
+            let b = analyzer.sampleFrame(
+                dtSec: 1.0 / 60.0,
+                timeSec: 10.0 + Double(step) * 0.01,
+                playbackTimeSec: 10.00 + Double(step) * 0.01,
+                isPlaying: true,
+                nowPerfSec: perfNow + 0.05
+            )
+            earlyPeak = max(earlyPeak, b.bass)
+        }
+        XCTAssertLessThan(earlyPeak, 0.05, "提前 250ms 预缓冲的底鼓不得提前抢拍闪动")
+
+        // 2. 当听觉时刻推进到 10.28..10.33s（底鼓真实入耳瞬间）：精准亮起
+        var onBeatPeak: Float = 0
+        for step in 0..<6 {
+            let b = analyzer.sampleFrame(
+                dtSec: 1.0 / 60.0,
+                timeSec: 10.28 + Double(step) * 0.01,
+                playbackTimeSec: 10.28 + Double(step) * 0.01,
+                isPlaying: true,
+                nowPerfSec: perfNow + 0.30
+            )
+            onBeatPeak = max(onBeatPeak, b.bass)
+        }
+        XCTAssertGreaterThan(onBeatPeak, 0.45, "当 rawAudioSec 抵达底鼓媒体时刻时应精准踩点亮起")
+    }
+
+    func testLowMaleVoiceE2G2A2AndSustainedBassSuppression() {
+        func makeSignal(
+            sampleRate: Double,
+            durationSec: Double,
+            components: [(freq: Double, amp: Float)],
+            rampMs: Double = 6.0,
+            startTimeSec: Double = 0.0
+        ) -> [Float] {
+            let count = max(1, Int(round(sampleRate * durationSec)))
+            let rampSamples = max(0, Int(round(sampleRate * rampMs * 0.001)))
+            var out = [Float](repeating: 0, count: count)
+            for i in 0..<count {
+                let t = startTimeSec + Double(i) / sampleRate
+                var s: Float = 0
+                for c in components {
+                    s += c.amp * Float(sin(2.0 * Double.pi * c.freq * t))
+                }
+                if rampSamples > 0 && i < rampSamples {
+                    s *= Float(i) / Float(rampSamples)
+                }
+                out[i] = s
+            }
+            return out
+        }
+
+        let sr = 48000.0
+
+        // 1. 低音男声清唱 A2 (110Hz) / G2 (98Hz) / E2 (82Hz) 含 2/3 次人声谐波：起唱与持续段均应被强抑制
+        let voiceCases: [(name: String, f0: Double, maxOnset: Float)] = [
+            ("A2 (110Hz)", 110.0, 0.05),
+            ("G2 (98Hz)", 98.0, 0.08),
+            ("E2 (82Hz)", 82.0, 0.16),
+        ]
+        for vc in voiceCases {
+            let ext = AudioSpectrumBeatExtractor(sampleRate: sr)
+            let comps: [(freq: Double, amp: Float)] = [(vc.f0, 0.24), (vc.f0 * 2.0, 0.22), (vc.f0 * 3.0, 0.15)]
+            let onsetBuf = makeSignal(sampleRate: sr, durationSec: 0.10, components: comps, rampMs: 8.0, startTimeSec: 0.0)
+            let onsetBands = ext.processMonoArray(onsetBuf)
+            XCTAssertLessThan(onsetBands.bass, vc.maxOnset, "\(vc.name) 低男声起唱不应误触发强鼓点")
+
+            // 持续唱 300ms 后（相位连续，真实持续发声）应进一步回落至近零
+            let heldBuf = makeSignal(sampleRate: sr, durationSec: 0.30, components: comps, rampMs: 0, startTimeSec: 0.10)
+            _ = ext.processMonoArray(heldBuf)
+            let tailBands = ext.processMonoArray(makeSignal(sampleRate: sr, durationSec: 0.08, components: comps, rampMs: 0, startTimeSec: 0.40))
+            XCTAssertLessThan(tailBands.bass, 0.04, "\(vc.name) 低男声长音维持段应完全静默")
+        }
+
+        // 2. 持续纯贝斯长音（82Hz 无鼓独奏持续 450ms，相位连续）：进入稳定段后应自然衰减归零，不常亮
+        let bassSoloExt = AudioSpectrumBeatExtractor(sampleRate: sr)
+        _ = bassSoloExt.processMonoArray(makeSignal(sampleRate: sr, durationSec: 0.40, components: [(82.0, 0.26)], rampMs: 10.0, startTimeSec: 0.0))
+        let sustainedBassTail = bassSoloExt.processMonoArray(makeSignal(sampleRate: sr, durationSec: 0.08, components: [(82.0, 0.26)], rampMs: 0, startTimeSec: 0.40))
+        XCTAssertLessThan(sustainedBassTail.bass, 0.08, "持续贝斯独奏长音应自然回落，不得持续常亮")
+
+        // 3. 真实 60Hz 底鼓叠加在持续人声上：依然必须清晰利落触发
+        let kickExt = AudioSpectrumBeatExtractor(sampleRate: sr)
+        let vocalBed = makeSignal(sampleRate: sr, durationSec: 0.15, components: [(240.0, 0.16), (620.0, 0.14)], rampMs: 4.0, startTimeSec: 0.0)
+        _ = kickExt.processMonoArray(vocalBed)
+        let kickHit = makeSignal(sampleRate: sr, durationSec: 0.06, components: [(60.0, 0.36), (240.0, 0.16), (620.0, 0.14)], rampMs: 0, startTimeSec: 0.15)
+        let kickBands = kickExt.processMonoArray(kickHit)
+        XCTAssertGreaterThan(kickBands.bass, 0.55, "60Hz 真实底鼓瞬态叠加人声时仍须清晰触发")
+    }
+
 }
 
 private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {

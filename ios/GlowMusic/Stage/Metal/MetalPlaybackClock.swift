@@ -149,9 +149,14 @@ final class MetalPlaybackClock {
         return next
     }
 
-    func getTime(nowSec: Double? = nil) -> Double {
-        let raw = getRawTime(nowSec: nowSec)
+    /// 由纯音频时间推导歌词视觉时间（仅用于逐字扫光与滚动，背景律动与进度条严禁叠加提前量/偏移）
+    func lyricTime(fromRawSec raw: Double) -> Double {
         let lead = (playing || raw > 0.001) ? Self.nativeLyricLeadSec : 0.0
         return max(0, raw + lead + timeOffsetSec)
+    }
+
+    func getTime(nowSec: Double? = nil) -> Double {
+        let raw = getRawTime(nowSec: nowSec)
+        return lyricTime(fromRawSec: raw)
     }
 }

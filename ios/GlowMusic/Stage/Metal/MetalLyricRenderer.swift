@@ -679,7 +679,11 @@ final class MetalLyricRenderer {
         self.lines = lines
         self.manualGlowGlyphs = manualGlowGlyphs
         self.cachedManualGlowVersion = manualGlowVersion
-        AudioBeatAnalyzer.shared.setEstimatedLyricBPM(AudioBeatAnalyzer.estimateBPMFromLyrics(lines))
+        let firstLeadStart = lines.first(where: { $0.role != .backing })?.startTime ?? 0
+        AudioBeatAnalyzer.shared.setEstimatedLyricTiming(
+            bpm: AudioBeatAnalyzer.estimateBPMFromLyrics(lines),
+            phaseAnchorSec: firstLeadStart
+        )
         relayout(config: config)
     }
 
@@ -2268,6 +2272,7 @@ final class MetalLyricRenderer {
     func renderFrame(
         in view: MTKView,
         nowSec: Double,
+        rawAudioSec: Double? = nil,
         elapsedPerfSec: Double,
         dtSec: Double,
         activeLineIndex: Int,
@@ -2593,10 +2598,11 @@ final class MetalLyricRenderer {
 
         let edgeMaskVec = SIMD4<Float>(Float(edgeTopStart), Float(edgeTopSolid), Float(edgeBotSolid), Float(edgeBotEnd))
         let sectionEnergy = lyricSectionEnergy(at: nowSec, activeLineIndex: activeLineIndex)
+        // 背景律动严格对齐纯音频时钟 rawAudioSec（不受 +0.10s 歌词提前量与用户手动歌词偏移影响）
         let beatBands = AudioBeatAnalyzer.shared.sampleFrame(
             dtSec: safeDt,
             timeSec: backdropTimeSec,
-            playbackTimeSec: nowSec,
+            playbackTimeSec: rawAudioSec ?? nowSec,
             sectionEnergy: sectionEnergy,
             isPlaying: isPlayingBackdrop
         )

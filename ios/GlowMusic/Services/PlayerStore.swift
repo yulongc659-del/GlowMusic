@@ -104,6 +104,9 @@ final class PlayerStore {
     var isLoadingCatalog: Bool = false
     var searchHistory: [String] = []
     private var cachedHomeShelvesByBackend: [String: [CatalogShelf]] = [:]
+    /// 歌单/榜单详情内存缓存（按 backend|kind|id 键缓存，防止从全屏播放页返回或重进歌单时重新加载丢滚动位置）
+    @ObservationIgnored private var catalogDetailCache: [String: CatalogDetail] = [:]
+    @ObservationIgnored private var catalogDetailCacheOrder: [String] = []
     /// 启动恢复最近一次听的歌时为 true：仅展示封面/标题与歌词不自动出声，点播放时无缝走完整起播解析
     private(set) var isCurrentTrackPendingLoad: Bool = false
 
@@ -410,17 +413,42 @@ final class PlayerStore {
         return await NativeMusicHub.shared.searchCatalog(backend: backend, query: query, storefront: storefront)
     }
 
-    func fetchCatalogDetail(backend: String, kind: String, id: String, title: String = "") async throws -> CatalogDetail {
+    func catalogDetailCacheKey(backend: String, kind: String, id: String) -> String {
+        "\(backend)|\(kind)|\(id)"
+    }
+
+    func cachedCatalogDetail(for card: CatalogCard) -> CatalogDetail? {
+        catalogDetailCache[catalogDetailCacheKey(backend: card.backend, kind: card.kind, id: card.id)]
+    }
+
+    private func storeCatalogDetailCache(_ detail: CatalogDetail, key: String) {
+        guard !detail.tracks.isEmpty else { return }
+        catalogDetailCache[key] = detail
+        catalogDetailCacheOrder.removeAll { $0 == key }
+        catalogDetailCacheOrder.append(key)
+        if catalogDetailCacheOrder.count > 40 {
+            let evicted = catalogDetailCacheOrder.removeFirst()
+            catalogDetailCache.removeValue(forKey: evicted)
+        }
+    }
+
+    func fetchCatalogDetail(backend: String, kind: String, id: String, title: String = "", forceRefresh: Bool = false) async throws -> CatalogDetail {
+        let cacheKey = catalogDetailCacheKey(backend: backend, kind: kind, id: id)
+        if !forceRefresh, let cached = catalogDetailCache[cacheKey], !cached.tracks.isEmpty {
+            return cached
+        }
+        let fetched: CatalogDetail
         if backend == "kugou" || kind.hasPrefix("kg-") {
-            return try await NativeMusicHub.shared.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title)
+            fetched = try await NativeMusicHub.shared.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title)
+        } else if bridgeOnline,
+                  let detail = try? await api.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title),
+                  !detail.tracks.isEmpty {
+            fetched = detail
+        } else {
+            fetched = try await NativeMusicHub.shared.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title)
         }
-        if bridgeOnline {
-            if let detail = try? await api.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title),
-               !detail.tracks.isEmpty {
-                return detail
-            }
-        }
-        return try await NativeMusicHub.shared.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title)
+        storeCatalogDetailCache(fetched, key: cacheKey)
+        return fetched
     }
 
     func startNeteaseQR() async throws -> QRStartResponse {
@@ -922,7 +950,8 @@ final class PlayerStore {
             let result = await ArtworkCacheActor.shared.loadArtwork(
                 urlString: urlStr,
                 bridgeBaseURL: base,
-                includeDataUrl: needsDataUrl
+                includeDataUrl: needsDataUrl,
+                maxPixelSize: 800
             )
             guard !Task.isCancelled, currentTrack?.canonicalKey == trackKey else { return }
             withAnimation(.easeInOut(duration: 0.55)) {

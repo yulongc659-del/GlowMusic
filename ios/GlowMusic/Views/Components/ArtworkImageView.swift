@@ -8,6 +8,7 @@ struct ArtworkImageView: View {
     var preloadedImage: UIImage? = nil
     var cornerRadius: CGFloat = 10
     var bridgeBaseURL: String = BridgeAPIClient.defaultBaseURL
+    var maxPixelSize: Int = 320
 
     @State private var loadedImage: UIImage?
 
@@ -36,8 +37,8 @@ struct ArtworkImageView: View {
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .task(id: "\(urlString)|\(bridgeBaseURL)|\(preloadedImage != nil)") {
-                // F30: 纳入 bridgeBaseURL 与 preloadedImage 状态；切 URL 立即清旧图，并在每次 await 后校验取消避免高速滚动闪图
+            .task(id: "\(urlString)|\(bridgeBaseURL)|\(preloadedImage != nil)|\(maxPixelSize)") {
+                // F30: 纳入 bridgeBaseURL / preloadedImage / maxPixelSize 状态；切 URL 立即清旧图，并在每次 await 后校验取消避免高速滚动闪图
                 guard preloadedImage == nil else {
                     loadedImage = nil
                     return
@@ -47,7 +48,7 @@ struct ArtworkImageView: View {
                     loadedImage = nil
                     return
                 }
-                if let cached = await ArtworkCacheActor.shared.cachedImage(for: trimmed) {
+                if let cached = await ArtworkCacheActor.shared.cachedImage(for: trimmed, minPixelSize: maxPixelSize) {
                     guard !Task.isCancelled else { return }
                     loadedImage = cached
                     return
@@ -58,7 +59,7 @@ struct ArtworkImageView: View {
                     urlString: trimmed,
                     bridgeBaseURL: bridgeBaseURL,
                     includeDataUrl: false,
-                    maxPixelSize: 320
+                    maxPixelSize: maxPixelSize
                 )
                 guard !Task.isCancelled else { return }
                 loadedImage = result.image

@@ -871,7 +871,10 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             scrollIndicatorAlpha = 0
         }
 
-        let nowSec = clock.getTime(nowSec: nowPerfSec)
+        // 严格分离两条时间基准：rawAudioSec 供背景低频律动与音频缓冲对齐（不含 +0.10s 提前量与用户偏移），
+        // nowSec（含提前量与用户偏移）仅驱动歌词扫光、选行与滚动
+        let rawAudioSec = clock.getRawTime(nowSec: nowPerfSec)
+        let nowSec = clock.lyricTime(fromRawSec: rawAudioSec)
 
         // F29: 封面模式且歌词层已完全淡出、无手势交互时，停止选行/间奏布局与逐行弹簧积分，显著降低封面态 CPU 功耗
         let canSuspendLyricsScroll = !showLyricsLayer
@@ -934,6 +937,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         r.renderFrame(
             in: view,
             nowSec: nowSec,
+            rawAudioSec: rawAudioSec,
             elapsedPerfSec: nowPerfSec,
             dtSec: dtSec,
             activeLineIndex: effectiveActiveLine,
