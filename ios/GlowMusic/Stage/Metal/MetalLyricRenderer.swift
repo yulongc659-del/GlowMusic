@@ -280,6 +280,7 @@ final class MetalLyricRenderer {
     private static let interludeExitLeadSec: Double = 0.34
     private static let interludeFocusReleaseSec: Double = 0.55
     private static let mobileFluidInterval: Double = 1.0 / 30.0
+    private static let beatActiveFluidInterval: Double = 1.0 / 60.0
     private static let bloomEmissiveScale: Double = 1.0
     private static let mobileEnglishTrackingEm: Double = 0.014
     private static let glyphPerspectiveDistance = 420.0
@@ -326,6 +327,8 @@ final class MetalLyricRenderer {
     private var lastFluidScrim: Double = .nan
     private var lastFluidSaturation: Double = .nan
     private var lastFluidContrast: Double = .nan
+    private var lastFluidBass: Float = 0
+    private var lastFluidHi: Float = 0
 
     // 真实专辑封面共享纹理与切歌 crossfade 状态（CPU 写入 .shared 零后台 GPU 提交）
     private let fallbackArtTex: MTLTexture
@@ -2756,13 +2759,18 @@ final class MetalLyricRenderer {
         let backdropUniforms = makeFluidUniforms(config: config, beatBands: beatBands)
 
         // =====================================================================
-        // PASS 0: 30Hz 原版风格真实封面 4 层旋转 + 4 级 Dual-Kawase 重度模糊缓存
+        // PASS 0: 真实封面 4 层旋转（随鼓点动态升至 60Hz，平静/待机保持 30Hz）+ 4 级 Dual-Kawase 重度模糊缓存
         // =====================================================================
         if fluidTarget == nil || fluidBlurPyr.count < 4 { resizeFluidTarget() }
         if let fTarget = fluidTarget {
+            let beatMoved = beatBands.isLive
+                && (abs(beatBands.bass - lastFluidBass) > 0.006
+                    || abs(beatBands.hi - lastFluidHi) > 0.015
+                    || beatBands.bass > 0.015)
+            let fluidInterval = beatMoved ? Self.beatActiveFluidInterval : Self.mobileFluidInterval
             let needsFluidUpdate = fluidDirty
                 || elapsedPerfSec < lastFluidTime
-                || (elapsedPerfSec - lastFluidTime >= Self.mobileFluidInterval - 0.0001)
+                || (elapsedPerfSec - lastFluidTime >= fluidInterval - 0.0001)
                 || abs(artworkTransitionMix - lastFluidMix) > 0.0005
                 || config.scrimStrength != lastFluidScrim
                 || config.bgSaturation != lastFluidSaturation
@@ -2775,6 +2783,8 @@ final class MetalLyricRenderer {
                 lastFluidScrim = config.scrimStrength
                 lastFluidSaturation = config.bgSaturation
                 lastFluidContrast = config.bgDepthContrast
+                lastFluidBass = beatBands.bass
+                lastFluidHi = beatBands.hi
             }
         }
 
