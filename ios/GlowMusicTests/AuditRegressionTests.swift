@@ -271,16 +271,43 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertTrue(lfo.mid.isFinite && lfo.mid >= 0 && lfo.mid <= 1)
         XCTAssertTrue(lfo.hi.isFinite && lfo.hi >= 0 && lfo.hi <= 1)
 
+        // 实时 PCM 活跃时正常抬升，暂停后平滑归零
         let analyzer = AudioBeatAnalyzer()
+        let gen = analyzer.debugActiveGeneration()
+        let nowPerf = 200.0
+        for step in 0..<25 {
+            analyzer.pushTimedLiveFrame(
+                generation: gen,
+                mediaTimeSec: Double(step) * 0.01,
+                bass: 0.72,
+                mid: 0.40,
+                hi: 0.25,
+                nowSec: nowPerf
+            )
+        }
         var playingSample = AudioBeatAnalyzer.Bands.zero
         for step in 0..<20 {
-            playingSample = analyzer.sampleFrame(dtSec: 1.0 / 60.0, timeSec: Double(step) * 0.1, isPlaying: true)
+            let t = Double(step) * 0.01
+            playingSample = analyzer.sampleFrame(
+                dtSec: 1.0 / 60.0,
+                timeSec: t,
+                playbackTimeSec: t,
+                isPlaying: true,
+                nowPerfSec: nowPerf + 0.05
+            )
         }
-        XCTAssertGreaterThan(playingSample.bass, 0.05)
+        XCTAssertTrue(playingSample.isLive)
+        XCTAssertGreaterThan(playingSample.bass, 0.25)
 
         var pausedSample = playingSample
         for _ in 0..<120 {
-            pausedSample = analyzer.sampleFrame(dtSec: 1.0 / 60.0, timeSec: 5.0, isPlaying: false)
+            pausedSample = analyzer.sampleFrame(
+                dtSec: 1.0 / 60.0,
+                timeSec: 5.0,
+                playbackTimeSec: 5.0,
+                isPlaying: false,
+                nowPerfSec: nowPerf + 0.5
+            )
         }
         XCTAssertLessThan(pausedSample.bass, 0.01)
         XCTAssertLessThan(pausedSample.mid, 0.01)
@@ -1692,6 +1719,27 @@ final class AuditRegressionTests: XCTestCase {
         let lineStarts = [1.37, 3.12, 5.13, 7.11, 9.12, 11.12, 13.13]
         let anchor = AudioBeatAnalyzer.estimateBeatPhaseAnchor(leadLineStarts: lineStarts, bpm: bpm)
         XCTAssertEqual(anchor, 0.12, accuracy: 0.03, "多句循环均值应跳过首句弱起干扰，锚定至主导重拍网格")
+    }
+
+    func testAppleMusicLinkageWithoutLivePCMProducesZeroBeatPulse() {
+        let analyzer = AudioBeatAnalyzer()
+        analyzer.markLiveAudioInactive()
+        analyzer.setTrackMetadata(bpm: 120.0)
+        // 无实时 MTAudioProcessingTap PCM（如 Apple Music DRM 联动）时，即使处于播放态也必须严格输出零律动
+        for step in 0..<60 {
+            let t = Double(step) * (1.0 / 60.0)
+            let b = analyzer.sampleFrame(
+                dtSec: 1.0 / 60.0,
+                timeSec: t,
+                playbackTimeSec: t,
+                isPlaying: true,
+                nowPerfSec: 100.0 + t
+            )
+            XCTAssertFalse(b.isLive)
+            XCTAssertEqual(b.bass, 0, accuracy: 1e-6, "Apple Music 联动不应产生模拟鼓点背景律动")
+            XCTAssertEqual(b.mid, 0, accuracy: 1e-6)
+            XCTAssertEqual(b.hi, 0, accuracy: 1e-6)
+        }
     }
 
 }

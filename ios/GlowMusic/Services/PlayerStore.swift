@@ -696,13 +696,6 @@ final class PlayerStore {
                     isSwitchingTrack = false
                     lastSystemSnapshotAt = CACurrentMediaTime()
                     refreshSystemPollingProfile()
-                    AudioBeatAnalyzer.shared.analyzeAppleMusicPreviewBPM(
-                        trackKey: track.canonicalKey,
-                        previewUrlString: track.previewUrl,
-                        title: track.title,
-                        artist: track.artist,
-                        storefront: bridgeSettings.storefront
-                    )
                     return
                 } else {
                     // Apple Music 站内起播失败时自动关闭联动，平滑回退至网易云/QQ 跨源音源
@@ -1805,15 +1798,6 @@ final class PlayerStore {
                 self.qualityBadge = "Apple Music 无损"
                 self.library.recordRecent(track)
                 self.pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: nil)
-                if snap.bpm <= 0 {
-                    AudioBeatAnalyzer.shared.analyzeAppleMusicPreviewBPM(
-                        trackKey: track.canonicalKey,
-                        previewUrlString: nil,
-                        title: snap.title,
-                        artist: snap.artist,
-                        storefront: self.bridgeSettings.storefront
-                    )
-                }
 
                 if let art = snap.artwork {
                     let needsDataUrl = (self.stage.backend != .metal)

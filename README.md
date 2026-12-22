@@ -28,7 +28,7 @@
   - 拥有独立本地资料库与手动长音特效记录，支持在 **Windows / macOS / iOS** 间通过 JSON 一键导入导出备份。
 
 ### 2. 120Hz 原生 Metal 渲染管线（`ios/GlowMusic/Stage/Metal/`）
-- **真实封面流体背景 + 四角低频鼓组律动（封面 ⇄ 歌词统一零跳变）**：直接上传真实专辑封面纹理并支持切歌平滑 crossfade，通过 4 层封面旋转铺底 + 4 级 Dual-Kawase 重度丝绸模糊 + Pinch 有机流动扭曲 + Vibrance 保护/防溢色曲线/自适应线性黑幕呈现通透层次；内置 `MTAudioProcessingTap` + 双精度 36 dB/oct 32–78 Hz 低频分频、人声谐波抑制与 1.6s 媒体时间戳环形缓冲对齐，精准提取真实底鼓瞬态并消除音频预缓冲抢拍（系统音乐联动自动提取公开试听真实 BPM 并结合多句循环均值正拍锁相，严格隔离歌词提前量与手动偏移）；封面模式与歌词模式共用同一层背景，切入歌词零色差零跳变，封面模式自动跳过字形 Pass 锁 `30fps` 省电。
+- **真实封面流体背景 + 四角低频鼓组律动（封面 ⇄ 歌词统一零跳变）**：直接上传真实专辑封面纹理并支持切歌平滑 crossfade，通过 4 层封面旋转铺底 + 4 级 Dual-Kawase 重度丝绸模糊 + Pinch 有机流动扭曲 + Vibrance 保护/防溢色曲线/自适应线性黑幕呈现通透层次；内置 `MTAudioProcessingTap` + 双精度 36 dB/oct 32–78 Hz 低频分频、人声谐波抑制与 1.6s 媒体时间戳环形缓冲对齐，精准提取真实底鼓瞬态并消除音频预缓冲抢拍（系统 Apple Music 联动因 DRM 无法访问实时 PCM，保持纯净流体背景，不产生虚假鼓点律动）；封面模式与歌词模式共用同一层背景，切入歌词零色差零跳变，封面模式自动跳过字形 Pass 锁 `30fps` 省电。
 - **光学景深模糊、R8 字形图集与后台异步烘焙**：字形图集采用单通道 `.r8Unorm`（显存直降 75%），由硬件级 `MPSImageGaussianBlur` 全分辨率级联烘焙 3 级连续高斯散景（`0 / 2.0 / 3.0 / 4.0 pt` 景深梯度）；切歌与繁简切换的解析与图集光栅化全部在后台异步完成并原子提交，120Hz 渲染循环采用字形连续数组整数下标 O(1) 直读（零每帧字符串拼接与哈希查表）。
 - **三缓冲零拷贝批量实例化绘制**：Single Instanced Draw Call 绘出全部歌词、翻译、按压高亮药丸、景深与间奏点，ProMotion 120Hz 满帧运行，暂停静止自动降至低帧率省电；支持 `+0.10s` 逐字提前量与实时锁相校时。
 
@@ -84,7 +84,7 @@ npm run dev
 
 ## 自动化测试与性能观测
 
-项目已建立覆盖 Swift 原生与 TypeScript / Node.js 的双端自动化回归测试与 CI 门禁（Web/Node **67/67** + iOS 模拟器 XCTest **50/50** 全部通过）。使用 Node.js 24 安装锁定依赖，运行 `npm run test:unit`、`npm run test:all` 或 `npm run build:stage` 生成 iOS 离线舞台，共享 Xcode scheme 可直接运行 `GlowMusicTests`。
+项目已建立覆盖 Swift 原生与 TypeScript / Node.js 的双端自动化回归测试与 CI 门禁（Web/Node **67/67** + iOS 模拟器 XCTest **51/51** 全部通过）。使用 Node.js 24 安装锁定依赖，运行 `npm run test:unit`、`npm run test:all` 或 `npm run build:stage` 生成 iOS 离线舞台，共享 Xcode scheme 可直接运行 `GlowMusicTests`。
 
 - [自动化测试基线与验收记录](docs/AUTOMATED_TEST_BASELINE.md)
 - [真机性能测试方案](docs/PERFORMANCE_BENCHMARK_PLAN.md)

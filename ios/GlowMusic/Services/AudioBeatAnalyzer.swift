@@ -9,8 +9,7 @@ import os
 ///   2) 叠加 130–2800Hz 人声谐波主导抑制、低音同起抑制与持续低音衰减，彻底拦截 E2/G2/A2 低男声清唱与持续贝斯长音误触发；
 ///   3) 利用 `MTAudioProcessingTapGetSourceAudio` 返回的 `CMTimeRange` 媒体时间戳写入 160 帧环形时间缓冲（1.6s），
 ///      渲染时按当前真实可听 `rawAudioSec` 精确对齐读取，彻底消除 AVPlayer / CoreAudio / AirPods 预缓冲导致的视觉抢拍。
-/// - Apple Music DRM 系统音源 / 离线演示：严格对齐纯音频时钟 `rawAudioSec`（不受 +100ms 歌词提前量与用户偏移影响），
-///   优先读取 `MPMediaItem.beatsPerMinute`，缺失时按歌词节奏估算曲速并锚定首句起唱相位。
+/// - Apple Music DRM 系统音源 / 无实时 PCM 场景：不启用模拟鼓点，保持纯净封面流体背景，杜绝无鼓点抒情曲目误闪。
 final class AudioBeatAnalyzer: @unchecked Sendable {
     static let shared = AudioBeatAnalyzer()
 
@@ -574,17 +573,10 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
             targetHi = live.hi
             isLiveNow = true
         } else {
-            // 系统 Apple Music DRM 音源 / 离线演示：采用纯音频时钟 rawAudioSec + 首句起唱相位锚点的四拍低频律动
-            let beatClock = (playbackTimeSec?.isFinite == true) ? (playbackTimeSec ?? timeSec) : timeSec
-            let lfo = Self.computeAppleFallbackLFO(
-                timeSec: beatClock,
-                bpm: live.bpm,
-                sectionEnergy: sectionEnergy,
-                phaseAnchorSec: live.phaseAnchor
-            )
-            targetBass = lfo.bass
-            targetMid = lfo.mid
-            targetHi = lfo.hi
+            // Apple Music DRM 系统联动等无法获取实时 PCM 的场景：禁用模拟鼓点，保持纯净流体背景，杜绝无鼓点歌曲误闪
+            targetBass = 0
+            targetMid = 0
+            targetHi = 0
             isLiveNow = false
         }
 
