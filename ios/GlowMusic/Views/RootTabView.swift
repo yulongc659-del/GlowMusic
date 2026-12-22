@@ -369,40 +369,41 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
     var cachedMiniSnapshotKey: String = ""
     var interactiveDismissController: UIPercentDrivenInteractiveTransition?
 
-    private func currentMiniSnapshotKey() -> String {
+    private func currentMiniSnapshotKey(size: CGSize, isDarkMode: Bool, isInlineCompact: Bool) -> String {
         guard let player else { return "" }
         let trackId = player.currentTrack?.id ?? ""
         let title = player.currentTrack?.title ?? ""
-        let w = Int((sourceView?.bounds.width ?? 0).rounded())
-        let h = Int((sourceView?.bounds.height ?? 0).rounded())
-        return "\(trackId)|\(title)|\(player.isPlaying)|\(w)x\(h)"
+        let artist = player.currentTrack?.artist ?? ""
+        let artId = player.currentArtworkImage.map { String(ObjectIdentifier($0).hashValue) } ?? "nil"
+        let w = Int(size.width.rounded())
+        let h = Int(size.height.rounded())
+        return "\(trackId)|\(title)|\(artist)|\(artId)|\(player.isPlaying)|\(isDarkMode)|\(isInlineCompact)|\(w)x\(h)"
     }
 
-    /// 零卡顿生成迷你条透明前景位图（展开前在屏幕已渲染时缓存，收回时 0ms 直接复用，彻底杜绝 `afterScreenUpdates: true` 触发主线程同步 GPU 等待卡顿）
-    func captureOrReuseMiniBarImage(preferLiveHierarchy: Bool) -> UIImage? {
-        let key = currentMiniSnapshotKey()
-        if !preferLiveHierarchy,
-           let cached = cachedMiniSnapshotImage,
-           !key.isEmpty,
-           key == cachedMiniSnapshotKey {
-            return cached
-        }
-        guard let source = sourceView,
-              source.bounds.width > 40,
-              source.bounds.height > 20 else {
+    /// 使用 SwiftUI 原生 ImageRenderer 零卡顿离屏渲染当前迷你条前景（透明底，直接呈现最新封面/歌名/播控状态），
+    /// 不依赖空背景探针或离屏 UIView 层级截图，彻底根治收回动画后半段液态玻璃胶囊变空白再突现内容的缺陷。
+    @MainActor
+    func captureOrReuseMiniBarImage(targetSize: CGSize, isDarkMode: Bool) -> UIImage? {
+        guard let player, targetSize.width > 40, targetSize.height > 20 else {
             return cachedMiniSnapshotImage
         }
-        let format = UIGraphicsImageRendererFormat.default()
-        format.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: source.bounds.size, format: format)
-        let image = renderer.image { ctx in
-            if preferLiveHierarchy && source.window != nil {
-                // 在屏且已渲染，afterScreenUpdates: false 耗时 <1ms 且无同步刷屏卡顿
-                source.drawHierarchy(in: source.bounds, afterScreenUpdates: false)
-            } else {
-                // 切歌/改播放态后收回：直接离屏绘制 layer，零同步 flush、绝不卡帧
-                source.layer.render(in: ctx.cgContext)
-            }
+        let isInlineCompact = targetSize.width < 290
+        let key = currentMiniSnapshotKey(size: targetSize, isDarkMode: isDarkMode, isInlineCompact: isInlineCompact)
+        if let cached = cachedMiniSnapshotImage, !key.isEmpty, key == cachedMiniSnapshotKey {
+            return cached
+        }
+        let content = MiniPlayerBarView(
+            isSystemDarkMode: isDarkMode,
+            isInlineCompactOverride: isInlineCompact
+        )
+        .environment(player)
+        .frame(width: targetSize.width, height: targetSize.height)
+
+        let renderer = ImageRenderer(content: content)
+        renderer.scale = sourceView?.window?.screen.scale ?? 3.0
+        renderer.isOpaque = false
+        guard let image = renderer.uiImage else {
+            return cachedMiniSnapshotImage
         }
         cachedMiniSnapshotImage = image
         cachedMiniSnapshotKey = key
@@ -560,8 +561,11 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
             let pillHostView = geom?.hostView
             let contentScale = max(0.84, min(0.96, pillFrame.width / max(1, finalFrame.width)))
 
-            let miniImage = delegate?.captureOrReuseMiniBarImage(preferLiveHierarchy: true)
             let miniStartRect = contentInsetRect.width > 20 ? contentInsetRect : CGRect(origin: .zero, size: pillFrame.size)
+            let miniImage = delegate?.captureOrReuseMiniBarImage(
+                targetSize: miniStartRect.size,
+                isDarkMode: fromStyle == .dark
+            )
             let miniEndRect = CGRect(
                 x: (finalFrame.width - miniStartRect.width) * 0.5,
                 y: miniStartRect.minY,
@@ -657,9 +661,12 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
             let pillHostView = geom?.hostView
             let contentScale = max(0.84, min(0.96, pillFrame.width / max(1, initialFrame.width)))
 
-            // 0ms 复用缓存位图（仅当曲目或播放态变更时离屏重绘），彻底消除收回瞬间的卡顿
-            let miniImage = delegate?.captureOrReuseMiniBarImage(preferLiveHierarchy: false)
+            // 直接离屏渲染当前最新迷你条前景（封面+歌名+播控按钮），与缩小的液态玻璃胶囊无缝融合无空白空窗
             let miniEndRect = contentInsetRect.width > 20 ? contentInsetRect : CGRect(origin: .zero, size: pillFrame.size)
+            let miniImage = delegate?.captureOrReuseMiniBarImage(
+                targetSize: miniEndRect.size,
+                isDarkMode: toStyle == .dark
+            )
             let miniStartRect = CGRect(
                 x: (initialFrame.width - miniEndRect.width) * 0.5,
                 y: miniEndRect.minY,
@@ -713,7 +720,7 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
                     UIView.addKeyframe(withRelativeStartTime: 0.50, relativeDuration: 0.38) {
                         fromView.alpha = 0.0
                     }
-                    UIView.addKeyframe(withRelativeStartTime: 0.62, relativeDuration: 0.32) {
+                    UIView.addKeyframe(withRelativeStartTime: 0.54, relativeDuration: 0.36) {
                         miniImageView?.alpha = 1.0
                     }
                 }
