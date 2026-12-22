@@ -839,17 +839,40 @@ final class MetalManualGlowResolver {
         }
     }
 
+    private static func simplifiedKey(_ raw: String) -> String {
+        let stripped = raw.hasPrefix(textKeyPrefix) ? String(raw.dropFirst(textKeyPrefix.count)) : raw
+        let sim = NativeLyricsCrypto.convertChineseScript(stripped, mode: .simplified, protectJapanese: true)
+        return textKeyPrefix + normalize(sim).lowercased()
+    }
+
     static func resolveGlyphs(
         choices: [String: LineChoice],
         marks: [ManualGlowMark]
     ) -> [ObjectIdentifier: MetalManualGlowMarkState] {
         var glyphs: [ObjectIdentifier: MetalManualGlowMarkState] = [:]
+        guard !marks.isEmpty, !choices.isEmpty else { return glyphs }
+
+        var simplifiedChoices: [String: [LineChoice]] = [:]
+        for (key, choice) in choices {
+            let sKey = simplifiedKey(key)
+            simplifiedChoices[sKey, default: []].append(choice)
+        }
+
         for mark in marks {
             let lineKey = mark.lineKey.hasPrefix(textKeyPrefix) ? mark.lineKey : (textKeyPrefix + normalize(mark.lineKey))
-            guard let choice = choices[lineKey] else { continue }
+            let matchedChoices: [LineChoice]
+            if let exact = choices[lineKey] {
+                matchedChoices = [exact]
+            } else if let bySim = simplifiedChoices[simplifiedKey(lineKey)] {
+                matchedChoices = bySim
+            } else {
+                continue
+            }
             let normalizedPhrase = normalize(mark.phrase)
-            for occ in choice.occurrences {
-                markOccurrence(&glyphs, occurrence: occ, phrase: normalizedPhrase)
+            for choice in matchedChoices {
+                for occ in choice.occurrences {
+                    markOccurrence(&glyphs, occurrence: occ, phrase: normalizedPhrase)
+                }
             }
         }
         return glyphs
@@ -872,14 +895,27 @@ final class MetalManualGlowResolver {
         guard let sourceOffsets = offsetsOpt else { return }
 
         let normChars = Array(normalized)
-        let phraseChars = Array(phrase)
-        guard !phraseChars.isEmpty, normChars.count >= phraseChars.count else { return }
+        let simNormalized = NativeLyricsCrypto.convertChineseScript(normalized, mode: .simplified, protectJapanese: true)
+        let simNormChars = Array(simNormalized)
+        let matchChars: [String]
+        if simNormChars.count == normChars.count {
+            matchChars = simNormChars.map { String($0).lowercased() }
+        } else {
+            // 极端罕见异体字转换长度不一致时回退逐字转换，确保与 sourceOffsets 严格 1:1 对齐
+            matchChars = normChars.map {
+                NativeLyricsCrypto.convertChineseScript(String($0), mode: .simplified, protectJapanese: true).lowercased()
+            }
+        }
+
+        let simPhrase = NativeLyricsCrypto.convertChineseScript(phrase, mode: .simplified, protectJapanese: true)
+        let phraseChars = Array(normalize(simPhrase)).map { String($0).lowercased() }
+        guard !phraseChars.isEmpty, matchChars.count >= phraseChars.count else { return }
 
         var charOffsets = Set<Int>()
-        for start in 0...(normChars.count - phraseChars.count) {
+        for start in 0...(matchChars.count - phraseChars.count) {
             var matched = true
             for k in 0..<phraseChars.count {
-                if normChars[start + k] != phraseChars[k] {
+                if matchChars[start + k] != phraseChars[k] {
                     matched = false
                     break
                 }

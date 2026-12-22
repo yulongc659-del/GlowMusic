@@ -81,6 +81,8 @@ final class PlayerStore {
     var manualGlowBackup: [String: [ManualGlowMark]] = [:]
     /// 单曲繁简转换偏好（按 track.canonicalKey 独立持久化，默认保持原样）
     var trackChineseScriptModes: [String: ChineseScriptMode] = [:]
+    /// 单曲独立词源偏好（按 track.canonicalKey 独立持久化，未单独设置时默认跟随自动最优/全局默认词源）
+    var trackLyricSourcePrefs: [String: LyricSourcePref] = [:]
 
     // MARK: - Bridge & Settings
     var bridgeBaseURL: String
@@ -141,6 +143,8 @@ final class PlayerStore {
     private let translationKey = "glowmusic.showTranslation.v1"
     private let manualGlowKey = "glowmusic.manualGlowBackup.v1"
     private let trackChineseScriptKey = "glowmusic.trackChineseScript.v1"
+    private let trackLyricSourceKey = "glowmusic.trackLyricSourcePrefs.v1"
+    private let perTrackLyricSourceMigratedKey = "glowmusic.perTrackLyricSourceMigrated.v1"
     private let searchHistoryKey = "glowmusic.searchHistory.v1"
     private let lyricEngineModeKey = "glowmusic.lyricEngineMode.v1"
     private let stageRendererBackendKey = "glowmusic.stageRendererBackend.v1"
@@ -834,7 +838,7 @@ final class PlayerStore {
         let useNativeDirectly = (mode == .nativeFirst) || (mode == .auto && !bridgeOnline)
         lyricStatusText = useNativeDirectly ? "原生直连匹配歌词中..." : "匹配逐字歌词中..."
 
-        let pref = bridgeSettings.lyricSourcePref
+        let pref = lyricSourcePref(for: track)
         let sf = bridgeSettings.storefront
         let backfill = bridgeSettings.autoBackfillTranslation
 
@@ -1314,6 +1318,30 @@ final class PlayerStore {
         defaults.set(kugouQuality.rawValue, forKey: localKugouQualityKey)
     }
 
+    /// 获取指定歌曲生效的逐字词源偏好：有单曲覆盖用单曲，否则自动回归全局默认（默认 `.auto` 自动最优）
+    func lyricSourcePref(for track: TrackItem?) -> LyricSourcePref {
+        guard let key = track?.canonicalKey, !key.isEmpty else {
+            return bridgeSettings.lyricSourcePref
+        }
+        return trackLyricSourcePrefs[key] ?? bridgeSettings.lyricSourcePref
+    }
+
+    /// 仅针对单首歌曲独立切换词源，不影响其他歌曲（切到下一首歌自动恢复自动最优），并立即重新匹配本曲歌词
+    func setLyricSourcePref(_ pref: LyricSourcePref, for track: TrackItem?) {
+        guard let track else { return }
+        let key = track.canonicalKey
+        guard !key.isEmpty else { return }
+        if pref == bridgeSettings.lyricSourcePref {
+            trackLyricSourcePrefs.removeValue(forKey: key)
+        } else {
+            trackLyricSourcePrefs[key] = pref
+        }
+        persistTrackLyricSourcePrefs()
+        if currentTrack?.canonicalKey == key {
+            fetchLyricsForTrack(track, force: true)
+        }
+    }
+
     // MARK: - Stage Visual Lifecycle & Options
 
     /// 原生 Metal 引擎在播放页展开期间统一承担封面模式与歌词模式背景，WebGL2 兼容模式仅在歌词模式运行
@@ -1569,31 +1597,19 @@ final class PlayerStore {
             parsed = MetalLyricParser.parseLRC(content)
         }
 
-        // 行键始终锚定原文（与 MetalLyricStageHost.loadTrack 在 applyChineseScript 前构建 glowChoices 严格一致）
+        // 行键始终锚定原文（与 MetalLyricStageHost.loadTrack 在 applyChineseScript 前构建 glowChoices 严格一致）；
+        // 编辑器展示文案始终统一转简体（日文假名自动保护），确保用户切繁体浏览时在手动特效里搜简体/填简体始终清晰可用
+        let _ = scriptMode
         let orderedOriginal = MetalManualGlowResolver.orderedLineChoices(from: parsed)
-        guard scriptMode != .original else {
-            return orderedOriginal.map { item in
-                ManualGlowLineChoice(
-                    lineKey: item.key,
-                    displayText: item.choice.text,
-                    count: item.choice.occurrences.count
-                )
-            }
-        }
-
-        // 展示文案按当前繁简模式就地转换，行键保持原样，确保切换简繁后手动标记依然精准命中舞台
-        MetalLyricParser.applyChineseScript(to: parsed, mode: scriptMode)
         return orderedOriginal.map { item in
-            let firstOccLine = item.choice.occurrences.first?.line
-            let display = firstOccLine.map { line in
-                line.syllables
-                    .map { $0.text + ($0.hasTrailingSpace ? " " : "") }
-                    .joined()
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            } ?? item.choice.text
+            let simplifiedDisplay = NativeLyricsCrypto.convertChineseScript(
+                item.choice.text,
+                mode: .simplified,
+                protectJapanese: true
+            )
             return ManualGlowLineChoice(
                 lineKey: item.key,
-                displayText: display.isEmpty ? item.choice.text : display,
+                displayText: simplifiedDisplay.isEmpty ? item.choice.text : simplifiedDisplay,
                 count: item.choice.occurrences.count
             )
         }
@@ -2185,6 +2201,18 @@ final class PlayerStore {
            let pref = LyricSourcePref(rawValue: rawPref) {
             bridgeSettings.lyricSourcePref = pref
         }
+        // 升级到单曲独立词源后，执行一次历史全局词源归位，避免旧版单曲点过 QQ/网易云 导致所有新歌仍被锁死在单一词源
+        if !defaults.bool(forKey: perTrackLyricSourceMigratedKey) {
+            defaults.set(true, forKey: perTrackLyricSourceMigratedKey)
+            if bridgeSettings.lyricSourcePref != .auto {
+                bridgeSettings.lyricSourcePref = .auto
+                defaults.set(LyricSourcePref.auto.rawValue, forKey: localLyricSourceKey)
+            }
+        }
+        if let trackPrefData = defaults.data(forKey: trackLyricSourceKey),
+           let decoded = try? JSONDecoder().decode([String: LyricSourcePref].self, from: trackPrefData) {
+            trackLyricSourcePrefs = decoded
+        }
         if defaults.object(forKey: localAutoBackfillKey) != nil {
             bridgeSettings.autoBackfillTranslation = defaults.bool(forKey: localAutoBackfillKey)
         }
@@ -2234,6 +2262,12 @@ final class PlayerStore {
     private func persistTrackChineseScriptModes() {
         if let data = try? JSONEncoder().encode(trackChineseScriptModes) {
             defaults.set(data, forKey: trackChineseScriptKey)
+        }
+    }
+
+    private func persistTrackLyricSourcePrefs() {
+        if let data = try? JSONEncoder().encode(trackLyricSourcePrefs) {
+            defaults.set(data, forKey: trackLyricSourceKey)
         }
     }
 

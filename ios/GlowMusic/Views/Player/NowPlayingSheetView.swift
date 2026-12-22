@@ -473,19 +473,15 @@ struct NowPlayingSheetView: View {
 
                 Divider()
 
-                Menu("切换词源（当前：\(player.bridgeSettings.lyricSourcePref.shortLabel)）") {
+                let activeSourcePref = player.lyricSourcePref(for: track)
+                Menu("本曲词源（\(activeSourcePref.shortLabel)）") {
                     ForEach(LyricSourcePref.allCases) { pref in
                         Button {
-                            player.bridgeSettings.lyricSourcePref = pref
-                            player.saveLocalLyricPreferences()
-                            Task {
-                                await player.updateBridgeSettings(["lyricSourcePref": pref.rawValue])
-                                player.fetchLyricsForTrack(track, force: true)
-                            }
+                            player.setLyricSourcePref(pref, for: track)
                         } label: {
                             Label(
                                 pref.label,
-                                systemImage: player.bridgeSettings.lyricSourcePref == pref ? "checkmark" : "text.quote"
+                                systemImage: activeSourcePref == pref ? "checkmark" : "text.quote"
                             )
                         }
                     }

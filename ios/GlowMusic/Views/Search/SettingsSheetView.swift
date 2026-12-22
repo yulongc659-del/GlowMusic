@@ -143,7 +143,7 @@ struct SettingsSheetView: View {
                         }
                     }
 
-                    Picker("首选逐字词源", selection: Binding(
+                    Picker("默认逐字词源", selection: Binding(
                         get: { player.bridgeSettings.lyricSourcePref },
                         set: { newVal in
                             player.bridgeSettings.lyricSourcePref = newVal

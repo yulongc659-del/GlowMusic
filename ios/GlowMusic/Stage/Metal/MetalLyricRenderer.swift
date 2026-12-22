@@ -203,6 +203,7 @@ final class MetalLyricRenderer {
         let sweep: MetalLyricSweep
         var ordinaryLiftUnits: [OrdinaryLiftUnit]
         var hasActiveOrdinaryLift: Bool = false
+        var allOrdinaryUnitsSettledAtOne: Bool = false
         var longNoteLiftReturnSpring = MetalOrdinaryLiftSpring()
         var wasLineSelectedForLift: Bool = false
         let transFontSize: Double
@@ -1960,6 +1961,55 @@ final class MetalLyricRenderer {
         return -1
     }
 
+    /// 供自动化测试推进单行普通字抬升弹簧并读取每字当前垂直抬起量（pt）
+    func debugStepAndSampleOrdinaryLiftY(at lineIndex: Int, nowSec: Double, dtSec: Double) -> [Double] {
+        guard lineIndex >= 0 && lineIndex < laidOut.count else { return [] }
+        let item = laidOut[lineIndex]
+        stepOrdinaryLiftUnits(for: item, nowSec: nowSec, dtSec: dtSec, isOffscreen: false)
+        return item.ordinaryLiftUnits.map { -MetalWordSpring.settledLiftPx * $0.spring.value }
+    }
+
+    private func stepOrdinaryLiftUnits(for item: LaidOutLine, nowSec: Double, dtSec: Double, isOffscreen: Bool) {
+        guard !item.ordinaryLiftUnits.isEmpty else { return }
+        if item.allOrdinaryUnitsSettledAtOne && nowSec >= item.vocalEndSec {
+            return
+        }
+        if !item.hasActiveOrdinaryLift && !item.allOrdinaryUnitsSettledAtOne && nowSec < item.vocalStartSec {
+            return
+        }
+        if isOffscreen {
+            if nowSec > item.vocalEndSec + 1.5 {
+                for uIdx in item.ordinaryLiftUnits.indices {
+                    item.ordinaryLiftUnits[uIdx].spring.value = 1.0
+                    item.ordinaryLiftUnits[uIdx].spring.velocity = 0.0
+                }
+                item.hasActiveOrdinaryLift = false
+                item.allOrdinaryUnitsSettledAtOne = true
+                return
+            }
+            if nowSec < item.vocalStartSec - 0.5 {
+                for uIdx in item.ordinaryLiftUnits.indices {
+                    item.ordinaryLiftUnits[uIdx].spring.reset()
+                }
+                item.hasActiveOrdinaryLift = false
+                item.allOrdinaryUnitsSettledAtOne = false
+                return
+            }
+        }
+        var anyMoving = false
+        var allAtOne = true
+        for uIdx in item.ordinaryLiftUnits.indices {
+            let target = (nowSec >= item.ordinaryLiftUnits[uIdx].startTime) ? 1.0 : 0.0
+            let moving = item.ordinaryLiftUnits[uIdx].spring.step(target: target, dt: dtSec)
+            if moving { anyMoving = true }
+            if target < 0.5 || moving || item.ordinaryLiftUnits[uIdx].spring.value < 0.9999 {
+                allAtOne = false
+            }
+        }
+        item.hasActiveOrdinaryLift = anyMoving
+        item.allOrdinaryUnitsSettledAtOne = allAtOne
+    }
+
     /// 原版点按跳转逐字扫光瞬时复位（0x982190..0x982474）：将目标行扫光前沿与普通字抬升弹簧立刻清回行首，杜绝旧进度闪影
     func resetLineProgressForTap(at index: Int) {
         guard index >= 0 && index < laidOut.count else { return }
@@ -1969,6 +2019,7 @@ final class MetalLyricRenderer {
             item.ordinaryLiftUnits[uIdx].spring.reset()
         }
         item.hasActiveOrdinaryLift = false
+        item.allOrdinaryUnitsSettledAtOne = false
         item.longNoteLiftReturnSpring.reset()
         item.wasLineSelectedForLift = false
     }
@@ -2394,38 +2445,10 @@ final class MetalLyricRenderer {
             for i in 0..<lineCount {
                 let item = laidOut[i]
                 let st = states[i]
-                let isInterludePastLine = (playbackLayout.interlude?.previousLineIndex == i)
-                let isLineSelectedForLift = !isInterludePastLine && (
-                    i == activeLineIndex
-                    || (nowSec >= item.vocalStartSec && nowSec <= item.vocalEndSec)
-                )
                 let isOffscreen = (st.y + item.height < -90 || st.y > cssHeight + 100)
 
-                if isLineSelectedForLift {
-                    if !item.wasLineSelectedForLift && item.longNoteLiftReturnSpring.value < 1e-4 {
-                        // 正常切入新行时瞬时就位（此时长音字尚未起势，pose=(0,0) 无任何跳变，保留完整起势波浪）
-                        item.longNoteLiftReturnSpring.value = 1.0
-                        item.longNoteLiftReturnSpring.velocity = 0.0
-                    } else if item.longNoteLiftReturnSpring.value < 1.0 || abs(item.longNoteLiftReturnSpring.velocity) > 1e-4 {
-                        item.longNoteLiftReturnSpring.step(target: 1.0, dt: dtSec)
-                    }
-                } else if item.longNoteLiftReturnSpring.value > 1e-4 || abs(item.longNoteLiftReturnSpring.velocity) > 1e-4 {
-                    // 失焦或进入间奏时，与普通音节共用完全一致的 Apple (mass=1, k=14, c=7) 弹簧同步回落至 0pt
-                    item.longNoteLiftReturnSpring.step(target: 0.0, dt: dtSec)
-                }
-                item.wasLineSelectedForLift = isLineSelectedForLift
-
-                if isLineSelectedForLift || item.hasActiveOrdinaryLift {
-                    var anyActive = false
-                    for uIdx in item.ordinaryLiftUnits.indices {
-                        let target = (isLineSelectedForLift && nowSec >= item.ordinaryLiftUnits[uIdx].startTime) ? 1.0 : 0.0
-                        let moving = item.ordinaryLiftUnits[uIdx].spring.step(target: target, dt: dtSec)
-                        if moving || item.ordinaryLiftUnits[uIdx].spring.value > 1e-4 {
-                            anyActive = true
-                        }
-                    }
-                    item.hasActiveOrdinaryLift = anyActive
-                }
+                // 已唱字抬起后保持抬起位（-settledLiftPx），整行唱完失焦/进间奏时不再回落；仅在进度回退至起唱前或点击跳转时回落至 0pt
+                stepOrdinaryLiftUnits(for: item, nowSec: nowSec, dtSec: dtSec, isOffscreen: isOffscreen)
 
                 if isOffscreen { continue }
 
@@ -2502,8 +2525,7 @@ final class MetalLyricRenderer {
                         var glow = 0.0
                         if let effect = ch.longNote {
                             let age = nowSec - effect.startTime
-                            let returnGate = item.longNoteLiftReturnSpring.value
-                            if returnGate > 1e-4 {
+                            if age > 0 {
                                 let pose = MetalWordSpring.sampleGlyph(
                                     timing: effect.timing,
                                     age: age,
@@ -2511,10 +2533,10 @@ final class MetalLyricRenderer {
                                     tuning: wordSpringTuning,
                                     emphasisFactor: effect.emphasisFactor
                                 )
-                                let effectiveExpansion = pose.expansion * returnGate
-                                glyphScale += wordSpringTuning.scaleGain * effectiveExpansion
-                                shiftX = effect.stretchOffset * wordSpringTuning.shiftGain * effectiveExpansion
-                                liftY = pose.liftY * returnGate
+                                glyphScale += wordSpringTuning.scaleGain * pose.expansion
+                                shiftX = effect.stretchOffset * wordSpringTuning.shiftGain * pose.expansion
+                                // 长音膨胀结束后自然收敛到 -settledLiftPx，与同句普通已唱字严格齐平且不再回落
+                                liftY = pose.liftY
                             }
                             if showGlow {
                                 glow = MetalWordSpring.sampleGlow(

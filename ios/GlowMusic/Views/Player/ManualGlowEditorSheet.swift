@@ -32,11 +32,19 @@ struct ManualGlowEditorSheet: View {
         Dictionary(uniqueKeysWithValues: allLineChoices.map { ($0.lineKey, $0.displayText) })
     }
 
+    private func simplifiedText(_ text: String) -> String {
+        NativeLyricsCrypto.convertChineseScript(text, mode: .simplified, protectJapanese: true)
+    }
+
+    private func simplifiedNorm(_ text: String) -> String {
+        PlayerStore.normalizeManualGlowText(simplifiedText(text))
+    }
+
     private var filteredLines: [PlayerStore.ManualGlowLineChoice] {
-        let qNorm = PlayerStore.normalizeManualGlowText(searchText).lowercased()
+        let qNorm = simplifiedNorm(searchText).lowercased()
         guard !qNorm.isEmpty else { return allLineChoices }
         return allLineChoices.filter { choice in
-            PlayerStore.normalizeManualGlowText(choice.displayText).lowercased().contains(qNorm)
+            simplifiedNorm(choice.displayText).lowercased().contains(qNorm)
                 || choice.displayText.localizedCaseInsensitiveContains(searchText)
         }
     }
@@ -52,13 +60,14 @@ struct ManualGlowEditorSheet: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(currentMarks) { mark in
-                            let readableLine = displayTextByLineKey[mark.lineKey] ?? mark.displayLineText
+                            let readableLine = displayTextByLineKey[mark.lineKey] ?? simplifiedText(mark.displayLineText)
+                            let readablePhrase = simplifiedText(mark.phrase)
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(readableLine)
                                         .font(.subheadline.weight(.medium))
                                         .lineLimit(2)
-                                    Text(mark.phrase.isEmpty ? "整行特效（全曲重复句同步生效）" : "片段发光：\(mark.phrase)")
+                                    Text(readablePhrase.isEmpty ? "整行特效（全曲重复句同步生效）" : "片段发光：\(readablePhrase)")
                                         .font(.caption)
                                         .foregroundStyle(Color.accentColor)
                                 }
@@ -278,10 +287,10 @@ struct ManualGlowEditorSheet: View {
                 prominent: true,
                 fullWidth: true
             ) {
-                let normPhrase = PlayerStore.normalizeManualGlowText(phraseInput)
-                let normLine = PlayerStore.normalizeManualGlowText(choice.displayText)
-                if !normPhrase.isEmpty && !normLine.contains(normPhrase) {
-                    phraseError = "这一行没有这段文字，请按歌词原文输入。"
+                let normPhrase = simplifiedNorm(phraseInput)
+                let normLine = simplifiedNorm(choice.displayText)
+                if !normPhrase.isEmpty && !normLine.lowercased().contains(normPhrase.lowercased()) {
+                    phraseError = "这一行没有这段文字，请按歌词内容输入。"
                     return
                 }
                 player.addManualGlowMark(

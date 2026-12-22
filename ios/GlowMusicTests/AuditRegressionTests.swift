@@ -618,7 +618,26 @@ final class AuditRegressionTests: XCTestCase {
         }
         XCTAssertEqual(editorChoices[0].count, 2)
         XCTAssertEqual(editorChoices[0].lineKey, "text:头发飞扬")
-        XCTAssertNotEqual(editorChoices[0].displayText, "头发飞扬", "Display text reflects Traditional Chinese while preserving canonical lineKey")
+        XCTAssertEqual(editorChoices[0].displayText, "头发飞扬", "即使舞台切为繁体，手动特效编辑器展示文案仍始终保持简体")
+
+        // 原文为繁体 TTML 时，编辑器展示文案仍统一转简体，且输入简体或繁体片段均能 100% 精准命中舞台字形
+        let tradTtml = """
+        <tt><body><div>
+          <p begin="0s" end="4s"><span begin="0s" end="2s">我快要</span><span begin="2s" end="4s">爆發了</span></p>
+        </div></body></tt>
+        """
+        let tradStageLines = MetalLyricParser.parseTTML(tradTtml)
+        let tradStageChoices = MetalManualGlowResolver.buildLineChoices(from: tradStageLines)
+        let tradEditorChoices = PlayerStore.parseManualGlowLineChoices(content: tradTtml, format: .ttml, scriptMode: .traditional)
+        XCTAssertEqual(tradEditorChoices.first?.displayText, "我快要爆发了", "繁体原词在手动特效列表中也应统一展示为简体")
+
+        let simPhraseMark = ManualGlowMark(lineKey: tradEditorChoices[0].lineKey, phrase: "爆发")
+        let simResolved = MetalManualGlowResolver.resolveGlyphs(choices: tradStageChoices, marks: [simPhraseMark])
+        XCTAssertFalse(simResolved.isEmpty, "输入简体片段必须精准命中繁体原词舞台音节")
+
+        let tradPhraseMark = ManualGlowMark(lineKey: "text:头发飞扬", phrase: "飛揚")
+        let tradOnSimResolved = MetalManualGlowResolver.resolveGlyphs(choices: stageChoices, marks: [tradPhraseMark])
+        XCTAssertFalse(tradOnSimResolved.isEmpty, "输入繁体片段也必须精准命中简体原词舞台音节")
     }
 
     func testF28TranslationBackfillRetryWindow() {
@@ -1394,6 +1413,105 @@ final class AuditRegressionTests: XCTestCase {
         let kickHit = makeSignal(sampleRate: sr, durationSec: 0.06, components: [(60.0, 0.36), (240.0, 0.16), (620.0, 0.14)], rampMs: 0, startTimeSec: 0.15)
         let kickBands = kickExt.processMonoArray(kickHit)
         XCTAssertGreaterThan(kickBands.bass, 0.55, "60Hz 真实底鼓瞬态叠加人声时仍须清晰触发")
+    }
+
+    func testSungLyricsStayLiftedAfterLineEndsAndResetOnSeekBack() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable in test environment")
+        }
+        let renderer = try MetalLyricRenderer(device: device, colorPixelFormat: .bgra8Unorm)
+        let config = EngineConfigModel.default
+        let layout = MetalStageLayout(
+            contentLeftPx: 0,
+            contentWidthPx: 402,
+            showTranslation: false,
+            mobileTypography: true,
+            widescreen: false
+        )
+        _ = renderer.resize(cssWidth: 402, cssHeight: 874, drawableWidth: 804, drawableHeight: 1748, config: config)
+        _ = renderer.setStageLayout(layout, config: config)
+
+        let line0 = MetalLyricLine(
+            id: "l0",
+            index: 0,
+            startTime: 1.0,
+            endTime: 3.0,
+            role: .lead,
+            alignmentRight: false,
+            syllables: [
+                MetalLyricSyllable(id: "s0", text: "微", startTime: 1.0, endTime: 1.5, lang: .zh, hasTrailingSpace: false),
+                MetalLyricSyllable(id: "s1", text: "光", startTime: 1.5, endTime: 2.0, lang: .zh, hasTrailingSpace: false),
+                MetalLyricSyllable(id: "s2", text: "靠", startTime: 2.0, endTime: 2.5, lang: .zh, hasTrailingSpace: false),
+                MetalLyricSyllable(id: "s3", text: "近", startTime: 2.5, endTime: 3.0, lang: .zh, hasTrailingSpace: false),
+            ]
+        )
+        let line1 = MetalLyricLine(
+            id: "l1",
+            index: 1,
+            startTime: 3.2,
+            endTime: 6.0,
+            role: .lead,
+            alignmentRight: false,
+            syllables: [
+                MetalLyricSyllable(id: "s4", text: "下", startTime: 3.2, endTime: 4.0, lang: .zh, hasTrailingSpace: false),
+                MetalLyricSyllable(id: "s5", text: "一", startTime: 4.0, endTime: 5.0, lang: .zh, hasTrailingSpace: false),
+                MetalLyricSyllable(id: "s6", text: "句", startTime: 5.0, endTime: 6.0, lang: .zh, hasTrailingSpace: false),
+            ]
+        )
+        renderer.setLines([line0, line1], config: config, manualGlowGlyphs: [:], manualGlowVersion: 1)
+
+        // 1. 开唱前（0.5s）：所有字处于基线 0pt
+        let beforeLifts = renderer.debugStepAndSampleOrdinaryLiftY(at: 0, nowSec: 0.5, dtSec: 1.0 / 60.0)
+        XCTAssertTrue(beforeLifts.allSatisfy { abs($0) < 1e-4 })
+
+        // 2. 整句唱完并继续播放 2.5 秒（nowSec = 5.5s，已切换到下一句）：已唱完的第一句所有字必须保持抬起位（-2.0pt），绝不回落
+        var lifts: [Double] = []
+        var t = 1.0
+        while t <= 5.5 {
+            lifts = renderer.debugStepAndSampleOrdinaryLiftY(at: 0, nowSec: t, dtSec: 1.0 / 60.0)
+            t += 1.0 / 60.0
+        }
+        XCTAssertEqual(lifts.count, 4)
+        for liftY in lifts {
+            XCTAssertEqual(liftY, -MetalWordSpring.settledLiftPx, accuracy: 0.02, "整行唱完后已唱字应保持抬起不回落")
+        }
+
+        // 3. 进度条回退到开唱前（0.2s）：平滑回落至 0pt
+        var seekBackLifts: [Double] = []
+        for _ in 0..<240 {
+            seekBackLifts = renderer.debugStepAndSampleOrdinaryLiftY(at: 0, nowSec: 0.2, dtSec: 1.0 / 60.0)
+        }
+        XCTAssertTrue(seekBackLifts.allSatisfy { abs($0) < 0.02 }, "回退至开唱前应自然回落至基线 0pt")
+    }
+
+    @MainActor
+    func testPerTrackLyricSourcePrefIsIsolatedAndDefaultsToAuto() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-pertrack-src-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "glow.pertrack.src.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        // 模拟老版本升级：旧版全局 localLyricSourceKey 曾被切到 qq
+        defaults.set(LyricSourcePref.qq.rawValue, forKey: "glowmusic.localLyricSource.v1")
+
+        let lib = LibraryStore(storageDirectory: dir)
+        let store = PlayerStore(library: lib, defaults: defaults)
+        XCTAssertEqual(store.bridgeSettings.lyricSourcePref, .auto, "升级到单曲独立词源后默认全局词源应归位为自动最优")
+
+        let trackA = TrackItem(id: "ne:1001", rawId: "1001", backend: "netease", title: "晴天", artist: "周杰伦", album: "叶惠美", durationSec: 269, artworkUrl: "")
+        let trackB = TrackItem(id: "ne:1002", rawId: "1002", backend: "netease", title: "七里香", artist: "周杰伦", album: "七里香", durationSec: 299, artworkUrl: "")
+
+        store.setLyricSourcePref(.qq, for: trackA)
+        XCTAssertEqual(store.lyricSourcePref(for: trackA), .qq, "歌曲 A 单独切到 QQ 音乐 QRC 应生效")
+        XCTAssertEqual(store.lyricSourcePref(for: trackB), .auto, "换到歌曲 B 时必须保持自动最优，不受歌曲 A 影响")
+        XCTAssertEqual(store.bridgeSettings.lyricSourcePref, .auto, "单曲切词源不得污染全局默认词源")
+
+        // 重新初始化后单曲词源记忆仍保留，其他歌曲依旧自动最优
+        let reloaded = PlayerStore(library: lib, defaults: defaults)
+        XCTAssertEqual(reloaded.lyricSourcePref(for: trackA), .qq)
+        XCTAssertEqual(reloaded.lyricSourcePref(for: trackB), .auto)
     }
 
 }
