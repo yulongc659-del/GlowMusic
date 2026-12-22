@@ -1670,6 +1670,30 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(stage.scroll.states.count, 4, "快速连切后应只提交最新曲目（4 行）的异步排版与预烘焙图集")
     }
 
+    func testPreviewKickOnsetBPMAndCircularPhaseLock() {
+        // 1. 构造 118.0 BPM 与 92.0 BPM 的真实底鼓脉冲序列（10ms 帧步长，持续 12 秒），验证梳状自相关精确恢复真实 BPM
+        for targetBpm in [92.0, 118.0, 128.0] {
+            let periodSec = 60.0 / targetBpm
+            let totalFrames = 1200
+            var env = [Float](repeating: 0, count: totalFrames)
+            for i in 0..<totalFrames {
+                let t = Double(i) * 0.010
+                let posInBeat = t.truncatingRemainder(dividingBy: periodSec)
+                if posInBeat < 0.045 {
+                    env[i] = Float(exp(-posInBeat / 0.020))
+                }
+            }
+            let detected = AudioBeatAnalyzer.estimateBPMFromKickOnsets(env, hopSec: 0.010)
+            XCTAssertEqual(detected, targetBpm, accuracy: 0.8, "梳状自相关应精准锁定 \(targetBpm) BPM")
+        }
+
+        // 2. 多句循环均值锁相：即使首句是弱起半拍（+0.25s），其余主唱乐句集中在 +0.12s 正拍网格时，圆周均值应锚定在 0.12s 附近
+        let bpm = 120.0 // period = 0.50s
+        let lineStarts = [1.37, 3.12, 5.13, 7.11, 9.12, 11.12, 13.13]
+        let anchor = AudioBeatAnalyzer.estimateBeatPhaseAnchor(leadLineStarts: lineStarts, bpm: bpm)
+        XCTAssertEqual(anchor, 0.12, accuracy: 0.03, "多句循环均值应跳过首句弱起干扰，锚定至主导重拍网格")
+    }
+
 }
 
 private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {

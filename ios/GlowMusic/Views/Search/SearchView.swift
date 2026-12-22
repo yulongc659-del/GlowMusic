@@ -94,7 +94,7 @@ struct SearchView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         if !player.searchHistory.isEmpty {
                             recentSearchesSection
@@ -116,7 +116,7 @@ struct SearchView: View {
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogDetailView(card: card)
             }
-            .searchable(text: $query, prompt: "艺人、歌曲、歌单以及更多内容")
+            .searchable(text: $query, prompt: "歌曲、艺人、歌单")
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .onSubmit(of: .search) {

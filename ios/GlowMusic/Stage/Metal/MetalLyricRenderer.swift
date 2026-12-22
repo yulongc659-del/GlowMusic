@@ -693,10 +693,11 @@ final class MetalLyricRenderer {
         self.lines = lines
         self.manualGlowGlyphs = manualGlowGlyphs
         self.cachedManualGlowVersion = manualGlowVersion
-        let firstLeadStart = lines.first(where: { $0.role != .backing })?.startTime ?? 0
+        let leadStarts = lines.filter { $0.role != .backing }.map(\.startTime)
         AudioBeatAnalyzer.shared.setEstimatedLyricTiming(
             bpm: AudioBeatAnalyzer.estimateBPMFromLyrics(lines),
-            phaseAnchorSec: firstLeadStart
+            phaseAnchorSec: leadStarts.first ?? 0,
+            leadLineStarts: leadStarts
         )
         relayout(config: config, prebakedAtlas: prebakedAtlas)
     }

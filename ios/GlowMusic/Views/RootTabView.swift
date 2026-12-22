@@ -37,10 +37,10 @@ struct RootTabView: View {
         }
         .tabBarMinimizeBehavior(.onScrollDown)
         .tabViewBottomAccessory {
-            TabAccessoryMiniPlayerHost(
-                isSystemDarkMode: colorScheme == .dark,
-                presenter: zoomPresenter
-            )
+            // 纯原生 SwiftUI MiniPlayer 直接挂入 .tabViewBottomAccessory（移除嵌套 UIHostingController），
+            // 彻底消除切搜索 Tab 与收起键盘时液态玻璃搜索条与迷你条碰撞重叠及首帧卡顿
+            MiniPlayerBarView(isSystemDarkMode: colorScheme == .dark)
+                .background(MiniPlayerSourceViewProbe(presenter: zoomPresenter))
         }
         .onChange(of: player.isPlayerExpanded) { _, expanded in
             zoomPresenter.syncPresentation(
@@ -100,93 +100,35 @@ struct RootTabView: View {
     #endif
 }
 
-/// 位于 `.tabViewBottomAccessory` 内，读取系统 placement 并将真实容器 UIView 注册给 ZoomPlayerPresenter
-private struct TabAccessoryMiniPlayerHost: View {
-    @Environment(PlayerStore.self) private var player
-    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
-
-    let isSystemDarkMode: Bool
+/// 零布局干扰的透明 UIView 探针：仅向 `ZoomPlayerPresenter` 暴露原生 `.tabViewBottomAccessory` 容器视图，
+/// 不包裹子 `UIHostingController`、不覆写 `safeAreaInsets`，确保 iOS 26 液态玻璃底栏与搜索条形变 100% 由系统原生驱动。
+private struct MiniPlayerSourceViewProbe: UIViewRepresentable {
     let presenter: ZoomPlayerPresenter
 
-    var body: some View {
-        MiniPlayerZoomAnchor(
-            rootView: MiniPlayerBarView(
-                isSystemDarkMode: isSystemDarkMode,
-                isInlineCompactOverride: placement == .inline
-            )
-            .environment(player),
-            isSystemDarkMode: isSystemDarkMode,
-            isInlineCompact: placement == .inline,
-            presenter: presenter
-        )
-    }
-}
-
-/// 将迷你播控条包装为具备连续圆角与真实内容快照的 UIView，作为 iOS 26 原生 Zoom 转场的 sourceView
-private struct MiniPlayerZoomAnchor<Content: View>: UIViewRepresentable {
-    let rootView: Content
-    let isSystemDarkMode: Bool
-    let isInlineCompact: Bool
-    let presenter: ZoomPlayerPresenter
-
-    func makeUIView(context: Context) -> MiniPlayerAnchorContainerView<Content> {
-        let container = MiniPlayerAnchorContainerView(
-            rootView: rootView,
-            isSystemDarkMode: isSystemDarkMode,
-            isInlineCompact: isInlineCompact
-        )
-        presenter.sourceView = container
-        return container
-    }
-
-    func updateUIView(_ uiView: MiniPlayerAnchorContainerView<Content>, context: Context) {
-        uiView.update(
-            rootView: rootView,
-            isSystemDarkMode: isSystemDarkMode,
-            isInlineCompact: isInlineCompact
-        )
-        presenter.sourceView = uiView
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: MiniPlayerAnchorContainerView<Content>, context: Context) -> CGSize? {
-        if let w = proposal.width, let h = proposal.height {
-            return CGSize(width: w, height: h)
+    func makeUIView(context: Context) -> MiniPlayerProbeView {
+        let view = MiniPlayerProbeView()
+        view.onAttach = { [weak presenter] host in
+            presenter?.sourceView = host
         }
-        let target = CGSize(
-            width: proposal.width ?? UIView.layoutFittingExpandedSize.width,
-            height: proposal.height ?? UIView.layoutFittingCompressedSize.height
-        )
-        let fitted = uiView.hostingController.sizeThatFits(in: target)
-        return CGSize(
-            width: proposal.width ?? fitted.width,
-            height: proposal.height ?? max(44, fitted.height)
-        )
+        return view
+    }
+
+    func updateUIView(_ uiView: MiniPlayerProbeView, context: Context) {
+        uiView.onAttach = { [weak presenter] host in
+            presenter?.sourceView = host
+        }
+        uiView.reportHostIfReady()
     }
 }
 
-private final class MiniPlayerAnchorContainerView<Content: View>: UIView {
-    let hostingController: UIHostingController<Content>
-    private var lastDarkMode: Bool
-    private var lastInlineCompact: Bool
+private final class MiniPlayerProbeView: UIView {
+    var onAttach: ((UIView) -> Void)?
 
-    init(rootView: Content, isSystemDarkMode: Bool, isInlineCompact: Bool) {
-        self.hostingController = UIHostingController(rootView: rootView)
-        self.lastDarkMode = isSystemDarkMode
-        self.lastInlineCompact = isInlineCompact
-        super.init(frame: .zero)
+    override init(frame: CGRect) {
+        super.init(frame: frame)
         backgroundColor = .clear
-        clipsToBounds = true
-        layer.cornerCurve = .continuous
-        layer.cornerRadius = isInlineCompact ? 20 : 24
-
-        // 彻底禁用安全区自动注入与隐式尺寸反推，防止底部 TabBar 折叠为 inline 态后打开再关闭全屏播放页时被塞入底部安全区导致内容上偏错位
-        hostingController.safeAreaRegions = []
-        hostingController.sizingOptions = []
-        hostingController.view.backgroundColor = .clear
-        hostingController.view.insetsLayoutMarginsFromSafeArea = false
-        hostingController.view.frame = bounds
-        hostingController.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        addSubview(hostingController.view)
+        isOpaque = false
+        isUserInteractionEnabled = false
     }
 
     @available(*, unavailable)
@@ -194,23 +136,25 @@ private final class MiniPlayerAnchorContainerView<Content: View>: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func update(rootView: Content, isSystemDarkMode: Bool, isInlineCompact: Bool) {
-        // 仅在深浅模式或 inline 折叠态真正改变时才重赋 rootView，避免 Tab 切换与底栏搜索变形首帧重建嵌套 HostingController
-        guard isSystemDarkMode != lastDarkMode || isInlineCompact != lastInlineCompact else { return }
-        lastDarkMode = isSystemDarkMode
-        lastInlineCompact = isInlineCompact
-        hostingController.rootView = rootView
-        layer.cornerRadius = isInlineCompact ? 20 : 24
-    }
-
-    override var safeAreaInsets: UIEdgeInsets {
-        .zero
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        reportHostIfReady()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if hostingController.view.frame != bounds {
-            hostingController.view.frame = bounds
+        reportHostIfReady()
+    }
+
+    func reportHostIfReady() {
+        guard window != nil, bounds.width > 40, bounds.height > 20 else { return }
+        if let parent = superview,
+           parent.bounds.width <= bounds.width + 48,
+           parent.bounds.height <= bounds.height + 36,
+           !(parent is UIWindow) {
+            onAttach?(parent)
+        } else {
+            onAttach?(self)
         }
     }
 }
