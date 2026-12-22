@@ -107,6 +107,8 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     private var currentTrackDuration: Double = 180
     private var currentManualGlowTrackKey: String = ""
     private var lastLyricSignature: String = ""
+    private var loadGeneration: UInt64 = 0
+    private var activeLoadTask: Task<Void, Never>?
     private var lines: [MetalLyricLine] = []
     private var glowChoices: [String: MetalManualGlowResolver.LineChoice] = [:]
     private var manualGlowBackup: [String: [ManualGlowMark]] = [:]
@@ -435,15 +437,96 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
         if lyricsChanged {
             lastLyricSignature = lyricSig
-            var parsed = MetalLyricParser.parseAuto(content: lyricContent, format: lyricFormat)
-            parsed = MetalLyricParser.attachTranslationLrc(parsed, translationLrc: translationLrc)
-            self.lines = parsed
-            // 先基于原词建立手动高光键索引，再就地转换逐字与译文繁简（保留同一 MetalLyricSyllable 实例 ObjectIdentifier，手动高光 100% 不失效）
-            self.glowChoices = MetalManualGlowResolver.buildLineChoices(from: parsed)
-            if chineseScriptMode != .original {
-                MetalLyricParser.applyChineseScript(to: parsed, mode: chineseScriptMode)
+            loadGeneration &+= 1
+            let gen = loadGeneration
+            activeLoadTask?.cancel()
+
+            let trimmedContent = lyricContent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedContent.isEmpty {
+                self.lines = []
+                self.glowChoices = [:]
+                syncManualGlowGlyphs()
+                if let r = renderer {
+                    applyLayoutAndResizeIfReady()
+                    r.setLines([], config: config, manualGlowGlyphs: manualGlowGlyphs, manualGlowVersion: manualGlowVersion)
+                    resetScroll()
+                }
+            } else {
+                // 切歌解析 + 繁简转换 + CoreText 字形图集光栅化移出主线程，避免 30–120ms 主线程掉帧；
+                // 回到主线程核验 loadGeneration 后 O(1) 原子提交（快速连切自动丢弃旧任务）
+                let capturedFormat = lyricFormat
+                let capturedContent = lyricContent
+                let capturedTrans = translationLrc
+                let capturedScript = chineseScriptMode
+                let capturedChanged = changed
+                let viewW = max(240.0, Double(mtkView?.bounds.width ?? CGFloat(currentViewWidth)))
+                let left = min(viewW * 0.4, max(0, leftInsetPx))
+                let right = min(viewW * 0.4, max(0, rightInsetPx))
+                let predictedLayout = MetalStageLayout(
+                    contentLeftPx: left,
+                    contentWidthPx: max(0, viewW - left - right),
+                    showTranslation: showTranslation,
+                    mobileTypography: true,
+                    widescreen: false
+                )
+                let metalDevice = renderer?.metalDevice
+
+                activeLoadTask = Task.detached(priority: .userInitiated) { [weak self] in
+                    var parsed = MetalLyricParser.parseAuto(content: capturedContent, format: capturedFormat)
+                    if Task.isCancelled { return }
+                    parsed = MetalLyricParser.attachTranslationLrc(parsed, translationLrc: capturedTrans)
+                    let choices = MetalManualGlowResolver.buildLineChoices(from: parsed)
+                    if capturedScript != .original {
+                        MetalLyricParser.applyChineseScript(to: parsed, mode: capturedScript)
+                    }
+                    if Task.isCancelled { return }
+
+                    var prebaked: MetalGlyphAtlas.BakedSnapshot? = nil
+                    if let device = metalDevice {
+                        let reqs = MetalLyricRenderer.collectGlyphRequests(
+                            for: parsed,
+                            stageLayout: predictedLayout,
+                            cssWidth: viewW
+                        )
+                        prebaked = MetalGlyphAtlas.bakeSnapshot(
+                            device: device,
+                            requests: reqs,
+                            mobileTypography: predictedLayout.mobileTypography
+                        )
+                    }
+                    if Task.isCancelled { return }
+
+                    await MainActor.run {
+                        guard let self, self.loadGeneration == gen, !Task.isCancelled else { return }
+                        self.lines = parsed
+                        self.glowChoices = choices
+                        self.syncManualGlowGlyphs()
+                        if let r = self.renderer {
+                            self.applyLayoutAndResizeIfReady()
+                            r.setLines(
+                                self.lines,
+                                config: self.config,
+                                manualGlowGlyphs: self.manualGlowGlyphs,
+                                manualGlowVersion: self.manualGlowVersion,
+                                prebakedAtlas: prebaked
+                            )
+                            if capturedChanged || self.scroll.states.count != r.lineDocYs.count {
+                                self.resetScroll()
+                            } else {
+                                // 同曲译文/简繁晚到时保持用户当前浏览锚点与滚动位置不被打断 (F18)
+                                self.scroll.updateLayoutMetrics(
+                                    lineLayoutYs: r.lineDocYs,
+                                    viewportHeight: self.currentViewHeight,
+                                    totalContentHeight: r.totalContentHeight,
+                                    firstLineDocY: r.firstLineDocY,
+                                    actualContentBottom: r.actualContentBottom
+                                )
+                            }
+                        }
+                        self.wakeInteractive(duration: 2.0)
+                    }
+                }
             }
-            syncManualGlowGlyphs()
         }
 
         if let albumPalette {
@@ -462,24 +545,12 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                 renderer?.setArtworkImage(img, immediate: false)
             }
         }
-
-        if lyricsChanged, let r = renderer {
-            applyLayoutAndResizeIfReady()
-            r.setLines(lines, config: config, manualGlowGlyphs: manualGlowGlyphs, manualGlowVersion: manualGlowVersion)
-            if changed || scroll.states.count != r.lineDocYs.count {
-                resetScroll()
-            } else {
-                // 同曲译文/简繁晚到时保持用户当前浏览锚点与滚动位置不被打断 (F18)
-                scroll.updateLayoutMetrics(
-                    lineLayoutYs: r.lineDocYs,
-                    viewportHeight: currentViewHeight,
-                    totalContentHeight: r.totalContentHeight,
-                    firstLineDocY: r.firstLineDocY,
-                    actualContentBottom: r.actualContentBottom
-                )
-            }
-        }
         wakeInteractive(duration: 2.0)
+    }
+
+    /// 供自动化测试等待当前异步切歌解析与图集烘焙任务提交完成
+    func waitForPendingTrackLoad() async {
+        await activeLoadTask?.value
     }
 
     func updatePalette(_ palette: AlbumPalette, immediate: Bool = false) {

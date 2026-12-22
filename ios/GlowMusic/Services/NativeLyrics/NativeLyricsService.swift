@@ -905,12 +905,134 @@ actor NativeLyricsService {
         return cacheDir.appendingPathComponent("\(Self.cacheVersion)-\(hex).json")
     }
 
+    // MARK: - F39: TTML 候选结构校验（防 HTML 报错页/残缺 XML 误入缓存）
+
+    private static let maxTtmlCandidateBytes = 2 * 1024 * 1024 // 2 MiB 安全上限
+
+    private final class TtmlStructureValidator: NSObject, XMLParserDelegate {
+        private(set) var rootLocalName: String?
+        private(set) var rootNamespace: String?
+        private(set) var paragraphCount: Int = 0
+        private(set) var paragraphLines: [String] = []
+        private var inMetadata = false
+        private var inParagraph = false
+        private var currentParagraphText = ""
+
+        private static func localName(of elementName: String) -> String {
+            if let colon = elementName.lastIndex(of: ":") {
+                return String(elementName[elementName.index(after: colon)...]).lowercased()
+            }
+            return elementName.lowercased()
+        }
+
+        func parser(
+            _ parser: XMLParser,
+            didStartElement elementName: String,
+            namespaceURI: String?,
+            qualifiedName qName: String?,
+            attributes attributeDict: [String: String] = [:]
+        ) {
+            let local = Self.localName(of: elementName)
+            if rootLocalName == nil {
+                rootLocalName = local
+                rootNamespace = attributeDict["xmlns"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+            if local == "metadata" {
+                inMetadata = true
+                return
+            }
+            if !inMetadata && local == "p" {
+                paragraphCount += 1
+                inParagraph = true
+                currentParagraphText = ""
+            }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if inParagraph && !inMetadata {
+                currentParagraphText.append(string)
+            }
+        }
+
+        func parser(
+            _ parser: XMLParser,
+            didEndElement elementName: String,
+            namespaceURI: String?,
+            qualifiedName qName: String?
+        ) {
+            let local = Self.localName(of: elementName)
+            if local == "metadata" {
+                inMetadata = false
+            } else if local == "p" && inParagraph {
+                let cleaned = currentParagraphText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    paragraphLines.append(cleaned)
+                }
+                inParagraph = false
+                currentParagraphText = ""
+            }
+        }
+    }
+
+    /// F39 统一 TTML 候选结构校验：
+    /// 1) 拒绝空文本、超 2MiB 异常载荷、HTML 提示页；
+    /// 2) 使用 XMLParser 校验完整合法 XML 且根节点为 `tt`（支持命名空间前缀 `t:tt`）；
+    /// 3) 若声明默认 `xmlns` 必须为 TTML/TTAF 命名空间（阻断 XHTML/SVG）；
+    /// 4) 存在至少 1 条非纯音乐/非空 `<p>` 可展示正文（兼容合法行级与逐字歌词）。
+    nonisolated static func validateTtmlCandidate(_ xml: String) -> Bool {
+        let trimmed = xml.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= maxTtmlCandidateBytes else { return false }
+
+        let headLower = String(trimmed.prefix(512)).lowercased()
+        if headLower.contains("<!doctype html") || headLower.contains("<html") {
+            return false
+        }
+        guard let data = trimmed.data(using: .utf8) else { return false }
+
+        let validator = TtmlStructureValidator()
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = false
+        parser.shouldReportNamespacePrefixes = false
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = validator
+        guard parser.parse(), parser.parserError == nil else {
+            return false
+        }
+        guard validator.rootLocalName == "tt" else {
+            return false
+        }
+        if let ns = validator.rootNamespace, !ns.isEmpty {
+            if !ns.contains("ttml") && !ns.contains("ttaf") {
+                return false
+            }
+        }
+        guard validator.paragraphCount > 0, !validator.paragraphLines.isEmpty else {
+            return false
+        }
+        return !NativeLyricsMatcher.isEffectivelyInstrumentalOrEmpty(lines: validator.paragraphLines)
+    }
+
     private func readCachedResponse(at url: URL) -> AutoLyricsResponse? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(AutoLyricsResponse.self, from: data)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(AutoLyricsResponse.self, from: data) else {
+            return nil
+        }
+        // F39: 命中旧版磁盘缓存时复核 TTML 文档结构，损坏或 HTML 误存的坏缓存自动跳过重拉
+        if decoded.found, decoded.format == .ttml {
+            guard let content = decoded.content, Self.validateTtmlCandidate(content) else {
+                return nil
+            }
+        }
+        return decoded
     }
 
     private func writeCachedResponse(_ resp: AutoLyricsResponse, to url: URL) {
+        // F39: 严禁将损坏 XML 或 HTML 报错页写入正缓存，避免污染磁盘缓存
+        if resp.found, resp.format == .ttml {
+            guard let content = resp.content, Self.validateTtmlCandidate(content) else {
+                return
+            }
+        }
         if let data = try? JSONEncoder().encode(resp) {
             try? data.write(to: url, options: .atomic)
         }
@@ -1624,8 +1746,7 @@ actor NativeLyricsService {
               let base = URL(string: Self.lunaBeatBase),
               let url = URL(string: relPath, relativeTo: base) else { return nil }
         let ttml = await fetchTextWithMirrors([url.absoluteString], timeout: 3.5)
-        guard !ttml.isEmpty, ttml.contains("<p"),
-              !NativeLyricsMatcher.isEffectivelyInstrumentalOrEmpty(lines: NativeLyricsMatcher.ttmlPlainLines(ttml)) else {
+        guard Self.validateTtmlCandidate(ttml) else {
             return nil
         }
         let syl = NativeLyricsMatcher.ttmlIsSyllableSynced(ttml)
@@ -1785,8 +1906,7 @@ actor NativeLyricsService {
         }.joined(separator: "/")
         let urls = Self.amLyricsRawBases.map { "\($0)\(encodedPath)" }
         let ttml = await fetchTextWithMirrors(urls, timeout: 3.5)
-        guard !ttml.isEmpty, ttml.contains("<p"),
-              !NativeLyricsMatcher.isEffectivelyInstrumentalOrEmpty(lines: NativeLyricsMatcher.ttmlPlainLines(ttml)) else {
+        guard Self.validateTtmlCandidate(ttml) else {
             return nil
         }
         let syl = NativeLyricsMatcher.ttmlIsSyllableSynced(ttml)
@@ -1818,8 +1938,7 @@ actor NativeLyricsService {
             }
         }
         let ttml = await fetchTextWithMirrors(urls, timeout: 2.0)
-        if !ttml.isEmpty, ttml.contains("<p"),
-           !NativeLyricsMatcher.isEffectivelyInstrumentalOrEmpty(lines: NativeLyricsMatcher.ttmlPlainLines(ttml)) {
+        if Self.validateTtmlCandidate(ttml) {
             let syl = NativeLyricsMatcher.ttmlIsSyllableSynced(ttml)
             return AutoLyricsResponse(
                 found: true,

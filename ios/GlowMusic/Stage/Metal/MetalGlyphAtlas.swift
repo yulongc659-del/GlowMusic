@@ -101,6 +101,21 @@ final class MetalGlyphAtlas {
     private let linearSampler: MTLSamplerState
     private let measurer: MetalTextMeasurer
 
+    /// 后台预烘焙快照：所有 CoreText 光栅化、墨迹像素边界扫描与 `.shared` 主纹理上传均在后台线程一次性完成，
+    /// 回到主线程仅做 O(1) 原子交换，切歌与切繁简零主线程卡顿 (F24 原子交换 + 异步切歌)
+    struct BakedSnapshot: @unchecked Sendable {
+        let glyphTable: [MetalGlyphMetric]
+        let glyphIndexByKey: [String: Int]
+        let dotGlyphIndex: Int
+        let pillGlyphIndex: Int
+        let atlasWidth: Int
+        let atlasHeight: Int
+        let atlasScale: Double
+        let mobileTypography: Bool
+        let sharpTexture: MTLTexture
+        let droppedGlyphCount: Int
+    }
+
     /// 连续数组存储已烘焙字形度量，供 120Hz 渲染循环通过整数下标 O(1) 直读（零字符串构造与哈希查表）
     private(set) var glyphTable: [MetalGlyphMetric] = []
     private var glyphIndexByKey: [String: Int] = [:]
@@ -115,6 +130,9 @@ final class MetalGlyphAtlas {
     /// 景深 3 级模糊纹理与 Mipmap 延迟到前台渲染帧的同一 CommandBuffer 内烘焙，
     /// 彻底杜绝后台切歌/退后台瞬间触发 MTLCommandBufferError.notPermitted 导致模糊行变成未初始化显存马赛克
     private(set) var needsBlurBake: Bool = false
+    /// F24: 极端内存压力下模糊纹理分配失败退避计数，达到上限后优雅降级锐利纹理，避免 120Hz 死循环重试
+    private var blurBakeFailureCount: Int = 0
+    private static let maxBlurBakeRetries = 3
     /// 缓存不同 sigma 的 MPSImageGaussianBlur 内核，避免切歌重复编译
     private var gaussianKernelCache: [Int: MPSImageGaussianBlur] = [:]
 
@@ -167,9 +185,48 @@ final class MetalGlyphAtlas {
         return metric(at: idx)
     }
 
-    /// 每次切歌或视口字号变化时执行一次（绝不在逐帧渲染中调用）：
-    /// CoreText 高清 2.5× 光栅化 + 真实像素墨迹包络测量 + GPU Dual-Kawase 3 级景深模糊预烘焙 + Mipmap 生成
-    func build(requests: [MetalGlyphRequest], mobileTypography: Bool = true) {
+    /// 校验后台预烘焙快照是否与当前排版字形请求及排版风格完全一致（防止后台计算期间视口缩放导致错配）
+    func canReuseSnapshot(
+        _ snapshot: BakedSnapshot,
+        for requests: [MetalGlyphRequest],
+        mobileTypography: Bool
+    ) -> Bool {
+        guard snapshot.mobileTypography == mobileTypography else { return false }
+        for r in requests {
+            if r.char.isEmpty || MetalUnicode.isWhitespaceOnly(r.char) { continue }
+            let k = Self.keyOf(char: r.char, fontSize: r.fontSize, fontWeight: r.fontWeight)
+            if snapshot.glyphIndexByKey[k] == nil {
+                if snapshot.droppedGlyphCount > 0 { continue }
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 原子提交已烘焙图集快照（O(1) 指针交换，绝不混用新旧曲目字形）
+    func commitSnapshot(_ snapshot: BakedSnapshot) {
+        glyphTable = snapshot.glyphTable
+        glyphIndexByKey = snapshot.glyphIndexByKey
+        dotGlyphIndex = snapshot.dotGlyphIndex
+        pillGlyphIndex = snapshot.pillGlyphIndex
+        atlasWidth = snapshot.atlasWidth
+        atlasHeight = snapshot.atlasHeight
+        atlasScale = snapshot.atlasScale
+        mobileTypography = snapshot.mobileTypography
+        textures = [snapshot.sharpTexture, snapshot.sharpTexture, snapshot.sharpTexture, snapshot.sharpTexture]
+        needsBlurBake = true
+        blurBakeFailureCount = 0
+    }
+
+    /// 纯 CPU 测量 + 装箱（含 F24 多档低倍率降级与溢出保底）+ CoreText 光栅化 + `.shared` 纹理上传。
+    /// 可安全在后台线程运行，绝不修改任何实例状态。
+    static func bakeSnapshot(
+        device: MTLDevice,
+        requests: [MetalGlyphRequest],
+        mobileTypography: Bool = true,
+        measurer: MetalTextMeasurer? = nil,
+        maxTexSize: Int = 4096
+    ) -> BakedSnapshot? {
         let metric = StagePerformance.begin("Atlas Build")
         defer { StagePerformance.end("Atlas Build", metric) }
 
@@ -183,30 +240,17 @@ final class MetalGlyphAtlas {
                 orderedKeys.append(k)
             }
         }
+        guard !orderedKeys.isEmpty else { return nil }
 
-        if orderedKeys.isEmpty {
-            releaseTextures()
-            glyphTable.removeAll()
-            glyphIndexByKey.removeAll()
-            dotGlyphIndex = -1
-            pillGlyphIndex = -1
-            return
-        }
-
-        if textures[0] != nil,
-           self.mobileTypography == mobileTypography,
-           glyphIndexByKey.count == orderedKeys.count + 2,
-           orderedKeys.allSatisfy({ glyphIndexByKey[$0] != nil }) {
-            return
-        }
-
-        let maxTexSize = 4096
+        let localMeasurer = measurer ?? MetalTextMeasurer()
+        let clampedMaxTex = max(256, min(4096, maxTexSize))
         let padCss: Double = 24
 
         struct MeasuredGlyph {
             let key: String
             let special: String?
             let req: MetalGlyphRequest?
+            let order: Int
             let bearingLeft: Double
             let ascent: Double
             let inkWidth: Double
@@ -216,6 +260,7 @@ final class MetalGlyphAtlas {
             var cellH: Int = 0
             var x: Int = 0
             var y: Int = 0
+            var packed: Bool = false
         }
 
         var measured: [MeasuredGlyph] = [
@@ -223,6 +268,7 @@ final class MetalGlyphAtlas {
                 key: "__DOT__",
                 special: "__DOT__",
                 req: nil,
+                order: -2,
                 bearingLeft: 14,
                 ascent: 14,
                 inkWidth: 28,
@@ -233,6 +279,7 @@ final class MetalGlyphAtlas {
                 key: "__PILL__",
                 special: "__PILL__",
                 req: nil,
+                order: -1,
                 bearingLeft: 0,
                 ascent: 0,
                 inkWidth: 16,
@@ -242,9 +289,9 @@ final class MetalGlyphAtlas {
         ]
         measured.reserveCapacity(orderedKeys.count + 2)
 
-        for key in orderedKeys {
+        for (orderIdx, key) in orderedKeys.enumerated() {
             guard let req = uniqueMap[key] else { continue }
-            let tm = measurer.measure(req.char, fontSize: req.fontSize, fontWeight: req.fontWeight)
+            let tm = localMeasurer.measure(req.char, fontSize: req.fontSize, fontWeight: req.fontWeight)
             let left = max(0, ceil(tm.actualBoundingBoxLeft)) + 1.5
             let right = max(tm.width, ceil(tm.actualBoundingBoxRight)) + 1.5
             let ascent = max(req.fontSize * 0.85, ceil(tm.actualBoundingBoxAscent)) + 2.0
@@ -254,6 +301,7 @@ final class MetalGlyphAtlas {
                 key: key,
                 special: nil,
                 req: req,
+                order: orderIdx,
                 bearingLeft: left,
                 ascent: ascent,
                 inkWidth: max(2.0, left + right),
@@ -287,16 +335,64 @@ final class MetalGlyphAtlas {
                 measured[i].cellH = ch
                 measured[i].x = curX
                 measured[i].y = curY
+                measured[i].packed = true
                 curX += cw + 2
                 if ch > shelfH { shelfH = ch }
             }
             return true
         }
 
-        let candidateSizes: [(Int, Int)] = [(2048, 1024), (2048, 2048), (4096, 2048), (maxTexSize, maxTexSize)]
-        let candidateScales: [Double] = [2.5, 2.25, 2.0, 1.75, 1.5, 1.25, 1.0, 0.75]
+        /// F24 极端超长串烧兜底：即便最低倍率 0.40 仍装不下全部不重复字形，优先保证特殊图元与靠前正文完整装箱，绝不残留旧歌图集
+        func packBestEffort(texW: Int, texH: Int, scale: Double) -> Int {
+            measured.sort { $0.order < $1.order }
+            var curX = 2
+            var curY = 2
+            var shelfH = 0
+            var dropped = 0
+            for i in measured.indices {
+                let cw = Int(ceil((measured[i].inkWidth + padCss * 2.0) * scale))
+                let ch = Int(ceil((measured[i].inkHeight + padCss * 2.0) * scale))
+                if cw + 4 > texW || ch + 4 > texH {
+                    measured[i].packed = false
+                    dropped += 1
+                    continue
+                }
+                if curX + cw + 2 > texW {
+                    curX = 2
+                    curY += shelfH + 2
+                    shelfH = 0
+                }
+                if curY + ch + 2 > texH {
+                    measured[i].packed = false
+                    dropped += 1
+                    continue
+                }
+                measured[i].cellW = cw
+                measured[i].cellH = ch
+                measured[i].x = curX
+                measured[i].y = curY
+                measured[i].packed = true
+                curX += cw + 2
+                if ch > shelfH { shelfH = ch }
+            }
+            return dropped
+        }
+
+        let rawSizes: [(Int, Int)] = [(2048, 1024), (2048, 2048), (4096, 2048), (clampedMaxTex, clampedMaxTex)]
+        var candidateSizes: [(Int, Int)] = []
+        for sz in rawSizes where sz.0 <= clampedMaxTex && sz.1 <= clampedMaxTex {
+            if !candidateSizes.contains(where: { $0.0 == sz.0 && $0.1 == sz.1 }) {
+                candidateSizes.append(sz)
+            }
+        }
+        if candidateSizes.isEmpty {
+            candidateSizes = [(clampedMaxTex, clampedMaxTex)]
+        }
+
+        let candidateScales: [Double] = [2.5, 2.25, 2.0, 1.75, 1.5, 1.25, 1.0, 0.75, 0.60, 0.50, 0.40]
         var chosenSize: (Int, Int)?
         var atlasScale: Double = 2.5
+        var droppedGlyphCount = 0
         for scale in candidateScales {
             if let size = candidateSizes.first(where: { tryPack(texW: $0.0, texH: $0.1, scale: scale) }) {
                 chosenSize = size
@@ -304,17 +400,13 @@ final class MetalGlyphAtlas {
                 break
             }
         }
-        guard let (chosenW, chosenH) = chosenSize else { return }
-
-        releaseTextures()
-        glyphTable.removeAll(keepingCapacity: true)
-        glyphIndexByKey.removeAll(keepingCapacity: true)
-        dotGlyphIndex = -1
-        pillGlyphIndex = -1
-        glyphTable.reserveCapacity(measured.count)
-        atlasWidth = chosenW
-        atlasHeight = chosenH
-        self.atlasScale = atlasScale
+        if chosenSize == nil {
+            let fallbackSize = (clampedMaxTex, clampedMaxTex)
+            atlasScale = 0.40
+            droppedGlyphCount = packBestEffort(texW: fallbackSize.0, texH: fallbackSize.1, scale: atlasScale)
+            chosenSize = fallbackSize
+        }
+        guard let (chosenW, chosenH) = chosenSize else { return nil }
 
         // 创建单通道 8-bit 灰度离屏位图上下文（显存较 RGBA8 降低 75%，row 0 即图像顶部，与 Metal 纹理 v=0 完全对齐）
         let bytesPerRow = chosenW
@@ -344,7 +436,7 @@ final class MetalGlyphAtlas {
 
             let padPx = padCss * atlasScale
 
-            for g in measured {
+            for g in measured where g.packed {
                 let inkPxX = Double(g.x) + padPx
                 let inkPxY = Double(g.y) + padPx
                 let inkPxW = g.inkWidth * atlasScale
@@ -362,7 +454,7 @@ final class MetalGlyphAtlas {
                     ctx.addPath(path)
                     ctx.fillPath()
                 } else if let req = g.req {
-                    let scaledFont = measurer.font(size: req.fontSize * atlasScale, weight: req.fontWeight)
+                    let scaledFont = localMeasurer.font(size: req.fontSize * atlasScale, weight: req.fontWeight)
                     let attr = NSAttributedString(
                         string: req.char,
                         attributes: [
@@ -383,12 +475,19 @@ final class MetalGlyphAtlas {
             }
         }
 
-        // 扫描真实墨迹像素边界（汉字长音动画依赖精确侧边留白）并写入 GlyphMetric 字典
+        // 扫描真实墨迹像素边界并构建新快照数组（原子提交前完全隔离，零副作用）
         let padPx = padCss * atlasScale
         let invW = 1.0 / Double(chosenW)
         let invH = 1.0 / Double(chosenH)
 
-        for g in measured {
+        var newTable: [MetalGlyphMetric] = []
+        newTable.reserveCapacity(measured.count)
+        var newIndexByKey: [String: Int] = [:]
+        newIndexByKey.reserveCapacity(measured.count)
+        var newDotIdx = -1
+        var newPillIdx = -1
+
+        for g in measured where g.packed {
             let inkPxX = Double(g.x) + padPx
             let inkPxY = Double(g.y) + padPx
             let inkPxW = g.inkWidth * atlasScale
@@ -416,8 +515,8 @@ final class MetalGlyphAtlas {
                 }
             }
 
-            let idx = glyphTable.count
-            glyphTable.append(MetalGlyphMetric(
+            let idx = newTable.count
+            newTable.append(MetalGlyphMetric(
                 key: g.key,
                 bearingLeft: g.bearingLeft,
                 ascent: g.ascent,
@@ -436,11 +535,11 @@ final class MetalGlyphAtlas {
                 uvPerCssX: atlasScale * invW,
                 uvPerCssY: atlasScale * invH
             ))
-            glyphIndexByKey[g.key] = idx
+            newIndexByKey[g.key] = idx
             if g.special == "__DOT__" {
-                dotGlyphIndex = idx
+                newDotIdx = idx
             } else if g.special == "__PILL__" {
-                pillGlyphIndex = idx
+                newPillIdx = idx
             }
         }
 
@@ -455,7 +554,7 @@ final class MetalGlyphAtlas {
         sharpDesc.mipmapLevelCount = mipCount
         sharpDesc.usage = [.shaderRead]
         sharpDesc.storageMode = .shared
-        guard let sharpTex = device.makeTexture(descriptor: sharpDesc) else { return }
+        guard let sharpTex = device.makeTexture(descriptor: sharpDesc) else { return nil }
         sharpTex.replace(
             region: MTLRegionMake2D(0, 0, chosenW, chosenH),
             mipmapLevel: 0,
@@ -463,11 +562,59 @@ final class MetalGlyphAtlas {
             bytesPerRow: bytesPerRow
         )
 
-        // 仅在 CPU 端上传 .shared 清晰主图集纹理（任何前后台状态 100% 安全，不触发后台 GPU 提交）；
-        // 3 级全分辨率 MPS 精确高斯模糊与 Mipmap 生成统一延迟至前台活动渲染帧内编码，并校验 CommandBuffer 完成状态
-        textures = [sharpTex, sharpTex, sharpTex, sharpTex]
-        needsBlurBake = true
-        self.mobileTypography = mobileTypography
+        return BakedSnapshot(
+            glyphTable: newTable,
+            glyphIndexByKey: newIndexByKey,
+            dotGlyphIndex: newDotIdx,
+            pillGlyphIndex: newPillIdx,
+            atlasWidth: chosenW,
+            atlasHeight: chosenH,
+            atlasScale: atlasScale,
+            mobileTypography: mobileTypography,
+            sharpTexture: sharpTex,
+            droppedGlyphCount: droppedGlyphCount
+        )
+    }
+
+    /// 每次切歌或视口字号变化时执行一次（同步回退路径；异步切歌直接通过 `commitSnapshot` O(1) 交换）
+    func build(requests: [MetalGlyphRequest], mobileTypography: Bool = true) {
+        var uniqueKeys: Set<String> = []
+        for r in requests {
+            if r.char.isEmpty || MetalUnicode.isWhitespaceOnly(r.char) { continue }
+            uniqueKeys.insert(Self.keyOf(char: r.char, fontSize: r.fontSize, fontWeight: r.fontWeight))
+        }
+
+        if uniqueKeys.isEmpty {
+            releaseTextures()
+            glyphTable.removeAll()
+            glyphIndexByKey.removeAll()
+            dotGlyphIndex = -1
+            pillGlyphIndex = -1
+            return
+        }
+
+        if textures[0] != nil,
+           self.mobileTypography == mobileTypography,
+           glyphIndexByKey.count == uniqueKeys.count + 2,
+           uniqueKeys.allSatisfy({ glyphIndexByKey[$0] != nil }) {
+            return
+        }
+
+        if let snapshot = Self.bakeSnapshot(
+            device: device,
+            requests: requests,
+            mobileTypography: mobileTypography,
+            measurer: measurer
+        ) {
+            commitSnapshot(snapshot)
+        } else {
+            // F24: 极端分配失败时彻底清空而非残留上一首歌的旧图集
+            releaseTextures()
+            glyphTable.removeAll()
+            glyphIndexByKey.removeAll()
+            dotGlyphIndex = -1
+            pillGlyphIndex = -1
+        }
     }
 
     /// 回到前台时强制标记重新烘焙景深模糊纹理，防止后台期间系统回收或异常状态污染 .private 模糊切片
@@ -475,13 +622,15 @@ final class MetalGlyphAtlas {
         guard let sharpTex = textures[0] else { return }
         textures = [sharpTex, sharpTex, sharpTex, sharpTex]
         needsBlurBake = true
+        blurBakeFailureCount = 0
     }
 
     /// 若后台切换边界导致 CommandBuffer 未正常完成，回退清晰图集并在下一前台活动帧自动重试烘焙
     func markBlurBakeFailed() {
         guard let sharpTex = textures[0] else { return }
         textures = [sharpTex, sharpTex, sharpTex, sharpTex]
-        needsBlurBake = true
+        blurBakeFailureCount += 1
+        needsBlurBake = (blurBakeFailureCount < Self.maxBlurBakeRetries)
     }
 
     private func gaussianKernel(sigmaPx: Float) -> MPSImageGaussianBlur {
@@ -507,7 +656,8 @@ final class MetalGlyphAtlas {
               let b2 = makeBlurTexture(width: atlasWidth, height: atlasHeight),
               let b3 = makeBlurTexture(width: atlasWidth, height: atlasHeight) else {
             textures = [sharpTex, sharpTex, sharpTex, sharpTex]
-            needsBlurBake = true
+            blurBakeFailureCount += 1
+            needsBlurBake = (blurBakeFailureCount < Self.maxBlurBakeRetries)
             return false
         }
 
@@ -537,7 +687,7 @@ final class MetalGlyphAtlas {
         return true
     }
 
-    private func readRasterInkBounds(
+    private static func readRasterInkBounds(
         pixels: [UInt8],
         texW: Int,
         texH: Int,

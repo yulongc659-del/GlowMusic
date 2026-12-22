@@ -267,7 +267,9 @@ final class MetalLyricRenderer {
 
     // MARK: - 常量
 
-    private static let maxInstances = 4096
+    private static let maxInstances = 8192
+    private(set) var droppedInstancesCount: Int = 0
+    var metalDevice: MTLDevice { device }
     private static let dofPxPerLevel: Double = 2.4
     private static let edgeBlurMargin: Double = 0.08
     private static let minEdgeFadeSpan: Double = 0.0001
@@ -681,7 +683,13 @@ final class MetalLyricRenderer {
         return true
     }
 
-    func setLines(_ lines: [MetalLyricLine], config: EngineConfigModel, manualGlowGlyphs: [ObjectIdentifier: MetalManualGlowMarkState], manualGlowVersion: Int) {
+    func setLines(
+        _ lines: [MetalLyricLine],
+        config: EngineConfigModel,
+        manualGlowGlyphs: [ObjectIdentifier: MetalManualGlowMarkState],
+        manualGlowVersion: Int,
+        prebakedAtlas: MetalGlyphAtlas.BakedSnapshot? = nil
+    ) {
         self.lines = lines
         self.manualGlowGlyphs = manualGlowGlyphs
         self.cachedManualGlowVersion = manualGlowVersion
@@ -690,7 +698,60 @@ final class MetalLyricRenderer {
             bpm: AudioBeatAnalyzer.estimateBPMFromLyrics(lines),
             phaseAnchorSec: firstLeadStart
         )
-        relayout(config: config)
+        relayout(config: config, prebakedAtlas: prebakedAtlas)
+    }
+
+    /// 供后台切歌线程预收集与 `relayout` 1:1 严格一致的字形请求，以便 off-main-thread 预烘焙图集
+    static func collectGlyphRequests(
+        for lines: [MetalLyricLine],
+        stageLayout: MetalStageLayout,
+        cssWidth: Double
+    ) -> [MetalGlyphRequest] {
+        let w = max(240.0, cssWidth)
+        let left = max(0, min(w, stageLayout.contentLeftPx.isFinite ? stageLayout.contentLeftPx : 0))
+        let avail = w - left
+        let contentWidth = max(0, min(avail, stageLayout.contentWidthPx.isFinite ? stageLayout.contentWidthPx : avail))
+        let widescreen = stageLayout.widescreen
+        let mobileTypography = stageLayout.mobileTypography
+        let showTranslation = stageLayout.showTranslation
+
+        let leadFontSize: Double = widescreen
+            ? round(min(44.0, max(34.0, contentWidth * 0.058)))
+            : (mobileTypography ? (contentWidth < 360 ? 30.0 : 34.0) : (contentWidth < 360 ? 28.0 : 33.0))
+        let backingFontSize: Double = widescreen
+            ? round(leadFontSize * 0.68)
+            : (mobileTypography ? round(leadFontSize * 0.67) : (contentWidth < 360 ? 19.0 : 22.0))
+        let leadTransFontSize: Double = widescreen
+            ? round(min(26.0, max(20.0, leadFontSize * (20.0 / 34.0))))
+            : (contentWidth < 360 ? 18.0 : 20.0)
+        let backingTransFontSize: Double = widescreen
+            ? round(min(18.0, max(14.0, backingFontSize * (14.0 / 22.0))))
+            : 14.0
+
+        var requests: [MetalGlyphRequest] = []
+        requests.reserveCapacity(lines.count * 24)
+        for line in lines {
+            let isBacking = (line.role == .backing)
+            let fontSize = isBacking ? backingFontSize : leadFontSize
+            for syl in line.syllables {
+                for ch in syl.text {
+                    let s = String(ch)
+                    if !s.isEmpty && !MetalUnicode.isWhitespaceOnly(s) {
+                        requests.append(MetalGlyphRequest(char: s, fontSize: fontSize, fontWeight: 700))
+                    }
+                }
+            }
+            if showTranslation, let trans = line.translation, !trans.isEmpty {
+                let transFontSize = isBacking ? backingTransFontSize : leadTransFontSize
+                for ch in trans {
+                    let s = String(ch)
+                    if !s.isEmpty && !MetalUnicode.isWhitespaceOnly(s) {
+                        requests.append(MetalGlyphRequest(char: s, fontSize: transFontSize, fontWeight: 700))
+                    }
+                }
+            }
+        }
+        return requests
     }
 
     /// 根据歌词结构估算当前段落能量（主歌/副歌 1.0，间奏 0.88，前奏/尾奏 0.68），用于系统联动无 PCM 权限时的自然律动起伏
@@ -1353,7 +1414,7 @@ final class MetalLyricRenderer {
         }
     }
 
-    func relayout(config: EngineConfigModel) {
+    func relayout(config: EngineConfigModel, prebakedAtlas: MetalGlyphAtlas.BakedSnapshot? = nil) {
         let metric = StagePerformance.begin("Lyrics Layout")
 
         let contentWidth = contentWidthPx
@@ -1706,7 +1767,12 @@ final class MetalLyricRenderer {
         totalContentHeight = cursorY + cssHeight * 0.55
 
         StagePerformance.end("Lyrics Layout", metric)
-        atlas.build(requests: glyphRequests, mobileTypography: mobileTypography)
+        if let prebaked = prebakedAtlas,
+           atlas.canReuseSnapshot(prebaked, for: glyphRequests, mobileTypography: mobileTypography) {
+            atlas.commitSnapshot(prebaked)
+        } else {
+            atlas.build(requests: glyphRequests, mobileTypography: mobileTypography)
+        }
         bindAtlasGlyphIndices()
     }
 
@@ -2099,7 +2165,10 @@ final class MetalLyricRenderer {
         sweepDistLeft: Double, sweepDistRight: Double, feather: Double, flags: Double,
         projectionX: Double = 0, projectionY: Double = 0, depthPx: Double = 0
     ) -> Int {
-        guard count < Self.maxInstances else { return count }
+        guard count < Self.maxInstances else {
+            droppedInstancesCount &+= 1
+            return count
+        }
         ptr[count] = MetalGlyphInstance(
             rect: SIMD4<Float>(Float(x), Float(y), Float(w), Float(h)),
             uvRect: SIMD4<Float>(Float(u0), Float(v0), Float(u1), Float(v1)),

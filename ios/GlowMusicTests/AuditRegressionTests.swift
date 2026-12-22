@@ -162,6 +162,7 @@ final class AuditRegressionTests: XCTestCase {
                             manualGlowTrackKey: nil, albumPalette: .defaultDarkVelvet)
         }
         load()
+        await stage.waitForPendingTrackLoad()
         XCTAssertGreaterThan(stage.scroll.states.count, 2)
         let image = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { context in
             UIColor.systemTeal.setFill()
@@ -172,7 +173,10 @@ final class AuditRegressionTests: XCTestCase {
             stage.scroll.applyUserScroll(deltaY: 120, nowPerfSec: CACurrentMediaTime(), direct: true)
             XCTAssertTrue(stage.scroll.isBrowsing)
             let anchor = stage.scroll.scrollableMetrics.offset
-            let delayed = Task { @MainActor in load(cover: cover, translation: translation) }
+            let delayed = Task { @MainActor in
+                load(cover: cover, translation: translation)
+                await stage.waitForPendingTrackLoad()
+            }
             await delayed.value
             XCTAssertTrue(stage.scroll.isBrowsing, "late \(label) should preserve browsing")
             XCTAssertEqual(stage.scroll.scrollableMetrics.offset, anchor, accuracy: 1, "late \(label) should preserve anchor")
@@ -1567,6 +1571,103 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(check2.boundTrans, 8)
         XCTAssertEqual(check2.mismatched, 0, "图集重建后整数索引必须自动重绑")
         XCTAssertTrue(check2.hasSpecials)
+    }
+
+    func testF39TtmlStructuralValidationRejectsHtmlAndMalformedXml() {
+        // 1. 拒绝 HTML 报错页、截断残缺 XML、错误根标签、XHTML 命名空间与空/纯音乐内容
+        XCTAssertFalse(NativeLyricsService.validateTtmlCandidate("<!DOCTYPE html><html><body><p>404 Not Found</p></body></html>"))
+        XCTAssertFalse(NativeLyricsService.validateTtmlCandidate("<tt><body><div><p begin=\"0s\" end=\"2s\">截断未闭合"))
+        XCTAssertFalse(NativeLyricsService.validateTtmlCandidate("<svg><body><p>Not TTML</p></body></svg>"))
+        XCTAssertFalse(NativeLyricsService.validateTtmlCandidate("<tt xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Wrong NS</p></body></tt>"))
+        XCTAssertFalse(NativeLyricsService.validateTtmlCandidate("<tt><body><div><p begin=\"0s\" end=\"2s\">   </p></div></body></tt>"))
+        XCTAssertFalse(NativeLyricsService.validateTtmlCandidate(""))
+
+        // 2. 放行标准 TTML、带命名空间前缀 TTML 与合法行级 TTML
+        let validStandard = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+          <p begin="00:01.000" end="00:04.000"><span begin="00:01.000" end="00:02.500">微光</span><span begin="00:02.500" end="00:04.000">靠近</span></p>
+        </div></body></tt>
+        """
+        XCTAssertTrue(NativeLyricsService.validateTtmlCandidate(validStandard))
+
+        let validPrefixed = """
+        <t:tt xmlns:t="http://www.w3.org/ns/ttml"><t:body><t:div>
+          <t:p begin="0s" end="3s">行级正常歌词</t:p>
+        </t:div></t:body></t:tt>
+        """
+        XCTAssertTrue(NativeLyricsService.validateTtmlCandidate(validPrefixed))
+    }
+
+    func testF24GlyphAtlasFallbackScalingAndAtomicSwap() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable in test environment")
+        }
+        // 在受限 512x512 纹理上限下塞入 120 个大号不重复汉字，验证自动降倍率/保底装箱且保留特殊图元不崩溃
+        var requests: [MetalGlyphRequest] = []
+        for code in 0x4E00..<(0x4E00 + 120) {
+            if let scalar = UnicodeScalar(code) {
+                requests.append(MetalGlyphRequest(char: String(scalar), fontSize: 36, fontWeight: 700))
+            }
+        }
+        let snapshot = try XCTUnwrap(
+            MetalGlyphAtlas.bakeSnapshot(
+                device: device,
+                requests: requests,
+                mobileTypography: true,
+                maxTexSize: 512
+            )
+        )
+        XCTAssertLessThanOrEqual(snapshot.atlasScale, 1.0, "受限纹理下应自动降倍率或保底装箱")
+        XCTAssertGreaterThanOrEqual(snapshot.dotGlyphIndex, 0, "特殊图元 __DOT__ 必须优先保留")
+        XCTAssertGreaterThanOrEqual(snapshot.pillGlyphIndex, 0, "特殊图元 __PILL__ 必须优先保留")
+        XCTAssertGreaterThan(snapshot.glyphTable.count, 10)
+    }
+
+    @MainActor
+    func testAsyncLoadTrackCancelsStaleRapidSwitchAndCommitsLatestPrebakedAtlas() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("Metal device unavailable in test environment")
+        }
+        let stage = MetalLyricStageController()
+        let view = stage.makeOrReuseMTKView()
+        stage.updateOptions(pausedVisual: true)
+        defer { view.isPaused = true }
+
+        // 快速连切 3 首歌：仅最后一首（track-c）允许最终上屏
+        stage.loadTrack(
+            id: "track-a",
+            durationSec: 60,
+            coverDataUrl: nil,
+            lyricFormat: .lrc,
+            lyricContent: "[00:01]第一首歌\n[00:04]会被快速取消",
+            translationLrc: nil,
+            manualGlowTrackKey: nil,
+            albumPalette: .defaultDarkVelvet
+        )
+        stage.loadTrack(
+            id: "track-b",
+            durationSec: 60,
+            coverDataUrl: nil,
+            lyricFormat: .lrc,
+            lyricContent: "[00:01]第二首歌\n[00:04]也会被取消\n[00:07]第三行",
+            translationLrc: nil,
+            manualGlowTrackKey: nil,
+            albumPalette: .defaultDarkVelvet
+        )
+        stage.loadTrack(
+            id: "track-c",
+            durationSec: 60,
+            coverDataUrl: nil,
+            lyricFormat: .lrc,
+            lyricContent: "[00:01]最终曲目首句\n[00:04]最终曲目第二句\n[00:07]最终曲目第三句\n[00:10]最终曲目第四句",
+            translationLrc: "[00:01]Final Line 1",
+            manualGlowTrackKey: nil,
+            albumPalette: .defaultDarkVelvet
+        )
+
+        await stage.waitForPendingTrackLoad()
+        XCTAssertEqual(stage.scroll.states.count, 4, "快速连切后应只提交最新曲目（4 行）的异步排版与预烘焙图集")
     }
 
 }
