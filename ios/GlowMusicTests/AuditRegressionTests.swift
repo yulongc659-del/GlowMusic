@@ -1514,6 +1514,61 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(reloaded.lyricSourcePref(for: trackB), .auto)
     }
 
+    func testGlyphAtlasIntegerIndexBindingMatchesLyricsAndTranslations() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable in test environment")
+        }
+        let renderer = try MetalLyricRenderer(device: device, colorPixelFormat: .bgra8Unorm)
+        let config = EngineConfigModel.default
+        let layout = MetalStageLayout(
+            contentLeftPx: 0,
+            contentWidthPx: 402,
+            showTranslation: true,
+            mobileTypography: true,
+            widescreen: false
+        )
+        _ = renderer.resize(cssWidth: 402, cssHeight: 874, drawableWidth: 804, drawableHeight: 1748, config: config)
+        _ = renderer.setStageLayout(layout, config: config)
+
+        let line = MetalLyricLine(
+            id: "l-idx",
+            index: 0,
+            startTime: 0,
+            endTime: 4,
+            role: .lead,
+            alignmentRight: false,
+            translation: "你好世界测试翻译",
+            syllables: [
+                MetalLyricSyllable(id: "s0", text: "Hello", startTime: 0, endTime: 2, lang: .en, hasTrailingSpace: true),
+                MetalLyricSyllable(id: "s1", text: "World", startTime: 2, endTime: 4, lang: .en, hasTrailingSpace: false),
+            ]
+        )
+        renderer.setLines([line], config: config, manualGlowGlyphs: [:], manualGlowVersion: 1)
+
+        let check1 = renderer.debugVerifyBoundGlyphIndices()
+        XCTAssertEqual(check1.boundMain, 10)
+        XCTAssertEqual(check1.boundTrans, 8)
+        XCTAssertEqual(check1.mismatched, 0, "正文与译文字形整数下标必须 100% 精准绑定")
+        XCTAssertTrue(check1.hasSpecials, "间奏点与滚动条特殊字形下标必须已绑定")
+
+        // 视口尺寸变化触发字号与图集重建后，所有字形索引必须自动重绑且零失配
+        let wideLayout = MetalStageLayout(
+            contentLeftPx: 0,
+            contentWidthPx: 820,
+            showTranslation: true,
+            mobileTypography: false,
+            widescreen: true
+        )
+        _ = renderer.resize(cssWidth: 820, cssHeight: 1100, drawableWidth: 1640, drawableHeight: 2200, config: config)
+        _ = renderer.setStageLayout(wideLayout, config: config)
+
+        let check2 = renderer.debugVerifyBoundGlyphIndices()
+        XCTAssertEqual(check2.boundMain, 10)
+        XCTAssertEqual(check2.boundTrans, 8)
+        XCTAssertEqual(check2.mismatched, 0, "图集重建后整数索引必须自动重绑")
+        XCTAssertTrue(check2.hasSpecials)
+    }
+
 }
 
 private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {

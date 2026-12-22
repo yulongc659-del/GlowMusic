@@ -84,6 +84,7 @@ final class MetalLyricRenderer {
         let endTime: Double
         let indexInSyllable: Int
         var ordinaryLiftUnitIndex: Int
+        var glyphIndex: Int = -1
         var longNote: LaidOutNoteGlyph?
 
         init(
@@ -94,7 +95,8 @@ final class MetalLyricRenderer {
             startTime: Double,
             endTime: Double,
             indexInSyllable: Int,
-            ordinaryLiftUnitIndex: Int = -1
+            ordinaryLiftUnitIndex: Int = -1,
+            glyphIndex: Int = -1
         ) {
             self.char = char
             self.han = han
@@ -104,6 +106,7 @@ final class MetalLyricRenderer {
             self.endTime = endTime
             self.indexInSyllable = indexInSyllable
             self.ordinaryLiftUnitIndex = ordinaryLiftUnitIndex
+            self.glyphIndex = glyphIndex
         }
 
         func copyWithOffset(_ newOffset: Double) -> LaidOutChar {
@@ -115,7 +118,8 @@ final class MetalLyricRenderer {
                 startTime: startTime,
                 endTime: endTime,
                 indexInSyllable: indexInSyllable,
-                ordinaryLiftUnitIndex: ordinaryLiftUnitIndex
+                ordinaryLiftUnitIndex: ordinaryLiftUnitIndex,
+                glyphIndex: glyphIndex
             )
         }
     }
@@ -186,6 +190,7 @@ final class MetalLyricRenderer {
         let char: String
         let x: Double
         let y: Double
+        var glyphIndex: Int = -1
     }
 
     private final class LaidOutLine {
@@ -207,7 +212,7 @@ final class MetalLyricRenderer {
         var longNoteLiftReturnSpring = MetalOrdinaryLiftSpring()
         var wasLineSelectedForLift: Bool = false
         let transFontSize: Double
-        let transChars: [LaidOutTransChar]
+        var transChars: [LaidOutTransChar]
         var unitList: [MetalLongNoteUnit] = []
 
         init(
@@ -1702,6 +1707,56 @@ final class MetalLyricRenderer {
 
         StagePerformance.end("Lyrics Layout", metric)
         atlas.build(requests: glyphRequests, mobileTypography: mobileTypography)
+        bindAtlasGlyphIndices()
+    }
+
+    /// 排版与图集构建完成后一次性将所有正文与译文字形绑定为图集数组整数下标，120Hz 渲染循环彻底零字符串分配与字典哈希
+    private func bindAtlasGlyphIndices() {
+        for item in laidOut {
+            let fontSize = item.fontSize
+            let fontWeight = item.fontWeight
+            for s in item.syllables {
+                for ch in s.chars {
+                    ch.glyphIndex = atlas.indexOf(char: ch.char, fontSize: fontSize, fontWeight: fontWeight)
+                }
+            }
+            let transFontSize = item.transFontSize
+            for idx in item.transChars.indices {
+                item.transChars[idx].glyphIndex = atlas.indexOf(char: item.transChars[idx].char, fontSize: transFontSize, fontWeight: 700)
+            }
+        }
+    }
+
+    /// 供自动化测试校验所有正文与译文字符均已完成图集整数下标绑定且与字形字典 1:1 一致
+    func debugVerifyBoundGlyphIndices() -> (boundMain: Int, boundTrans: Int, mismatched: Int, hasSpecials: Bool) {
+        var boundMain = 0
+        var boundTrans = 0
+        var mismatched = 0
+        for item in laidOut {
+            for s in item.syllables {
+                for ch in s.chars {
+                    if ch.char.isEmpty || MetalUnicode.isWhitespaceOnly(ch.char) { continue }
+                    let expected = atlas.get(char: ch.char, fontSize: item.fontSize, fontWeight: item.fontWeight)
+                    let actual = atlas.metric(at: ch.glyphIndex)
+                    if expected != nil, actual?.key == expected?.key {
+                        boundMain += 1
+                    } else {
+                        mismatched += 1
+                    }
+                }
+            }
+            for tc in item.transChars {
+                if tc.char.isEmpty || MetalUnicode.isWhitespaceOnly(tc.char) { continue }
+                let expected = atlas.get(char: tc.char, fontSize: item.transFontSize, fontWeight: 700)
+                let actual = atlas.metric(at: tc.glyphIndex)
+                if expected != nil, actual?.key == expected?.key {
+                    boundTrans += 1
+                } else {
+                    mismatched += 1
+                }
+            }
+        }
+        return (boundMain, boundTrans, mismatched, atlas.dotMetric != nil && atlas.pillMetric != nil)
     }
 
     private func wrapPlainText(_ text: String, maxWidth: Double, fontSize: Double, fontWeight: Int) -> [String] {
@@ -2180,7 +2235,7 @@ final class MetalLyricRenderer {
         states: [MetalLineSpringState],
         layerAlpha: Double = 1.0
     ) -> Int {
-        guard let dot = atlas.getSpecial("__DOT__"),
+        guard let dot = atlas.dotMetric,
               interlude.nextLineIndex >= 0,
               interlude.nextLineIndex < states.count else { return count }
         let nextLine = states[interlude.nextLineIndex]
@@ -2287,7 +2342,7 @@ final class MetalLyricRenderer {
         indicatorAlpha: Double
     ) -> Int {
         guard indicatorAlpha > 0.005,
-              let pill = atlas.getSpecial("__PILL__"),
+              let pill = atlas.pillMetric,
               contentWidthPx > 8 else { return count }
 
         let metrics = scrollEngine.scrollableMetrics
@@ -2512,7 +2567,7 @@ final class MetalLyricRenderer {
                 for s in item.syllables {
                     let baseBaselineY = st.y + s.rowY
                     for ch in s.chars {
-                        guard let g = atlas.get(char: ch.char, fontSize: item.fontSize, fontWeight: item.fontWeight) else { continue }
+                        guard let g = atlas.metric(at: ch.glyphIndex) else { continue }
                         let charPenX = s.x + ch.offsetX
                         let runIdx = item.sweep.glyphRuns[s.sweepGlyphOffset + ch.indexInSyllable]
                         let sweepRun = item.sweep.runs[runIdx]
@@ -2590,7 +2645,7 @@ final class MetalLyricRenderer {
                 if !item.transChars.isEmpty {
                     let transAlpha = transOpacity * lineAlpha * layerAlphaScale
                     for tc in item.transChars {
-                        guard let g = atlas.get(char: tc.char, fontSize: item.transFontSize, fontWeight: 700) else { continue }
+                        guard let g = atlas.metric(at: tc.glyphIndex) else { continue }
                         let ty = st.y + tc.y
                         mainCount = emitGlyphQuad(
                             ptr: mainPtr, count: mainCount, g: g,

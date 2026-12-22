@@ -101,7 +101,11 @@ final class MetalGlyphAtlas {
     private let linearSampler: MTLSamplerState
     private let measurer: MetalTextMeasurer
 
-    private var glyphs: [String: MetalGlyphMetric] = [:]
+    /// 连续数组存储已烘焙字形度量，供 120Hz 渲染循环通过整数下标 O(1) 直读（零字符串构造与哈希查表）
+    private(set) var glyphTable: [MetalGlyphMetric] = []
+    private var glyphIndexByKey: [String: Int] = [:]
+    private(set) var dotGlyphIndex: Int = -1
+    private(set) var pillGlyphIndex: Int = -1
     /// [sharpTex, blur1, blur2, blur3]
     private(set) var textures: [MTLTexture?] = [nil, nil, nil, nil]
     private var atlasWidth: Int = 0
@@ -134,12 +138,33 @@ final class MetalGlyphAtlas {
         "\(fontWeight):\(Int(round(fontSize * 10))):\(char)"
     }
 
+    func indexOf(char: String, fontSize: Double, fontWeight: Int) -> Int {
+        glyphIndexByKey[Self.keyOf(char: char, fontSize: fontSize, fontWeight: fontWeight)] ?? -1
+    }
+
+    @inline(__always)
+    func metric(at index: Int) -> MetalGlyphMetric? {
+        guard index >= 0 && index < glyphTable.count else { return nil }
+        return glyphTable[index]
+    }
+
+    @inline(__always)
+    var dotMetric: MetalGlyphMetric? {
+        metric(at: dotGlyphIndex)
+    }
+
+    @inline(__always)
+    var pillMetric: MetalGlyphMetric? {
+        metric(at: pillGlyphIndex)
+    }
+
     func get(char: String, fontSize: Double, fontWeight: Int) -> MetalGlyphMetric? {
-        glyphs[Self.keyOf(char: char, fontSize: fontSize, fontWeight: fontWeight)]
+        metric(at: indexOf(char: char, fontSize: fontSize, fontWeight: fontWeight))
     }
 
     func getSpecial(_ name: String) -> MetalGlyphMetric? {
-        glyphs[name]
+        guard let idx = glyphIndexByKey[name] else { return nil }
+        return metric(at: idx)
     }
 
     /// 每次切歌或视口字号变化时执行一次（绝不在逐帧渲染中调用）：
@@ -161,14 +186,17 @@ final class MetalGlyphAtlas {
 
         if orderedKeys.isEmpty {
             releaseTextures()
-            glyphs.removeAll()
+            glyphTable.removeAll()
+            glyphIndexByKey.removeAll()
+            dotGlyphIndex = -1
+            pillGlyphIndex = -1
             return
         }
 
         if textures[0] != nil,
            self.mobileTypography == mobileTypography,
-           glyphs.count == orderedKeys.count + 2,
-           orderedKeys.allSatisfy({ glyphs[$0] != nil }) {
+           glyphIndexByKey.count == orderedKeys.count + 2,
+           orderedKeys.allSatisfy({ glyphIndexByKey[$0] != nil }) {
             return
         }
 
@@ -279,7 +307,11 @@ final class MetalGlyphAtlas {
         guard let (chosenW, chosenH) = chosenSize else { return }
 
         releaseTextures()
-        glyphs.removeAll(keepingCapacity: true)
+        glyphTable.removeAll(keepingCapacity: true)
+        glyphIndexByKey.removeAll(keepingCapacity: true)
+        dotGlyphIndex = -1
+        pillGlyphIndex = -1
+        glyphTable.reserveCapacity(measured.count)
         atlasWidth = chosenW
         atlasHeight = chosenH
         self.atlasScale = atlasScale
@@ -384,7 +416,8 @@ final class MetalGlyphAtlas {
                 }
             }
 
-            glyphs[g.key] = MetalGlyphMetric(
+            let idx = glyphTable.count
+            glyphTable.append(MetalGlyphMetric(
                 key: g.key,
                 bearingLeft: g.bearingLeft,
                 ascent: g.ascent,
@@ -402,7 +435,13 @@ final class MetalGlyphAtlas {
                 cellV1: Double(g.y + g.cellH) * invH,
                 uvPerCssX: atlasScale * invW,
                 uvPerCssY: atlasScale * invH
-            )
+            ))
+            glyphIndexByKey[g.key] = idx
+            if g.special == "__DOT__" {
+                dotGlyphIndex = idx
+            } else if g.special == "__PILL__" {
+                pillGlyphIndex = idx
+            }
         }
 
         // 创建锐利单通道 R8 主图集纹理（带 Mipmap，显存降低 75%，并供全分辨率 MPS 精确高斯直接采样）
