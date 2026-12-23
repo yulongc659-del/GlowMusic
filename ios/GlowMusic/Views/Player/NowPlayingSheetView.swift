@@ -582,45 +582,29 @@ struct NowPlayingSheetView: View {
             .animation(.spring(duration: 0.46, bounce: 0.05), value: player.showLyrics)
             .animation(.spring(duration: 0.56, bounce: 0.06), value: hasSettledEntrance)
 
-            // 右上角悬浮圆形快捷按钮（歌词模式：顶部「…」全功能菜单 + 下方译文开关）
-            if player.showLyrics, let track = player.currentTrack {
-                VStack(spacing: 12) {
-                    Menu {
-                        trackOptionsMenuContent(track: track)
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 42, height: 42)
-                            .contentShape(Circle())
+            // 右上角悬浮圆形快捷按钮（歌词模式：仅保留简洁译文开关，更多选项统一收纳在封面下方「…」菜单）
+            if player.showLyrics {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        player.toggleTranslation()
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(.clear.interactive(), in: .circle)
-                    .hoverEffect(.highlight)
-                    .accessibilityLabel("更多选项")
-
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                            player.toggleTranslation()
+                } label: {
+                    ZStack {
+                        if player.showTranslation {
+                            Circle()
+                                .fill(Color.white.opacity(0.92))
                         }
-                    } label: {
-                        ZStack {
-                            if player.showTranslation {
-                                Circle()
-                                    .fill(Color.white.opacity(0.92))
-                            }
-                            Image(systemName: "translate")
-                                .font(.system(size: 17, weight: .medium))
-                                .foregroundStyle(player.showTranslation ? Color.black.opacity(0.76) : Color.white)
-                        }
-                        .frame(width: 42, height: 42)
-                        .contentShape(Circle())
+                        Image(systemName: "translate")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(player.showTranslation ? Color.black.opacity(0.76) : Color.white)
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(.clear.interactive(), in: .circle)
-                    .hoverEffect(.highlight)
-                    .accessibilityLabel("切换歌词翻译")
+                    .frame(width: 42, height: 42)
+                    .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .glassEffect(.clear.interactive(), in: .circle)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("切换歌词翻译")
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 .padding(.top, max(32, safeTop + 28))
                 .padding(.trailing, 32)
