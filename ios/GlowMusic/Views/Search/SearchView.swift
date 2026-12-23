@@ -119,6 +119,30 @@ struct SearchView: View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
+                    // iPhone 紧凑宽：顶部「搜索」34pt 大标题与设置齿轮水平齐平，与主页/调参/资料库同一水平起线
+                    if !isRegularWidth {
+                        HStack(alignment: .center) {
+                            Text("搜索")
+                                .font(.system(size: 34, weight: .bold))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Button {
+                                showSettingsSheet = true
+                            } label: {
+                                Image(systemName: "gearshape.fill")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 40, height: 40)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .glassEffect(.regular.interactive(), in: .circle)
+                            .accessibilityLabel("播放器设置")
+                        }
+                        .padding(.horizontal, horizontalPad)
+                        .padding(.top, 6)
+                    }
+
                     if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         if !player.searchHistory.isEmpty {
                             recentSearchesSection
@@ -132,11 +156,12 @@ struct SearchView: View {
                         searchResultsSection
                     }
                 }
-                .padding(.top, 8)
+                .padding(.top, isRegularWidth ? 8 : 0)
                 .padding(.bottom, 130)
             }
             .scrollDismissesKeyboard(.interactively)
-            .navigationTitle("搜索")
+            .navigationTitle(isRegularWidth ? "搜索" : "")
+            .toolbar(isRegularWidth ? .visible : .hidden, for: .navigationBar)
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogCardDestinationView(card: card)
             }

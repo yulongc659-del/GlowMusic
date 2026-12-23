@@ -20,14 +20,15 @@ struct TuningView: View {
 
         NavigationStack {
             List {
-                // 顶部紧凑大标题（与主页、资料库保持同一高度起线，消除上方多余留白）
+                // 顶部紧凑大标题（与主页、资料库、搜索保持完全一致的垂直起线）
                 Section {
                     Text("调参")
                         .font(.system(size: 34, weight: .bold))
                         .foregroundStyle(.primary)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 2, bottom: 2, trailing: 2))
+                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 0, trailing: 0))
                         .listRowBackground(Color.clear)
                 }
+                .listSectionSpacing(6)
 
                 // 快捷操作与诊断状态
                 Section {
@@ -352,6 +353,7 @@ struct TuningView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .contentMargins(.top, 0, for: .scrollContent)
             .scrollContentBackground(isRegularWidth ? .hidden : .automatic)
             .frame(maxWidth: isRegularWidth ? 740 : .infinity)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
