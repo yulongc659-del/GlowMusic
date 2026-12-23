@@ -158,7 +158,7 @@ private struct CompactBottomAccessoryModifier: ViewModifier {
     }
 }
 
-/// iPad 宽屏专属：在内容区底部居中悬浮 56pt 定宽液态玻璃播控胶囊（侧边栏展开/收起时自动居中于内容区，绝不横跨拉伸）
+/// iPad 宽屏专属：在内容区底部居中悬浮 64pt × 696pt 液态玻璃播控胶囊（侧边栏展开/收起时自动居中于内容区，比例对齐原版）
 private struct iPadFloatingMiniPlayerModifier: ViewModifier {
     let isEnabled: Bool
     let isDarkMode: Bool
@@ -173,12 +173,12 @@ private struct iPadFloatingMiniPlayerModifier: ViewModifier {
                     isRegularWide: true,
                     onOpenQueue: onOpenQueue
                 )
-                .frame(height: 54)
-                .frame(maxWidth: 620)
+                .frame(height: 64)
+                .frame(maxWidth: 696)
                 .glassEffect(.regular.interactive(), in: .capsule)
                 .background(MiniPlayerSourceViewProbe(presenter: presenter))
-                .padding(.horizontal, 28)
-                .padding(.bottom, 14)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 10)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }

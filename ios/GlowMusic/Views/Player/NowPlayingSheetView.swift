@@ -576,7 +576,7 @@ struct NowPlayingSheetView: View {
                 .padding(.top, 14)
             }
             .frame(width: activeColW)
-            .contentShape(Rectangle())
+            .background(Color.clear.contentShape(Rectangle()))
             .opacity(hasSettledEntrance ? 1.0 : 0.0)
             .position(x: leftColCenterX, y: colCenterY + (hasSettledEntrance ? 0 : 20))
             .animation(.spring(duration: 0.46, bounce: 0.05), value: player.showLyrics)
@@ -745,6 +745,8 @@ struct NowPlayingSheetView: View {
 
     private func headerAccessoryButtons(track: TrackItem) -> some View {
         let fav = library.isFavorite(track)
+        let scriptAction = player.chineseScriptToggleAction(for: track)
+        let activeSourcePref = player.lyricSourcePref(for: track)
         return HStack(spacing: 4) {
             AppleMusicCleanIconButton(
                 systemImage: fav ? "star.fill" : "star",
@@ -758,55 +760,57 @@ struct NowPlayingSheetView: View {
             .accessibilityLabel(fav ? "取消收藏" : "收藏歌曲")
 
             Menu {
-                Button {
-                    showManualGlowSheet = true
-                } label: {
-                    Label("手动长音特效...", systemImage: "sparkles")
-                }
-
-                if let scriptAction = player.chineseScriptToggleAction(for: track) {
+                Section {
                     Button {
-                        player.setChineseScriptMode(scriptAction.targetMode, for: track)
-                        revealControlsAndResetTimer()
+                        showManualGlowSheet = true
                     } label: {
-                        Label(scriptAction.title, systemImage: "character.textbox")
+                        Label("手动长音特效...", systemImage: "sparkles")
                     }
-                }
 
-                Divider()
-
-                let activeSourcePref = player.lyricSourcePref(for: track)
-                Menu("本曲词源（\(activeSourcePref.shortLabel)）") {
-                    ForEach(LyricSourcePref.allCases) { pref in
+                    if let scriptAction {
                         Button {
-                            player.setLyricSourcePref(pref, for: track)
+                            player.setChineseScriptMode(scriptAction.targetMode, for: track)
+                            revealControlsAndResetTimer()
                         } label: {
-                            Label(
-                                pref.label,
-                                systemImage: activeSourcePref == pref ? "checkmark" : "text.quote"
-                            )
+                            Label(scriptAction.title, systemImage: "character.textbox")
                         }
                     }
                 }
 
-                Button {
-                    player.fetchLyricsForTrack(track, force: true)
-                } label: {
-                    Label("重新强制匹配歌词", systemImage: "arrow.clockwise")
+                Section {
+                    Picker(
+                        selection: Binding(
+                            get: { activeSourcePref },
+                            set: { player.setLyricSourcePref($0, for: track) }
+                        )
+                    ) {
+                        ForEach(LyricSourcePref.allCases) { pref in
+                            Text(pref.label).tag(pref)
+                        }
+                    } label: {
+                        Label("本曲词源（\(activeSourcePref.shortLabel)）", systemImage: "text.quote")
+                    }
+                    .pickerStyle(.menu)
+
+                    Button {
+                        player.fetchLyricsForTrack(track, force: true)
+                    } label: {
+                        Label("重新强制匹配歌词", systemImage: "arrow.clockwise")
+                    }
+
+                    Button {
+                        player.toggleTranslation()
+                    } label: {
+                        Label(player.showTranslation ? "隐藏歌词翻译" : "显示歌词翻译", systemImage: "translate")
+                    }
                 }
 
-                Button {
-                    player.toggleTranslation()
-                } label: {
-                    Label(player.showTranslation ? "隐藏歌词翻译" : "显示歌词翻译", systemImage: "translate")
-                }
-
-                Divider()
-
-                Button {
-                    dismissWithFluidAnimation()
-                } label: {
-                    Label("收起到主界面", systemImage: "chevron.down")
+                Section {
+                    Button {
+                        dismissWithFluidAnimation()
+                    } label: {
+                        Label("收起到主界面", systemImage: "chevron.down")
+                    }
                 }
             } label: {
                 Image(systemName: "ellipsis")

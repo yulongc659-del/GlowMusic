@@ -61,9 +61,27 @@ enum NativeLyricsCrypto {
         (0x3400...0x9FFF).contains(scalar.value) || (0xF900...0xFAFF).contains(scalar.value)
     }
 
-    /// 剥离 TTML/LRC/QRC/KRC/YRC 标签与时间戳，提取纯文本用于繁简识别
+    /// 剥离 TTML/LRC/QRC/KRC/YRC 标签与时间戳，提取纯文本用于繁简识别（同时解码酷狗 KRC 内嵌的 `[language:...]` 译文）
     private static func extractPlainLyricSample(_ raw: String, isTtml: Bool) -> String {
         guard !raw.isEmpty else { return "" }
+        var extraKrcTranslations: [String] = []
+        if !isTtml, let langRange = raw.range(of: #"\[language:([A-Za-z0-9+/=\s]+)\]"#, options: .regularExpression) {
+            let tag = String(raw[langRange])
+            let b64 = tag
+                .replacingOccurrences(of: "[language:", with: "")
+                .replacingOccurrences(of: "]", with: "")
+                .replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+            if let decoded = Data(base64Encoded: b64),
+               let obj = try? JSONSerialization.jsonObject(with: decoded) as? [String: Any],
+               let axes = obj["content"] as? [[String: Any]] {
+                for axis in axes where (axis["type"] as? Int) == 1 {
+                    if let rows = axis["lyricContent"] as? [[String]] {
+                        let joined = rows.prefix(40).map { $0.joined() }.joined(separator: " ")
+                        if !joined.isEmpty { extraKrcTranslations.append(joined) }
+                    }
+                }
+            }
+        }
         var text = raw
         if isTtml || text.contains("<tt") || text.contains("</p>") {
             text = text.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
@@ -72,6 +90,9 @@ enum NativeLyricsCrypto {
             text = text.replacingOccurrences(of: #"\[[^\]]*\]"#, with: " ", options: .regularExpression)
             text = text.replacingOccurrences(of: #"<[^>]*>"#, with: "", options: .regularExpression)
             text = text.replacingOccurrences(of: #"\(\d+,\d+(?:,\d+)?\)"#, with: "", options: .regularExpression)
+        }
+        if !extraKrcTranslations.isEmpty {
+            text += "\n" + extraKrcTranslations.joined(separator: "\n")
         }
         return text
     }
