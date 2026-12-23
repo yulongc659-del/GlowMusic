@@ -31,8 +31,13 @@ struct SearchView: View {
     @State private var showSettingsSheet: Bool = false
     @State private var searchTask: Task<Void, Never>?
     @State private var skipNextDebouncedSearch: Bool = false
-    @State private var completedQuery: String = ""
-    @State private var inFlightQuery: String = ""
+    /// 统一请求代次：防抖等待与在途网络共享同一递增 ID，任何输入变化/退格/切区都会立即作废旧任务
+    @State private var activeQueryID: UInt64 = 0
+    /// 当前结果所属的「标准化关键词 + 商店地区」上下文键
+    @State private var activeContextKey: String = ""
+    @State private var loadedPlatforms: Set<SearchSourceFilter> = []
+    @State private var failedPlatforms: Set<SearchSourceFilter> = []
+    @State private var pendingPlatforms: Set<SearchSourceFilter> = []
 
     private enum BrowsePlatformFilter: String, CaseIterable, Identifiable {
         case all, netease, qq, kugou
@@ -182,12 +187,18 @@ struct SearchView: View {
                 guard !trimmed.isEmpty else { return }
                 player.recordSearchHistory(trimmed)
                 dismissKeyboard()
-                // 若当前关键词已搜出结果（或同关键词正在请求中），直接收起键盘展示结果，不再重复发请求闪烁重刷
-                if trimmed == completedQuery && searchResult != nil && searchError == nil {
-                    return
-                }
-                if isSearching && trimmed == inFlightQuery {
-                    return
+                let ctxKey = currentSearchContextKey(for: trimmed)
+                let needed = targetPlatforms(for: sourceFilter)
+                // 若当前词+地区下目标平台均已成功或正在请求中，直接收起键盘展示结果，不再闪烁重刷
+                if ctxKey == activeContextKey {
+                    let allLoaded = needed.allSatisfy { loadedPlatforms.contains($0) }
+                    if allLoaded && searchError == nil {
+                        return
+                    }
+                    let allInFlightOrLoaded = needed.allSatisfy { loadedPlatforms.contains($0) || pendingPlatforms.contains($0) }
+                    if isSearching && allInFlightOrLoaded {
+                        return
+                    }
                 }
                 triggerSearch(immediate: true, force: searchError != nil)
             }
@@ -197,6 +208,11 @@ struct SearchView: View {
                     return
                 }
                 triggerSearch(immediate: false)
+            }
+            .onChange(of: player.bridgeSettings.storefront) { _, _ in
+                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                triggerSearch(immediate: true, force: true)
             }
             .toolbar {
                 // ToolbarItem 原生自带单层液态玻璃圆底，直接放纯图标 Button 避免双层叠玻璃
@@ -214,9 +230,10 @@ struct SearchView: View {
                 SettingsSheetView()
             }
             .onDisappear {
+                activeQueryID &+= 1
                 searchTask?.cancel()
                 searchTask = nil
-                inFlightQuery = ""
+                pendingPlatforms.removeAll()
                 isSearching = false
             }
             #if DEBUG
@@ -496,14 +513,33 @@ struct SearchView: View {
     // MARK: - 聚合搜索结果
 
     private var searchResultsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let topArtists = curatedSearchArtists
+        let songs = filteredSongs
+        let hasVisibleContent = !topArtists.isEmpty || !songs.isEmpty
+        let needed = Set(targetPlatforms(for: sourceFilter))
+        let remainingPending = pendingPlatforms.intersection(needed)
+        let failedForCurrent = failedPlatforms.intersection(needed)
+        let succeededForCurrent = loadedPlatforms.intersection(needed)
+
+        return VStack(alignment: .leading, spacing: 14) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(SearchSourceFilter.allCases) { filter in
                         GlassFilterChip(title: filter.label, isSelected: sourceFilter == filter) {
                             sourceFilter = filter
-                            if searchResult != nil {
-                                player.recordSearchHistory(query)
+                            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty {
+                                if searchResult != nil {
+                                    player.recordSearchHistory(trimmed)
+                                }
+                                // 若目标平台尚未拉取，按需增量补查缺失来源；已拉取的来源本地零延迟秒切
+                                let targetSet = targetPlatforms(for: filter)
+                                let ctxKey = currentSearchContextKey(for: trimmed)
+                                let needsFetch = (ctxKey != activeContextKey)
+                                    || targetSet.contains(where: { !loadedPlatforms.contains($0) && !pendingPlatforms.contains($0) })
+                                if needsFetch {
+                                    triggerSearch(immediate: true, force: false)
+                                }
                             }
                         }
                     }
@@ -513,16 +549,54 @@ struct SearchView: View {
             }
             .scrollClipDisabled()
 
-            if isSearching {
+            if hasVisibleContent {
+                if !remainingPending.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("正在加载其余平台…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, horizontalPad)
+                }
+
+                LazyVStack(spacing: 0) {
+                    // 极简样式：最上方仅放最精准匹配的 1–2 位正牌艺人行
+                    ForEach(topArtists) { artist in
+                        searchArtistRow(artist)
+                        Divider().padding(.leading, horizontalPad + 66)
+                    }
+
+                    // 紧接着干净的歌曲列表行（流式增量补齐时追加在尾部，保证首屏已展示行位置稳定防误点）
+                    if isRegularWidth {
+                        LazyVGrid(columns: regularSongColumns, spacing: 8) {
+                            ForEach(songs) { track in
+                                searchTrackRow(track: track, allSongs: songs)
+                            }
+                        }
+                        .padding(.horizontal, horizontalPad)
+                        .padding(.top, topArtists.isEmpty ? 0 : 8)
+                    } else {
+                        ForEach(Array(songs.enumerated()), id: \.element.id) { idx, track in
+                            searchTrackRow(track: track, allSongs: songs)
+                                .padding(.horizontal, horizontalPad)
+                            if idx < songs.count - 1 {
+                                Divider().padding(.leading, horizontalPad + 66)
+                            }
+                        }
+                    }
+                }
+            } else if isSearching || !remainingPending.isEmpty {
                 HStack {
                     Spacer()
-                    ProgressView("正在全平台聚合搜索...")
+                    ProgressView(sourceFilter == .all ? "正在搜索…" : "正在搜索 \(sourceFilter.label)…")
                     Spacer()
                 }
                 .padding(.top, 28)
-            } else if let searchError {
+            } else if !failedForCurrent.isEmpty && succeededForCurrent.isEmpty {
                 VStack(spacing: 12) {
-                    Text(searchError)
+                    Text(searchError ?? "搜索请求失败，请检查网络后重试")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     GlassCapsuleActionButton(title: "重试搜索", systemImage: "arrow.clockwise") {
@@ -531,44 +605,23 @@ struct SearchView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.top, 24)
-            } else {
-                let topArtists = curatedSearchArtists
-                let songs = filteredSongs
-
-                if !topArtists.isEmpty || !songs.isEmpty {
-                    LazyVStack(spacing: 0) {
-                        // 原版极简样式：最上方仅放最精准匹配的 1–2 位正牌艺人行
-                        ForEach(topArtists) { artist in
-                            searchArtistRow(artist)
-                            Divider().padding(.leading, horizontalPad + 66)
-                        }
-
-                        // 紧接着干净的歌曲列表行（去掉冗杂的最佳结果卡、专辑横栏与歌单横栏）
-                        if isRegularWidth {
-                            LazyVGrid(columns: regularSongColumns, spacing: 8) {
-                                ForEach(songs) { track in
-                                    searchTrackRow(track: track, allSongs: songs)
-                                }
-                            }
-                            .padding(.horizontal, horizontalPad)
-                            .padding(.top, topArtists.isEmpty ? 0 : 8)
-                        } else {
-                            ForEach(Array(songs.enumerated()), id: \.element.id) { idx, track in
-                                searchTrackRow(track: track, allSongs: songs)
-                                    .padding(.horizontal, horizontalPad)
-                                if idx < songs.count - 1 {
-                                    Divider().padding(.leading, horizontalPad + 66)
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Text("没有找到匹配的艺人或歌曲")
+            } else if !failedForCurrent.isEmpty {
+                VStack(spacing: 12) {
+                    Text("部分平台连接失败，暂未找到匹配的艺人或歌曲")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 32)
+                    GlassCapsuleActionButton(title: "重试失败平台", systemImage: "arrow.clockwise") {
+                        triggerSearch(immediate: true, force: true)
+                    }
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 24)
+            } else {
+                Text("没有找到匹配的艺人或歌曲")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 32)
             }
         }
     }
@@ -824,59 +877,166 @@ struct SearchView: View {
         .padding(.vertical, 9)
     }
 
+    private func currentSearchContextKey(for trimmedQuery: String) -> String {
+        "\(trimmedQuery.lowercased())|\(player.bridgeSettings.storefront.rawValue)"
+    }
+
+    private func targetPlatforms(for filter: SearchSourceFilter) -> [SearchSourceFilter] {
+        filter == .all ? SearchSourceFilter.concretePlatforms : [filter]
+    }
+
+    private func applyProgressiveUpdate(_ update: CatalogSearchSourceUpdate) {
+        pendingPlatforms.remove(update.platform)
+        if update.succeeded {
+            loadedPlatforms.insert(update.platform)
+            failedPlatforms.remove(update.platform)
+        } else {
+            failedPlatforms.insert(update.platform)
+            if searchError == nil, let msg = update.errorMessage, !msg.isEmpty {
+                searchError = msg
+            }
+        }
+
+        var current = searchResult ?? CatalogSearchResult(
+            backend: sourceFilter.rawValue,
+            songs: [],
+            playlists: [],
+            albums: [],
+            artists: [],
+            byPlatform: CatalogSearchPlatformBuckets(netease: nil, qq: nil, kugou: nil, itunes: nil)
+        )
+        var buckets = current.byPlatform ?? CatalogSearchPlatformBuckets(netease: nil, qq: nil, kugou: nil, itunes: nil)
+        switch update.platform {
+        case .netease: buckets.netease = update.bucket
+        case .qq: buckets.qq = update.bucket
+        case .kugou: buckets.kugou = update.bucket
+        case .itunes: buckets.itunes = update.bucket
+        case .all: break
+        }
+        current.byPlatform = buckets
+
+        // 增量追加曲目而非整表重排，保持首屏已展示条目位置稳定，防止慢平台插入导致误点
+        let existingSongKeys = Set(current.songs.map(\.canonicalKey))
+        var seenSongs = existingSongKeys
+        for track in update.bucket.songs ?? [] {
+            if seenSongs.insert(track.canonicalKey).inserted {
+                current.songs.append(track)
+            }
+        }
+
+        var seenArtists = Set(current.artists.map(\.compositeKey))
+        for artist in update.bucket.artists ?? [] {
+            if seenArtists.insert(artist.compositeKey).inserted {
+                current.artists.append(artist)
+            }
+        }
+        searchResult = current
+        if update.succeeded {
+            searchError = nil
+        }
+    }
+
     private func triggerSearch(immediate: Bool, force: Bool = false) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 每次输入或切换立即递增唯一 queryID 并取消旧任务，彻底杜绝 A→AB→A 快速退格导致的旧结果回写竞态
+        activeQueryID &+= 1
+        let requestID = activeQueryID
+        searchTask?.cancel()
+        searchTask = nil
+
         guard !trimmed.isEmpty else {
-            searchTask?.cancel()
-            searchTask = nil
+            activeContextKey = ""
             searchResult = nil
             searchError = nil
-            completedQuery = ""
-            inFlightQuery = ""
+            loadedPlatforms.removeAll()
+            failedPlatforms.removeAll()
+            pendingPlatforms.removeAll()
             isSearching = false
             return
         }
 
-        if !force {
-            if trimmed == completedQuery && searchResult != nil && searchError == nil {
-                // 快速退格回到已完成关键词时立即取消在途旧请求，防止晚到结果反向覆盖当前列表
-                searchTask?.cancel()
-                searchTask = nil
-                inFlightQuery = ""
+        let ctxKey = currentSearchContextKey(for: trimmed)
+        let targetList = targetPlatforms(for: sourceFilter)
+        let isSameContext = (ctxKey == activeContextKey)
+
+        if !force && isSameContext {
+            let missing = targetList.filter { !loadedPlatforms.contains($0) }
+            if missing.isEmpty && failedPlatforms.intersection(targetList).isEmpty {
+                pendingPlatforms.removeAll()
                 isSearching = false
-                return
-            }
-            if isSearching && trimmed == inFlightQuery {
                 return
             }
         }
 
-        searchTask?.cancel()
+        let platformsToFetch: [SearchSourceFilter]
+        if force || !isSameContext {
+            platformsToFetch = targetList
+        } else {
+            platformsToFetch = targetList.filter { !loadedPlatforms.contains($0) }
+        }
+        guard !platformsToFetch.isEmpty else {
+            pendingPlatforms.removeAll()
+            isSearching = false
+            return
+        }
+
+        let storefront = player.bridgeSettings.storefront
+        let shouldResetForNewContext = force || !isSameContext
+
+        // 若是新关键词/新地区且立即发起，立刻清理旧上下文并展示加载态；防抖阶段先保留旧上下文直到真正发出前再切换
+        if immediate {
+            if shouldResetForNewContext {
+                activeContextKey = ctxKey
+                searchResult = nil
+                searchError = nil
+                loadedPlatforms.removeAll()
+                failedPlatforms.removeAll()
+            } else {
+                searchError = nil
+            }
+            pendingPlatforms = Set(platformsToFetch)
+            isSearching = true
+        }
+
         searchTask = Task {
             if !immediate {
                 try? await Task.sleep(for: .milliseconds(350))
             }
-            guard !Task.isCancelled else { return }
-            inFlightQuery = trimmed
-            isSearching = true
-            searchError = nil
-            do {
-                let res = try await player.searchCatalog(
-                    backend: .all,
-                    query: trimmed,
-                    storefront: player.bridgeSettings.storefront
-                )
-                guard !Task.isCancelled else { return }
-                searchResult = res
-                completedQuery = trimmed
-            } catch {
-                guard !Task.isCancelled else { return }
-                searchError = "搜索请求超时，请检查手机网络后重试。"
+            guard !Task.isCancelled, activeQueryID == requestID else { return }
+
+            if !immediate {
+                if shouldResetForNewContext {
+                    activeContextKey = ctxKey
+                    searchResult = nil
+                    searchError = nil
+                    loadedPlatforms.removeAll()
+                    failedPlatforms.removeAll()
+                } else {
+                    searchError = nil
+                }
+                pendingPlatforms = Set(platformsToFetch)
+                isSearching = true
             }
-            if inFlightQuery == trimmed {
-                inFlightQuery = ""
+
+            let stream = player.searchCatalogProgressive(
+                platforms: platformsToFetch,
+                query: trimmed,
+                storefront: storefront,
+                scope: .songsAndArtists
+            )
+            for await update in stream {
+                guard !Task.isCancelled, activeQueryID == requestID else { return }
+                applyProgressiveUpdate(update)
             }
-            isSearching = false
+
+            guard !Task.isCancelled, activeQueryID == requestID else { return }
+            pendingPlatforms.subtract(platformsToFetch)
+            if loadedPlatforms.intersection(targetList).isEmpty && !failedPlatforms.intersection(targetList).isEmpty {
+                if searchError == nil {
+                    searchError = "搜索请求失败，请检查手机网络后重试。"
+                }
+            }
+            isSearching = !pendingPlatforms.isEmpty
         }
     }
 }

@@ -152,10 +152,121 @@ struct PlatformLibrarySnapshot: Codable, Sendable {
     }
 }
 
+/// 独立后台串行持久化 Actor：
+/// - 所有大快照 JSON 编解码与原子文件 I/O 均在后台执行，彻底避免 5000 首收藏点红心阻塞主线程
+/// - 按 (platform, accountKey) 合并短时间内的连续写入，并按账号代次 (generation) 拦截登出/换号后的过期写盘
+actor LibraryMirrorPersistenceActor {
+    private let storageDirectory: URL
+    private let debounceNanoseconds: UInt64
+    private var pendingWrites: [String: (platform: SyncPlatform, snapshot: PlatformLibrarySnapshot)] = [:]
+    private var debounceTasks: [String: Task<Void, Never>] = [:]
+    private var minValidGeneration: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
+    private(set) var lastWriteError: String?
+    private(set) var writeCount: Int = 0
+
+    init(storageDirectory: URL, debounceNanoseconds: UInt64 = 120_000_000) {
+        self.storageDirectory = storageDirectory
+        self.debounceNanoseconds = debounceNanoseconds
+        try? FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+    }
+
+    private func fileKey(platform: SyncPlatform, accountKey: String) -> String {
+        let safeKey = accountKey.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
+        return "mirror-\(platform.rawValue)-\(safeKey).json"
+    }
+
+    private func fileURL(forKey key: String) -> URL {
+        storageDirectory.appendingPathComponent(key)
+    }
+
+    func scheduleSave(_ snapshot: PlatformLibrarySnapshot, platform: SyncPlatform, immediate: Bool = false) {
+        let minGen = minValidGeneration[platform] ?? 0
+        guard snapshot.generation >= minGen else { return }
+
+        let key = fileKey(platform: platform, accountKey: snapshot.accountKey)
+        if let existing = pendingWrites[key],
+           existing.snapshot.generation == snapshot.generation,
+           existing.snapshot.snapshotVersion > snapshot.snapshotVersion {
+            return
+        }
+        pendingWrites[key] = (platform, snapshot)
+        debounceTasks[key]?.cancel()
+
+        if immediate || debounceNanoseconds == 0 {
+            debounceTasks.removeValue(forKey: key)
+            writeNow(forKey: key)
+            return
+        }
+
+        let delay = debounceNanoseconds
+        debounceTasks[key] = Task {
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled else { return }
+            self.writeNow(forKey: key)
+        }
+    }
+
+    func invalidateAndDelete(platform: SyncPlatform, accountKey: String?, newGeneration: UInt64) {
+        let prev = minValidGeneration[platform] ?? 0
+        minValidGeneration[platform] = max(prev, newGeneration)
+
+        // 丢弃该平台所有旧代次待写快照，避免后台任务重新把已登出账号写回磁盘
+        for (key, item) in pendingWrites where item.platform == platform && item.snapshot.generation < newGeneration {
+            debounceTasks[key]?.cancel()
+            debounceTasks.removeValue(forKey: key)
+            pendingWrites.removeValue(forKey: key)
+        }
+
+        if let accountKey, !accountKey.isEmpty {
+            let key = fileKey(platform: platform, accountKey: accountKey)
+            debounceTasks[key]?.cancel()
+            debounceTasks.removeValue(forKey: key)
+            pendingWrites.removeValue(forKey: key)
+            try? FileManager.default.removeItem(at: fileURL(forKey: key))
+        }
+    }
+
+    func loadSnapshot(platform: SyncPlatform, accountKey: String) -> PlatformLibrarySnapshot? {
+        let key = fileKey(platform: platform, accountKey: accountKey)
+        if let pending = pendingWrites[key], pending.snapshot.accountKey == accountKey {
+            return pending.snapshot
+        }
+        let url = fileURL(forKey: key)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(PlatformLibrarySnapshot.self, from: data)
+    }
+
+    func flushAll() {
+        let keys = Array(pendingWrites.keys)
+        for key in keys {
+            debounceTasks[key]?.cancel()
+            debounceTasks.removeValue(forKey: key)
+            writeNow(forKey: key)
+        }
+    }
+
+    private func writeNow(forKey key: String) {
+        guard let item = pendingWrites.removeValue(forKey: key) else { return }
+        debounceTasks.removeValue(forKey: key)
+        let minGen = minValidGeneration[item.platform] ?? 0
+        guard item.snapshot.generation >= minGen else { return }
+        do {
+            try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(item.snapshot)
+            try data.write(to: fileURL(forKey: key), options: .atomic)
+            writeCount += 1
+            lastWriteError = nil
+        } catch {
+            lastWriteError = error.localizedDescription
+        }
+    }
+}
+
 /// 按账号严格隔离的三平台只读镜像存储：
-/// - 独立持久化到 Application Support/GlowMusic/mirrors/，不含任何 Cookie/Token，也绝不混入本地 LibraryBackupBundle
-/// - 刷新失败时保留上一份完整快照，绝不把网络错误/分页中断变成空数组覆盖旧数据 (L01 / L02)
-/// - 换号或退出登录立即清理旧账号内存与磁盘镜像 (L04)
+/// - 独立持久化到 Application Support/GlowMusic/mirrors/（后台串行 Actor 合并落盘，不阻塞主线程）
+/// - 同账号并发刷新自动合并，按递增序号防止慢请求回退覆盖新快照，并保留刷新在途期间已确认的本地收藏操作
+/// - 刷新失败或分页中断时保留上一份完整快照，绝不把截断数据错标为 complete 误熄红心 (L01 / L02)
+/// - 换号或退出登录立即递增 generation 清理旧账号内存与磁盘镜像 (L04)
 @Observable
 @MainActor
 final class LibraryMirrorStore {
@@ -164,13 +275,29 @@ final class LibraryMirrorStore {
     private(set) var lastErrors: [SyncPlatform: String] = [:]
     private(set) var activeScopes: [SyncPlatform: AccountScope] = [:]
 
+    private struct ConfirmedFavoriteDelta {
+        var liked: Bool
+        var track: TrackItem
+        var origin: TrackOrigin
+        var scope: AccountScope
+        var mutationSeq: UInt64
+    }
+
     private var generations: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
+    private var refreshSeqCounter: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
+    private var lastCommittedRefreshSeq: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
+    private var mutationSeqCounter: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
+    private var inFlightRefreshes: [SyncPlatform: (scope: AccountScope, seq: UInt64, task: Task<Void, Never>)] = [:]
+    private var pendingRestoreTasks: [SyncPlatform: Task<Void, Never>] = [:]
+    private var confirmedDeltas: [SyncPlatform: [String: ConfirmedFavoriteDelta]] = [:]
+
     private let providers: [SyncPlatform: any AccountLibraryProvider]
-    private let storageDirectory: URL
+    private let persistence: LibraryMirrorPersistenceActor
 
     init(
         providers: [SyncPlatform: any AccountLibraryProvider]? = nil,
-        storageDirectory: URL? = nil
+        storageDirectory: URL? = nil,
+        persistenceDebounceNs: UInt64 = 120_000_000
     ) {
         self.providers = providers ?? [
             .netease: LiveNeteaseLibraryProvider(),
@@ -179,8 +306,11 @@ final class LibraryMirrorStore {
         ]
         let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        self.storageDirectory = storageDirectory ?? baseDir.appendingPathComponent("GlowMusic/mirrors", isDirectory: true)
-        try? FileManager.default.createDirectory(at: self.storageDirectory, withIntermediateDirectories: true)
+        let resolvedDir = storageDirectory ?? baseDir.appendingPathComponent("GlowMusic/mirrors", isDirectory: true)
+        self.persistence = LibraryMirrorPersistenceActor(
+            storageDirectory: resolvedDir,
+            debounceNanoseconds: persistenceDebounceNs
+        )
     }
 
     func snapshot(for platform: SyncPlatform) -> PlatformLibrarySnapshot? {
@@ -203,22 +333,42 @@ final class LibraryMirrorStore {
         generations[platform] ?? 0
     }
 
+    /// 将后台待写快照立即落盘（应用退后台与单元测试使用）
+    func flushPersistence() async {
+        await persistence.flushAll()
+    }
+
+    /// 诊断观测：后台持久化写入次数与最近错误
+    func persistenceDiagnostics() async -> (writeCount: Int, lastError: String?) {
+        let count = await persistence.writeCount
+        let err = await persistence.lastWriteError
+        return (count, err)
+    }
+
     /// 绑定或更新账号作用域：
     /// - 同账号不重复递增 generation
-    /// - 换号或登出立即递增 generation 并隔离清理旧快照
+    /// - 换号或登出立即递增 generation、取消在途刷新并异步清理旧磁盘快照，不在主线程同步做文件 I/O
     @discardableResult
     func updateAccount(platform: SyncPlatform, accountKey: String?) -> AccountScope? {
         let trimmed = (accountKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             if activeScopes[platform] != nil || snapshots[platform] != nil {
-                generations[platform] = (generations[platform] ?? 0) &+ 1
+                let nextGen = (generations[platform] ?? 0) &+ 1
+                generations[platform] = nextGen
                 let oldAccount = activeScopes[platform]?.accountKey
+                inFlightRefreshes[platform]?.task.cancel()
+                inFlightRefreshes.removeValue(forKey: platform)
+                pendingRestoreTasks[platform]?.cancel()
+                pendingRestoreTasks.removeValue(forKey: platform)
+                confirmedDeltas.removeValue(forKey: platform)
+                lastCommittedRefreshSeq[platform] = 0
                 activeScopes.removeValue(forKey: platform)
                 snapshots.removeValue(forKey: platform)
                 lastErrors.removeValue(forKey: platform)
                 loadingPlatforms.remove(platform)
-                if let oldAccount, !oldAccount.isEmpty {
-                    deletePersistedSnapshot(platform: platform, accountKey: oldAccount)
+                let store = persistence
+                Task.detached(priority: .utility) {
+                    await store.invalidateAndDelete(platform: platform, accountKey: oldAccount, newGeneration: nextGen)
                 }
             }
             return nil
@@ -228,21 +378,39 @@ final class LibraryMirrorStore {
             return existing
         }
 
-        // 账号变更：先清理旧账号内存与磁盘，递增 generation 后再加载新账号本地快照
-        if let oldAccount = activeScopes[platform]?.accountKey, oldAccount != trimmed {
-            deletePersistedSnapshot(platform: platform, accountKey: oldAccount)
-        }
+        // 账号变更：先作废旧代次并异步清理旧文件，递增 generation 后异步恢复新账号本地镜像（绝不阻塞主线程）
+        let oldAccount = activeScopes[platform]?.accountKey
         let nextGen = (generations[platform] ?? 0) &+ 1
         generations[platform] = nextGen
+        inFlightRefreshes[platform]?.task.cancel()
+        inFlightRefreshes.removeValue(forKey: platform)
+        pendingRestoreTasks[platform]?.cancel()
+        pendingRestoreTasks.removeValue(forKey: platform)
+        confirmedDeltas.removeValue(forKey: platform)
+        lastCommittedRefreshSeq[platform] = 0
+
         let scope = AccountScope(provider: platform.rawValue, accountKey: trimmed, generation: nextGen)
         activeScopes[platform] = scope
+        snapshots.removeValue(forKey: platform)
         lastErrors.removeValue(forKey: platform)
-        if let loaded = loadPersistedSnapshot(platform: platform, accountKey: trimmed), loaded.accountKey == trimmed {
-            var restored = loaded
+        loadingPlatforms.remove(platform)
+
+        let store = persistence
+        pendingRestoreTasks[platform] = Task { @MainActor [weak self] in
+            if let oldAccount, oldAccount != trimmed {
+                await store.invalidateAndDelete(platform: platform, accountKey: oldAccount, newGeneration: nextGen)
+            }
+            let loaded = await store.loadSnapshot(platform: platform, accountKey: trimmed)
+            guard !Task.isCancelled,
+                  let self,
+                  self.activeScopes[platform] == scope,
+                  self.snapshots[platform] == nil,
+                  var restored = loaded,
+                  restored.accountKey == trimmed else {
+                return
+            }
             restored.generation = nextGen
-            snapshots[platform] = restored
-        } else {
-            snapshots.removeValue(forKey: platform)
+            self.snapshots[platform] = restored
         }
         return scope
     }
@@ -270,11 +438,12 @@ final class LibraryMirrorStore {
             generation: scope.generation
         )
         snap.kugouFileIdByHash[hash.lowercased()] = fileId
+        snap.snapshotVersion &+= 1
         snapshots[.kugou] = snap
-        persistSnapshot(snap, platform: .kugou)
+        scheduleBackgroundSave(snap, platform: .kugou)
     }
 
-    /// 供 FavoriteCoordinator 写后本地即时镜像对齐（绝不再次触发远端写入）
+    /// 供 FavoriteCoordinator 写后本地即时镜像对齐（主线程仅改内存差异 + 后台合并写盘，零同步磁盘 I/O）
     func applyConfirmedFavorite(_ liked: Bool, track: TrackItem, origin: TrackOrigin, in scope: AccountScope) {
         guard let platform = SyncPlatform(rawValue: scope.provider),
               activeScopes[platform] == scope else { return }
@@ -283,6 +452,34 @@ final class LibraryMirrorStore {
             accountKey: scope.accountKey,
             generation: scope.generation
         )
+        Self.applyFavoriteDelta(liked: liked, track: track, origin: origin, to: &snap)
+        snap.snapshotVersion &+= 1
+        snapshots[platform] = snap
+
+        // 记录已确认变更，防止此刻在途的较旧刷新快照回写后把刚点的红心冲掉
+        let mSeq = (mutationSeqCounter[platform] ?? 0) &+ 1
+        mutationSeqCounter[platform] = mSeq
+        if inFlightRefreshes[platform] != nil {
+            var map = confirmedDeltas[platform] ?? [:]
+            map[origin.strictKey] = ConfirmedFavoriteDelta(
+                liked: liked,
+                track: track,
+                origin: origin,
+                scope: scope,
+                mutationSeq: mSeq
+            )
+            confirmedDeltas[platform] = map
+        }
+
+        scheduleBackgroundSave(snap, platform: platform)
+    }
+
+    private static func applyFavoriteDelta(
+        liked: Bool,
+        track: TrackItem,
+        origin: TrackOrigin,
+        to snap: inout PlatformLibrarySnapshot
+    ) {
         if liked {
             snap.likedSongKeys.insert(origin.strictKey)
             if !snap.likedTracks.contains(where: { $0.resolvedOrigin.strictKey == origin.strictKey }) {
@@ -294,44 +491,93 @@ final class LibraryMirrorStore {
             snap.likedSongKeys.remove(origin.strictKey)
             snap.likedTracks.removeAll { $0.resolvedOrigin.strictKey == origin.strictKey }
         }
-        snap.snapshotVersion &+= 1
-        snapshots[platform] = snap
-        persistSnapshot(snap, platform: platform)
     }
 
-    /// 刷新单个已登录平台的「我喜欢」与个人歌单镜像（若中途换号或拉取失败，绝不覆盖旧完整快照）
+    /// 刷新单个已登录平台的「我喜欢」与个人歌单镜像：
+    /// - 同账号非强制刷新自动合并在途任务，不发重复请求
+    /// - 按严格递增 seq 防止先发慢刷新回退覆盖后发快刷新
+    /// - 重放刷新期间已确认的红心变更，且分页中断/非完整快照绝不降级覆盖已有完整快照
     func refresh(platform: SyncPlatform, force: Bool = false) async {
         guard let scope = activeScopes[platform],
               let provider = providers[platform] else {
             return
         }
-        if !force, let existing = snapshots[platform],
-           existing.coverage == .complete,
-           Date().timeIntervalSince1970 - existing.lastSyncedAt < 90 {
-            return
+        if !force {
+            if let inFlight = inFlightRefreshes[platform], inFlight.scope == scope {
+                await inFlight.task.value
+                return
+            }
+            if let existing = snapshots[platform],
+               existing.coverage == .complete,
+               Date().timeIntervalSince1970 - existing.lastSyncedAt < 90 {
+                return
+            }
         }
-        loadingPlatforms.insert(platform)
-        defer { loadingPlatforms.remove(platform) }
 
-        do {
-            var fresh = try await provider.fetchSnapshot(for: scope)
-            // 提交前二次校验账号代次，防止慢请求覆盖换号或登出后的新状态
-            guard activeScopes[platform] == scope else { return }
-            fresh.generation = scope.generation
-            fresh.snapshotVersion = (snapshots[platform]?.snapshotVersion ?? 0) &+ 1
-            fresh.lastSyncedAt = Date().timeIntervalSince1970
-            snapshots[platform] = fresh
-            lastErrors.removeValue(forKey: platform)
-            persistSnapshot(fresh, platform: platform)
-        } catch {
-            guard activeScopes[platform] == scope else { return }
-            // 页面快速跳转导致的任务取消（CancellationError / NSURLErrorCancelled）属正常生命周期，绝不显示为橙色“已取消”错误
-            if error is CancellationError { return }
-            if let urlErr = error as? URLError, urlErr.code == .cancelled { return }
-            if (error as NSError).code == NSURLErrorCancelled { return }
-            // L01: 失败时保留旧完整快照，仅记录错误文案
-            lastErrors[platform] = error.localizedDescription
+        let seq = (refreshSeqCounter[platform] ?? 0) &+ 1
+        refreshSeqCounter[platform] = seq
+        let startMutationSeq = mutationSeqCounter[platform] ?? 0
+
+        if force, let prior = inFlightRefreshes[platform] {
+            prior.task.cancel()
         }
+
+        loadingPlatforms.insert(platform)
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.inFlightRefreshes[platform]?.seq == seq {
+                    self.inFlightRefreshes.removeValue(forKey: platform)
+                    self.loadingPlatforms.remove(platform)
+                    self.confirmedDeltas.removeValue(forKey: platform)
+                }
+            }
+
+            do {
+                var fresh = try await provider.fetchSnapshot(for: scope)
+                // 提交前校验：1) 账号代次未变；2) 当前请求不旧于已提交的最新刷新序号，彻底防止慢响应回退覆盖新快照
+                guard !Task.isCancelled,
+                      self.activeScopes[platform] == scope,
+                      seq >= (self.lastCommittedRefreshSeq[platform] ?? 0) else {
+                    return
+                }
+
+                // 重放本次刷新在途期间经 applyConfirmedFavorite 确认的本地红心增删，避免较旧服务端快照冲掉刚点的心
+                if let deltas = self.confirmedDeltas[platform]?.values {
+                    for delta in deltas where delta.scope == scope && delta.mutationSeq > startMutationSeq {
+                        Self.applyFavoriteDelta(liked: delta.liked, track: delta.track, origin: delta.origin, to: &fresh)
+                    }
+                }
+
+                // 分页中断/部分拉取保护：若已有同账号完整快照，绝不用残缺分页降级覆盖它导致误熄红心
+                if fresh.coverage != .complete,
+                   let existing = self.snapshots[platform],
+                   existing.accountKey == scope.accountKey,
+                   existing.coverage == .complete {
+                    self.lastErrors[platform] = "列表分页未完整拉取，已保留上次完整快照"
+                    return
+                }
+
+                fresh.generation = scope.generation
+                fresh.snapshotVersion = max(fresh.snapshotVersion, (self.snapshots[platform]?.snapshotVersion ?? 0) &+ 1)
+                fresh.lastSyncedAt = Date().timeIntervalSince1970
+                self.lastCommittedRefreshSeq[platform] = seq
+                self.snapshots[platform] = fresh
+                self.lastErrors.removeValue(forKey: platform)
+                self.scheduleBackgroundSave(fresh, platform: platform)
+            } catch {
+                guard self.activeScopes[platform] == scope else { return }
+                if error is CancellationError { return }
+                if let urlErr = error as? URLError, urlErr.code == .cancelled { return }
+                if (error as NSError).code == NSURLErrorCancelled { return }
+                // 仅当仍是最新刷新请求时记录错误，避免旧取消/失败污染新状态；保留旧完整快照 (L01)
+                if seq >= (self.lastCommittedRefreshSeq[platform] ?? 0) {
+                    self.lastErrors[platform] = error.localizedDescription
+                }
+            }
+        }
+        inFlightRefreshes[platform] = (scope, seq, task)
+        await task.value
     }
 
     /// 并发刷新全部已登录平台
@@ -346,27 +592,11 @@ final class LibraryMirrorStore {
         }
     }
 
-    private func snapshotFileURL(platform: SyncPlatform, accountKey: String) -> URL {
-        let safeKey = accountKey.replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
-        return storageDirectory.appendingPathComponent("mirror-\(platform.rawValue)-\(safeKey).json")
-    }
-
-    private func persistSnapshot(_ snapshot: PlatformLibrarySnapshot, platform: SyncPlatform) {
-        let url = snapshotFileURL(platform: platform, accountKey: snapshot.accountKey)
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: url, options: .atomic)
+    private func scheduleBackgroundSave(_ snapshot: PlatformLibrarySnapshot, platform: SyncPlatform) {
+        let store = persistence
+        Task.detached(priority: .utility) {
+            await store.scheduleSave(snapshot, platform: platform)
         }
-    }
-
-    private func loadPersistedSnapshot(platform: SyncPlatform, accountKey: String) -> PlatformLibrarySnapshot? {
-        let url = snapshotFileURL(platform: platform, accountKey: accountKey)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(PlatformLibrarySnapshot.self, from: data)
-    }
-
-    private func deletePersistedSnapshot(platform: SyncPlatform, accountKey: String) {
-        let url = snapshotFileURL(platform: platform, accountKey: accountKey)
-        try? FileManager.default.removeItem(at: url)
     }
 }
 
@@ -761,7 +991,7 @@ private struct LiveNeteaseLibraryProvider: AccountLibraryProvider {
             collectedPlaylists: plRes.collected,
             likedSongKeys: likedKeys,
             kugouFileIdByHash: [:],
-            coverage: .complete,
+            coverage: likedRes.isComplete ? .complete : .partial,
             lastSyncedAt: Date().timeIntervalSince1970
         )
     }
@@ -775,7 +1005,7 @@ private struct LiveQqLibraryProvider: AccountLibraryProvider {
         for t in payload.likedTracks {
             likedKeys.insert(t.resolvedOrigin.strictKey)
         }
-        let coverage: SyncCoverage = payload.likedDisstid.isEmpty ? .partial : .complete
+        let coverage: SyncCoverage = (!payload.likedDisstid.isEmpty && payload.isComplete) ? .complete : .partial
         return PlatformLibrarySnapshot(
             provider: SyncPlatform.qq.rawValue,
             accountKey: scope.accountKey,
@@ -820,7 +1050,7 @@ private struct LiveKugouLibraryProvider: AccountLibraryProvider {
             collectedPlaylists: payload.collectedPlaylists,
             likedSongKeys: likedKeys,
             kugouFileIdByHash: fileIdMap,
-            coverage: .complete,
+            coverage: payload.isComplete ? .complete : .partial,
             lastSyncedAt: Date().timeIntervalSince1970
         )
     }

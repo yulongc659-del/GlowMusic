@@ -116,8 +116,22 @@ final class PlayerStore {
     /// 歌单/榜单详情内存缓存（按 backend|kind|id 键缓存，防止从全屏播放页返回或重进歌单时重新加载丢滚动位置）
     @ObservationIgnored private var catalogDetailCache: [String: CatalogDetail] = [:]
     @ObservationIgnored private var catalogDetailCacheOrder: [String] = []
-    @ObservationIgnored private var artistProfileCache: [String: ArtistProfile] = [:]
-    @ObservationIgnored private var albumProfileCache: [String: AlbumProfile] = [:]
+
+    /// 艺人/专辑详情带 TTL(15m) + LRU(48) 缓存与在途并发合并，杜绝预取撞车、同名串页和无限增长
+    private struct TimedProfileCacheEntry<T> {
+        var value: T
+        var storedAt: Date
+        var lastAccessTick: UInt64
+    }
+    private static let profileCacheMaxEntries = 48
+    private static let profileCacheTTLSec: TimeInterval = 900
+    @ObservationIgnored private var profileCacheTick: UInt64 = 0
+    @ObservationIgnored private var profileLoadGeneration: UInt64 = 0
+    @ObservationIgnored private var artistProfileCache: [String: TimedProfileCacheEntry<ArtistProfile>] = [:]
+    @ObservationIgnored private var albumProfileCache: [String: TimedProfileCacheEntry<AlbumProfile>] = [:]
+    @ObservationIgnored private var inFlightArtistLoads: [String: (generation: UInt64, task: Task<ArtistProfile, Error>)] = [:]
+    @ObservationIgnored private var inFlightAlbumLoads: [String: (generation: UInt64, task: Task<AlbumProfile, Error>)] = [:]
+    @ObservationIgnored private var inflightEnrichKeys: Set<String> = []
     /// 启动恢复最近一次听的歌时为 true：仅展示封面/标题与歌词不自动出声，点播放时无缝走完整起播解析
     private(set) var isCurrentTrackPendingLoad: Bool = false
 
@@ -142,6 +156,9 @@ final class PlayerStore {
     private var lastSentInsets: (top: CGFloat, bottom: CGFloat, left: CGFloat, right: CGFloat, widescreen: Bool) = (0, 0, 0, 0, false)
     private(set) var activeLyricTask: Task<Void, Never>?
     private var activeArtworkTask: Task<Void, Never>?
+    private var activePlayResolutionTask: Task<Void, Never>?
+    private var activeBackgroundArtworkRepairTask: Task<Void, Never>?
+    private let musicHub: NativeMusicHub
     private var currentLyricFormat: LyricFormat = .ttml
     private var currentLyricContent: String = ""
     private var currentTranslationLrc: String?
@@ -179,9 +196,11 @@ final class PlayerStore {
         mirrorStore: LibraryMirrorStore? = nil,
         favoriteCoordinator: FavoriteCoordinator? = nil,
         defaults: UserDefaults = .standard,
-        bridgeTransport: BridgeAPIClient.Transport? = nil
+        bridgeTransport: BridgeAPIClient.Transport? = nil,
+        musicHub: NativeMusicHub = .shared
     ) {
         self.library = library
+        self.musicHub = musicHub
         let resolvedMirror = mirrorStore ?? LibraryMirrorStore()
         self.mirrorStore = resolvedMirror
         self.favoriteCoordinator = favoriteCoordinator ?? FavoriteCoordinator(
@@ -195,6 +214,7 @@ final class PlayerStore {
         loadPersistedPreferences()
         wireAudioCallbacks()
         wireStageCallbacks()
+        AudioBeatAnalyzer.shared.setVisualConsumerActive(shouldStageVisualBeActive)
         self.favoriteCoordinator.onSyncResultNotice = { [weak self] notice in
             self?.showTransientBanner(notice)
         }
@@ -222,11 +242,17 @@ final class PlayerStore {
         Task(priority: .utility) {
             _ = await ArtworkCacheActor.shared.pruneDiskCacheIfNeeded(preservingArtworkURLs: referencedArtworkURLs)
         }
-        // 并发检测 Bridge、加载曲库并静默修复历史缺失/失效的 Apple Music 收藏封面
+        // 优先让当前页（首页与登录态）立即可用；历史补图延后在低优先级后台静默执行，避免与首屏搜索/首页抢占并发连接
         async let healthTask: Void = refreshBridgeHealthAndSettings()
         async let catalogTask: Void = loadCatalogAndCharts()
-        async let repairTask: Void = repairMissingLibraryArtworks()
-        _ = await (healthTask, catalogTask, repairTask)
+        _ = await (healthTask, catalogTask)
+
+        activeBackgroundArtworkRepairTask?.cancel()
+        activeBackgroundArtworkRepairTask = Task(priority: .utility) { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, let self else { return }
+            await self.repairMissingLibraryArtworks()
+        }
     }
 
     /// 自动修复收藏夹与最近播放中缺失或旧沙盒失效的专辑封面（特别是历史 Apple Music 收藏）
@@ -263,7 +289,8 @@ final class PlayerStore {
         guard !candidates.isEmpty else { return }
 
         for item in candidates.prefix(25) {
-            if let remoteArt = await NativeMusicHub.shared.lookupItunesArtworkUrl(
+            if Task.isCancelled { break }
+            if let remoteArt = await musicHub.lookupItunesArtworkUrl(
                 title: item.title,
                 artist: item.artist,
                 storefront: sf
@@ -363,19 +390,141 @@ final class PlayerStore {
         library.removeFavorite(track)
     }
 
-    // MARK: - Artist & Album Navigation / Profile Caching
+    // MARK: - Artist & Album Navigation / Profile Caching (Validated Keys + In-Flight Dedup + TTL/LRU)
+
+    /// 规范化平台实体 ID：剔除空白、平台前缀与 "0"/"null" 占位值，避免无效 ID 被当成合法缓存键
+    static func normalizedCatalogEntityID(_ raw: String, backend: String) -> String? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let b = backend.lowercased()
+        cleaned = cleaned.replacingOccurrences(
+            of: #"^(?:itunes:|apple:|ne:|netease:|qq:|kugou:|kg:)"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = cleaned.lowercased()
+        if cleaned.isEmpty || lower == "0" || lower == "null" || lower == "undefined" || lower == "none" {
+            return nil
+        }
+        if b == "netease" || b == "itunes" || b == "apple_music" || b == "smtc" {
+            return cleaned.allSatisfy(\.isNumber) ? cleaned : nil
+        }
+        return cleaned
+    }
+
+    private static func normalizedCatalogBackend(_ backend: String) -> String {
+        let b = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if b == "apple_music" || b == "smtc" || b == "local" {
+            return "itunes"
+        }
+        return b.isEmpty ? "netease" : b
+    }
+
+    private static func normalizedProfileToken(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.diacriticInsensitive, .widthInsensitive, .caseInsensitive], locale: .current)
+    }
+
+    func artistProfileCacheKey(backend: String, id: String, name: String, storefront: StorefrontCode? = nil) -> String {
+        let normB = Self.normalizedCatalogBackend(backend)
+        let sf = (storefront ?? bridgeSettings.storefront).rawValue
+        if let validId = Self.normalizedCatalogEntityID(id, backend: normB) {
+            return "\(normB)|\(sf)|id:\(validId)"
+        }
+        return "\(normB)|\(sf)|name:\(Self.normalizedProfileToken(name))"
+    }
+
+    func albumProfileCacheKey(backend: String, id: String, title: String, artist: String, storefront: StorefrontCode? = nil) -> String {
+        let normB = Self.normalizedCatalogBackend(backend)
+        let sf = (storefront ?? bridgeSettings.storefront).rawValue
+        if let validId = Self.normalizedCatalogEntityID(id, backend: normB) {
+            return "\(normB)|\(sf)|id:\(validId)"
+        }
+        let normTitle = Self.normalizedProfileToken(title)
+        let normArtist = Self.normalizedProfileToken(artist)
+        return "\(normB)|\(sf)|title:\(normTitle)|artist:\(normArtist)"
+    }
+
+    private func readArtistCache(for key: String) -> ArtistProfile? {
+        guard var entry = artistProfileCache[key] else { return nil }
+        if Date().timeIntervalSince(entry.storedAt) > Self.profileCacheTTLSec {
+            artistProfileCache.removeValue(forKey: key)
+            return nil
+        }
+        profileCacheTick &+= 1
+        entry.lastAccessTick = profileCacheTick
+        artistProfileCache[key] = entry
+        return entry.value
+    }
+
+    private func writeArtistCache(_ profile: ArtistProfile, keys: [String]) {
+        // 仅缓存包含有效数据的档案，严禁把完全空白占位档案写入缓存
+        let hasUsableContent = !profile.topSongs.isEmpty
+            || !profile.albums.isEmpty
+            || !profile.singlesAndEPs.isEmpty
+            || !(profile.biography ?? "").isEmpty
+            || !profile.artworkUrl.isEmpty
+        guard hasUsableContent else { return }
+        profileCacheTick &+= 1
+        let now = Date()
+        for key in Set(keys) where !key.isEmpty {
+            artistProfileCache[key] = TimedProfileCacheEntry(value: profile, storedAt: now, lastAccessTick: profileCacheTick)
+        }
+        evictArtistCacheIfNeeded()
+    }
+
+    private func evictArtistCacheIfNeeded() {
+        while artistProfileCache.count > Self.profileCacheMaxEntries {
+            if let oldest = artistProfileCache.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key {
+                artistProfileCache.removeValue(forKey: oldest)
+            } else {
+                break
+            }
+        }
+    }
+
+    private func readAlbumCache(for key: String) -> AlbumProfile? {
+        guard var entry = albumProfileCache[key] else { return nil }
+        if Date().timeIntervalSince(entry.storedAt) > Self.profileCacheTTLSec {
+            albumProfileCache.removeValue(forKey: key)
+            return nil
+        }
+        profileCacheTick &+= 1
+        entry.lastAccessTick = profileCacheTick
+        albumProfileCache[key] = entry
+        return entry.value
+    }
+
+    private func writeAlbumCache(_ profile: AlbumProfile, keys: [String]) {
+        guard !profile.tracks.isEmpty else { return }
+        profileCacheTick &+= 1
+        let now = Date()
+        for key in Set(keys) where !key.isEmpty {
+            albumProfileCache[key] = TimedProfileCacheEntry(value: profile, storedAt: now, lastAccessTick: profileCacheTick)
+        }
+        evictAlbumCacheIfNeeded()
+    }
+
+    private func evictAlbumCacheIfNeeded() {
+        while albumProfileCache.count > Self.profileCacheMaxEntries {
+            if let oldest = albumProfileCache.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key {
+                albumProfileCache.removeValue(forKey: oldest)
+            } else {
+                break
+            }
+        }
+    }
 
     func navigateToArtist(from track: TrackItem) {
         let primaryArtist = track.artist
             .components(separatedBy: CharacterSet(charactersIn: "/、,&"))
             .first?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? track.artist
-        let backend = (track.backend == "smtc" || track.backend == "apple_music" || track.backend == "local")
-            ? "itunes"
-            : track.backend
+        let backend = Self.normalizedCatalogBackend(track.backend)
+        let validArtistId = Self.normalizedCatalogEntityID(track.artistId ?? "", backend: backend) ?? ""
         let target = CatalogRouteTarget.artist(
             backend: backend,
-            id: track.artistId ?? "",
+            id: validArtistId,
             name: primaryArtist.isEmpty ? track.artist : primaryArtist,
             artworkUrl: track.artworkUrl
         )
@@ -390,13 +539,12 @@ final class PlayerStore {
 
     func navigateToAlbum(from track: TrackItem) {
         let albumTitle = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !albumTitle.isEmpty || !(track.albumId ?? "").isEmpty else { return }
-        let backend = (track.backend == "smtc" || track.backend == "apple_music" || track.backend == "local")
-            ? "itunes"
-            : track.backend
+        let backend = Self.normalizedCatalogBackend(track.backend)
+        let validAlbumId = Self.normalizedCatalogEntityID(track.albumId ?? track.kugouAlbumId ?? "", backend: backend) ?? ""
+        guard !albumTitle.isEmpty || !validAlbumId.isEmpty else { return }
         let target = CatalogRouteTarget.album(
             backend: backend,
-            id: track.albumId ?? track.kugouAlbumId ?? "",
+            id: validAlbumId,
             title: albumTitle.isEmpty ? track.title : albumTitle,
             artist: track.artist,
             artworkUrl: track.artworkUrl
@@ -417,7 +565,7 @@ final class PlayerStore {
         pendingRouteTarget = target
     }
 
-    /// 抢先在后台预热目标艺人/专辑档案，缩短播放页收起后的首帧等待
+    /// 抢先在后台预热目标艺人/专辑档案（与详情页共享同一 inFlight 任务，只发起 1 轮网络请求）
     func prefetchRouteTarget(_ target: CatalogRouteTarget) {
         Task { @MainActor in
             switch target {
@@ -432,46 +580,142 @@ final class PlayerStore {
     }
 
     func cachedArtistProfile(backend: String, id: String, name: String) -> ArtistProfile? {
-        let key = "\(backend)|\(bridgeSettings.storefront.rawValue)|\(id.isEmpty ? name.lowercased() : id)"
-        return artistProfileCache[key]
+        let key = artistProfileCacheKey(backend: backend, id: id, name: name)
+        return readArtistCache(for: key)
     }
 
     func fetchArtistProfile(backend: String, id: String, nameHint: String, forceRefresh: Bool = false) async throws -> ArtistProfile {
         let sf = bridgeSettings.storefront
-        let key = "\(backend)|\(sf.rawValue)|\(id.isEmpty ? nameHint.lowercased() : id)"
-        if !forceRefresh, let cached = artistProfileCache[key] {
+        let normB = Self.normalizedCatalogBackend(backend)
+        let validId = Self.normalizedCatalogEntityID(id, backend: normB) ?? ""
+        let key = artistProfileCacheKey(backend: normB, id: validId, name: nameHint, storefront: sf)
+        if !forceRefresh, let cached = readArtistCache(for: key) {
             return cached
         }
-        let fetched = try await NativeMusicHub.shared.fetchArtistProfile(
-            backend: backend,
-            id: id,
-            nameHint: nameHint,
-            storefront: sf
-        )
-        artistProfileCache[key] = fetched
-        return fetched
+        if !forceRefresh, let existing = inFlightArtistLoads[key] {
+            return try await existing.task.value
+        }
+
+        profileLoadGeneration &+= 1
+        let gen = profileLoadGeneration
+        let hub = self.musicHub
+        let task = Task<ArtistProfile, Error> {
+            try await hub.fetchArtistProfile(
+                backend: normB,
+                id: validId,
+                nameHint: nameHint,
+                storefront: sf
+            )
+        }
+        inFlightArtistLoads[key] = (gen, task)
+
+        do {
+            let fetched = try await task.value
+            if inFlightArtistLoads[key]?.generation == gen {
+                inFlightArtistLoads.removeValue(forKey: key)
+                var cacheKeys = [key]
+                if let resolvedValidId = Self.normalizedCatalogEntityID(fetched.id, backend: normB) {
+                    cacheKeys.append("\(normB)|\(sf.rawValue)|id:\(resolvedValidId)")
+                }
+                writeArtistCache(fetched, keys: cacheKeys)
+            }
+            return fetched
+        } catch {
+            if inFlightArtistLoads[key]?.generation == gen {
+                inFlightArtistLoads.removeValue(forKey: key)
+            }
+            throw error
+        }
     }
 
-    func cachedAlbumProfile(backend: String, id: String, title: String) -> AlbumProfile? {
-        let key = "\(backend)|\(bridgeSettings.storefront.rawValue)|\(id.isEmpty ? title.lowercased() : id)"
-        return albumProfileCache[key]
+    /// 艺人主页主正文展示后，后台异步补齐流派/缺省头像并原地回填缓存
+    func enrichArtistProfileIfNeeded(_ base: ArtistProfile, idHint: String, nameHint: String) async -> ArtistProfile? {
+        let sf = bridgeSettings.storefront
+        let normB = Self.normalizedCatalogBackend(base.backend)
+        guard normB != "itunes", (base.genre == nil || base.artworkUrl.isEmpty) else { return nil }
+        let enrichKey = "artist|\(normB)|\(sf.rawValue)|\(base.id)"
+        guard inflightEnrichKeys.insert(enrichKey).inserted else { return nil }
+        defer { inflightEnrichKeys.remove(enrichKey) }
+
+        guard let enriched = await musicHub.enrichArtistMetadata(for: base, storefront: sf) else {
+            return nil
+        }
+        var cacheKeys = [artistProfileCacheKey(backend: normB, id: idHint, name: nameHint, storefront: sf)]
+        if let resolvedId = Self.normalizedCatalogEntityID(enriched.id, backend: normB) {
+            cacheKeys.append("\(normB)|\(sf.rawValue)|id:\(resolvedId)")
+        }
+        writeArtistCache(enriched, keys: cacheKeys)
+        return enriched
+    }
+
+    func cachedAlbumProfile(backend: String, id: String, title: String, artist: String = "") -> AlbumProfile? {
+        let key = albumProfileCacheKey(backend: backend, id: id, title: title, artist: artist)
+        return readAlbumCache(for: key)
     }
 
     func fetchAlbumProfile(backend: String, id: String, titleHint: String, artistHint: String, forceRefresh: Bool = false) async throws -> AlbumProfile {
         let sf = bridgeSettings.storefront
-        let key = "\(backend)|\(sf.rawValue)|\(id.isEmpty ? titleHint.lowercased() : id)"
-        if !forceRefresh, let cached = albumProfileCache[key] {
+        let normB = Self.normalizedCatalogBackend(backend)
+        let validId = Self.normalizedCatalogEntityID(id, backend: normB) ?? ""
+        let key = albumProfileCacheKey(backend: normB, id: validId, title: titleHint, artist: artistHint, storefront: sf)
+        if !forceRefresh, let cached = readAlbumCache(for: key) {
             return cached
         }
-        let fetched = try await NativeMusicHub.shared.fetchAlbumProfile(
-            backend: backend,
-            id: id,
-            titleHint: titleHint,
-            artistHint: artistHint,
-            storefront: sf
-        )
-        albumProfileCache[key] = fetched
-        return fetched
+        if !forceRefresh, let existing = inFlightAlbumLoads[key] {
+            return try await existing.task.value
+        }
+
+        profileLoadGeneration &+= 1
+        let gen = profileLoadGeneration
+        let hub = self.musicHub
+        let task = Task<AlbumProfile, Error> {
+            try await hub.fetchAlbumProfile(
+                backend: normB,
+                id: validId,
+                titleHint: titleHint,
+                artistHint: artistHint,
+                storefront: sf
+            )
+        }
+        inFlightAlbumLoads[key] = (gen, task)
+
+        do {
+            let fetched = try await task.value
+            if inFlightAlbumLoads[key]?.generation == gen {
+                inFlightAlbumLoads.removeValue(forKey: key)
+                var cacheKeys = [key]
+                if let resolvedValidId = Self.normalizedCatalogEntityID(fetched.id, backend: normB) {
+                    cacheKeys.append("\(normB)|\(sf.rawValue)|id:\(resolvedValidId)")
+                }
+                writeAlbumCache(fetched, keys: cacheKeys)
+            }
+            return fetched
+        } catch {
+            if inFlightAlbumLoads[key]?.generation == gen {
+                inFlightAlbumLoads.removeValue(forKey: key)
+            }
+            throw error
+        }
+    }
+
+    /// 专辑详情页主曲目展示后，后台异步补齐流派/发行日期并原地回填缓存
+    func enrichAlbumProfileIfNeeded(_ base: AlbumProfile, idHint: String, titleHint: String, artistHint: String) async -> AlbumProfile? {
+        let sf = bridgeSettings.storefront
+        let normB = Self.normalizedCatalogBackend(base.backend)
+        guard normB != "itunes", (base.genre == nil || base.releaseDate == nil || base.artworkUrl.isEmpty) else { return nil }
+        let enrichKey = "album|\(normB)|\(sf.rawValue)|\(base.id)"
+        guard inflightEnrichKeys.insert(enrichKey).inserted else { return nil }
+        defer { inflightEnrichKeys.remove(enrichKey) }
+
+        guard let enriched = await musicHub.enrichAlbumMetadata(for: base, storefront: sf) else {
+            return nil
+        }
+        var cacheKeys = [albumProfileCacheKey(backend: normB, id: idHint, title: titleHint, artist: artistHint, storefront: sf)]
+        if let resolvedId = Self.normalizedCatalogEntityID(enriched.id, backend: normB) {
+            cacheKeys.append("\(normB)|\(sf.rawValue)|id:\(resolvedId)")
+        }
+        writeAlbumCache(enriched, keys: cacheKeys)
+        return enriched
     }
 
     func loadCatalogAndCharts() async {
@@ -580,14 +824,34 @@ final class PlayerStore {
 
     // MARK: - Unified Catalog Search, Detail & Native Account APIs (Bridge Optional)
 
-    func searchCatalog(backend: SearchSourceFilter, query: String, storefront: StorefrontCode) async throws -> CatalogSearchResult {
+    /// 分源流式搜索入口：直接透传 NativeMusicHub 按需实体与增量流（首家到达即展示，不再等最慢平台或未展示实体）
+    func searchCatalogProgressive(
+        platforms: [SearchSourceFilter],
+        query: String,
+        storefront: StorefrontCode,
+        scope: SearchEntityScope = .songsAndArtists
+    ) -> AsyncStream<CatalogSearchSourceUpdate> {
+        musicHub.searchCatalogProgressive(
+            platforms: platforms,
+            query: query,
+            storefront: storefront,
+            scope: scope
+        )
+    }
+
+    func searchCatalog(
+        backend: SearchSourceFilter,
+        query: String,
+        storefront: StorefrontCode,
+        scope: SearchEntityScope = .all
+    ) async throws -> CatalogSearchResult {
         if backend == .kugou || backend == .itunes {
-            return await NativeMusicHub.shared.searchCatalog(backend: backend, query: query, storefront: storefront)
+            return await musicHub.searchCatalog(backend: backend, query: query, storefront: storefront, scope: scope)
         }
         if bridgeOnline {
             async let bridgeTask = try? api.searchCatalog(backend: backend, query: query, storefront: storefront)
-            async let kgTask: CatalogSearchBucket? = (backend == .all) ? NativeKugouService.shared.searchCatalog(query: query) : nil
-            async let appleTask: CatalogSearchBucket? = (backend == .all) ? AppleCatalogService.shared.searchCatalog(query: query, storefront: storefront) : nil
+            async let kgTask: CatalogSearchBucket? = (backend == .all) ? NativeKugouService.shared.searchCatalog(query: query, scope: scope) : nil
+            async let appleTask: CatalogSearchBucket? = (backend == .all) ? AppleCatalogService.shared.searchCatalog(query: query, storefront: storefront, scope: scope) : nil
             if var res = await bridgeTask,
                (!res.songs.isEmpty || !res.playlists.isEmpty || !res.albums.isEmpty || !res.artists.isEmpty) {
                 var buckets = res.byPlatform ?? CatalogSearchPlatformBuckets(netease: nil, qq: nil, kugou: nil, itunes: nil)
@@ -602,24 +866,32 @@ final class PlayerStore {
                 }
                 if backend == .all, let ap = await appleTask {
                     let existingIt = buckets.itunes
-                    let needAppleMerge = (existingIt?.artists?.isEmpty ?? true) && (existingIt?.albums?.isEmpty ?? true)
-                    if needAppleMerge {
-                        buckets.itunes = ap
-                        var seenAlb = Set(res.albums.map(\.compositeKey))
-                        for a in ap.albums ?? [] where seenAlb.insert(a.compositeKey).inserted {
-                            res.albums.append(a)
+                    let needAppleArtists = (existingIt?.artists?.isEmpty ?? true) && !(ap.artists?.isEmpty ?? true)
+                    let needAppleAlbums = (existingIt?.albums?.isEmpty ?? true) && !(ap.albums?.isEmpty ?? true)
+                    if needAppleArtists || needAppleAlbums {
+                        var mergedIt = existingIt ?? CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: [])
+                        if needAppleArtists {
+                            mergedIt.artists = ap.artists
+                            var seenArt = Set(res.artists.map(\.compositeKey))
+                            for a in ap.artists ?? [] where seenArt.insert(a.compositeKey).inserted {
+                                res.artists.append(a)
+                            }
                         }
-                        var seenArt = Set(res.artists.map(\.compositeKey))
-                        for a in ap.artists ?? [] where seenArt.insert(a.compositeKey).inserted {
-                            res.artists.append(a)
+                        if needAppleAlbums {
+                            mergedIt.albums = ap.albums
+                            var seenAlb = Set(res.albums.map(\.compositeKey))
+                            for a in ap.albums ?? [] where seenAlb.insert(a.compositeKey).inserted {
+                                res.albums.append(a)
+                            }
                         }
+                        buckets.itunes = mergedIt
                     }
                 }
                 res.byPlatform = buckets
                 return res
             }
         }
-        return await NativeMusicHub.shared.searchCatalog(backend: backend, query: query, storefront: storefront)
+        return await musicHub.searchCatalog(backend: backend, query: query, storefront: storefront, scope: scope)
     }
 
     func catalogDetailCacheKey(backend: String, kind: String, id: String) -> String {
@@ -787,6 +1059,8 @@ final class PlayerStore {
     // MARK: - Track Playback Entrypoints
 
     func playTrack(_ track: TrackItem, inQueue list: [TrackItem]? = nil, openFullPlayer: Bool = false) {
+        activePlayResolutionTask?.cancel()
+        activePlayResolutionTask = nil
         playbackSessionId &+= 1
         pendingBackupStreamUrls = []
         pendingBackupStreamHeaders = [:]
@@ -869,35 +1143,33 @@ final class PlayerStore {
         let qqQuality = bridgeSettings.qqQuality
         let storefront = bridgeSettings.storefront
         let preferBridge = bridgeOnline && (lyricEngineMode != .nativeFirst)
+        let hub = self.musicHub
 
-        Task {
+        activePlayResolutionTask = Task {
             defer {
                 if sessionId == self.playbackSessionId {
                     self.isSwitchingTrack = false
                 }
             }
 
-            // 3a. Apple Music / iTunes 曲目：自动开启系统 Apple Music 无损联动并在站内起播
+            // 3a. Apple Music / iTunes 曲目：已有 storeID 时立刻起播、缺图后台独立补齐，绝不因补图拖慢首响
             if isAppleMusicTrack {
                 var storeId = Self.extractAppleMusicStoreId(from: track)
-                var resolvedArtwork = track.artworkUrl
+                let needsArtwork = track.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-                // 来自历史收藏/联动的 Apple Music 曲目若无 storeID 或缺封面，先精准查询一次 iTunes Catalog
-                if storeId == nil || resolvedArtwork.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    if let hit = await NativeMusicHub.shared.lookupItunesTrack(
+                if storeId == nil {
+                    if let hit = await hub.lookupItunesTrack(
                         title: track.title,
                         artist: track.artist,
                         album: track.album,
                         durationSec: track.durationSec,
                         storefront: storefront
                     ) {
-                        if storeId == nil {
-                            storeId = Self.extractAppleMusicStoreId(from: hit)
-                        }
-                        if resolvedArtwork.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hit.artworkUrl.isEmpty {
-                            resolvedArtwork = hit.artworkUrl
+                        guard !Task.isCancelled, sessionId == self.playbackSessionId else { return }
+                        storeId = Self.extractAppleMusicStoreId(from: hit)
+                        if needsArtwork && !hit.artworkUrl.isEmpty {
                             library.updateArtwork(for: track, artworkUrl: hit.artworkUrl)
-                            if sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey {
+                            if currentTrack?.canonicalKey == track.canonicalKey {
                                 currentTrack?.artworkUrl = hit.artworkUrl
                                 if currentArtworkImage == nil {
                                     loadArtworkAndPalette(for: currentTrack ?? track)
@@ -905,9 +1177,27 @@ final class PlayerStore {
                             }
                         }
                     }
+                } else if needsArtwork {
+                    // 已有有效 storeId 仅缺图时，异步后台补图，零阻塞起播
+                    Task(priority: .utility) { @MainActor [weak self] in
+                        guard let self else { return }
+                        if let remoteArt = await hub.lookupItunesArtworkUrl(
+                            title: track.title,
+                            artist: track.artist,
+                            storefront: storefront
+                        ), !remoteArt.isEmpty {
+                            self.library.updateArtwork(for: track, artworkUrl: remoteArt)
+                            if sessionId == self.playbackSessionId, self.currentTrack?.canonicalKey == track.canonicalKey {
+                                self.currentTrack?.artworkUrl = remoteArt
+                                if self.currentArtworkImage == nil {
+                                    self.loadArtworkAndPalette(for: self.currentTrack ?? track)
+                                }
+                            }
+                        }
+                    }
                 }
 
-                guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+                guard !Task.isCancelled, sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
                 let persistentIdHint = track.backend == "apple_music" ? track.rawId : nil
                 let startedNativeAM = await audio.playAppleMusicTrack(
                     storeId: storeId,
@@ -916,7 +1206,7 @@ final class PlayerStore {
                     artist: track.artist,
                     durationSec: track.durationSec > 0 ? track.durationSec : 210
                 )
-                guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+                guard !Task.isCancelled, sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
                 if startedNativeAM {
                     qualityBadge = "Apple Music 无损"
                     appleMusicSyncEnabled = true
@@ -931,11 +1221,13 @@ final class PlayerStore {
                 }
             }
 
+            guard !Task.isCancelled else { return }
+
             // 3b. 网易云 / QQ / 酷狗概念版曲目（或 Apple Music 站内起播失败时自动跨源兜底）
             if preferBridge && track.backend != "kugou",
                let resolved = try? await api.resolveTrackStream(track: track, allowFallback: true),
                resolved.ok, let audioPath = resolved.audioUrl, let url = api.resolveAbsoluteURL(audioPath) {
-                guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+                guard !Task.isCancelled, sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
                 qualityBadge = resolved.qualityLabel ?? "高品"
                 if resolved.fallbackUsed == true, let reason = resolved.fallbackReason, !reason.isEmpty {
                     showTransientBanner(reason)
@@ -950,16 +1242,18 @@ final class PlayerStore {
                 return
             }
 
+            guard !Task.isCancelled else { return }
+
             // 手机纯 Swift 原生直连解析无损/高品 CDN 音频流（自带 Referer/Cookie 与精准 MIME 覆盖）
             let kgQuality = self.kugouQuality
-            if let direct = await NativeMusicHub.shared.resolveTrackStream(
+            if let direct = await hub.resolveTrackStream(
                 track: track,
                 neteaseQuality: neQuality,
                 qqQuality: qqQuality,
                 kugouQuality: kgQuality,
                 allowFallback: true
             ) {
-                guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+                guard !Task.isCancelled, sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
                 qualityBadge = direct.qualityLabel
                 pendingBackupStreamUrls = direct.backupUrls
                 pendingBackupStreamHeaders = direct.headers
@@ -1494,10 +1788,15 @@ final class PlayerStore {
     func setAppForeground(_ foreground: Bool) {
         isAppForeground = foreground
         refreshIdleTimerState()
+        AudioBeatAnalyzer.shared.setVisualConsumerActive(foreground && !lastStageVisualPaused)
         if foreground {
             probeExternalAppleMusicIfNeeded()
         } else {
             refreshSystemPollingProfile()
+            // 退后台前触发收藏镜像后台队列落盘，避免刚确认的收藏尚未写盘就被系统挂起
+            Task { @MainActor in
+                await mirrorStore.flushPersistence()
+            }
         }
     }
 
@@ -1585,6 +1884,7 @@ final class PlayerStore {
         let shouldPause = !visible
         guard shouldPause != lastStageVisualPaused else { return }
         lastStageVisualPaused = shouldPause
+        AudioBeatAnalyzer.shared.setVisualConsumerActive(visible && isAppForeground)
         refreshSystemPollingProfile()
         if !shouldPause {
             // 遵守 Codex 协议：恢复显示前先发送权威时钟，再解除暂停

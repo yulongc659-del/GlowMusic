@@ -21,26 +21,95 @@ actor AppleCatalogService {
         }
     }
 
-    // MARK: - Search (Songs + Albums + Artists)
+    // MARK: - Search (On-Demand Scope + Error Distinction)
 
-    func searchCatalog(query: String, storefront: StorefrontCode) async -> CatalogSearchBucket {
+    func searchCatalog(
+        query: String,
+        storefront: StorefrontCode,
+        scope: SearchEntityScope = .all
+    ) async -> CatalogSearchBucket {
+        await searchCatalogWithStatus(query: query, storefront: storefront, scope: scope).bucket
+    }
+
+    func searchCatalogWithStatus(
+        query: String,
+        storefront: StorefrontCode,
+        scope: SearchEntityScope = .all
+    ) async -> CatalogSearchSourceUpdate {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
-            return CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: [])
+            return CatalogSearchSourceUpdate(
+                platform: .itunes,
+                bucket: CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: []),
+                succeeded: true,
+                errorMessage: nil
+            )
         }
         let cc = storefront.rawValue.lowercased()
+        let needAlbums = scope.includesAlbums
+        let needArtists = scope.includesArtists
 
-        async let songsTask = searchEntity(term: q, entity: "song", limit: 20, country: cc)
-        async let albumsTask = searchEntity(term: q, entity: "album", limit: 12, country: cc)
-        async let artistsTask = searchEntity(term: q, entity: "musicArtist", limit: 8, country: cc)
+        async let songsRes = searchEntityResult(term: q, entity: "song", limit: 20, country: cc)
+        async let albumsRes: Result<[[String: Any]], Error> = needAlbums
+            ? searchEntityResult(term: q, entity: "album", limit: 12, country: cc)
+            : .success([])
+        async let artistsRes: Result<[[String: Any]], Error> = needArtists
+            ? searchEntityResult(term: q, entity: "musicArtist", limit: 8, country: cc)
+            : .success([])
 
-        let (rawSongs, rawAlbums, rawArtists) = await (songsTask, albumsTask, artistsTask)
+        let (rSongs, rAlbums, rArtists) = await (songsRes, albumsRes, artistsRes)
+
+        var anySuccess = false
+        var firstError: String?
+
+        let rawSongs: [[String: Any]]
+        switch rSongs {
+        case .success(let rows):
+            rawSongs = rows
+            anySuccess = true
+        case .failure(let err):
+            rawSongs = []
+            firstError = firstError ?? err.localizedDescription
+        }
+
+        let rawAlbums: [[String: Any]]
+        if needAlbums {
+            switch rAlbums {
+            case .success(let rows):
+                rawAlbums = rows
+                anySuccess = true
+            case .failure(let err):
+                rawAlbums = []
+                firstError = firstError ?? err.localizedDescription
+            }
+        } else {
+            rawAlbums = []
+        }
+
+        let rawArtists: [[String: Any]]
+        if needArtists {
+            switch rArtists {
+            case .success(let rows):
+                rawArtists = rows
+                anySuccess = true
+            case .failure(let err):
+                rawArtists = []
+                firstError = firstError ?? err.localizedDescription
+            }
+        } else {
+            rawArtists = []
+        }
 
         let songs = rawSongs.compactMap { Self.parseSong($0, storefront: cc) }
         let albums = rawAlbums.compactMap { Self.parseAlbumCard($0, storefront: cc) }
         let artists = rawArtists.compactMap { Self.parseArtistCard($0) }
 
-        return CatalogSearchBucket(songs: songs, playlists: [], albums: albums, artists: artists)
+        return CatalogSearchSourceUpdate(
+            platform: .itunes,
+            bucket: CatalogSearchBucket(songs: songs, playlists: [], albums: albums, artists: artists),
+            succeeded: anySuccess,
+            errorMessage: anySuccess ? nil : (firstError ?? "Apple Music 搜索请求失败")
+        )
     }
 
     func searchSongsOnly(query: String, storefront: StorefrontCode) async -> [TrackItem] {
@@ -67,7 +136,7 @@ actor AppleCatalogService {
         if resolvedId.isEmpty || !resolvedId.allSatisfy(\.isNumber) {
             let q = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
             if !q.isEmpty {
-                let found = await searchEntity(term: q, entity: "musicArtist", limit: 5, country: cc)
+                let found = try await searchEntityThrowing(term: q, entity: "musicArtist", limit: 5, country: cc)
                 if let best = found.first(where: { (($0["artistName"] as? String) ?? "").caseInsensitiveCompare(q) == .orderedSame }) ?? found.first,
                    let aid = best["artistId"] {
                     resolvedId = "\(aid)"
@@ -78,9 +147,23 @@ actor AppleCatalogService {
             throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该艺人的目录信息"])
         }
 
-        async let albumsRawTask = lookup(id: resolvedId, entity: "album", limit: 60, country: cc)
-        async let songsRawTask = lookup(id: resolvedId, entity: "song", limit: 40, country: cc)
-        let (albumsRaw, songsRaw) = await (albumsRawTask, songsRawTask)
+        let finalArtistId = resolvedId
+        async let albumsRes = lookupResult(id: finalArtistId, entity: "album", limit: 60, country: cc)
+        async let songsRes = lookupResult(id: finalArtistId, entity: "song", limit: 40, country: cc)
+        let (rAlbums, rSongs) = await (albumsRes, songsRes)
+
+        let albumsRaw: [[String: Any]]
+        let songsRaw: [[String: Any]]
+        switch (rAlbums, rSongs) {
+        case (.failure(let err), .failure):
+            throw err
+        default:
+            albumsRaw = (try? rAlbums.get()) ?? []
+            songsRaw = (try? rSongs.get()) ?? []
+        }
+        guard !albumsRaw.isEmpty || !songsRaw.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未能加载该艺人的目录信息"])
+        }
 
         var artistName = nameHint
         var genre: String?
@@ -146,12 +229,20 @@ actor AppleCatalogService {
         if resolvedId.isEmpty || !resolvedId.allSatisfy(\.isNumber) {
             let q = "\(titleHint) \(artistHint)".trimmingCharacters(in: .whitespacesAndNewlines)
             if !q.isEmpty {
-                let found = await searchEntity(term: q, entity: "album", limit: 8, country: cc)
-                if let best = found.first(where: {
-                    let cname = ($0["collectionName"] as? String) ?? ""
-                    return cname.localizedCaseInsensitiveContains(titleHint)
-                }) ?? found.first,
-                   let cid = best["collectionId"] {
+                let found = try await searchEntityThrowing(term: q, entity: "album", limit: 8, country: cc)
+                let normTitle = Self.normalizeMatchToken(titleHint)
+                let normArtist = Self.normalizeMatchToken(artistHint)
+                let best = found.first(where: { row in
+                    let cn = Self.normalizeMatchToken((row["collectionName"] as? String) ?? "")
+                    let an = Self.normalizeMatchToken((row["artistName"] as? String) ?? "")
+                    let titleOk = !normTitle.isEmpty && (cn == normTitle || cn.contains(normTitle) || normTitle.contains(cn))
+                    let artistOk = normArtist.isEmpty || an == normArtist || an.contains(normArtist) || normArtist.contains(an)
+                    return titleOk && artistOk
+                }) ?? (normArtist.isEmpty ? found.first(where: {
+                    let cn = Self.normalizeMatchToken((($0["collectionName"] as? String) ?? ""))
+                    return !normTitle.isEmpty && (cn == normTitle || cn.contains(normTitle))
+                }) : nil)
+                if let cid = best?["collectionId"] {
                     resolvedId = "\(cid)"
                 }
             }
@@ -160,29 +251,79 @@ actor AppleCatalogService {
             throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该专辑的目录信息"])
         }
 
-        let rows = await lookup(id: resolvedId, entity: "song", limit: 200, country: cc)
+        let rows = try await lookupThrowing(id: resolvedId, entity: "song", limit: 200, country: cc)
         guard !rows.isEmpty else {
             throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未能加载专辑曲目"])
         }
         return Self.parseAlbumProfile(fromLookupRows: rows, fallbackId: resolvedId, titleHint: titleHint, artistHint: artistHint, storefront: cc)
     }
 
-    /// 供跨平台详情页在缺少流派/发行日期时做轻量补充（绝不修改原曲来源 ID）
-    func lookupMetadataHint(artist: String, album: String, storefront: StorefrontCode) async -> (genre: String?, releaseDate: String?, artworkUrl: String?)? {
-        let q = "\(album) \(artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+    /// 供跨平台艺人页后台轻量补充流派与缺省头像（仅发 1 次 musicArtist 检索，绝不再跑整套 Apple 艺人主页）
+    func lookupArtistMetadataHint(
+        name: String,
+        needArtwork: Bool,
+        storefront: StorefrontCode
+    ) async -> (genre: String?, artworkUrl: String?)? {
+        let q = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return nil }
-        let rows = await searchEntity(term: q, entity: "album", limit: 5, country: storefront.rawValue.lowercased())
-        guard let hit = rows.first(where: {
-            let cn = (($0["collectionName"] as? String) ?? "").lowercased()
-            let an = (($0["artistName"] as? String) ?? "").lowercased()
-            return cn.contains(album.lowercased()) || an.contains(artist.lowercased())
-        }) ?? rows.first else {
+        let cc = storefront.rawValue.lowercased()
+        let normTarget = Self.normalizeMatchToken(q)
+        guard !normTarget.isEmpty else { return nil }
+
+        let rows = await searchEntity(term: q, entity: "musicArtist", limit: 5, country: cc)
+        guard let hit = rows.first(where: { row in
+            let cand = Self.normalizeMatchToken((row["artistName"] as? String) ?? "")
+            return !cand.isEmpty && (cand == normTarget || cand.contains(normTarget) || normTarget.contains(cand))
+        }) else {
+            return nil
+        }
+
+        let genre = (hit["primaryGenreName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var artUrl: String?
+        if needArtwork, let aid = hit["artistId"] {
+            // 仅当主平台确实缺头像时才补查 1 张代表专辑封面作为回退图
+            let albRows = await lookup(id: "\(aid)", entity: "album", limit: 1, country: cc)
+            if let col = albRows.first(where: { ($0["wrapperType"] as? String) == "collection" }),
+               let rawArt = (col["artworkUrl100"] as? String) ?? (col["artworkUrl60"] as? String) {
+                let upgraded = Self.upgradeArtwork(rawArt)
+                if !upgraded.isEmpty { artUrl = upgraded }
+            }
+        }
+        let cleanGenre = (genre?.isEmpty == false) ? genre : nil
+        if cleanGenre == nil && artUrl == nil { return nil }
+        return (cleanGenre, artUrl)
+    }
+
+    /// 供跨平台专辑详情页后台轻量补充流派/发行日期（严格要求专辑名与艺人名双向可信匹配，绝不盲取首项串入错误元数据）
+    func lookupMetadataHint(artist: String, album: String, storefront: StorefrontCode) async -> (genre: String?, releaseDate: String?, artworkUrl: String?)? {
+        let cleanAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = "\(cleanAlbum) \(cleanArtist)".trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return nil }
+        let normAlbum = Self.normalizeMatchToken(cleanAlbum)
+        let normArtist = Self.normalizeMatchToken(cleanArtist)
+        guard !normAlbum.isEmpty else { return nil }
+
+        let rows = await searchEntity(term: q, entity: "album", limit: 6, country: storefront.rawValue.lowercased())
+        guard let hit = rows.first(where: { row in
+            let cn = Self.normalizeMatchToken((row["collectionName"] as? String) ?? "")
+            let an = Self.normalizeMatchToken((row["artistName"] as? String) ?? "")
+            let albumMatched = !cn.isEmpty && (cn == normAlbum || cn.contains(normAlbum) || normAlbum.contains(cn))
+            let artistMatched = normArtist.isEmpty || (!an.isEmpty && (an == normArtist || an.contains(normArtist) || normArtist.contains(an)))
+            return albumMatched && artistMatched
+        }) else {
             return nil
         }
         let genre = hit["primaryGenreName"] as? String
         let date = (hit["releaseDate"] as? String).map { String($0.prefix(10)) }
         let art = Self.upgradeArtwork((hit["artworkUrl100"] as? String) ?? "")
         return (genre, date, art.isEmpty ? nil : art)
+    }
+
+    nonisolated static func normalizeMatchToken(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.diacriticInsensitive, .widthInsensitive, .caseInsensitive], locale: .current)
+            .replacingOccurrences(of: #"[\s\-_·•\(\)\[\]（）【】《》'\".,!?:;]+"#, with: "", options: .regularExpression)
     }
 
     // MARK: - Pure Parsers (Testable)
@@ -400,6 +541,18 @@ actor AppleCatalogService {
     // MARK: - Network Helpers
 
     private func searchEntity(term: String, entity: String, limit: Int, country: String) async -> [[String: Any]] {
+        (try? await searchEntityThrowing(term: term, entity: entity, limit: limit, country: country)) ?? []
+    }
+
+    private func searchEntityResult(term: String, entity: String, limit: Int, country: String) async -> Result<[[String: Any]], Error> {
+        do {
+            return .success(try await searchEntityThrowing(term: term, entity: entity, limit: limit, country: country))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func searchEntityThrowing(term: String, entity: String, limit: Int, country: String) async throws -> [[String: Any]] {
         var comp = URLComponents(string: "https://itunes.apple.com/search")!
         comp.queryItems = [
             URLQueryItem(name: "term", value: term),
@@ -408,11 +561,25 @@ actor AppleCatalogService {
             URLQueryItem(name: "limit", value: "\(limit)"),
             URLQueryItem(name: "country", value: country),
         ]
-        guard let url = comp.url else { return [] }
-        return await fetchResultsArray(url: url)
+        guard let url = comp.url else {
+            throw URLError(.badURL)
+        }
+        return try await fetchResultsArrayThrowing(url: url)
     }
 
     private func lookup(id: String, entity: String, limit: Int, country: String) async -> [[String: Any]] {
+        (try? await lookupThrowing(id: id, entity: entity, limit: limit, country: country)) ?? []
+    }
+
+    private func lookupResult(id: String, entity: String, limit: Int, country: String) async -> Result<[[String: Any]], Error> {
+        do {
+            return .success(try await lookupThrowing(id: id, entity: entity, limit: limit, country: country))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func lookupThrowing(id: String, entity: String, limit: Int, country: String) async throws -> [[String: Any]] {
         var comp = URLComponents(string: "https://itunes.apple.com/lookup")!
         comp.queryItems = [
             URLQueryItem(name: "id", value: id),
@@ -420,17 +587,23 @@ actor AppleCatalogService {
             URLQueryItem(name: "limit", value: "\(limit)"),
             URLQueryItem(name: "country", value: country),
         ]
-        guard let url = comp.url else { return [] }
-        return await fetchResultsArray(url: url)
+        guard let url = comp.url else {
+            throw URLError(.badURL)
+        }
+        return try await fetchResultsArrayThrowing(url: url)
     }
 
-    private func fetchResultsArray(url: URL) async -> [[String: Any]] {
-        guard let (data, resp) = try? await session.data(from: url),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+    private func fetchResultsArrayThrowing(url: URL) async throws -> [[String: Any]] {
+        let (data, resp) = try await session.data(from: url)
+        guard let http = resp as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw NSError(domain: "GlowMusic", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Apple 目录接口返回 HTTP \(http.statusCode)"])
+        }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = root["results"] as? [[String: Any]] else {
-            return []
+            throw URLError(.cannotParseResponse)
         }
         return results
     }

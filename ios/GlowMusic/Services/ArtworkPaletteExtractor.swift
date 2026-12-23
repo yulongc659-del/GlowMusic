@@ -41,8 +41,10 @@ actor ArtworkCacheActor {
     private var imageCache: [String: CachedImageEntry] = [:]
     private var paletteCache: [String: CachedPaletteEntry] = [:]
     private var dataUrlCache: [String: CachedDataUrlEntry] = [:]
+    /// 按规范化 URL 合并原图下载，避免同一封面被 900px 展示图与 320px 取色同时重复下载
+    private var inflightDataDownloads: [String: Task<Data?, Never>] = [:]
     private var inflightLoads: [String: Task<(UIImage?, AlbumPalette?, Bool), Never>] = [:]
-    private var memoryWarningObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
 
     init(
         imageCostLimitBytes: Int = ArtworkCacheActor.defaultImageCostLimitBytes,
@@ -251,6 +253,13 @@ actor ArtworkCacheActor {
                 let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
                 return (img, dataUrl, pal)
             }
+            // 已命中缓存大图但尚未提取调色板时，直接就地从已解码图提取色盘，不再重复走下载/解码路径
+            let extracted = await Task.detached(priority: .utility) {
+                Self.extractPalette(from: img)
+            }.value
+            storePalette(extracted, for: trimmed)
+            let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
+            return (img, dataUrl, extracted)
         }
 
         if trimmed.hasPrefix("demo://") {
@@ -317,14 +326,13 @@ actor ArtworkCacheActor {
             return (nil, nil, .defaultDarkVelvet)
         }
 
-        // 同键并发请求去重：避免同一封面被列表与播放器同时重复拉取与解码 (F19)；列表仅解码缩略图时不阻塞提取色盘
-        let inflightKey = "\(url.absoluteString)|\(maxPixelSize)|\(includePalette ? 1 : 0)"
-        let sharedTask: Task<(UIImage?, AlbumPalette?, Bool), Never>
-        if let existing = inflightLoads[inflightKey] {
-            sharedTask = existing
+        // 1) 按最终 URL 共享原图下载，避免 900px 大图与 320px 取色并发发起两份重复网络请求
+        let rawKey = url.absoluteString
+        let dataTask: Task<Data?, Never>
+        if let existingData = inflightDataDownloads[rawKey] {
+            dataTask = existingData
         } else {
-            let needPalette = includePalette
-            let task = Task.detached(priority: .userInitiated) { () -> (UIImage?, AlbumPalette?, Bool) in
+            let task = Task.detached(priority: .userInitiated) { () -> Data? in
                 do {
                     var req = URLRequest(url: url, timeoutInterval: 10)
                     req.cachePolicy = .returnCacheDataElseLoad
@@ -335,15 +343,32 @@ actor ArtworkCacheActor {
                         req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
                     }
                     let (data, resp) = try await URLSession.shared.data(for: req)
-                    guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                          let decoded = Self.decodeDownsampledImageWithMeta(data: data, maxPixelSize: maxPixelSize) else {
-                        return (nil, nil, false)
+                    guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
+                        return nil
                     }
-                    let pal: AlbumPalette? = needPalette ? Self.extractPalette(from: decoded.image) : nil
-                    return (decoded.image, pal, decoded.isFullSource)
+                    return data
                 } catch {
+                    return nil
+                }
+            }
+            inflightDataDownloads[rawKey] = task
+            dataTask = task
+        }
+
+        // 2) 同尺寸同取色解码任务合并
+        let inflightKey = "\(rawKey)|\(maxPixelSize)|\(includePalette ? 1 : 0)"
+        let sharedTask: Task<(UIImage?, AlbumPalette?, Bool), Never>
+        if let existing = inflightLoads[inflightKey] {
+            sharedTask = existing
+        } else {
+            let needPalette = includePalette
+            let task = Task.detached(priority: .userInitiated) { () -> (UIImage?, AlbumPalette?, Bool) in
+                guard let data = await dataTask.value,
+                      let decoded = Self.decodeDownsampledImageWithMeta(data: data, maxPixelSize: maxPixelSize) else {
                     return (nil, nil, false)
                 }
+                let pal: AlbumPalette? = needPalette ? Self.extractPalette(from: decoded.image) : nil
+                return (decoded.image, pal, decoded.isFullSource)
             }
             inflightLoads[inflightKey] = task
             sharedTask = task
@@ -352,6 +377,9 @@ actor ArtworkCacheActor {
         let (img, maybePal, isFullSource) = await sharedTask.value
         if inflightLoads[inflightKey] == sharedTask {
             inflightLoads.removeValue(forKey: inflightKey)
+        }
+        if inflightDataDownloads[rawKey] == dataTask {
+            inflightDataDownloads.removeValue(forKey: rawKey)
         }
         guard let img else {
             return (nil, nil, .defaultDarkVelvet)

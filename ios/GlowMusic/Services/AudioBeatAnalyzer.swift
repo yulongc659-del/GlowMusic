@@ -73,11 +73,36 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
     }
 
     private let stateLock = OSAllocatedUnfairLock(initialState: LiveState())
+    /// 独立轻量可见性原子锁：音频线程实时回调仅读一个布尔值，与主状态锁零争用；播放页收起/锁屏时跳过全部 DSP
+    private let visualConsumerLock = OSAllocatedUnfairLock(initialState: true)
     private var smoothedBass: Float = 0
     private var smoothedMid: Float = 0
     private var smoothedHi: Float = 0
 
-    init() {}
+    init(initialVisualConsumerActive: Bool = true) {
+        visualConsumerLock.withLock { $0 = initialVisualConsumerActive }
+    }
+
+    var isVisualConsumerActive: Bool {
+        visualConsumerLock.withLock { $0 }
+    }
+
+    /// 播放页显示/隐藏或前后台切换时调用：无消费者时跳过音频线程滤波计算并清掉过期节拍缓冲，恢复时短暂预热
+    func setVisualConsumerActive(_ active: Bool) {
+        let changed: Bool = visualConsumerLock.withLock { current in
+            guard current != active else { return false }
+            current = active
+            return true
+        }
+        guard changed, !active else { return }
+        stateLock.withLock { st in
+            st.bass = 0
+            st.mid = 0
+            st.hi = 0
+            st.updatedAtSec = -.infinity
+            st.resetRing()
+        }
+    }
 
     /// 停播或切换到非 AVPlayer 音源（如 Apple Music 系统音源 / 演示时钟）时立即释放实时音频状态
     func markLiveAudioInactive() {
@@ -974,7 +999,7 @@ final class AudioSpectrumBeatExtractor {
 
 // MARK: - 音频线程零分配 MTAudioProcessingTap 桥接
 
-private final class AudioTapDSPContext {
+final class AudioTapDSPContext {
     let analyzer: AudioBeatAnalyzer
     let generation: UInt64
     let extractor = AudioSpectrumBeatExtractor()
@@ -983,6 +1008,9 @@ private final class AudioTapDSPContext {
     /// 音频线程零分配预留批处理缓冲：收集完本次回调全部 10ms 帧后单次加锁提交
     private var batchBuffer: [(mediaTimeSec: Double?, bass: Float, mid: Float, hi: Float)] =
         Array(repeating: (nil, 0, 0, 0), count: 64)
+    private var wasSuspended: Bool = false
+    private(set) var analyzedBufferCount: Int = 0
+    private(set) var skippedBufferCount: Int = 0
 
     init(analyzer: AudioBeatAnalyzer, generation: UInt64) {
         self.analyzer = analyzer
@@ -997,6 +1025,7 @@ private final class AudioTapDSPContext {
         if monoScratch.count < targetLen {
             monoScratch = [Float](repeating: 0, count: targetLen)
         }
+        wasSuspended = false
         extractor.reset()
     }
 
@@ -1006,6 +1035,18 @@ private final class AudioTapDSPContext {
         startMediaTimeSec: Double?
     ) {
         guard frameCount > 0 else { return }
+        // 无视觉消费者（播放页收起、切到搜索/资料库、或退后台/锁屏）时仅透传源音频、完全跳过双精度滤波与节拍能量分析
+        guard analyzer.isVisualConsumerActive else {
+            wasSuspended = true
+            skippedBufferCount &+= 1
+            return
+        }
+        if wasSuspended {
+            // 恢复可见时重置滤波器历史状态，丢弃跨时段残留包络进行干净预热
+            extractor.reset()
+            wasSuspended = false
+        }
+        analyzedBufferCount &+= 1
         let abl = UnsafeMutableAudioBufferListPointer(bufferList)
         guard !abl.isEmpty else { return }
 

@@ -40,15 +40,20 @@ actor NativeQqService {
     }
     private var qrSessions: [String: QrSession] = [:]
 
-    init(credentials: KeychainCredentialStore = .shared) {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 16
-        cfg.waitsForConnectivity = false
-        self.session = URLSession(configuration: cfg)
-        self.manualRedirectSession = URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
+    init(credentials: KeychainCredentialStore = .shared, session: URLSession? = nil) {
+        if let session {
+            self.session = session
+            self.manualRedirectSession = session
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
+            cfg.timeoutIntervalForRequest = 10
+            cfg.timeoutIntervalForResource = 16
+            cfg.waitsForConnectivity = false
+            self.session = URLSession(configuration: cfg)
+            self.manualRedirectSession = URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
+        }
         self.credentials = credentials
     }
 
@@ -571,56 +576,112 @@ actor NativeQqService {
         return shelves
     }
 
-    func searchCatalog(query: String) async -> CatalogSearchBucket {
+    func searchCatalog(query: String, scope: SearchEntityScope = .all) async -> CatalogSearchBucket {
+        await searchCatalogWithStatus(query: query, scope: scope).bucket
+    }
+
+    func searchCatalogWithStatus(query: String, scope: SearchEntityScope = .all) async -> CatalogSearchSourceUpdate {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: []) }
+        guard !q.isEmpty else {
+            return CatalogSearchSourceUpdate(
+                platform: .qq,
+                bucket: CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: []),
+                succeeded: true,
+                errorMessage: nil
+            )
+        }
         let cookie = savedCookie()
+        let deadline = Date().addingTimeInterval(8.0)
 
         var songs: [TrackItem] = []
         var artists: [CatalogCard] = []
         var albums: [CatalogCard] = []
         var playlists: [CatalogCard] = []
+        var anySuccess = false
+        var firstError: String?
 
-        // 仅在存在已登录 Cookie 时先尝试桌面端 musicu 聚合搜索；无 Cookie 时跳过无效往返，直接走 shc6/shc 公开检索通道
+        // 仅在存在已登录 Cookie 时先尝试桌面端 musicu 聚合搜索（仅拼装本次 scope 需要的子请求，不浪费非展示实体）
         if !cookie.isEmpty {
-            let body: [String: Any] = [
+            var body: [String: Any] = [
                 "s_song": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 0, "num_per_page": 20, "page_num": 1, "grp": 1]],
-                "s_art": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 1, "num_per_page": 8, "page_num": 1]],
-                "s_alb": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 2, "num_per_page": 10, "page_num": 1, "grp": 1]],
-                "s_pl": ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 3, "num_per_page": 10, "page_num": 1]],
             ]
-            if let json = try? await qqMusicu(body, cookie: cookie, timeout: 5) {
+            if scope.includesArtists {
+                body["s_art"] = ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 1, "num_per_page": 8, "page_num": 1]]
+            }
+            if scope.includesAlbums {
+                body["s_alb"] = ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 2, "num_per_page": 10, "page_num": 1, "grp": 1]]
+            }
+            if scope.includesPlaylists {
+                body["s_pl"] = ["module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop", "param": ["query": q, "search_type": 3, "num_per_page": 10, "page_num": 1]]
+            }
+            do {
+                let json = try await qqMusicu(body, cookie: cookie, timeout: 5)
+                anySuccess = true
                 songs = Self.parseSearchSongsPayload(json)
-                artists = Self.parseSearchArtistsPayload(json)
-                albums = Self.parseSearchAlbumsPayload(json)
-                playlists = Self.parseSearchPlaylistsPayload(json)
+                if scope.includesArtists { artists = Self.parseSearchArtistsPayload(json) }
+                if scope.includesAlbums { albums = Self.parseSearchAlbumsPayload(json) }
+                if scope.includesPlaylists { playlists = Self.parseSearchPlaylistsPayload(json) }
+            } catch {
+                if error is CancellationError {
+                    return CatalogSearchSourceUpdate(platform: .qq, bucket: CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: []), succeeded: false, errorMessage: nil)
+                }
+                firstError = error.localizedDescription
             }
         }
 
-        // DoSearchForQQMusicDesktop 现已对未签名/游客请求返回过滤空列表，且 c.y.qq.com/soso 返回 HTTP 500；
-        // 对任何空分桶并发拉取 shc6.y.qq.com / shc.y.qq.com 公开检索通道（单曲 / 艺人 / 专辑 / 歌单）
-        let needSongs = songs.isEmpty
-        let needArtists = artists.isEmpty
-        let needAlbums = albums.isEmpty
-        let needPlaylists = playlists.isEmpty
+        // 仅对本次 scope 需要且尚未拿到的分桶并发拉取 shc6/shc 公开通道；在创建 async let 前冻结不可变快照消除并发捕获警告
+        let needSongs = scope.includesSongs && songs.isEmpty
+        let needArtists = scope.includesArtists && artists.isEmpty
+        let needAlbums = scope.includesAlbums && albums.isEmpty
+        let needPlaylists = scope.includesPlaylists && playlists.isEmpty
 
         if needSongs || needArtists || needAlbums || needPlaylists {
-            async let pubSongs: [TrackItem] = needSongs ? fetchPublicSearchSongs(query: q) : songs
-            async let pubArtists: [CatalogCard] = needArtists ? fetchPublicSearchArtists(query: q) : artists
-            async let pubAlbums: [CatalogCard] = needAlbums ? fetchPublicSearchAlbums(query: q) : albums
-            async let pubPlaylists: [CatalogCard] = needPlaylists ? fetchPublicSearchPlaylists(query: q) : playlists
+            let existingSongs = songs
+            let existingArtists = artists
+            let existingAlbums = albums
+            let existingPlaylists = playlists
+
+            async let pubSongs: (items: [TrackItem], succeeded: Bool, error: String?) = needSongs
+                ? fetchPublicSearchSongs(query: q, deadline: deadline)
+                : (existingSongs, true, nil)
+            async let pubArtists: (items: [CatalogCard], succeeded: Bool, error: String?) = needArtists
+                ? fetchPublicSearchArtists(query: q, deadline: deadline)
+                : (existingArtists, true, nil)
+            async let pubAlbums: (items: [CatalogCard], succeeded: Bool, error: String?) = needAlbums
+                ? fetchPublicSearchAlbums(query: q, deadline: deadline)
+                : (existingAlbums, true, nil)
+            async let pubPlaylists: (items: [CatalogCard], succeeded: Bool, error: String?) = needPlaylists
+                ? fetchPublicSearchPlaylists(query: q, deadline: deadline)
+                : (existingPlaylists, true, nil)
 
             let (rSongs, rArtists, rAlbums, rPlaylists) = await (pubSongs, pubArtists, pubAlbums, pubPlaylists)
-            if songs.isEmpty { songs = rSongs }
-            if artists.isEmpty { artists = rArtists }
-            if albums.isEmpty { albums = rAlbums }
-            if playlists.isEmpty { playlists = rPlaylists }
+            if needSongs {
+                songs = rSongs.items
+                if rSongs.succeeded { anySuccess = true } else if firstError == nil { firstError = rSongs.error }
+            }
+            if needArtists {
+                artists = rArtists.items
+                if rArtists.succeeded { anySuccess = true } else if firstError == nil { firstError = rArtists.error }
+            }
+            if needAlbums {
+                albums = rAlbums.items
+                if rAlbums.succeeded { anySuccess = true } else if firstError == nil { firstError = rAlbums.error }
+            }
+            if needPlaylists {
+                playlists = rPlaylists.items
+                if rPlaylists.succeeded { anySuccess = true } else if firstError == nil { firstError = rPlaylists.error }
+            }
         }
 
-        return CatalogSearchBucket(songs: songs, playlists: playlists, albums: albums, artists: artists)
+        return CatalogSearchSourceUpdate(
+            platform: .qq,
+            bucket: CatalogSearchBucket(songs: songs, playlists: playlists, albums: albums, artists: artists),
+            succeeded: anySuccess,
+            errorMessage: anySuccess ? nil : (firstError ?? "QQ 音乐搜索请求失败")
+        )
     }
 
-    private func fetchPublicSearchSongs(query q: String) async -> [TrackItem] {
+    private func fetchPublicSearchSongs(query q: String, deadline: Date) async -> (items: [TrackItem], succeeded: Bool, error: String?) {
         var urls: [URL] = []
         for host in Self.publicSearchHosts {
             if let u = Self.buildSearchURL(host: host, path: "/soso/fcgi-bin/client_search_cp", query: [
@@ -636,52 +697,96 @@ actor NativeQqService {
         ]) {
             urls.append(legacy)
         }
+        var lastError: String?
         for url in urls {
-            if let obj = await fetchPublicJSON(url: url, timeout: 6) {
+            if Task.isCancelled { return ([], false, nil) }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0.3 { break }
+            switch await fetchPublicJSONResult(url: url, timeout: min(4.5, remaining)) {
+            case .success(let obj):
                 let parsed = Self.parseSearchSongsPayload(obj)
-                if !parsed.isEmpty { return parsed }
+                // 正常返回有效 JSON（code == 0 且无命中）属于确认无匹配，不再把其余镜像顺序打满
+                if !parsed.isEmpty || ((obj["code"] as? Int) ?? 0) == 0 {
+                    return (parsed, true, nil)
+                }
+            case .failure(let err):
+                if err is CancellationError { return ([], false, nil) }
+                lastError = err.localizedDescription
             }
         }
-        return []
+        return ([], false, lastError)
     }
 
-    private func fetchPublicSearchArtists(query q: String) async -> [CatalogCard] {
+    private func fetchPublicSearchArtists(query q: String, deadline: Date) async -> (items: [CatalogCard], succeeded: Bool, error: String?) {
+        var lastError: String?
+        var confirmedValidResponse = false
         for host in Self.publicSearchHosts {
+            if Task.isCancelled { return ([], false, nil) }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0.3 { break }
             guard let url = Self.buildSearchURL(host: host, path: "/soso/fcgi-bin/client_search_cp", query: [
                 ("new_json", "1"), ("t", "9"), ("p", "1"), ("n", "8"), ("w", q),
                 ("format", "json"), ("inCharset", "utf8"), ("outCharset", "utf-8"),
             ]) else { continue }
-            if let obj = await fetchPublicJSON(url: url, timeout: 6) {
+            switch await fetchPublicJSONResult(url: url, timeout: min(4.5, remaining)) {
+            case .success(let obj):
+                confirmedValidResponse = true
                 let parsed = Self.parseSearchArtistsPayload(obj)
-                if !parsed.isEmpty { return parsed }
+                if !parsed.isEmpty { return (parsed, true, nil) }
+                // 首选公开主机已正常返回有效 JSON，若无艺人匹配直接尝试一次轻量 smartbox 联想即可，不必重试第二镜像
+                break
+            case .failure(let err):
+                if err is CancellationError { return ([], false, nil) }
+                lastError = err.localizedDescription
+            }
+            if confirmedValidResponse { break }
+        }
+        // 二级兜底：smartbox_new.fcg 艺人联想接口（仅在预算内执行）
+        let remaining = deadline.timeIntervalSinceNow
+        if !Task.isCancelled, remaining > 0.3,
+           let smartURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/splcloud/fcgi-bin/smartbox_new.fcg", query: [
+               ("format", "json"), ("inCharset", "utf8"), ("outCharset", "utf-8"), ("key", q),
+           ]) {
+            switch await fetchPublicJSONResult(url: smartURL, timeout: min(3.5, remaining)) {
+            case .success(let obj):
+                return (Self.parseSearchArtistsPayload(obj), true, nil)
+            case .failure(let err):
+                if !confirmedValidResponse { lastError = err.localizedDescription }
             }
         }
-        // 二级兜底：smartbox_new.fcg 艺人联想接口
-        if let smartURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/splcloud/fcgi-bin/smartbox_new.fcg", query: [
-            ("format", "json"), ("inCharset", "utf8"), ("outCharset", "utf-8"), ("key", q),
-        ]),
-        let obj = await fetchPublicJSON(url: smartURL, timeout: 5) {
-            return Self.parseSearchArtistsPayload(obj)
-        }
-        return []
+        return ([], confirmedValidResponse, confirmedValidResponse ? nil : lastError)
     }
 
-    private func fetchPublicSearchAlbums(query q: String) async -> [CatalogCard] {
+    private func fetchPublicSearchAlbums(query q: String, deadline: Date) async -> (items: [CatalogCard], succeeded: Bool, error: String?) {
+        var lastError: String?
         for host in Self.publicSearchHosts {
+            if Task.isCancelled { return ([], false, nil) }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0.3 { break }
             guard let url = Self.buildSearchURL(host: host, path: "/soso/fcgi-bin/client_search_cp", query: [
                 ("new_json", "1"), ("t", "8"), ("p", "1"), ("n", "10"), ("w", q),
                 ("format", "json"), ("inCharset", "utf8"), ("outCharset", "utf-8"),
             ]) else { continue }
-            if let obj = await fetchPublicJSON(url: url, timeout: 6) {
+            switch await fetchPublicJSONResult(url: url, timeout: min(4.5, remaining)) {
+            case .success(let obj):
                 let parsed = Self.parseSearchAlbumsPayload(obj)
-                if !parsed.isEmpty { return parsed }
+                if !parsed.isEmpty || ((obj["code"] as? Int) ?? 0) == 0 {
+                    return (parsed, true, nil)
+                }
+            case .failure(let err):
+                if err is CancellationError { return ([], false, nil) }
+                lastError = err.localizedDescription
             }
         }
-        return []
+        return ([], false, lastError)
     }
 
-    private func fetchPublicSearchPlaylists(query q: String) async -> [CatalogCard] {
+    private func fetchPublicSearchPlaylists(query q: String, deadline: Date) async -> (items: [CatalogCard], succeeded: Bool, error: String?) {
+        var lastError: String?
         for host in Self.publicSearchHosts {
+            if Task.isCancelled { return ([], false, nil) }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0.3 { break }
             guard let url = Self.buildSearchURL(host: host, path: "/soso/fcgi-bin/client_music_search_songlist", query: [
                 ("remoteplace", "txt.yqq.playlist"),
                 ("query", q),
@@ -691,25 +796,44 @@ actor NativeQqService {
                 ("outCharset", "utf-8"),
                 ("format", "json"),
             ]) else { continue }
-            if let obj = await fetchPublicJSON(url: url, timeout: 6) {
+            switch await fetchPublicJSONResult(url: url, timeout: min(4.5, remaining)) {
+            case .success(let obj):
                 let parsed = Self.parseSearchPlaylistsPayload(obj)
-                if !parsed.isEmpty { return parsed }
+                if !parsed.isEmpty || ((obj["code"] as? Int) ?? 0) == 0 {
+                    return (parsed, true, nil)
+                }
+            case .failure(let err):
+                if err is CancellationError { return ([], false, nil) }
+                lastError = err.localizedDescription
             }
         }
-        return []
+        return ([], false, lastError)
     }
 
-    private func fetchPublicJSON(url: URL, timeout: TimeInterval = 6) async -> [String: Any]? {
+    private func fetchPublicJSONResult(url: URL, timeout: TimeInterval = 5) async -> Result<[String: Any], Error> {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
         req.setValue(Self.referer, forHTTPHeaderField: "Referer")
         req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        guard let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
-            return nil
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                return .failure(URLError(.badServerResponse))
+            }
+            guard (200...299).contains(http.statusCode) else {
+                return .failure(NSError(domain: "GlowMusic", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "QQ 搜索返回 HTTP \(http.statusCode)"]))
+            }
+            guard let obj = Self.decodeQQJSONObject(from: data) else {
+                return .failure(URLError(.cannotParseResponse))
+            }
+            return .success(obj)
+        } catch {
+            return .failure(error)
         }
-        return Self.decodeQQJSONObject(from: data)
+    }
+
+    private func fetchPublicJSON(url: URL, timeout: TimeInterval = 6) async -> [String: Any]? {
+        try? await fetchPublicJSONResult(url: url, timeout: timeout).get()
     }
 
     private static func buildSearchURL(host: String, path: String, query: [(String, String)]) -> URL? {
@@ -915,8 +1039,11 @@ actor NativeQqService {
         if resolvedMid.isEmpty {
             let q = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
             if !q.isEmpty {
-                let bucket = await searchCatalog(query: q)
-                if let hit = bucket.artists?.first(where: { $0.title.caseInsensitiveCompare(q) == .orderedSame }) ?? bucket.artists?.first {
+                let outcome = await searchCatalogWithStatus(query: q, scope: .songsAndArtists)
+                if !outcome.succeeded {
+                    throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
+                }
+                if let hit = outcome.bucket.artists?.first(where: { $0.title.caseInsensitiveCompare(q) == .orderedSame }) ?? outcome.bucket.artists?.first {
                     resolvedMid = hit.id
                 }
             }
@@ -1015,8 +1142,20 @@ actor NativeQqService {
         if resolvedMid.isEmpty {
             let q = "\(titleHint) \(artistHint)".trimmingCharacters(in: .whitespacesAndNewlines)
             if !q.isEmpty {
-                let bucket = await searchCatalog(query: q)
-                if let hit = bucket.albums?.first(where: { $0.title.localizedCaseInsensitiveContains(titleHint) }) ?? bucket.albums?.first {
+                let outcome = await searchCatalogWithStatus(query: q, scope: .all)
+                if !outcome.succeeded {
+                    throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
+                }
+                let normTitle = AppleCatalogService.normalizeMatchToken(titleHint)
+                let normArtist = AppleCatalogService.normalizeMatchToken(artistHint)
+                let hit = outcome.bucket.albums?.first(where: { card in
+                    let ct = AppleCatalogService.normalizeMatchToken(card.title)
+                    let ca = AppleCatalogService.normalizeMatchToken(card.subtitle)
+                    let titleOk = !normTitle.isEmpty && (ct == normTitle || ct.contains(normTitle) || normTitle.contains(ct))
+                    let artistOk = normArtist.isEmpty || ca == normArtist || ca.contains(normArtist) || normArtist.contains(ca)
+                    return titleOk && artistOk
+                }) ?? (normArtist.isEmpty ? outcome.bucket.albums?.first(where: { $0.title.localizedCaseInsensitiveContains(titleHint) }) : nil)
+                if let hit {
                     resolvedMid = hit.id
                 }
             }
@@ -1075,6 +1214,7 @@ actor NativeQqService {
         var likedTracks: [TrackItem]
         var createdPlaylists: [CatalogCard]
         var collectedPlaylists: [CatalogCard]
+        var isComplete: Bool
     }
 
     /// 读取 QQ 音乐用户「我喜欢」歌单及自建/收藏歌单
@@ -1234,10 +1374,13 @@ actor NativeQqService {
             }
         }
 
-        // 4) 拉取「我喜欢」全量曲目列表（分页读取，保留原序与重复项，取消 300 首限制）
+        // 4) 拉取「我喜欢」全量曲目列表（分页读取，保留原序与重复项，取消 300 首限制，并精确记录分页完整度）
         var likedTracks: [TrackItem] = []
+        var isComplete = false
         if !likedDisstid.isEmpty, let tidInt = Int64(likedDisstid), tidInt > 0 {
-            likedTracks = try await fetchPlaylistTracksPaginated(disstid: tidInt, cookie: normCookie, maxTracks: 5000)
+            let pageRes = try await fetchPlaylistTracksPaginated(disstid: tidInt, cookie: normCookie, maxTracks: 5000)
+            likedTracks = pageRes.tracks
+            isComplete = pageRes.isComplete
         }
 
         return QQUserLibraryPayload(
@@ -1245,45 +1388,65 @@ actor NativeQqService {
             likedDisstid: likedDisstid,
             likedTracks: likedTracks,
             createdPlaylists: created,
-            collectedPlaylists: collected
+            collectedPlaylists: collected,
+            isComplete: isComplete
         )
     }
 
-    private func fetchPlaylistTracksPaginated(disstid: Int64, cookie: String, maxTracks: Int) async throws -> [TrackItem] {
+    private func fetchPlaylistTracksPaginated(disstid: Int64, cookie: String, maxTracks: Int) async throws -> (tracks: [TrackItem], isComplete: Bool) {
         var all: [TrackItem] = []
         var begin = 0
         let pageSize = 100
+        var totalExpected: Int?
+        var completedCleanly = true
         while begin < maxTracks {
-            let json = try await qqMusicu([
-                "pl": [
-                    "module": "music.srfDissInfo.aiDissInfo",
-                    "method": "uniform_get_Dissinfo",
-                    "param": [
-                        "disstid": disstid,
-                        "userinfo": 1,
-                        "tag": 1,
-                        "song_begin": begin,
-                        "song_num": pageSize,
+            let json: [String: Any]
+            do {
+                json = try await qqMusicu([
+                    "pl": [
+                        "module": "music.srfDissInfo.aiDissInfo",
+                        "method": "uniform_get_Dissinfo",
+                        "param": [
+                            "disstid": disstid,
+                            "userinfo": 1,
+                            "tag": 1,
+                            "song_begin": begin,
+                            "song_num": pageSize,
+                        ],
                     ],
-                ],
-            ], cookie: cookie)
+                ], cookie: cookie)
+            } catch {
+                if begin == 0 || error is CancellationError {
+                    throw error
+                }
+                // 后续页网络中断：不把截断数据标记为 complete，防止误熄未覆盖曲目的红心
+                completedCleanly = false
+                break
+            }
             let pl = (json["pl"] as? [String: Any]) ?? [:]
             if let code = pl["code"] as? Int, code != 0 {
                 if begin == 0 {
                     throw NSError(domain: "GlowMusic", code: code, userInfo: [NSLocalizedDescriptionKey: "读取 QQ 音乐喜欢列表失败 (code \(code))"])
                 }
+                completedCleanly = false
                 break
             }
             let plData = (pl["data"] as? [String: Any]) ?? [:]
             let rawSongs = (plData["songlist"] as? [[String: Any]]) ?? []
+            if let t = plData["total_song_num"] as? Int, t >= 0 {
+                totalExpected = t
+            }
             if rawSongs.isEmpty { break }
             let parsed = rawSongs.compactMap { Self.parseSong($0) }
             all.append(contentsOf: parsed)
-            let total = (plData["total_song_num"] as? Int) ?? all.count
+            let total = totalExpected ?? all.count
             begin += rawSongs.count
             if begin >= total || rawSongs.count < pageSize { break }
         }
-        return all
+        if let totalExpected, begin < totalExpected {
+            completedCleanly = false
+        }
+        return (all, completedCleanly)
     }
 
     /// 同步单曲红心到 QQ 音乐系统「我喜欢」(dirId = 201)

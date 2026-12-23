@@ -21,14 +21,18 @@ actor NativeNeteaseService {
     private let session: URLSession
     private let credentials: KeychainCredentialStore
 
-    init(credentials: KeychainCredentialStore = .shared) {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 16
-        cfg.waitsForConnectivity = false
-        self.session = URLSession(configuration: cfg)
+    init(credentials: KeychainCredentialStore = .shared, session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
+            cfg.timeoutIntervalForRequest = 10
+            cfg.timeoutIntervalForResource = 16
+            cfg.waitsForConnectivity = false
+            self.session = URLSession(configuration: cfg)
+        }
         self.credentials = credentials
     }
 
@@ -471,7 +475,7 @@ actor NativeNeteaseService {
 
         let missing = orderedIds.filter { byId[$0] == nil }
         if !missing.isEmpty {
-            let hydrated = await fetchSongsDetailBatch(ids: missing, cookie: cookie)
+            let hydrated = await fetchSongsDetailBatch(ids: missing, cookie: cookie).tracks
             for t in hydrated {
                 if byId[t.rawId] == nil { byId[t.rawId] = t }
             }
@@ -488,8 +492,8 @@ actor NativeNeteaseService {
         )
     }
 
-    private func fetchSongsDetailBatch(ids: [String], cookie: String) async -> [TrackItem] {
-        guard !ids.isEmpty else { return [] }
+    private func fetchSongsDetailBatch(ids: [String], cookie: String) async -> (tracks: [TrackItem], failedChunks: Int) {
+        guard !ids.isEmpty else { return ([], 0) }
         let chunkSize = 200
         var chunks: [[String]] = []
         var idx = 0
@@ -499,11 +503,12 @@ actor NativeNeteaseService {
             idx = end
         }
 
-        // 限制 4 并发批量补全曲目详情，1000+ 首我喜欢可在 1 秒左右完整拉齐
+        // 限制 4 并发批量补全曲目详情，1000+ 首我喜欢可在 1 秒左右完整拉齐；显式记录失败分片数防止缺歌被记为完整
         var resultsByChunk: [Int: [TrackItem]] = [:]
+        var failedChunks = 0
         let maxConcurrency = 4
         var nextIndex = 0
-        await withTaskGroup(of: (Int, [TrackItem]).self) { group in
+        await withTaskGroup(of: (Int, [TrackItem]?).self) { group in
             while nextIndex < min(maxConcurrency, chunks.count) {
                 let cIdx = nextIndex
                 let chunk = chunks[cIdx]
@@ -514,7 +519,11 @@ actor NativeNeteaseService {
                 }
             }
             while let (cIdx, items) = await group.next() {
-                resultsByChunk[cIdx] = items
+                if let items {
+                    resultsByChunk[cIdx] = items
+                } else {
+                    failedChunks += 1
+                }
                 if nextIndex < chunks.count {
                     let nextIdx = nextIndex
                     let chunk = chunks[nextIdx]
@@ -533,10 +542,10 @@ actor NativeNeteaseService {
                 out.append(contentsOf: part)
             }
         }
-        return out
+        return (out, failedChunks)
     }
 
-    private func fetchSingleSongDetailChunk(_ chunk: [String], cookie: String) async -> [TrackItem] {
+    private func fetchSingleSongDetailChunk(_ chunk: [String], cookie: String) async -> [TrackItem]? {
         let cParam = "[" + chunk.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
         guard let json = try? await fetchJSON(
             "https://music.163.com/api/v3/song/detail",
@@ -546,25 +555,76 @@ actor NativeNeteaseService {
             timeout: 12
         ),
         let songs = json["songs"] as? [[String: Any]] else {
-            return []
+            return nil
         }
         return songs.compactMap { Self.parseSong($0) }
     }
 
-    func searchCatalog(query: String) async -> CatalogSearchBucket {
+    private func fetchJSONResult(
+        _ urlStr: String,
+        method: String = "GET",
+        form: [(String, String)]? = nil,
+        cookie: String = "",
+        timeout: TimeInterval = 10
+    ) async -> Result<[String: Any], Error> {
+        do {
+            return .success(try await fetchJSON(urlStr, method: method, form: form, cookie: cookie, timeout: timeout))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    func searchCatalog(query: String, scope: SearchEntityScope = .all) async -> CatalogSearchBucket {
+        await searchCatalogWithStatus(query: query, scope: scope).bucket
+    }
+
+    func searchCatalogWithStatus(query: String, scope: SearchEntityScope = .all) async -> CatalogSearchSourceUpdate {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: []) }
+        guard !q.isEmpty else {
+            return CatalogSearchSourceUpdate(
+                platform: .netease,
+                bucket: CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: []),
+                succeeded: true,
+                errorMessage: nil
+            )
+        }
         let cookie = savedCookie()
+        let needPlaylists = scope.includesPlaylists
+        let needAlbums = scope.includesAlbums
+        let needArtists = scope.includesArtists
 
-        async let sTask = try? fetchJSON("https://music.163.com/api/cloudsearch/pc", method: "POST", form: [("s", q), ("type", "1"), ("limit", "20"), ("offset", "0")], cookie: cookie)
-        async let pTask = try? fetchJSON("https://music.163.com/api/cloudsearch/pc", method: "POST", form: [("s", q), ("type", "1000"), ("limit", "10"), ("offset", "0")], cookie: cookie)
-        async let alTask = try? fetchJSON("https://music.163.com/api/cloudsearch/pc", method: "POST", form: [("s", q), ("type", "10"), ("limit", "10"), ("offset", "0")], cookie: cookie)
-        async let arTask = try? fetchJSON("https://music.163.com/api/cloudsearch/pc", method: "POST", form: [("s", q), ("type", "100"), ("limit", "8"), ("offset", "0")], cookie: cookie)
+        async let sTask = fetchJSONResult("https://music.163.com/api/cloudsearch/pc", method: "POST", form: [("s", q), ("type", "1"), ("limit", "20"), ("offset", "0")], cookie: cookie)
+        async let pTask: Result<[String: Any], Error>? = needPlaylists
+            ? fetchJSONResult("https://music.163.com/api/cloudsearch/pc", method: "POST", form: [("s", q), ("type", "1000"), ("limit", "10"), ("offset", "0")], cookie: cookie)
+            : nil
+        async let alTask: Result<[String: Any], Error>? = needAlbums
+            ? fetchJSONResult("https://music.163.com/api/cloudsearch/pc", method: "POST", form: [("s", q), ("type", "10"), ("limit", "10"), ("offset", "0")], cookie: cookie)
+            : nil
+        async let arTask: Result<[String: Any], Error>? = needArtists
+            ? fetchJSONResult("https://music.163.com/api/cloudsearch/pc", method: "POST", form: [("s", q), ("type", "100"), ("limit", "8"), ("offset", "0")], cookie: cookie)
+            : nil
 
-        let rSongs = await sTask
-        let rPlaylists = await pTask
-        let rAlbums = await alTask
-        let rArtists = await arTask
+        let (resSongs, resPlaylists, resAlbums, resArtists) = await (sTask, pTask, alTask, arTask)
+
+        var anySuccess = false
+        var firstError: String?
+
+        func unwrap(_ res: Result<[String: Any], Error>?) -> [String: Any]? {
+            guard let res else { return nil }
+            switch res {
+            case .success(let obj):
+                anySuccess = true
+                return obj
+            case .failure(let err):
+                firstError = firstError ?? err.localizedDescription
+                return nil
+            }
+        }
+
+        let rSongs = unwrap(resSongs)
+        let rPlaylists = unwrap(resPlaylists)
+        let rAlbums = unwrap(resAlbums)
+        let rArtists = unwrap(resArtists)
 
         let songs = (((rSongs?["result"] as? [String: Any])?["songs"] as? [[String: Any]]) ?? []).compactMap { Self.parseSong($0) }
         let playlists = (((rPlaylists?["result"] as? [String: Any])?["playlists"] as? [[String: Any]]) ?? []).compactMap { v -> CatalogCard? in
@@ -603,7 +663,12 @@ actor NativeNeteaseService {
                 trackCount: nil, appleMusicUrl: nil
             )
         }
-        return CatalogSearchBucket(songs: songs, playlists: playlists, albums: albums, artists: artists)
+        return CatalogSearchSourceUpdate(
+            platform: .netease,
+            bucket: CatalogSearchBucket(songs: songs, playlists: playlists, albums: albums, artists: artists),
+            succeeded: anySuccess,
+            errorMessage: anySuccess ? nil : (firstError ?? "网易云搜索请求失败")
+        )
     }
 
     // MARK: - Artist Profile, Album Profile & Account Library / Favorite Sync
@@ -614,8 +679,11 @@ actor NativeNeteaseService {
         if resolvedId.isEmpty || !resolvedId.allSatisfy(\.isNumber) {
             let q = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
             if !q.isEmpty {
-                let bucket = await searchCatalog(query: q)
-                if let hit = bucket.artists?.first(where: { $0.title.caseInsensitiveCompare(q) == .orderedSame }) ?? bucket.artists?.first {
+                let outcome = await searchCatalogWithStatus(query: q, scope: .songsAndArtists)
+                if !outcome.succeeded {
+                    throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接网易云音乐，请检查网络后重试"])
+                }
+                if let hit = outcome.bucket.artists?.first(where: { $0.title.caseInsensitiveCompare(q) == .orderedSame }) ?? outcome.bucket.artists?.first {
                     resolvedId = hit.id
                 }
             }
@@ -625,13 +693,22 @@ actor NativeNeteaseService {
         }
         let encId = resolvedId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? resolvedId
 
-        async let baseTask = try? fetchJSON("https://music.163.com/api/v1/artist/\(encId)", cookie: cookie)
-        async let albumsTask = try? fetchJSON("https://music.163.com/api/artist/albums/\(encId)?limit=50&offset=0", cookie: cookie)
-        async let descTask = try? fetchJSON("https://music.163.com/api/artist/desc?id=\(encId)", cookie: cookie)
+        async let baseTask = fetchJSONResult("https://music.163.com/api/v1/artist/\(encId)", cookie: cookie)
+        async let albumsTask = fetchJSONResult("https://music.163.com/api/artist/albums/\(encId)?limit=50&offset=0", cookie: cookie)
+        async let descTask = fetchJSONResult("https://music.163.com/api/artist/desc?id=\(encId)", cookie: cookie)
 
-        let baseJson = await baseTask
-        let albumsJson = await albumsTask
-        let descJson = await descTask
+        let (baseRes, albumsRes, descRes) = await (baseTask, albumsTask, descTask)
+        let baseJson = try? baseRes.get()
+        let albumsJson = try? albumsRes.get()
+        let descJson = try? descRes.get()
+
+        // 严禁在全部分支均因断网/超时失败时构造空占位档案（否则会被错误缓存导致恢复网络后仍打不开）
+        if baseJson == nil && albumsJson == nil && descJson == nil {
+            if case .failure(let err) = baseRes { throw err }
+            if case .failure(let err) = albumsRes { throw err }
+            if case .failure(let err) = descRes { throw err }
+            throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: "加载网易云艺人资料失败，请稍后重试"])
+        }
 
         let artistObj = (baseJson?["artist"] as? [String: Any]) ?? [:]
         let name = ((artistObj["name"] as? String)?.isEmpty == false ? (artistObj["name"] as? String)! : (nameHint.isEmpty ? "网易云艺人" : nameHint))
@@ -710,8 +787,20 @@ actor NativeNeteaseService {
         if resolvedId.isEmpty || !resolvedId.allSatisfy(\.isNumber) {
             let q = "\(titleHint) \(artistHint)".trimmingCharacters(in: .whitespacesAndNewlines)
             if !q.isEmpty {
-                let bucket = await searchCatalog(query: q)
-                if let hit = bucket.albums?.first(where: { $0.title.localizedCaseInsensitiveContains(titleHint) }) ?? bucket.albums?.first {
+                let outcome = await searchCatalogWithStatus(query: q, scope: .all)
+                if !outcome.succeeded {
+                    throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接网易云音乐，请检查网络后重试"])
+                }
+                let normTitle = AppleCatalogService.normalizeMatchToken(titleHint)
+                let normArtist = AppleCatalogService.normalizeMatchToken(artistHint)
+                let hit = outcome.bucket.albums?.first(where: { card in
+                    let ct = AppleCatalogService.normalizeMatchToken(card.title)
+                    let ca = AppleCatalogService.normalizeMatchToken(card.subtitle)
+                    let titleOk = !normTitle.isEmpty && (ct == normTitle || ct.contains(normTitle) || normTitle.contains(ct))
+                    let artistOk = normArtist.isEmpty || ca == normArtist || ca.contains(normArtist) || normArtist.contains(ca)
+                    return titleOk && artistOk
+                }) ?? (normArtist.isEmpty ? outcome.bucket.albums?.first(where: { $0.title.localizedCaseInsensitiveContains(titleHint) }) : nil)
+                if let hit {
                     resolvedId = hit.id
                 }
             }
@@ -729,7 +818,6 @@ actor NativeNeteaseService {
         let artistId = artistObj?["id"].map { "\($0)" }
         let pubTime = (alb["publishTime"] as? Double) ?? Double((alb["publishTime"] as? Int64) ?? 0)
         let formatted = AppleCatalogService.formatChineseDate(millis: pubTime)
-        let subType = ((alb["subType"] as? String) ?? (alb["type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let company = ((alb["company"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let desc = ((alb["description"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let isHiRes = tracks.contains { $0.traits?.contains("hi-res") == true }
@@ -742,7 +830,7 @@ actor NativeNeteaseService {
             artist: artistName,
             artistId: artistId,
             artworkUrl: art,
-            genre: subType.isEmpty ? nil : subType,
+            genre: nil, // 区分发行类型（subType/type 如「录音室版」）与音乐流派，真实流派由后台轻量元数据补齐
             releaseYear: formatted.year,
             releaseDate: formatted.date,
             recordLabel: company.isEmpty ? nil : company,
@@ -807,12 +895,12 @@ actor NativeNeteaseService {
         }
     }
 
-    /// 读取网易云「我喜欢的音乐」完整曲目（优先走实时歌单 detail 避免旧缓存，严格按原序重排）
+    /// 读取网易云「我喜欢的音乐」完整曲目（优先走实时歌单 detail 避免旧缓存，严格按原序重排，并明确报告分片完整度）
     func fetchUserLikedTracks(
         uid: Int,
         likedPlaylistId: String? = nil,
         maxCount: Int = 5000
-    ) async throws -> (orderedIds: [String], tracks: [TrackItem]) {
+    ) async throws -> (orderedIds: [String], tracks: [TrackItem], isComplete: Bool) {
         let cookie = savedCookie()
         var ids: [String] = []
         if let pid = likedPlaylistId, !pid.isEmpty,
@@ -822,14 +910,17 @@ actor NativeNeteaseService {
         } else {
             ids = try await fetchUserLikedSongIds(uid: uid)
         }
-        guard !ids.isEmpty else { return ([], []) }
-        let targetIds = ids.count > maxCount ? Array(ids.prefix(maxCount)) : ids
-        let hydrated = await fetchSongsDetailBatch(ids: targetIds, cookie: cookie)
+        guard !ids.isEmpty else { return ([], [], true) }
+        let truncated = ids.count > maxCount
+        let targetIds = truncated ? Array(ids.prefix(maxCount)) : ids
+        let batch = await fetchSongsDetailBatch(ids: targetIds, cookie: cookie)
         var byId: [String: TrackItem] = [:]
-        byId.reserveCapacity(hydrated.count)
-        for t in hydrated { byId[t.rawId] = t }
+        byId.reserveCapacity(batch.tracks.count)
+        for t in batch.tracks { byId[t.rawId] = t }
         let orderedTracks = targetIds.compactMap { byId[$0] }
-        return (ids, orderedTracks)
+        // 若存在详情分片失败或超过单次上限，标记非完整，防止缺失条目被误当成“完整快照”
+        let isComplete = (batch.failedChunks == 0) && !truncated
+        return (ids, orderedTracks, isComplete)
     }
 
     /// 读取网易云用户自建与收藏歌单（拆分出系统「我喜欢的音乐」specialType == 5）

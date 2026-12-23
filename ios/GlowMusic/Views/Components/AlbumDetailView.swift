@@ -17,12 +17,13 @@ struct AlbumDetailView: View {
     @State private var themeColor: Color = Color(red: 0.20, green: 0.14, blue: 0.12)
     @State private var hasInitializedTheme: Bool = false
     @State private var showNotesSheet: Bool = false
+    @State private var precomputedDiscSections: [(disc: Int, tracks: [TrackItem])] = []
 
     private var isRegularWidth: Bool { horizontalSizeClass == .regular }
     private var horizontalPad: CGFloat { isRegularWidth ? 32 : 20 }
 
     private var activeProfile: AlbumProfile? {
-        profile ?? player.cachedAlbumProfile(backend: backend, id: albumId, title: albumTitle)
+        profile ?? player.cachedAlbumProfile(backend: backend, id: albumId, title: albumTitle, artist: artistName)
     }
 
     private var displayTitle: String {
@@ -40,9 +41,8 @@ struct AlbumDetailView: View {
         return u.isEmpty ? initialArtworkUrl : u
     }
 
-    /// 按光盘号分组（仅当多于一张光盘时展示光盘头，严格保持原序）
-    private var discSections: [(disc: Int, tracks: [TrackItem])] {
-        let tracks = activeProfile?.tracks ?? []
+    /// 预计算按光盘号分组（仅当多于一张光盘时展示光盘头，严格保持原序，避免长专辑每次重绘重复扫描）
+    private static func buildDiscSections(from tracks: [TrackItem]) -> [(disc: Int, tracks: [TrackItem])] {
         guard !tracks.isEmpty else { return [] }
         let distinctDiscs = Set(tracks.compactMap(\.discNumber))
         if distinctDiscs.count <= 1 {
@@ -58,6 +58,13 @@ struct AlbumDetailView: View {
             }
         }
         return grouped
+    }
+
+    private var discSections: [(disc: Int, tracks: [TrackItem])] {
+        if !precomputedDiscSections.isEmpty {
+            return precomputedDiscSections
+        }
+        return Self.buildDiscSections(from: activeProfile?.tracks ?? [])
     }
 
     var body: some View {
@@ -129,8 +136,11 @@ struct AlbumDetailView: View {
                 hasInitializedTheme = true
             }
         }
-        .task(id: "\(backend)|\(albumId)|\(albumTitle)") {
+        .task(id: "\(backend)|\(albumId)|\(albumTitle)|\(artistName)") {
             await loadProfile(force: false)
+        }
+        .task(id: displayArtworkUrl) {
+            await updateThemeColor(from: displayArtworkUrl)
         }
     }
 
@@ -305,9 +315,12 @@ struct AlbumDetailView: View {
         // 左侧紧凑布局：6pt 外边距 + 5pt 圆点 + 7pt 间距 + 20pt 右对齐曲号 + 16pt 歌名间距 = 54pt（横线与歌名左缘精确对齐）
         let rowLeadingPad: CGFloat = isRegularWidth ? 20 : 8
         let titleStartOffset: CGFloat = rowLeadingPad + 48
-        return VStack(alignment: .leading, spacing: 0) {
-            ForEach(discSections, id: \.disc) { section in
-                if discSections.count > 1 {
+        let sections = discSections
+        let showDiscHeader = sections.count > 1
+
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(sections, id: \.disc) { section in
+                if showDiscHeader {
                     Text("光盘 \(section.disc)")
                         .font(.subheadline.bold())
                         .foregroundStyle(.white.opacity(0.62))
@@ -317,81 +330,22 @@ struct AlbumDetailView: View {
                         .padding(.bottom, 6)
                 }
 
-                // 原版第一首歌上方有一条对齐歌名起始线的细分隔线
+                // 第一首歌上方有一条对齐歌名起始线的细分隔线
                 Divider()
                     .overlay(Color.white.opacity(0.14))
                     .padding(.leading, titleStartOffset)
                     .padding(.trailing, horizontalPad)
 
                 ForEach(Array(section.tracks.enumerated()), id: \.offset) { idx, track in
-                    let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey
-                    let liked = player.isTrackFavorite(track)
-                    let displayNum = track.trackNumber ?? (idx + 1)
-                    let unplayable = (track.isPlayable == false)
-
-                    HStack(spacing: 10) {
-                        Button {
-                            guard !unplayable else { return }
-                            player.playTrack(track, inQueue: allTracks, openFullPlayer: true)
-                        } label: {
-                            HStack(spacing: 0) {
-                                // 圆点(5) + 间距(7) + 右对齐曲号(20) + 歌名前呼吸留白(16) = 48pt
-                                Circle()
-                                    .fill(isCurrent ? Color.white.opacity(0.85) : Color.clear)
-                                    .frame(width: 5, height: 5)
-                                    .padding(.trailing, 7)
-
-                                Text("\(displayNum)")
-                                    .font(.subheadline.monospacedDigit())
-                                    .foregroundStyle(isCurrent ? .white : .white.opacity(0.55))
-                                    .frame(width: 20, alignment: .trailing)
-                                    .padding(.trailing, 16)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(track.title)
-                                        .font(.body.weight(isCurrent ? .semibold : .regular))
-                                        .foregroundStyle(unplayable ? .white.opacity(0.35) : .white)
-                                        .lineLimit(1)
-                                    if track.artist.caseInsensitiveCompare(displayArtist) != .orderedSame {
-                                        Text(track.artist)
-                                            .font(.caption)
-                                            .foregroundStyle(.white.opacity(0.58))
-                                            .lineLimit(1)
-                                    }
-                                }
-                                Spacer()
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Menu {
-                            Button {
-                                _ = player.toggleTrackFavorite(track)
-                            } label: {
-                                Label(liked ? "取消喜欢" : "喜爱歌曲", systemImage: liked ? "star.slash" : "star.fill")
-                            }
-                            Button {
-                                player.navigateToArtist(from: track)
-                            } label: {
-                                Label("前往艺人", systemImage: "music.mic")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.75))
-                                .frame(width: 32, height: 32)
-                                .contentShape(Rectangle())
-                        }
-                    }
-                    .padding(.leading, rowLeadingPad)
-                    .padding(.trailing, horizontalPad)
-                    .padding(.vertical, 12)
-
-                    Divider()
-                        .overlay(Color.white.opacity(0.14))
-                        .padding(.leading, titleStartOffset)
-                        .padding(.trailing, horizontalPad)
+                    AlbumTrackRowView(
+                        track: track,
+                        displayNum: track.trackNumber ?? (idx + 1),
+                        albumArtist: displayArtist,
+                        allTracks: allTracks,
+                        rowLeadingPad: rowLeadingPad,
+                        horizontalPad: horizontalPad,
+                        titleStartOffset: titleStartOffset
+                    )
                 }
             }
         }
@@ -450,17 +404,17 @@ struct AlbumDetailView: View {
     // MARK: - Data & Palette Loading
 
     private func loadProfile(force: Bool) async {
-        if !force, let cached = player.cachedAlbumProfile(backend: backend, id: albumId, title: albumTitle) {
+        let expectedIdentity = "\(backend)|\(albumId)|\(albumTitle)|\(artistName)"
+        if !force, let cached = player.cachedAlbumProfile(backend: backend, id: albumId, title: albumTitle, artist: artistName) {
             profile = cached
-            await updateThemeColor(from: cached.artworkUrl)
+            precomputedDiscSections = Self.buildDiscSections(from: cached.tracks)
+            triggerBackgroundEnrichment(for: cached, expectedIdentity: expectedIdentity)
             return
         }
         isLoading = true
         errorMessage = nil
-        if !initialArtworkUrl.isEmpty {
-            await updateThemeColor(from: initialArtworkUrl)
-        }
         do {
+            // 直接拉取主平台专辑曲目正文，绝不在正文返回前阻塞等待封面取色或外部流派/日期补全
             let fetched = try await player.fetchAlbumProfile(
                 backend: backend,
                 id: albumId,
@@ -468,28 +422,137 @@ struct AlbumDetailView: View {
                 artistHint: artistName,
                 forceRefresh: force
             )
+            guard !Task.isCancelled, "\(backend)|\(albumId)|\(albumTitle)|\(artistName)" == expectedIdentity else { return }
             profile = fetched
+            precomputedDiscSections = Self.buildDiscSections(from: fetched.tracks)
             isLoading = false
-            await updateThemeColor(from: fetched.artworkUrl)
+            triggerBackgroundEnrichment(for: fetched, expectedIdentity: expectedIdentity)
         } catch {
-            errorMessage = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            if activeProfile == nil {
+                errorMessage = error.localizedDescription
+            }
             isLoading = false
         }
     }
 
+    private func triggerBackgroundEnrichment(for base: AlbumProfile, expectedIdentity: String) {
+        guard base.backend.lowercased() != "itunes",
+              (base.genre == nil || base.releaseDate == nil || base.artworkUrl.isEmpty) else {
+            return
+        }
+        Task {
+            if let enriched = await player.enrichAlbumProfileIfNeeded(
+                base,
+                idHint: albumId,
+                titleHint: albumTitle,
+                artistHint: artistName
+            ) {
+                guard !Task.isCancelled, "\(backend)|\(albumId)|\(albumTitle)|\(artistName)" == expectedIdentity else { return }
+                profile = enriched
+            }
+        }
+    }
+
     private func updateThemeColor(from url: String) async {
-        guard !url.isEmpty else { return }
+        let target = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
         let res = await ArtworkCacheActor.shared.loadArtwork(
-            urlString: url,
+            urlString: target,
             bridgeBaseURL: player.bridgeBaseURL,
             includeDataUrl: false,
             maxPixelSize: 320,
             includePalette: true
         )
+        guard !Task.isCancelled, displayArtworkUrl.trimmingCharacters(in: .whitespacesAndNewlines) == target else { return }
         if let first = res.palette.colors.first {
             withAnimation(.easeInOut(duration: 0.4)) {
                 themeColor = first
             }
+        }
+    }
+}
+
+/// 独立专辑曲目行视图：配合 LazyVStack 缩减长专辑首屏布局和状态订阅范围
+private struct AlbumTrackRowView: View {
+    let track: TrackItem
+    let displayNum: Int
+    let albumArtist: String
+    let allTracks: [TrackItem]
+    let rowLeadingPad: CGFloat
+    let horizontalPad: CGFloat
+    let titleStartOffset: CGFloat
+
+    @Environment(PlayerStore.self) private var player
+
+    var body: some View {
+        let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey
+        let liked = player.isTrackFavorite(track)
+        let unplayable = (track.isPlayable == false)
+
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button {
+                    guard !unplayable else { return }
+                    player.playTrack(track, inQueue: allTracks, openFullPlayer: true)
+                } label: {
+                    HStack(spacing: 0) {
+                        Circle()
+                            .fill(isCurrent ? Color.white.opacity(0.85) : Color.clear)
+                            .frame(width: 5, height: 5)
+                            .padding(.trailing, 7)
+
+                        Text("\(displayNum)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(isCurrent ? .white : .white.opacity(0.55))
+                            .frame(width: 20, alignment: .trailing)
+                            .padding(.trailing, 16)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .font(.body.weight(isCurrent ? .semibold : .regular))
+                                .foregroundStyle(unplayable ? .white.opacity(0.35) : .white)
+                                .lineLimit(1)
+                            if track.artist.caseInsensitiveCompare(albumArtist) != .orderedSame {
+                                Text(track.artist)
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.58))
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Menu {
+                    Button {
+                        _ = player.toggleTrackFavorite(track)
+                    } label: {
+                        Label(liked ? "取消喜欢" : "喜爱歌曲", systemImage: liked ? "star.slash" : "star.fill")
+                    }
+                    Button {
+                        player.navigateToArtist(from: track)
+                    } label: {
+                        Label("前往艺人", systemImage: "music.mic")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+            }
+            .padding(.leading, rowLeadingPad)
+            .padding(.trailing, horizontalPad)
+            .padding(.vertical, 12)
+
+            Divider()
+                .overlay(Color.white.opacity(0.14))
+                .padding(.leading, titleStartOffset)
+                .padding(.trailing, horizontalPad)
         }
     }
 }

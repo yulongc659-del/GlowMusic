@@ -43,7 +43,7 @@ enum MusicBackend: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-enum SearchSourceFilter: String, Codable, CaseIterable, Identifiable {
+enum SearchSourceFilter: String, Codable, CaseIterable, Identifiable, Sendable {
     case all
     case netease
     case qq
@@ -61,6 +61,20 @@ enum SearchSourceFilter: String, Codable, CaseIterable, Identifiable {
         case .itunes: return "Apple Music"
         }
     }
+
+    static let concretePlatforms: [SearchSourceFilter] = [.netease, .qq, .kugou, .itunes]
+}
+
+/// 目录搜索请求的实体范围：按界面真实消费字段精确裁剪请求数，避免为未展示的专辑/歌单拖慢首屏
+enum SearchEntityScope: String, Hashable, Sendable {
+    case all
+    case songsAndArtists
+    case songsOnly
+
+    var includesSongs: Bool { true }
+    var includesArtists: Bool { self == .all || self == .songsAndArtists }
+    var includesAlbums: Bool { self == .all }
+    var includesPlaylists: Bool { self == .all }
 }
 
 enum StorefrontCode: String, Codable, CaseIterable, Identifiable {
@@ -352,7 +366,7 @@ struct TrackOrigin: Codable, Hashable, Sendable {
 }
 
 /// 统一曲目模型，兼容搜索、榜单、Apple Music 联动、本地演示与资料库备份
-struct TrackItem: Codable, Identifiable, Hashable {
+struct TrackItem: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var rawId: String
     var mediaMid: String?
@@ -563,7 +577,7 @@ struct TrackItem: Codable, Identifiable, Hashable {
     }
 }
 
-struct CatalogCard: Codable, Identifiable, Hashable {
+struct CatalogCard: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var kind: String
     var backend: String
@@ -582,7 +596,7 @@ struct CatalogCard: Codable, Identifiable, Hashable {
 }
 
 /// 沉浸式艺人主页完整资料模型（对应艺人主页与艺人简介弹窗）
-struct ArtistProfile: Codable, Identifiable, Hashable {
+struct ArtistProfile: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var backend: String
     var name: String
@@ -618,7 +632,7 @@ struct ArtistProfile: Codable, Identifiable, Hashable {
 }
 
 /// 沉浸式专辑详情页完整资料模型（保留多碟与原始曲序）
-struct AlbumProfile: Codable, Identifiable, Hashable {
+struct AlbumProfile: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var backend: String
     var title: String
@@ -660,7 +674,7 @@ enum CatalogRouteTarget: Hashable, Identifiable {
     var id: String {
         switch self {
         case .artist(let b, let id, let name, _): return "artist|\(b)|\(id)|\(name)"
-        case .album(let b, let id, let title, _, _): return "album|\(b)|\(id)|\(title)"
+        case .album(let b, let id, let title, let artist, _): return "album|\(b)|\(id)|\(title)|\(artist)"
         case .artistAlbumGrid(let title, let artistName, let albums): return "grid|\(artistName)|\(title)|\(albums.count)"
         case .catalog(let card): return "catalog|\(card.compositeKey)"
         }
@@ -728,21 +742,36 @@ struct CatalogDetail: Codable, Identifiable {
     }
 }
 
-struct CatalogSearchBucket: Codable {
+struct CatalogSearchBucket: Codable, Sendable {
     var songs: [TrackItem]?
     var playlists: [CatalogCard]?
     var albums: [CatalogCard]?
     var artists: [CatalogCard]?
+
+    var isEmpty: Bool {
+        (songs?.isEmpty ?? true)
+            && (playlists?.isEmpty ?? true)
+            && (albums?.isEmpty ?? true)
+            && (artists?.isEmpty ?? true)
+    }
 }
 
-struct CatalogSearchPlatformBuckets: Codable {
+/// 单平台流式搜索增量结果：明确区分「确认无匹配」与「网络/服务失败」，便于渐进渲染与精准报错重试
+struct CatalogSearchSourceUpdate: Sendable {
+    var platform: SearchSourceFilter
+    var bucket: CatalogSearchBucket
+    var succeeded: Bool
+    var errorMessage: String?
+}
+
+struct CatalogSearchPlatformBuckets: Codable, Sendable {
     var netease: CatalogSearchBucket?
     var qq: CatalogSearchBucket?
     var kugou: CatalogSearchBucket?
     var itunes: CatalogSearchBucket?
 }
 
-struct CatalogSearchResult: Codable {
+struct CatalogSearchResult: Codable, Sendable {
     var backend: String?
     var songs: [TrackItem]
     var playlists: [CatalogCard]

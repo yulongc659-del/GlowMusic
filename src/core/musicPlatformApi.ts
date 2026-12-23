@@ -339,10 +339,11 @@ export async function fetchCatalogDetail(
 export async function searchCatalog(
   backend: SearchSourceFilter,
   q: string,
-  storefront?: string
+  storefront?: string,
+  signal?: AbortSignal
 ): Promise<CatalogSearchResult> {
   const qs = new URLSearchParams({ backend, q, ...(storefront ? { storefront } : {}) });
-  return reqJson(`/api/catalog/search?${qs.toString()}`);
+  return reqJson(`/api/catalog/search?${qs.toString()}`, signal ? { signal } : undefined);
 }
 
 export async function openInAppleMusic(opts: {

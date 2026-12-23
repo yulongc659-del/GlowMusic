@@ -648,6 +648,7 @@ export const App: React.FC = () => {
 
   const playRequestSeqRef = useRef(0);
   const searchRequestSeqRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
 
   const handlePlayCatalogTrack = useCallback(
     async (src: CatalogTrack, queue?: CatalogTrack[], opts?: { forceCrossSource?: boolean }) => {
@@ -940,21 +941,25 @@ export const App: React.FC = () => {
   const handleSearchSubmit = useCallback(
     async (q: string) => {
       const requestSeq = ++searchRequestSeqRef.current;
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = null;
       setSearchQuery(q);
       if (!q) {
         setSearching(false);
         return;
       }
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
       setShellTab('search');
       setSearching(true);
       try {
         // Always fetch aggregated results across QQ Music + NetEase + Apple Music in parallel
         // so switching platform tabs in the Search page is instant!
-        const res = await searchCatalog('all', q, appSettings.storefront);
+        const res = await searchCatalog('all', q, appSettings.storefront, controller.signal);
         if (requestSeq !== searchRequestSeqRef.current) return;
         setSearchResult(res);
       } catch (err) {
-        if (requestSeq !== searchRequestSeqRef.current) return;
+        if (controller.signal.aborted || requestSeq !== searchRequestSeqRef.current) return;
         showHintBriefly((err as Error).message || '搜索失败');
       } finally {
         if (requestSeq === searchRequestSeqRef.current) {
@@ -970,13 +975,16 @@ export const App: React.FC = () => {
       setSearchFilter(filter);
       if (searchQuery && (!searchResult || (!searchResult.byPlatform && searchResult.backend !== filter))) {
         const requestSeq = ++searchRequestSeqRef.current;
+        searchAbortRef.current?.abort();
+        const controller = new AbortController();
+        searchAbortRef.current = controller;
         setSearching(true);
-        void searchCatalog(filter === 'all' ? 'all' : filter, searchQuery, appSettings.storefront)
+        void searchCatalog(filter === 'all' ? 'all' : filter, searchQuery, appSettings.storefront, controller.signal)
           .then((res) => {
             if (requestSeq === searchRequestSeqRef.current) setSearchResult(res);
           })
           .catch((err) => {
-            if (requestSeq === searchRequestSeqRef.current) {
+            if (!controller.signal.aborted && requestSeq === searchRequestSeqRef.current) {
               showHintBriefly((err as Error).message || '切换搜索源失败');
             }
           })

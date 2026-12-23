@@ -514,9 +514,11 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                     }
                     if Task.isCancelled { return }
 
-                    await MainActor.run {
+                    let finalLines = parsed
+                    let finalPrebaked = prebaked
+                    await MainActor.run { [weak self] in
                         guard let self, self.loadGeneration == gen, !Task.isCancelled else { return }
-                        self.lines = parsed
+                        self.lines = finalLines
                         self.glowChoices = choices
                         self.syncManualGlowGlyphs()
                         if let r = self.renderer {
@@ -526,7 +528,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                                 config: self.config,
                                 manualGlowGlyphs: self.manualGlowGlyphs,
                                 manualGlowVersion: self.manualGlowVersion,
-                                prebakedAtlas: prebaked
+                                prebakedAtlas: finalPrebaked
                             )
                             if capturedChanged || self.scroll.states.count != r.lineDocYs.count {
                                 self.resetScroll()

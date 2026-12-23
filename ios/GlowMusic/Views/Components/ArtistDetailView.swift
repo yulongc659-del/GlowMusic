@@ -140,6 +140,9 @@ struct ArtistDetailView: View {
             isArtistStarred = UserDefaults.standard.bool(forKey: favoriteArtistStorageKey)
             await loadProfile(force: false)
         }
+        .task(id: displayArtworkUrl) {
+            await updateThemeColor(from: displayArtworkUrl)
+        }
     }
 
     // MARK: - 顶部全出血人物头图（带真实底部透明羽化遮罩，无缝消融融入主题色底）
@@ -534,41 +537,59 @@ struct ArtistDetailView: View {
     // MARK: - Data & Palette Loading
 
     private func loadProfile(force: Bool) async {
+        let expectedIdentity = "\(backend)|\(artistId)|\(artistName)"
         if !force, let cached = player.cachedArtistProfile(backend: backend, id: artistId, name: artistName) {
             profile = cached
-            await updateThemeColor(from: cached.artworkUrl)
+            triggerBackgroundEnrichment(for: cached, expectedIdentity: expectedIdentity)
             return
         }
         isLoading = true
         errorMessage = nil
-        if !initialArtworkUrl.isEmpty {
-            await updateThemeColor(from: initialArtworkUrl)
-        }
         do {
+            // 直接拉取主平台艺人正文，绝不在正文返回前阻塞等待封面取色或外部流派补全
             let fetched = try await player.fetchArtistProfile(
                 backend: backend,
                 id: artistId,
                 nameHint: artistName,
                 forceRefresh: force
             )
+            guard !Task.isCancelled, "\(backend)|\(artistId)|\(artistName)" == expectedIdentity else { return }
             profile = fetched
             isLoading = false
-            await updateThemeColor(from: fetched.artworkUrl)
+            triggerBackgroundEnrichment(for: fetched, expectedIdentity: expectedIdentity)
         } catch {
-            errorMessage = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            // 强制刷新失败时保留已展示的旧资料，仅在尚无可用资料时显示错误重试页
+            if activeProfile == nil {
+                errorMessage = error.localizedDescription
+            }
             isLoading = false
         }
     }
 
+    private func triggerBackgroundEnrichment(for base: ArtistProfile, expectedIdentity: String) {
+        guard base.backend.lowercased() != "itunes", (base.genre == nil || base.artworkUrl.isEmpty) else {
+            return
+        }
+        Task {
+            if let enriched = await player.enrichArtistProfileIfNeeded(base, idHint: artistId, nameHint: artistName) {
+                guard !Task.isCancelled, "\(backend)|\(artistId)|\(artistName)" == expectedIdentity else { return }
+                profile = enriched
+            }
+        }
+    }
+
     private func updateThemeColor(from url: String) async {
-        guard !url.isEmpty else { return }
+        let target = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
         let res = await ArtworkCacheActor.shared.loadArtwork(
-            urlString: url,
+            urlString: target,
             bridgeBaseURL: player.bridgeBaseURL,
             includeDataUrl: false,
             maxPixelSize: 320,
             includePalette: true
         )
+        guard !Task.isCancelled, displayArtworkUrl.trimmingCharacters(in: .whitespacesAndNewlines) == target else { return }
         if let first = res.palette.colors.first {
             withAnimation(.easeInOut(duration: 0.4)) {
                 themeColor = first
