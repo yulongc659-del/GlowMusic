@@ -1,17 +1,21 @@
 import SwiftUI
 
 /// 底部悬浮液态玻璃迷你播控条：
+/// - iPhone / 窄分屏：紧凑胶囊（封面 + 歌名歌手 + 播放/下一首）
+/// - iPad 宽屏（isRegularWide）：居中桌面级悬浮胶囊（左：随机/上一首/播放/下一首/循环；中：封面+歌名歌手；右：歌词/待播队列）
 /// - 浅色模式固定清晰深黑字与黑色图标，杜绝滚动经过深色封面时被系统误翻成白底白字
-/// - 封面缩小为 32×32（折叠 inline 态 30×30）、圆角 7pt，与外层液态玻璃胶囊弧度协调同心
 struct MiniPlayerBarView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
 
     let isSystemDarkMode: Bool
     var isInlineCompactOverride: Bool? = nil
+    var isRegularWide: Bool = false
+    var onOpenQueue: (() -> Void)? = nil
 
     private var isInlineCompact: Bool {
-        isInlineCompactOverride ?? (placement == .inline)
+        if isRegularWide { return false }
+        return isInlineCompactOverride ?? (placement == .inline)
     }
 
     private var primaryInk: Color {
@@ -22,7 +26,176 @@ struct MiniPlayerBarView: View {
         isSystemDarkMode ? Color.white.opacity(0.68) : Color.black.opacity(0.56)
     }
 
+    private var subtleInk: Color {
+        isSystemDarkMode ? Color.white.opacity(0.42) : Color.black.opacity(0.36)
+    }
+
     var body: some View {
+        if isRegularWide {
+            regularWideBody
+        } else {
+            compactBody
+        }
+    }
+
+    // MARK: - iPad 宽屏居中悬浮迷你播控条
+
+    private var regularWideBody: some View {
+        let hasTrack = player.currentTrack != nil
+        return HStack(spacing: 12) {
+            // 左侧完整播控：随机 / 上一首 / 播放暂停 / 下一首 / 循环
+            HStack(spacing: 2) {
+                AppleMusicCleanIconButton(
+                    systemImage: "shuffle",
+                    iconFont: .system(size: 13.5, weight: .semibold),
+                    foreground: player.isShuffled ? Color.accentColor : (hasTrack ? secondaryInk : subtleInk),
+                    hitSize: 32
+                ) {
+                    player.toggleShuffle()
+                }
+                .disabled(!hasTrack)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("随机播放")
+
+                AppleMusicCleanIconButton(
+                    systemImage: "backward.fill",
+                    iconFont: .system(size: 15, weight: .semibold),
+                    foreground: hasTrack ? primaryInk : subtleInk,
+                    hitSize: 34
+                ) {
+                    player.previousTrack()
+                }
+                .disabled(!hasTrack)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("上一首")
+
+                AppleMusicCleanIconButton(
+                    systemImage: player.isPlaying ? "pause.fill" : "play.fill",
+                    iconFont: .system(size: 18, weight: .bold),
+                    foreground: hasTrack ? primaryInk : subtleInk,
+                    hitSize: 38
+                ) {
+                    player.togglePlayPause()
+                }
+                .disabled(!hasTrack)
+                .hoverEffect(.highlight)
+                .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+
+                AppleMusicCleanIconButton(
+                    systemImage: "forward.fill",
+                    iconFont: .system(size: 15, weight: .semibold),
+                    foreground: hasTrack ? primaryInk : subtleInk,
+                    hitSize: 34
+                ) {
+                    player.nextTrack()
+                }
+                .disabled(!hasTrack)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("下一首")
+
+                AppleMusicCleanIconButton(
+                    systemImage: player.repeatMode == .one ? "repeat.1" : "repeat",
+                    iconFont: .system(size: 13.5, weight: .semibold),
+                    foreground: player.repeatMode != .off ? Color.accentColor : (hasTrack ? secondaryInk : subtleInk),
+                    hitSize: 32
+                ) {
+                    player.cycleRepeatMode()
+                }
+                .disabled(!hasTrack)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("循环模式")
+            }
+
+            // 中间：封面 + 歌名歌手（轻点直接触发展开全屏播放页）
+            if let track = player.currentTrack {
+                Button {
+                    player.isPlayerExpanded = true
+                } label: {
+                    HStack(spacing: 10) {
+                        ArtworkImageView(
+                            urlString: track.artworkUrl,
+                            preloadedImage: player.currentArtworkImage,
+                            cornerRadius: 8,
+                            bridgeBaseURL: player.bridgeBaseURL
+                        )
+                        .frame(width: 36, height: 36)
+                        .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(player.displayTitle(for: track))
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(primaryInk)
+                                .lineLimit(1)
+                            Text(player.displayArtist(for: track))
+                                .font(.system(size: 12))
+                                .foregroundStyle(secondaryInk)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hoverEffect(.lift)
+            } else {
+                HStack(spacing: 10) {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(primaryInk.opacity(0.08))
+                        .frame(width: 36, height: 36)
+                        .overlay {
+                            Image(systemName: "music.note")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(secondaryInk)
+                        }
+                    Text("未在播放")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(secondaryInk)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                }
+            }
+
+            // 右侧快捷入口：直达歌词 / 待播队列
+            HStack(spacing: 2) {
+                AppleMusicCleanIconButton(
+                    systemImage: "quote.bubble",
+                    iconFont: .system(size: 15.5, weight: .medium),
+                    foreground: hasTrack ? primaryInk.opacity(0.84) : subtleInk,
+                    hitSize: 34
+                ) {
+                    player.showLyrics = true
+                    player.isPlayerExpanded = true
+                }
+                .disabled(!hasTrack)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("展开歌词")
+
+                AppleMusicCleanIconButton(
+                    systemImage: "list.bullet",
+                    iconFont: .system(size: 16, weight: .medium),
+                    foreground: hasTrack ? primaryInk.opacity(0.84) : subtleInk,
+                    hitSize: 34
+                ) {
+                    if let onOpenQueue {
+                        onOpenQueue()
+                    } else {
+                        player.isPlayerExpanded = true
+                    }
+                }
+                .disabled(!hasTrack)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("待播队列")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+
+    // MARK: - iPhone / 窄分屏紧凑胶囊
+
+    @ViewBuilder
+    private var compactBody: some View {
         let artSize: CGFloat = isInlineCompact ? 28 : 32
         let artCorner: CGFloat = isInlineCompact ? 6 : 7
 

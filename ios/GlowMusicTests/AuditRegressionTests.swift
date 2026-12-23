@@ -1851,6 +1851,71 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertFalse(store.isFavorite(track))
     }
 
+    func testIpadWidescreenTypographyMatchesSpecsAndCompactRemainsUnchanged() {
+        let leadLine = MetalLyricLine(
+            id: "l0",
+            index: 0,
+            startTime: 1.0,
+            endTime: 4.0,
+            role: .lead,
+            alignmentRight: false,
+            translation: "Glow approaches",
+            syllables: [
+                MetalLyricSyllable(id: "s0", text: "微光靠近", startTime: 1.0, endTime: 4.0, lang: .zh, hasTrailingSpace: false)
+            ]
+        )
+        let backingLine = MetalLyricLine(
+            id: "l1",
+            index: 1,
+            startTime: 4.5,
+            endTime: 6.0,
+            role: .backing,
+            alignmentRight: true,
+            translation: "Echo",
+            syllables: [
+                MetalLyricSyllable(id: "s1", text: "回响", startTime: 4.5, endTime: 6.0, lang: .zh, hasTrailingSpace: false)
+            ]
+        )
+
+        // iPad 横屏右栏宽约 620pt（左栏占 ~45%，验证 leftInset 不再被截断在 40% 且字号达 48/32/28/15pt）
+        let ipadLayout = MetalStageLayout(
+            contentLeftPx: 540,
+            contentWidthPx: 620,
+            showTranslation: true,
+            mobileTypography: true,
+            widescreen: true
+        )
+        let ipadReqs = MetalLyricRenderer.collectGlyphRequests(
+            for: [leadLine, backingLine],
+            stageLayout: ipadLayout,
+            cssWidth: 1210
+        )
+        let ipadSizes = Set(ipadReqs.map { $0.fontSize })
+        XCTAssertTrue(ipadSizes.contains(48.0), "iPad 宽屏主歌词字号应为 48pt，实际：\(ipadSizes)")
+        XCTAssertTrue(ipadSizes.contains(32.0), "iPad 宽屏和声字号应为 32pt，实际：\(ipadSizes)")
+        XCTAssertTrue(ipadSizes.contains(28.0), "iPad 宽屏主译文字号应为 28pt，实际：\(ipadSizes)")
+        XCTAssertTrue(ipadSizes.contains(15.0), "iPad 宽屏和声译文字号应为 15pt，实际：\(ipadSizes)")
+
+        // iPhone 紧凑屏（393pt）必须 100% 保持原字号标尺（34/23/20/14pt）
+        let phoneLayout = MetalStageLayout(
+            contentLeftPx: 0,
+            contentWidthPx: 393,
+            showTranslation: true,
+            mobileTypography: true,
+            widescreen: false
+        )
+        let phoneReqs = MetalLyricRenderer.collectGlyphRequests(
+            for: [leadLine, backingLine],
+            stageLayout: phoneLayout,
+            cssWidth: 393
+        )
+        let phoneSizes = Set(phoneReqs.map { $0.fontSize })
+        XCTAssertTrue(phoneSizes.contains(34.0))
+        XCTAssertTrue(phoneSizes.contains(23.0))
+        XCTAssertTrue(phoneSizes.contains(20.0))
+        XCTAssertTrue(phoneSizes.contains(14.0))
+    }
+
 }
 
 private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {

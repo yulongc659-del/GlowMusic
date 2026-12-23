@@ -126,7 +126,7 @@ final class PlayerStore {
     @ObservationIgnored private var lastScrubPreviewSentAt: CFTimeInterval = 0
     @ObservationIgnored private var lastScrubPreviewSec: Double = -1
     @ObservationIgnored private var suppressSystemClockUntil: CFTimeInterval = 0
-    private var lastSentInsets: (top: CGFloat, bottom: CGFloat) = (0, 0)
+    private var lastSentInsets: (top: CGFloat, bottom: CGFloat, left: CGFloat, right: CGFloat, widescreen: Bool) = (0, 0, 0, 0, false)
     private(set) var activeLyricTask: Task<Void, Never>?
     private var activeArtworkTask: Task<Void, Never>?
     private var currentLyricFormat: LyricFormat = .ttml
@@ -951,11 +951,12 @@ final class PlayerStore {
         let needsDataUrl = (stage.backend != .metal)
 
         activeArtworkTask = Task {
+            let artworkTargetPx = UIDevice.current.userInterfaceIdiom == .pad ? 1024 : 800
             let result = await ArtworkCacheActor.shared.loadArtwork(
                 urlString: urlStr,
                 bridgeBaseURL: base,
                 includeDataUrl: needsDataUrl,
-                maxPixelSize: 800
+                maxPixelSize: artworkTargetPx
             )
             guard !Task.isCancelled, currentTrack?.canonicalKey == trackKey else { return }
             withAnimation(.easeInOut(duration: 0.55)) {
@@ -1362,18 +1363,31 @@ final class PlayerStore {
         stage.updateOptions(["pausedVisual": shouldPause])
     }
 
-    func updateStageInsets(top: CGFloat, bottom: CGFloat) {
+    func updateStageInsets(
+        top: CGFloat,
+        bottom: CGFloat,
+        left: CGFloat = 0,
+        right: CGFloat = 0,
+        widescreen: Bool = false
+    ) {
         let roundedTop = round(top)
         let roundedBot = round(bottom)
-        guard abs(roundedTop - lastSentInsets.top) >= 1 || abs(roundedBot - lastSentInsets.bottom) >= 1 else {
+        let roundedLeft = round(left)
+        let roundedRight = round(right)
+        guard abs(roundedTop - lastSentInsets.top) >= 1
+            || abs(roundedBot - lastSentInsets.bottom) >= 1
+            || abs(roundedLeft - lastSentInsets.left) >= 1
+            || abs(roundedRight - lastSentInsets.right) >= 1
+            || widescreen != lastSentInsets.widescreen else {
             return
         }
-        lastSentInsets = (roundedTop, roundedBot)
+        lastSentInsets = (roundedTop, roundedBot, roundedLeft, roundedRight, widescreen)
         stage.updateOptions([
             "topInsetPx": Double(roundedTop),
             "bottomInsetPx": Double(roundedBot),
-            "leftInsetPx": 0.0,
-            "rightInsetPx": 0.0,
+            "leftInsetPx": Double(roundedLeft),
+            "rightInsetPx": Double(roundedRight),
+            "widescreen": widescreen,
         ])
     }
 

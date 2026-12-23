@@ -4,11 +4,16 @@ import UniformTypeIdentifiers
 /// 调参 Tab：原生 SwiftUI 歌词物理/光学/长音/手动光效调参台，实时同步给 Codex 歌词舞台
 struct TuningView: View {
     @Environment(PlayerStore.self) private var player
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var showManualImportPicker = false
     @State private var newLineText = ""
     @State private var newPhraseText = ""
     @State private var feedbackMessage: String?
+
+    private var isRegularWidth: Bool {
+        horizontalSizeClass == .regular
+    }
 
     var body: some View {
         @Bindable var player = player
@@ -338,6 +343,10 @@ struct TuningView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .scrollContentBackground(isRegularWidth ? .hidden : .automatic)
+            .frame(maxWidth: isRegularWidth ? 740 : .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .safeAreaPadding(.bottom, 110)
             .navigationTitle("调参")
             .fileImporter(

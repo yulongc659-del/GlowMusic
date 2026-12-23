@@ -393,10 +393,39 @@ final class MetalLyricRenderer {
     private var contentWidthPx: Double = 402
 
     private var paddingX: Double {
+        if stageLayout.widescreen {
+            return min(24.0, contentWidthPx * 0.04)
+        }
         if stageLayout.mobileTypography {
             return min(32.0, contentWidthPx * 0.08)
         }
         return min(max(22.0, contentWidthPx * 0.072), contentWidthPx * 0.25)
+    }
+
+    /// 统一计算正文 / 和声 / 译文字号，确保后台预烘焙（collectGlyphRequests）与主线程排版（relayout）100% 一致：
+    /// - 宽屏（iPad 常规宽度）：采用 iPad 端 48pt / 32pt / 28pt / 15pt 标尺，并随列宽自适应回落至 38pt 防止窄分栏过度折行；
+    /// - 紧凑屏（iPhone / 分屏窄窗）：保持 34pt / 23pt / 20pt / 14pt 标尺零改动。
+    private static func resolvedFontSizes(
+        contentWidth: Double,
+        widescreen: Bool,
+        mobileTypography: Bool
+    ) -> (lead: Double, backing: Double, leadTrans: Double, backingTrans: Double) {
+        if widescreen {
+            let lead = round(min(48.0, max(38.0, contentWidth * 0.082)))
+            let backing = round(lead * (32.0 / 48.0))
+            let leadTrans = round(lead * (28.0 / 48.0))
+            let backingTrans = round(max(15.0, backing * (15.0 / 32.0)))
+            return (lead, backing, leadTrans, backingTrans)
+        }
+        let lead: Double = mobileTypography
+            ? (contentWidth < 360 ? 30.0 : 34.0)
+            : (contentWidth < 360 ? 28.0 : 33.0)
+        let backing: Double = mobileTypography
+            ? round(lead * 0.67)
+            : (contentWidth < 360 ? 19.0 : 22.0)
+        let leadTrans: Double = contentWidth < 360 ? 18.0 : 20.0
+        let backingTrans: Double = 14.0
+        return (lead, backing, leadTrans, backingTrans)
     }
 
     private(set) var lines: [MetalLyricLine] = []
@@ -751,18 +780,15 @@ final class MetalLyricRenderer {
         let mobileTypography = stageLayout.mobileTypography
         let showTranslation = stageLayout.showTranslation
 
-        let leadFontSize: Double = widescreen
-            ? round(min(44.0, max(34.0, contentWidth * 0.058)))
-            : (mobileTypography ? (contentWidth < 360 ? 30.0 : 34.0) : (contentWidth < 360 ? 28.0 : 33.0))
-        let backingFontSize: Double = widescreen
-            ? round(leadFontSize * 0.68)
-            : (mobileTypography ? round(leadFontSize * 0.67) : (contentWidth < 360 ? 19.0 : 22.0))
-        let leadTransFontSize: Double = widescreen
-            ? round(min(26.0, max(20.0, leadFontSize * (20.0 / 34.0))))
-            : (contentWidth < 360 ? 18.0 : 20.0)
-        let backingTransFontSize: Double = widescreen
-            ? round(min(18.0, max(14.0, backingFontSize * (14.0 / 22.0))))
-            : 14.0
+        let fonts = Self.resolvedFontSizes(
+            contentWidth: contentWidth,
+            widescreen: widescreen,
+            mobileTypography: mobileTypography
+        )
+        let leadFontSize = fonts.lead
+        let backingFontSize = fonts.backing
+        let leadTransFontSize = fonts.leadTrans
+        let backingTransFontSize = fonts.backingTrans
 
         var requests: [MetalGlyphRequest] = []
         requests.reserveCapacity(lines.count * 24)
@@ -1462,21 +1488,16 @@ final class MetalLyricRenderer {
         let mobileTypography = stageLayout.mobileTypography
         let showTranslation = stageLayout.showTranslation
 
-        let leadFontSize: Double = widescreen
-            ? round(min(44.0, max(34.0, contentWidth * 0.058)))
-            : (mobileTypography ? (contentWidth < 360 ? 30.0 : 34.0) : (contentWidth < 360 ? 28.0 : 33.0))
-        let backingFontSize: Double = widescreen
-            ? round(leadFontSize * 0.68)
-            : (mobileTypography ? round(leadFontSize * 0.67) : (contentWidth < 360 ? 19.0 : 22.0))
+        let fonts = Self.resolvedFontSizes(
+            contentWidth: contentWidth,
+            widescreen: widescreen,
+            mobileTypography: mobileTypography
+        )
+        let leadFontSize = fonts.lead
+        let backingFontSize = fonts.backing
         let transFontWeight = 700
-        // 对齐 Apple Music iOS 26.1：主歌词翻译 `Specs.translationLargeFont` = `.title3` Bold (20pt, 0x919064 -> 0x917d1c)，
-        // 和声翻译 `Specs.translationFontBackgroundVocals` = 14pt Bold (0x917c9c)
-        let leadTransFontSize: Double = widescreen
-            ? round(min(26.0, max(20.0, leadFontSize * (20.0 / 34.0))))
-            : (contentWidth < 360 ? 18.0 : 20.0)
-        let backingTransFontSize: Double = widescreen
-            ? round(min(18.0, max(14.0, backingFontSize * (14.0 / 22.0))))
-            : 14.0
+        let leadTransFontSize = fonts.leadTrans
+        let backingTransFontSize = fonts.backingTrans
 
         cachedLongNoteSig = longNoteLayoutSignature(config)
 
@@ -1494,7 +1515,12 @@ final class MetalLyricRenderer {
             let isRightAligned = line.alignmentRight ?? isBacking
             let fontSize = isBacking ? backingFontSize : leadFontSize
             let fontWeight = 700
-            let lineHeight = fontSize * (isBacking ? 1.24 : (mobileTypography ? 1.25 : 1.18))
+            let lineHeight: Double
+            if widescreen {
+                lineHeight = fontSize * (isBacking ? 1.18 : (52.0 / 48.0))
+            } else {
+                lineHeight = fontSize * (isBacking ? 1.24 : (mobileTypography ? 1.25 : 1.18))
+            }
             // 对齐 vocalGroupWidthCoefficient = 0.85：单人主唱占满可用宽度的 100%，多人对唱及和声行占 85%
             let widthCoefficient = (isBacking || songHasMultipleVocalists) ? 0.85 : 1.0
             let maxWidthForLine = maxLineWidth * widthCoefficient
@@ -1789,7 +1815,7 @@ final class MetalLyricRenderer {
             ))
             docYs.append(cursorY)
 
-            let gapAfter: Double = isBacking ? (widescreen ? 26 : 22) : (widescreen ? 42 : (mobileTypography ? 28 : 34))
+            let gapAfter: Double = isBacking ? (widescreen ? 30 : 22) : (widescreen ? 40 : (mobileTypography ? 28 : 34))
             cursorY += lineTotalHeight + gapAfter
         }
 

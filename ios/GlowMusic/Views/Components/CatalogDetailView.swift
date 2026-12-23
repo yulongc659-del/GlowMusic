@@ -5,11 +5,16 @@ struct CatalogDetailView: View {
     let card: CatalogCard
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var detail: CatalogDetail?
     @State private var loadedKey: String = ""
     @State private var isLoading = false
     @State private var errorMessage: String?
+
+    private var isRegularWidth: Bool {
+        horizontalSizeClass == .regular
+    }
 
     var body: some View {
         let activeDetail = detail ?? player.cachedCatalogDetail(for: card)
@@ -40,7 +45,7 @@ struct CatalogDetailView: View {
                             trackRow(track: track, index: index, allTracks: tracks)
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, isRegularWidth ? 28 : 16)
                 } else if loadedKey == card.compositeKey {
                     Text("该榜单暂未返回曲目")
                         .foregroundStyle(.secondary)
@@ -50,6 +55,8 @@ struct CatalogDetailView: View {
                         .padding(.top, 32)
                 }
             }
+            .frame(maxWidth: isRegularWidth ? 1040 : .infinity)
+            .frame(maxWidth: .infinity)
             .padding(.bottom, 120)
         }
         .navigationTitle(card.title)
@@ -62,56 +69,117 @@ struct CatalogDetailView: View {
         }
     }
 
+    @ViewBuilder
     private func headerSection(activeDetail: CatalogDetail?) -> some View {
-        VStack(spacing: 14) {
-            ArtworkImageView(
-                urlString: activeDetail?.artworkUrl.isEmpty == false ? (activeDetail?.artworkUrl ?? card.artworkUrl) : card.artworkUrl,
-                cornerRadius: 18,
-                bridgeBaseURL: player.bridgeBaseURL,
-                maxPixelSize: 640
-            )
-            .frame(width: 210, height: 210)
-            .shadow(color: .black.opacity(0.22), radius: 20, y: 10)
+        let artUrl = activeDetail?.artworkUrl.isEmpty == false ? (activeDetail?.artworkUrl ?? card.artworkUrl) : card.artworkUrl
+        let titleText = activeDetail?.title.isEmpty == false ? (activeDetail?.title ?? card.title) : card.title
+        let subtitleText = activeDetail?.subtitle.isEmpty == false ? (activeDetail?.subtitle ?? card.subtitle) : card.subtitle
 
-            VStack(spacing: 4) {
-                Text(activeDetail?.title.isEmpty == false ? (activeDetail?.title ?? card.title) : card.title)
-                    .font(.title2.bold())
-                    .multilineTextAlignment(.center)
-                Text(activeDetail?.subtitle.isEmpty == false ? (activeDetail?.subtitle ?? card.subtitle) : card.subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 24)
+        if isRegularWidth {
+            HStack(alignment: .bottom, spacing: 28) {
+                ArtworkImageView(
+                    urlString: artUrl,
+                    cornerRadius: 18,
+                    bridgeBaseURL: player.bridgeBaseURL,
+                    maxPixelSize: 800
+                )
+                .frame(width: 224, height: 224)
+                .shadow(color: .black.opacity(0.22), radius: 22, y: 10)
 
-            if let tracks = activeDetail?.tracks, !tracks.isEmpty {
-                GlassEffectContainer(spacing: 14) {
-                    HStack(spacing: 14) {
-                        GlassCapsuleActionButton(
-                            title: "播放",
-                            systemImage: "play.fill",
-                            tint: .accentColor,
-                            prominent: true,
-                            fullWidth: true
-                        ) {
-                            player.playTrack(tracks[0], inQueue: tracks, openFullPlayer: true)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(titleText)
+                        .font(.largeTitle.bold())
+                        .lineLimit(2)
+                    Text(subtitleText)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+
+                    if let tracks = activeDetail?.tracks, !tracks.isEmpty {
+                        GlassEffectContainer(spacing: 12) {
+                            HStack(spacing: 12) {
+                                GlassCapsuleActionButton(
+                                    title: "播放",
+                                    systemImage: "play.fill",
+                                    tint: .accentColor,
+                                    prominent: true,
+                                    fullWidth: true
+                                ) {
+                                    player.playTrack(tracks[0], inQueue: tracks, openFullPlayer: true)
+                                }
+
+                                GlassCapsuleActionButton(
+                                    title: "随机播放",
+                                    systemImage: "shuffle",
+                                    foreground: .accentColor,
+                                    fullWidth: true
+                                ) {
+                                    let shuffled = tracks.shuffled()
+                                    player.isShuffled = true
+                                    player.playTrack(shuffled[0], inQueue: shuffled, openFullPlayer: true)
+                                }
+                            }
                         }
-
-                        GlassCapsuleActionButton(
-                            title: "随机播放",
-                            systemImage: "shuffle",
-                            foreground: .accentColor,
-                            fullWidth: true
-                        ) {
-                            let shuffled = tracks.shuffled()
-                            player.isShuffled = true
-                            player.playTrack(shuffled[0], inQueue: shuffled, openFullPlayer: true)
-                        }
+                        .frame(maxWidth: 320)
+                        .padding(.top, 8)
                     }
                 }
-                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 6)
             }
+            .padding(.horizontal, 28)
+            .padding(.top, 18)
+        } else {
+            VStack(spacing: 14) {
+                ArtworkImageView(
+                    urlString: artUrl,
+                    cornerRadius: 18,
+                    bridgeBaseURL: player.bridgeBaseURL,
+                    maxPixelSize: 640
+                )
+                .frame(width: 210, height: 210)
+                .shadow(color: .black.opacity(0.22), radius: 20, y: 10)
+
+                VStack(spacing: 4) {
+                    Text(titleText)
+                        .font(.title2.bold())
+                        .multilineTextAlignment(.center)
+                    Text(subtitleText)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 24)
+
+                if let tracks = activeDetail?.tracks, !tracks.isEmpty {
+                    GlassEffectContainer(spacing: 14) {
+                        HStack(spacing: 14) {
+                            GlassCapsuleActionButton(
+                                title: "播放",
+                                systemImage: "play.fill",
+                                tint: .accentColor,
+                                prominent: true,
+                                fullWidth: true
+                            ) {
+                                player.playTrack(tracks[0], inQueue: tracks, openFullPlayer: true)
+                            }
+
+                            GlassCapsuleActionButton(
+                                title: "随机播放",
+                                systemImage: "shuffle",
+                                foreground: .accentColor,
+                                fullWidth: true
+                            ) {
+                                let shuffled = tracks.shuffled()
+                                player.isShuffled = true
+                                player.playTrack(shuffled[0], inQueue: shuffled, openFullPlayer: true)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                }
+            }
+            .padding(.top, 12)
         }
-        .padding(.top, 12)
     }
 
     private func trackRow(track: TrackItem, index: Int, allTracks: [TrackItem]) -> some View {

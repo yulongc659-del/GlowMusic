@@ -126,6 +126,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     private var hasInitializedBottomInset: Bool = false
     private var leftInsetPx: Double = 0
     private var rightInsetPx: Double = 0
+    private var widescreenLayout: Bool = false
     private var pausedVisual: Bool = true
     /// 应用前后台 GPU 执行许可标志：在 willResignActive / didEnterBackground 瞬间立即阻断 Metal 提交，避免后台 GPU 拒单花屏
     private var isAppActiveForGPU: Bool = (UIApplication.shared.applicationState != .background)
@@ -477,14 +478,14 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                 let capturedScript = chineseScriptMode
                 let capturedChanged = changed
                 let viewW = max(240.0, Double(mtkView?.bounds.width ?? CGFloat(currentViewWidth)))
-                let left = min(viewW * 0.4, max(0, leftInsetPx))
+                let left = min(viewW * 0.62, max(0, leftInsetPx))
                 let right = min(viewW * 0.4, max(0, rightInsetPx))
                 let predictedLayout = MetalStageLayout(
                     contentLeftPx: left,
-                    contentWidthPx: max(0, viewW - left - right),
+                    contentWidthPx: max(220.0, viewW - left - right),
                     showTranslation: showTranslation,
                     mobileTypography: true,
-                    widescreen: false
+                    widescreen: widescreenLayout
                 )
                 let metalDevice = renderer?.metalDevice
 
@@ -730,7 +731,8 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         topInsetPx: Double? = nil,
         bottomInsetPx: Double? = nil,
         leftInsetPx: Double? = nil,
-        rightInsetPx: Double? = nil
+        rightInsetPx: Double? = nil,
+        widescreen: Bool? = nil
     ) {
         var layoutDirty = false
         if let st = showTranslation, st != self.showTranslation {
@@ -777,6 +779,10 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         }
         if let r = rightInsetPx, abs(r - self.rightInsetPx) > 0.5 {
             self.rightInsetPx = r
+            layoutDirty = true
+        }
+        if let ws = widescreen, ws != self.widescreenLayout {
+            self.widescreenLayout = ws
             layoutDirty = true
         }
         if layoutDirty {
@@ -845,23 +851,31 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         let fbW = max(2, Int(round(w * scale)))
         let fbH = max(2, Int(round(h * scale)))
 
-        let left = min(w * 0.4, max(0, leftInsetPx))
+        let left = min(w * 0.62, max(0, leftInsetPx))
         let right = min(w * 0.4, max(0, rightInsetPx))
         let top = min(0.55, max(0, topInsetPx / h))
         let bottom = min(0.86 - top, max(0, displayedBottomInsetPx / h))
-        scroll.setAnchorYRatio(max(0.25, top + 0.08))
+        let isSplitColumns = widescreenLayout && left > 120.0
+        if isSplitColumns {
+            // 横屏左右分栏模式：右侧歌词无顶部小封面遮挡，当前演唱行落在屏幕约 29% 黄金视线位
+            scroll.setAnchorYRatio(max(0.27, top + 0.20))
+        } else {
+            scroll.setAnchorYRatio(max(0.25, top + 0.08))
+        }
 
+        let topFadeSpan = isSplitColumns ? 0.09 : 0.06
+        let botFadeSpan = isSplitColumns ? 0.10 : 0.06
         r.resize(cssWidth: w, cssHeight: h, drawableWidth: fbW, drawableHeight: fbH, config: config, relayoutExisting: relayoutExisting)
         let stageLayout = MetalStageLayout(
             contentLeftPx: left,
-            contentWidthPx: max(0, w - left - right),
+            contentWidthPx: max(220.0, w - left - right),
             edgeTopStart: top > 0 ? top : nil,
-            edgeTopSolid: top > 0 ? (top + 0.06) : nil,
-            edgeBotSolid: bottom > 0 ? (1.0 - bottom - 0.06) : nil,
+            edgeTopSolid: top > 0 ? (top + topFadeSpan) : nil,
+            edgeBotSolid: bottom > 0 ? (1.0 - bottom - botFadeSpan) : nil,
             edgeBotEnd: bottom > 0 ? (1.0 - bottom) : nil,
             showTranslation: showTranslation,
             mobileTypography: true,
-            widescreen: false
+            widescreen: widescreenLayout
         )
         _ = r.setStageLayout(stageLayout, config: config, relayoutExisting: relayoutExisting)
         if relayoutExisting {

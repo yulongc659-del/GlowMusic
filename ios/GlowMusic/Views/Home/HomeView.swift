@@ -4,6 +4,22 @@ import SwiftUI
 struct HomeView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private var isRegularWidth: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    private var horizontalPad: CGFloat {
+        isRegularWidth ? 28 : 16
+    }
+
+    private var regularTrackColumns: [GridItem] {
+        [
+            GridItem(.flexible(), spacing: 20),
+            GridItem(.flexible(), spacing: 20),
+        ]
+    }
 
     var body: some View {
         NavigationStack {
@@ -31,13 +47,14 @@ struct HomeView: View {
     // MARK: - 最近播放
 
     private var recentPlaysSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let cardSide: CGFloat = isRegularWidth ? 164 : 136
+        return VStack(alignment: .leading, spacing: 12) {
             Text("最近播放")
                 .font(.title3.bold())
-                .padding(.horizontal, 16)
+                .padding(.horizontal, horizontalPad)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 14) {
+                LazyHStack(spacing: isRegularWidth ? 18 : 14) {
                     ForEach(Array(library.recent.prefix(12))) { track in
                         Button {
                             player.playTrack(track, inQueue: library.recent, openFullPlayer: true)
@@ -48,7 +65,7 @@ struct HomeView: View {
                                     cornerRadius: 12,
                                     bridgeBaseURL: player.bridgeBaseURL
                                 )
-                                .frame(width: 136, height: 136)
+                                .frame(width: cardSide, height: cardSide)
                                 Text(track.title)
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.primary)
@@ -58,12 +75,13 @@ struct HomeView: View {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
-                            .frame(width: 136, alignment: .leading)
+                            .frame(width: cardSide, alignment: .leading)
                         }
                         .buttonStyle(.plain)
+                        .hoverEffect(.lift)
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, horizontalPad)
             }
         }
     }
@@ -75,7 +93,7 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("为你推荐")
                     .font(.title3.bold())
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, horizontalPad)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
@@ -89,7 +107,7 @@ struct HomeView: View {
                             player.switchHomeCatalogBackend("kugou")
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, horizontalPad)
                     .padding(.vertical, 2)
                 }
                 .scrollClipDisabled()
@@ -125,6 +143,7 @@ struct HomeView: View {
 
     @ViewBuilder
     private func shelfView(_ shelf: CatalogShelf) -> some View {
+        let cardSide: CGFloat = isRegularWidth ? 176 : 148
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(shelf.title)
@@ -135,11 +154,11 @@ struct HomeView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, horizontalPad)
 
             if let items = shelf.items, !items.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 14) {
+                    LazyHStack(spacing: isRegularWidth ? 18 : 14) {
                         ForEach(items) { card in
                             NavigationLink(value: card) {
                                 VStack(alignment: .leading, spacing: 7) {
@@ -148,7 +167,7 @@ struct HomeView: View {
                                         cornerRadius: 12,
                                         bridgeBaseURL: player.bridgeBaseURL
                                     )
-                                    .frame(width: 148, height: 148)
+                                    .frame(width: cardSide, height: cardSide)
                                     Text(card.title)
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(.primary)
@@ -158,60 +177,74 @@ struct HomeView: View {
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
-                                .frame(width: 148, alignment: .leading)
+                                .frame(width: cardSide, alignment: .leading)
                             }
                             .buttonStyle(.plain)
+                            .hoverEffect(.lift)
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, horizontalPad)
                 }
             } else if let tracks = shelf.tracks, !tracks.isEmpty {
-                VStack(spacing: 4) {
-                    ForEach(Array(tracks.prefix(6))) { track in
-                        HStack(spacing: 12) {
-                            Button {
-                                player.playTrack(track, inQueue: tracks, openFullPlayer: true)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    ArtworkImageView(
-                                        urlString: track.artworkUrl,
-                                        cornerRadius: 8,
-                                        bridgeBaseURL: player.bridgeBaseURL
-                                    )
-                                    .frame(width: 48, height: 48)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(track.title)
-                                            .font(.body)
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Text(track.artist)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            let fav = library.isFavorite(track)
-                            ListRowCircleIconButton(
-                                systemImage: fav ? "star.fill" : "star",
-                                size: 34,
-                                iconFont: .system(size: 13, weight: .semibold),
-                                foreground: fav ? Color.accentColor : .secondary,
-                                isActive: fav,
-                                activeTint: Color.accentColor.opacity(0.16)
-                            ) {
-                                library.toggleFavorite(track)
-                            }
+                if isRegularWidth {
+                    LazyVGrid(columns: regularTrackColumns, spacing: 8) {
+                        ForEach(Array(tracks.prefix(8))) { track in
+                            homeTrackRow(track: track, queue: tracks)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 4)
+                    }
+                    .padding(.horizontal, horizontalPad)
+                } else {
+                    VStack(spacing: 4) {
+                        ForEach(Array(tracks.prefix(6))) { track in
+                            homeTrackRow(track: track, queue: tracks)
+                                .padding(.horizontal, horizontalPad)
+                        }
                     }
                 }
             }
         }
+    }
+
+    private func homeTrackRow(track: TrackItem, queue: [TrackItem]) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                player.playTrack(track, inQueue: queue, openFullPlayer: true)
+            } label: {
+                HStack(spacing: 12) {
+                    ArtworkImageView(
+                        urlString: track.artworkUrl,
+                        cornerRadius: 8,
+                        bridgeBaseURL: player.bridgeBaseURL
+                    )
+                    .frame(width: 48, height: 48)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.title)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(track.artist)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            let fav = library.isFavorite(track)
+            ListRowCircleIconButton(
+                systemImage: fav ? "star.fill" : "star",
+                size: 34,
+                iconFont: .system(size: 13, weight: .semibold),
+                foreground: fav ? Color.accentColor : .secondary,
+                isActive: fav,
+                activeTint: Color.accentColor.opacity(0.16)
+            ) {
+                library.toggleFavorite(track)
+            }
+        }
+        .padding(.vertical, 4)
     }
 }

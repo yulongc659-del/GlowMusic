@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct LibraryView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @Binding var selectedTab: AppTab
 
@@ -14,10 +15,23 @@ struct LibraryView: View {
     @State private var exportDocument: LibraryJSONDocument?
     @State private var toastMessage: String?
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 16),
-        GridItem(.flexible(), spacing: 16),
-    ]
+    private var isRegularWidth: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    private var horizontalPad: CGFloat {
+        isRegularWidth ? 28 : 16
+    }
+
+    private var columns: [GridItem] {
+        if isRegularWidth {
+            return [GridItem(.adaptive(minimum: 168, maximum: 220), spacing: 20)]
+        }
+        return [
+            GridItem(.flexible(), spacing: 16),
+            GridItem(.flexible(), spacing: 16),
+        ]
+    }
 
     var body: some View {
         NavigationStack {
@@ -77,13 +91,13 @@ struct LibraryView: View {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(Color(.secondarySystemGroupedBackground))
                     )
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, horizontalPad)
 
-                    // 双列专辑网格区域（参考原版 Apple Music 资料库截图 1）
+                    // 专辑网格区域（iPhone 双列 / iPad 自适应 3–5 列）
                     VStack(alignment: .leading, spacing: 14) {
                         Text("最近添加")
                             .font(.title3.bold())
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, horizontalPad)
 
                         if library.favorites.isEmpty {
                             emptyLibraryCard
@@ -117,6 +131,7 @@ struct LibraryView: View {
                                     }
                                 }
                                 .buttonStyle(.plain)
+                                .hoverEffect(.lift)
 
                                 ForEach(library.favorites) { track in
                                     Button {
@@ -140,6 +155,7 @@ struct LibraryView: View {
                                         }
                                     }
                                     .buttonStyle(.plain)
+                                    .hoverEffect(.lift)
                                     .contextMenu {
                                         Button("立即播放", systemImage: "play.fill") {
                                             player.playTrack(track, inQueue: library.favorites, openFullPlayer: true)
@@ -150,7 +166,7 @@ struct LibraryView: View {
                                     }
                                 }
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, horizontalPad)
                         }
                     }
                 }

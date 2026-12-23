@@ -616,7 +616,8 @@ final class LyricStageController {
             topInsetPx: patch["topInsetPx"] as? Double,
             bottomInsetPx: patch["bottomInsetPx"] as? Double,
             leftInsetPx: patch["leftInsetPx"] as? Double,
-            rightInsetPx: patch["rightInsetPx"] as? Double
+            rightInsetPx: patch["rightInsetPx"] as? Double,
+            widescreen: patch["widescreen"] as? Bool
         )
     }
 

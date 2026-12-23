@@ -12,35 +12,69 @@ struct RootTabView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var selectedTab: AppTab = .home
     @State private var hasRunStartupBootstrap: Bool = false
     @State private var zoomPresenter = ZoomPlayerPresenter()
+    @State private var showMiniQueueSheet: Bool = false
+
+    private var isRegularWidth: Bool {
+        horizontalSizeClass == .regular
+    }
 
     var body: some View {
         TabView(selection: $selectedTab) {
             Tab(AppTab.home.title, systemImage: AppTab.home.systemImage, value: AppTab.home) {
                 HomeView()
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: isRegularWidth && selectedTab == .home,
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
             }
 
             Tab(AppTab.tuning.title, systemImage: AppTab.tuning.systemImage, value: AppTab.tuning) {
                 TuningView()
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: isRegularWidth && selectedTab == .tuning,
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
             }
 
             Tab(AppTab.library.title, systemImage: AppTab.library.systemImage, value: AppTab.library) {
                 LibraryView(selectedTab: $selectedTab)
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: isRegularWidth && selectedTab == .library,
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
             }
 
             Tab(AppTab.search.title, systemImage: AppTab.search.systemImage, value: AppTab.search, role: .search) {
                 SearchView()
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: isRegularWidth && selectedTab == .search,
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
             }
         }
+        .tabViewStyle(.sidebarAdaptable)
         .tabBarMinimizeBehavior(.onScrollDown)
-        .tabViewBottomAccessory {
-            // 纯原生 SwiftUI MiniPlayer 直接挂入 .tabViewBottomAccessory（移除嵌套 UIHostingController），
-            // 彻底消除切搜索 Tab 与收起键盘时液态玻璃搜索条与迷你条碰撞重叠及首帧卡顿
-            MiniPlayerBarView(isSystemDarkMode: colorScheme == .dark)
-                .background(MiniPlayerSourceViewProbe(presenter: zoomPresenter))
+        .modifier(CompactBottomAccessoryModifier(
+            isEnabled: !isRegularWidth,
+            isDarkMode: colorScheme == .dark,
+            presenter: zoomPresenter
+        ))
+        .sheet(isPresented: $showMiniQueueSheet) {
+            QueueSheetView()
+                .preferredColorScheme(.dark)
         }
         .onChange(of: player.isPlayerExpanded) { _, expanded in
             zoomPresenter.syncPresentation(
@@ -98,6 +132,57 @@ struct RootTabView: View {
         }
     }
     #endif
+}
+
+/// 仅在紧凑宽度（iPhone / 分屏窄窗）启用原生 `.tabViewBottomAccessory`，兼容 iOS 26.0 与 iOS 26.1+
+private struct CompactBottomAccessoryModifier: ViewModifier {
+    let isEnabled: Bool
+    let isDarkMode: Bool
+    let presenter: ZoomPlayerPresenter
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: isEnabled) {
+                MiniPlayerBarView(isSystemDarkMode: isDarkMode)
+                    .background(MiniPlayerSourceViewProbe(presenter: presenter))
+            }
+        } else if isEnabled {
+            content.tabViewBottomAccessory {
+                MiniPlayerBarView(isSystemDarkMode: isDarkMode)
+                    .background(MiniPlayerSourceViewProbe(presenter: presenter))
+            }
+        } else {
+            content
+        }
+    }
+}
+
+/// iPad 宽屏专属：在内容区底部居中悬浮 56pt 定宽液态玻璃播控胶囊（侧边栏展开/收起时自动居中于内容区，绝不横跨拉伸）
+private struct iPadFloatingMiniPlayerModifier: ViewModifier {
+    let isEnabled: Bool
+    let isDarkMode: Bool
+    let presenter: ZoomPlayerPresenter
+    let onOpenQueue: () -> Void
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .bottom) {
+            if isEnabled {
+                MiniPlayerBarView(
+                    isSystemDarkMode: isDarkMode,
+                    isRegularWide: true,
+                    onOpenQueue: onOpenQueue
+                )
+                .frame(height: 54)
+                .frame(maxWidth: 620)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .background(MiniPlayerSourceViewProbe(presenter: presenter))
+                .padding(.horizontal, 28)
+                .padding(.bottom, 14)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+    }
 }
 
 /// 零布局干扰的透明 UIView 探针：仅向 `ZoomPlayerPresenter` 暴露原生 `.tabViewBottomAccessory` 容器视图，
@@ -221,9 +306,17 @@ private final class NowPlayingHostingController<Content: View>: UIHostingControl
             return false
         }
         let location = pan.location(in: view)
-        // 歌词模式下仅顶部 168pt 抬头区允许下拉收起；下方歌词区完全让给 1:1 自由上下翻词
-        if player.showLyrics && location.y >= 168 {
-            return false
+        let isSplitLandscape = view.bounds.width >= 760 && view.bounds.width > view.bounds.height * 0.92
+        if isSplitLandscape {
+            // iPad 横屏分栏：左侧封面/播控栏与顶部抓手区允许下拉收起；右侧歌词栏完全让给 1:1 自由上下翻词
+            if player.showLyrics && location.x >= view.bounds.width * 0.46 && location.y >= 110 {
+                return false
+            }
+        } else {
+            // iPhone / 竖屏：歌词模式下仅顶部 168pt 抬头区允许下拉收起；下方歌词区完全让给 1:1 自由上下翻词
+            if player.showLyrics && location.y >= 168 {
+                return false
+            }
         }
         return true
     }
@@ -376,7 +469,7 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
     weak var cachedMiniSnapshotArtwork: UIImage?
     var interactiveDismissController: UIPercentDrivenInteractiveTransition?
 
-    private func currentMiniSnapshotKey(size: CGSize, isDarkMode: Bool, isInlineCompact: Bool) -> String {
+    private func currentMiniSnapshotKey(size: CGSize, isDarkMode: Bool, isInlineCompact: Bool, isRegularWide: Bool) -> String {
         guard let player else { return "" }
         let track = player.currentTrack
         let trackId = track?.id ?? ""
@@ -385,7 +478,7 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
         let hasArt = player.currentArtworkImage != nil
         let w = Int(size.width.rounded())
         let h = Int(size.height.rounded())
-        return "\(trackId)|\(title)|\(artist)|\(hasArt)|\(player.isPlaying)|\(isDarkMode)|\(isInlineCompact)|\(w)x\(h)"
+        return "\(trackId)|\(title)|\(artist)|\(hasArt)|\(player.isPlaying)|\(player.isShuffled)|\(player.repeatMode.rawValue)|\(isDarkMode)|\(isInlineCompact)|\(isRegularWide)|\(w)x\(h)"
     }
 
     /// 使用 SwiftUI 原生 ImageRenderer 零卡顿离屏渲染当前迷你条前景（透明底，直接呈现最新封面/歌名/播控状态），
@@ -395,8 +488,9 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
         guard let player, targetSize.width > 40, targetSize.height > 20 else {
             return cachedMiniSnapshotImage
         }
-        let isInlineCompact = targetSize.width < 290
-        let key = currentMiniSnapshotKey(size: targetSize, isDarkMode: isDarkMode, isInlineCompact: isInlineCompact)
+        let isRegularWide = targetSize.width >= 460
+        let isInlineCompact = !isRegularWide && targetSize.width < 290
+        let key = currentMiniSnapshotKey(size: targetSize, isDarkMode: isDarkMode, isInlineCompact: isInlineCompact, isRegularWide: isRegularWide)
         if let cached = cachedMiniSnapshotImage,
            !key.isEmpty,
            key == cachedMiniSnapshotKey,
@@ -405,7 +499,8 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
         }
         let content = MiniPlayerBarView(
             isSystemDarkMode: isDarkMode,
-            isInlineCompactOverride: isInlineCompact
+            isInlineCompactOverride: isInlineCompact,
+            isRegularWide: isRegularWide
         )
         .environment(player)
         .frame(width: targetSize.width, height: targetSize.height)

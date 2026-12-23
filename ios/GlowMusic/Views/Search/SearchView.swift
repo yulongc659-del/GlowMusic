@@ -9,6 +9,15 @@ import UIKit
 struct SearchView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private var isRegularWidth: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    private var horizontalPad: CGFloat {
+        isRegularWidth ? 28 : 16
+    }
 
     @State private var query: String = ""
     @State private var browsePlatform: BrowsePlatformFilter = .all
@@ -35,10 +44,22 @@ struct SearchView: View {
         }
     }
 
-    private let gridColumns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
-    ]
+    private var chartGridColumns: [GridItem] {
+        if isRegularWidth {
+            return [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 14)]
+        }
+        return [
+            GridItem(.flexible(), spacing: 12),
+            GridItem(.flexible(), spacing: 12),
+        ]
+    }
+
+    private var regularSongColumns: [GridItem] {
+        [
+            GridItem(.flexible(), spacing: 20),
+            GridItem(.flexible(), spacing: 20),
+        ]
+    }
 
     /// 截图 2 同款高饱和度双列视觉卡片配色板
     private let chartGradients: [[Color]] = [
@@ -188,14 +209,15 @@ struct SearchView: View {
                     }
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, horizontalPad)
             .padding(.vertical, 2)
         }
         .scrollClipDisabled()
     }
 
     private var recommendedPlaylistsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let cardSide: CGFloat = isRegularWidth ? 168 : 142
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("精选歌单")
                     .font(.title3.bold())
@@ -204,10 +226,10 @@ struct SearchView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, horizontalPad)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 14) {
+                LazyHStack(spacing: isRegularWidth ? 18 : 14) {
                     ForEach(Array(displayedRecommendedPlaylists.prefix(16))) { card in
                         NavigationLink(value: card) {
                             VStack(alignment: .leading, spacing: 7) {
@@ -217,7 +239,7 @@ struct SearchView: View {
                                         cornerRadius: 12,
                                         bridgeBaseURL: player.bridgeBaseURL
                                     )
-                                    .frame(width: 142, height: 142)
+                                    .frame(width: cardSide, height: cardSide)
 
                                     let platformTag = playlistPlatformTag(for: card)
                                     if !platformTag.isEmpty {
@@ -240,12 +262,13 @@ struct SearchView: View {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
-                            .frame(width: 142, alignment: .leading)
+                            .frame(width: cardSide, alignment: .leading)
                         }
                         .buttonStyle(.plain)
+                        .hoverEffect(.lift)
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, horizontalPad)
             }
         }
     }
@@ -355,24 +378,25 @@ struct SearchView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, horizontalPad)
 
-            LazyVGrid(columns: gridColumns, spacing: 12) {
+            LazyVGrid(columns: chartGridColumns, spacing: isRegularWidth ? 14 : 12) {
                 ForEach(Array(displayedCharts.enumerated()), id: \.element.compositeKey) { idx, chart in
                     NavigationLink(value: chart) {
                         officialChartTile(chart: chart, index: idx)
                     }
                     .buttonStyle(.plain)
+                    .hoverEffect(.lift)
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, horizontalPad)
         }
     }
 
     private func officialChartTile(chart: CatalogCard, index: Int) -> some View {
         let colors = chartGradients[index % chartGradients.count]
         return Color.clear
-            .frame(height: 112)
+            .frame(height: isRegularWidth ? 128 : 112)
             .background(
                 ZStack {
                     LinearGradient(
@@ -476,12 +500,21 @@ struct SearchView: View {
                 }
 
                 if !songs.isEmpty {
-                    LazyVStack(spacing: 4) {
-                        ForEach(songs) { track in
-                            searchTrackRow(track: track, allSongs: songs)
+                    if isRegularWidth {
+                        LazyVGrid(columns: regularSongColumns, spacing: 8) {
+                            ForEach(songs) { track in
+                                searchTrackRow(track: track, allSongs: songs)
+                            }
                         }
+                        .padding(.horizontal, horizontalPad)
+                    } else {
+                        LazyVStack(spacing: 4) {
+                            ForEach(songs) { track in
+                                searchTrackRow(track: track, allSongs: songs)
+                            }
+                        }
+                        .padding(.horizontal, horizontalPad)
                     }
-                    .padding(.horizontal, 16)
                 } else if playlists.isEmpty {
                     Text("没有找到匹配的歌曲或歌单")
                         .font(.subheadline)
