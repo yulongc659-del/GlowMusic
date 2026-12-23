@@ -507,44 +507,38 @@ struct SearchView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.top, 24)
             } else {
+                let topArtists = curatedSearchArtists
                 let songs = filteredSongs
-                let artists = filteredArtists
-                let albums = filteredAlbums
-                let playlists = filteredPlaylists
-                if let topSong = songs.first {
-                    topResultCard(song: topSong, queue: songs)
-                }
 
-                if !artists.isEmpty {
-                    searchArtistsSection(artists)
-                }
+                if !topArtists.isEmpty || !songs.isEmpty {
+                    LazyVStack(spacing: 0) {
+                        // 原版极简样式：最上方仅放最精准匹配的 1–2 位正牌艺人行
+                        ForEach(topArtists) { artist in
+                            searchArtistRow(artist)
+                            Divider().padding(.leading, horizontalPad + 66)
+                        }
 
-                if !albums.isEmpty {
-                    searchAlbumsSection(albums)
-                }
-
-                if !playlists.isEmpty {
-                    searchPlaylistsSection(playlists)
-                }
-
-                if !songs.isEmpty {
-                    if isRegularWidth {
-                        LazyVGrid(columns: regularSongColumns, spacing: 8) {
-                            ForEach(songs) { track in
+                        // 紧接着干净的歌曲列表行（去掉冗杂的最佳结果卡、专辑横栏与歌单横栏）
+                        if isRegularWidth {
+                            LazyVGrid(columns: regularSongColumns, spacing: 8) {
+                                ForEach(songs) { track in
+                                    searchTrackRow(track: track, allSongs: songs)
+                                }
+                            }
+                            .padding(.horizontal, horizontalPad)
+                            .padding(.top, topArtists.isEmpty ? 0 : 8)
+                        } else {
+                            ForEach(Array(songs.enumerated()), id: \.element.id) { idx, track in
                                 searchTrackRow(track: track, allSongs: songs)
+                                    .padding(.horizontal, horizontalPad)
+                                if idx < songs.count - 1 {
+                                    Divider().padding(.leading, horizontalPad + 66)
+                                }
                             }
                         }
-                        .padding(.horizontal, horizontalPad)
-                    } else {
-                        LazyVStack(spacing: 4) {
-                            ForEach(songs) { track in
-                                searchTrackRow(track: track, allSongs: songs)
-                            }
-                        }
-                        .padding(.horizontal, horizontalPad)
                     }
-                } else if playlists.isEmpty && artists.isEmpty && albums.isEmpty {
-                    Text("没有找到匹配的歌曲、艺人、专辑或歌单")
+                } else {
+                    Text("没有找到匹配的艺人或歌曲")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
@@ -576,101 +570,79 @@ struct SearchView: View {
         }
     }
 
-    private var filteredAlbums: [CatalogCard] {
-        guard let res = searchResult else { return [] }
-        switch sourceFilter {
-        case .all: return res.albums
-        case .netease: return res.byPlatform?.netease?.albums ?? res.albums.filter { $0.backend == "netease" }
-        case .qq: return res.byPlatform?.qq?.albums ?? res.albums.filter { $0.backend == "qq" }
-        case .kugou: return res.byPlatform?.kugou?.albums ?? res.albums.filter { $0.backend == "kugou" }
-        case .itunes: return res.byPlatform?.itunes?.albums ?? res.albums.filter { $0.backend == "itunes" }
+    /// 精选最匹配的 1–2 位正牌艺人：按关键词精准匹配度优先，去重同名，过滤带奇怪符号的仿冒号（如 “周杰伦.”、“周杰伦👑”）
+    private var curatedSearchArtists: [CatalogCard] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let raw = filteredArtists
+        guard !raw.isEmpty else { return [] }
+
+        let ranked = raw.sorted { a, b in
+            let aName = a.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let bName = b.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let aExact = (aName == q)
+            let bExact = (bName == q)
+            if aExact != bExact { return aExact }
+            let aHasArt = !a.artworkUrl.isEmpty
+            let bHasArt = !b.artworkUrl.isEmpty
+            if aHasArt != bHasArt { return aHasArt }
+            return aName.count < bName.count
         }
-    }
 
-    private var filteredPlaylists: [CatalogCard] {
-        guard let res = searchResult else { return [] }
-        switch sourceFilter {
-        case .all: return res.playlists
-        case .netease: return res.byPlatform?.netease?.playlists ?? res.playlists.filter { $0.backend == "netease" }
-        case .qq: return res.byPlatform?.qq?.playlists ?? res.playlists.filter { $0.backend == "qq" }
-        case .kugou: return res.byPlatform?.kugou?.playlists ?? res.playlists.filter { $0.backend == "kugou" }
-        case .itunes: return []
-        }
-    }
-
-    private func searchArtistsSection(_ artists: [CatalogCard]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("艺人")
-                .font(.headline)
-                .padding(.horizontal, horizontalPad)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 14) {
-                    ForEach(Array(artists.prefix(10))) { card in
-                        NavigationLink(value: card) {
-                            VStack(spacing: 6) {
-                                ArtworkImageView(
-                                    urlString: card.artworkUrl,
-                                    cornerRadius: 42,
-                                    bridgeBaseURL: player.bridgeBaseURL
-                                )
-                                .frame(width: 84, height: 84)
-                                .clipShape(Circle())
-
-                                Text(card.title)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(card.backend == "netease" ? "网易云" : (card.backend == "qq" ? "QQ 音乐" : "Apple Music"))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(width: 90)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, horizontalPad)
+        var result: [CatalogCard] = []
+        var seenNames = Set<String>()
+        for item in ranked {
+            let norm = item.title
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: .punctuationCharacters.union(.symbols))
+                .lowercased()
+            guard !norm.isEmpty else { continue }
+            // 若已有完全匹配的同名正牌艺人，跳过其余重名或加符号后缀的仿冒账号
+            if seenNames.contains(norm) { continue }
+            if !q.isEmpty, result.first?.title.lowercased() == q, norm != q {
+                continue
             }
+            seenNames.insert(norm)
+            result.append(item)
+            if result.count >= 2 { break }
         }
+        return result
     }
 
-    private func searchAlbumsSection(_ albums: [CatalogCard]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("专辑")
-                .font(.headline)
-                .padding(.horizontal, horizontalPad)
+    /// 原版同款极简艺人行：54×54 圆形头像 + 艺人名 + 「艺人」副标题 + 右箭头
+    private func searchArtistRow(_ card: CatalogCard) -> some View {
+        NavigationLink(value: card) {
+            HStack(spacing: 14) {
+                ArtworkImageView(
+                    urlString: card.artworkUrl,
+                    cornerRadius: 27,
+                    bridgeBaseURL: player.bridgeBaseURL,
+                    maxPixelSize: 200
+                )
+                .frame(width: 54, height: 54)
+                .clipShape(Circle())
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
-                    ForEach(Array(albums.prefix(12))) { card in
-                        NavigationLink(value: card) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ArtworkImageView(
-                                    urlString: card.artworkUrl,
-                                    cornerRadius: 12,
-                                    bridgeBaseURL: player.bridgeBaseURL
-                                )
-                                .frame(width: 124, height: 124)
-
-                                Text(card.title)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(card.subtitle)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(width: 124, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                    }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(card.title)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("艺人")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, horizontalPad)
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
+            .padding(.horizontal, horizontalPad)
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
     private func searchPlaylistsSection(_ playlists: [CatalogCard]) -> some View {
@@ -756,36 +728,36 @@ struct SearchView: View {
 
     private func searchTrackRow(track: TrackItem, allSongs: [TrackItem]) -> some View {
         let fav = player.isTrackFavorite(track)
-        return HStack(spacing: 12) {
+        return HStack(spacing: 14) {
             Button {
                 dismissKeyboard()
                 player.recordSearchHistory(query)
                 player.playTrack(track, inQueue: allSongs, openFullPlayer: true)
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: 14) {
                     ArtworkImageView(
                         urlString: track.artworkUrl,
                         cornerRadius: 8,
                         bridgeBaseURL: player.bridgeBaseURL
                     )
-                    .frame(width: 48, height: 48)
+                    .frame(width: 54, height: 54)
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(track.title)
-                            .font(.body)
+                            .font(.body.weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
+                            Text("歌曲 · \(track.artist)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                             Text(track.backendBadge)
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.secondary.opacity(0.14)))
-                            Text(track.artist)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.secondary.opacity(0.12)))
                         }
                     }
                     Spacer()
@@ -815,7 +787,7 @@ struct SearchView: View {
 
             ListRowCircleIconButton(
                 systemImage: fav ? "star.fill" : "star",
-                size: 34,
+                size: 32,
                 iconFont: .system(size: 13, weight: .semibold),
                 foreground: fav ? Color.accentColor : .secondary,
                 isActive: fav,
@@ -824,7 +796,7 @@ struct SearchView: View {
                 _ = player.toggleTrackFavorite(track)
             }
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 9)
     }
 
     private func triggerSearch(immediate: Bool, force: Bool = false) {

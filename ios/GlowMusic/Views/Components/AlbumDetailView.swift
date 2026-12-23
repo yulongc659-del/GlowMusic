@@ -16,6 +16,7 @@ struct AlbumDetailView: View {
     @State private var errorMessage: String?
     @State private var themeColor: Color = Color(red: 0.20, green: 0.14, blue: 0.12)
     @State private var hasInitializedTheme: Bool = false
+    @State private var showNotesSheet: Bool = false
 
     private var isRegularWidth: Bool { horizontalSizeClass == .regular }
     private var horizontalPad: CGFloat { isRegularWidth ? 32 : 20 }
@@ -96,6 +97,10 @@ struct AlbumDetailView: View {
                         }
                         .padding(.top, 24)
                     } else if let p = activeProfile, !p.tracks.isEmpty {
+                        // 原版同款：专辑简介放在播放键和第一首歌中间，2 行预览 + 右下角「更多」点击弹出完整 Sheet
+                        if let notes = p.editorialNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+                            editorialNotesPreview(notes)
+                        }
                         trackListSection(allTracks: p.tracks)
                         albumFooterSection(p)
                     }
@@ -106,9 +111,15 @@ struct AlbumDetailView: View {
                 .padding(.bottom, 130)
             }
         }
-        .preferredColorScheme(.dark)
+        // 严禁对 NavigationStack 子页设 .preferredColorScheme(.dark)，避免 pop 返回浅色主页时全窗卡黑；仅对导航栏指定暗色样式即可
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showNotesSheet) {
+            if let notes = activeProfile?.editorialNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+                AlbumEditorialNotesSheet(title: displayTitle, notes: notes)
+            }
+        }
         .refreshable {
             await loadProfile(force: true)
         }
@@ -388,19 +399,47 @@ struct AlbumDetailView: View {
         }
     }
 
+    /// 原版同款：置于播放键和歌曲列表之间的 2 行简介预览 + 右下角「更多」按钮
+    private func editorialNotesPreview(_ notes: String) -> some View {
+        Button {
+            showNotesSheet = true
+        } label: {
+            ZStack(alignment: .bottomTrailing) {
+                Text(notes)
+                    .font(.subheadline)
+                    .lineSpacing(3)
+                    .foregroundStyle(.white.opacity(0.76))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [themeColor.opacity(0.0), themeColor.opacity(0.95)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 28)
+
+                    Text("更多")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.leading, 4)
+                        .background(themeColor.opacity(0.95))
+                }
+            }
+            .padding(.horizontal, horizontalPad)
+            .padding(.top, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func albumFooterSection(_ p: AlbumProfile) -> some View {
         let totalSec = Int(p.tracks.reduce(0) { $0 + max(0, $1.durationSec) })
         let totalMin = max(1, totalSec / 60)
 
         return VStack(alignment: .leading, spacing: 6) {
-            if let notes = p.editorialNotes, !notes.isEmpty {
-                Text(notes)
-                    .font(.footnote)
-                    .lineSpacing(4)
-                    .foregroundStyle(.white.opacity(0.68))
-                    .lineLimit(5)
-                    .padding(.bottom, 6)
-            }
             if let date = p.releaseDate, !date.isEmpty {
                 Text(date)
                     .font(.caption)
@@ -464,5 +503,41 @@ struct AlbumDetailView: View {
                 themeColor = first
             }
         }
+    }
+}
+
+/// 原版同款专辑完整简介 Sheet（点「更多」自底部平滑滑出，跟随系统浅/深外观）
+private struct AlbumEditorialNotesSheet: View {
+    let title: String
+    let notes: String
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(notes)
+                    .font(.body)
+                    .lineSpacing(7)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 16)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .bold))
+                    }
+                    .accessibilityLabel("关闭简介")
+                }
+            }
+        }
+        .presentationDragIndicator(.hidden)
     }
 }

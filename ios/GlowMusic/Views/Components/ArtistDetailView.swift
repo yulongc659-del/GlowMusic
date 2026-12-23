@@ -110,7 +110,8 @@ struct ArtistDetailView: View {
             }
             .ignoresSafeArea(edges: .top)
         }
-        .preferredColorScheme(.dark)
+        // 严禁在 NavigationStack 子页使用 .preferredColorScheme(.dark)，避免退出返回浅色主页时全屏卡黑
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
         .sheet(isPresented: $showBioSheet) {
@@ -466,21 +467,31 @@ struct ArtistDetailView: View {
         }
     }
 
-    // MARK: - 专辑 / 单曲与 EP 横向卡片栏（图 4）
+    // MARK: - 专辑 / 单曲与 EP 横向卡片栏（标题 > 可点击进入双列全集网格页，对照录屏 00:13–00:20）
 
     private func horizontalAlbumShelf(title: String, items: [CatalogCard]) -> some View {
         let cardSide: CGFloat = isRegularWidth ? 182 : 158
         return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.title2.bold())
-                    .foregroundStyle(.white)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.55))
-                Spacer()
+            NavigationLink {
+                ArtistAlbumGridView(
+                    sectionTitle: title,
+                    artistName: displayName,
+                    albums: items
+                )
+            } label: {
+                HStack(spacing: 4) {
+                    Text(title)
+                        .font(.title2.bold())
+                        .foregroundStyle(.white)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.62))
+                    Spacer()
+                }
+                .padding(.horizontal, horizontalPad)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, horizontalPad)
+            .buttonStyle(.plain)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
@@ -759,6 +770,77 @@ private struct ArtistAllSongsView: View {
         }
         .navigationTitle("\(artistName) · 歌曲排行")
         .navigationBarTitleDisplayMode(.inline)
-        .preferredColorScheme(.dark)
+        .toolbarColorScheme(.dark, for: .navigationBar)
+    }
+}
+
+// MARK: - 艺人「专辑 / 单曲与 EP」双列全集网格页（点击 > 进入，跟随系统主题，对照原版录屏）
+
+private struct ArtistAlbumGridView: View {
+    let sectionTitle: String
+    let artistName: String
+    let albums: [CatalogCard]
+
+    @Environment(PlayerStore.self) private var player
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private var isRegularWidth: Bool { horizontalSizeClass == .regular }
+    private var horizontalPad: CGFloat { isRegularWidth ? 28 : 18 }
+
+    private var gridColumns: [GridItem] {
+        if isRegularWidth {
+            return [GridItem(.adaptive(minimum: 170, maximum: 220), spacing: 20)]
+        }
+        return [
+            GridItem(.flexible(), spacing: 16),
+            GridItem(.flexible(), spacing: 16),
+        ]
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: gridColumns, spacing: 22) {
+                ForEach(albums) { album in
+                    NavigationLink(value: CatalogRouteTarget.album(
+                        backend: album.backend,
+                        id: album.id,
+                        title: album.title,
+                        artist: artistName,
+                        artworkUrl: album.artworkUrl
+                    )) {
+                        VStack(alignment: .leading, spacing: 7) {
+                            ArtworkImageView(
+                                urlString: album.artworkUrl,
+                                cornerRadius: 12,
+                                bridgeBaseURL: player.bridgeBaseURL,
+                                maxPixelSize: 480
+                            )
+                            .aspectRatio(1, contentMode: .fit)
+                            .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
+
+                            Text(album.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+
+                            if let year = album.releaseYear, !year.isEmpty {
+                                Text("\(year)年")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    .hoverEffect(.lift)
+                }
+            }
+            .padding(.horizontal, horizontalPad)
+            .padding(.top, 12)
+            .padding(.bottom, 130)
+        }
+        .navigationTitle(sectionTitle)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

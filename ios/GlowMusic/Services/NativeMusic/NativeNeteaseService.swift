@@ -779,10 +779,49 @@ actor NativeNeteaseService {
         return rawIds.map { "\($0)" }.filter { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
     }
 
-    /// 读取网易云「我喜欢的音乐」完整曲目（严格按原序重排，支持数千首全量拉取）
-    func fetchUserLikedTracks(uid: Int, maxCount: Int = 5000) async throws -> (orderedIds: [String], tracks: [TrackItem]) {
+    /// 通过「我喜欢的音乐」歌单详情接口实时拉取全量 trackIds（无 /api/song/like/get 缓存延迟）
+    func fetchLikedPlaylistTrackIds(playlistId: String) async throws -> [String] {
         let cookie = savedCookie()
-        let ids = try await fetchUserLikedSongIds(uid: uid)
+        let pid = playlistId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.hasMusicU(cookie), !pid.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录网易云音乐账号"])
+        }
+        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        let json = try await fetchJSON(
+            "https://music.163.com/api/v6/playlist/detail?id=\(pid)&n=1000&s=0&timestamp=\(ts)",
+            cookie: cookie,
+            timeout: 12
+        )
+        let code = (json["code"] as? Int) ?? 200
+        if code == 301 || code == 401 {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "网易云登录态已过期，请重新登录"])
+        }
+        guard let pl = json["playlist"] as? [String: Any],
+              let trackIds = pl["trackIds"] as? [[String: Any]] else {
+            throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "网易云喜欢歌单未返回曲目列表"])
+        }
+        return trackIds.compactMap { item in
+            guard let idVal = item["id"] else { return nil }
+            let s = "\(idVal)"
+            return s.allSatisfy(\.isNumber) && !s.isEmpty ? s : nil
+        }
+    }
+
+    /// 读取网易云「我喜欢的音乐」完整曲目（优先走实时歌单 detail 避免旧缓存，严格按原序重排）
+    func fetchUserLikedTracks(
+        uid: Int,
+        likedPlaylistId: String? = nil,
+        maxCount: Int = 5000
+    ) async throws -> (orderedIds: [String], tracks: [TrackItem]) {
+        let cookie = savedCookie()
+        var ids: [String] = []
+        if let pid = likedPlaylistId, !pid.isEmpty,
+           let liveIds = try? await fetchLikedPlaylistTrackIds(playlistId: pid),
+           !liveIds.isEmpty {
+            ids = liveIds
+        } else {
+            ids = try await fetchUserLikedSongIds(uid: uid)
+        }
         guard !ids.isEmpty else { return ([], []) }
         let targetIds = ids.count > maxCount ? Array(ids.prefix(maxCount)) : ids
         let hydrated = await fetchSongsDetailBatch(ids: targetIds, cookie: cookie)
@@ -848,8 +887,9 @@ actor NativeNeteaseService {
         return (likedPlId, created, collected)
     }
 
-    /// 向网易云同步单曲红心（like = true 添加，false 取消），成功后返回已确认状态
-    func setSongFavorite(songId: String, like: Bool, uid: Int) async throws -> Bool {
+    /// 向网易云同步单曲红心（like = true 添加，false 取消）：
+    /// 优先直接操作「我喜欢的音乐」歌单 `/api/playlist/tracks` 保证实时落盘，再同步 `/api/radio/like` 红心状态
+    func setSongFavorite(songId: String, like: Bool, uid: Int, likedPlaylistId: String? = nil) async throws -> Bool {
         let cookie = savedCookie()
         guard Self.hasMusicU(cookie), uid > 0 else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录网易云账号"])
@@ -859,14 +899,53 @@ actor NativeNeteaseService {
         guard !sid.isEmpty, sid.allSatisfy(\.isNumber) else {
             throw NSError(domain: "GlowMusic", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的网易云歌曲 ID"])
         }
+
+        // 确保拿到「我喜欢的音乐」歌单 ID
+        var resolvedPid = (likedPlaylistId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedPid.isEmpty {
+            resolvedPid = (try? await fetchUserPlaylists(uid: uid).likedPlaylistId) ?? ""
+        }
+
         let csrf = Self.extractCsrfToken(from: cookie)
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
-        var urlStr = "https://music.163.com/api/radio/like?alg=itembased&trackId=\(sid)&like=\(like ? "true" : "false")&time=25&timestamp=\(ts)"
-        if !csrf.isEmpty {
-            urlStr += "&csrf_token=\(csrf)"
+        var playlistOpSucceeded = false
+        var lastErrorMsg: String?
+
+        // 1) 首选 /api/playlist/tracks 直接写入或移除「我喜欢的音乐」歌单（实时生效，无延迟）
+        if !resolvedPid.isEmpty {
+            var plUrl = "https://music.163.com/api/playlist/tracks?timestamp=\(ts)"
+            if !csrf.isEmpty { plUrl += "&csrf_token=\(csrf)" }
+            if let plJson = try? await fetchJSON(
+                plUrl,
+                method: "POST",
+                form: [
+                    ("op", like ? "add" : "del"),
+                    ("pid", resolvedPid),
+                    ("trackIds", "[\(sid)]"),
+                    ("tracks", "[\(sid)]"),
+                ],
+                cookie: cookie,
+                timeout: 10
+            ) {
+                let code = (plJson["code"] as? Int) ?? 0
+                if code == 301 || code == 401 {
+                    throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "网易云登录态失效，请重新登录"])
+                }
+                // 200 表示成功；502 在 add 时表示“歌曲已存在歌单内”
+                if code == 200 || (like && code == 502) {
+                    playlistOpSucceeded = true
+                } else {
+                    lastErrorMsg = (plJson["message"] as? String) ?? (plJson["msg"] as? String) ?? "歌单写入失败 (code \(code))"
+                }
+            }
         }
-        let json = try await fetchJSON(
-            urlStr,
+
+        // 2) 同步调用 /api/radio/like
+        var radioUrl = "https://music.163.com/api/radio/like?alg=itembased&trackId=\(sid)&like=\(like ? "true" : "false")&time=25&timestamp=\(ts)"
+        if !csrf.isEmpty { radioUrl += "&csrf_token=\(csrf)" }
+        var radioSucceeded = false
+        if let json = try? await fetchJSON(
+            radioUrl,
             method: "POST",
             form: [
                 ("trackId", sid),
@@ -876,19 +955,29 @@ actor NativeNeteaseService {
             ],
             cookie: cookie,
             timeout: 10
-        )
-        let code = (json["code"] as? Int) ?? 0
-        if code == 301 || code == 401 {
-            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "网易云登录态失效，请重新登录"])
+        ) {
+            let code = (json["code"] as? Int) ?? 0
+            if code == 301 || code == 401 {
+                throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "网易云登录态失效，请重新登录"])
+            }
+            if code == 200 {
+                radioSucceeded = true
+            } else if lastErrorMsg == nil {
+                lastErrorMsg = (json["message"] as? String) ?? (json["msg"] as? String) ?? "网易云同步喜欢失败 (code \(code))"
+            }
         }
-        if code != 200 {
-            let msg = (json["message"] as? String) ?? (json["msg"] as? String) ?? "网易云同步喜欢失败 (code \(code))"
-            throw NSError(domain: "GlowMusic", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+
+        guard playlistOpSucceeded || radioSucceeded else {
+            throw NSError(domain: "GlowMusic", code: 500, userInfo: [NSLocalizedDescriptionKey: lastErrorMsg ?? "网易云同步喜欢未生效"])
         }
-        // 回查喜欢列表确认远端生效
-        if let ids = try? await fetchUserLikedSongIds(uid: uid) {
-            let present = ids.contains(sid)
-            return present == like
+
+        // 3) 通过实时歌单 detail 回查确认（若未落盘则明确报错，避免伪造本地数量）
+        if !resolvedPid.isEmpty, let liveIds = try? await fetchLikedPlaylistTrackIds(playlistId: resolvedPid) {
+            let present = liveIds.contains(sid)
+            if present != like {
+                throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "网易云接口未落盘，请重新扫码登录网易云后再试"])
+            }
+            return true
         }
         return true
     }

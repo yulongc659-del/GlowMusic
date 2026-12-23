@@ -195,6 +195,9 @@ final class PlayerStore {
         loadPersistedPreferences()
         wireAudioCallbacks()
         wireStageCallbacks()
+        self.favoriteCoordinator.onSyncResultNotice = { [weak self] notice in
+            self?.showTransientBanner(notice)
+        }
 
         // 启动时自动停留在最近一次播放的歌曲（暂停状态，不自动出声，点播放即无缝起播）
         if let lastPlayed = library.recent.first {

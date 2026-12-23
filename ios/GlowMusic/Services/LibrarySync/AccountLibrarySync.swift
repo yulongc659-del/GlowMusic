@@ -397,6 +397,9 @@ final class FavoriteCoordinator {
     private let providers: [SyncPlatform: any FavoriteSyncProvider]
     private let defaults: UserDefaults
 
+    /// 异步同步完成后的回调，便于播放器即时展示「已同步」或真实错误提示
+    var onSyncResultNotice: (@MainActor (String) -> Void)?
+
     private var outbox: [String: FavoriteOutboxItem] = [:]
     private var inFlightTasks: [String: Task<Void, Never>] = [:]
     private var revisionCounter: UInt64 = 0
@@ -419,7 +422,7 @@ final class FavoriteCoordinator {
         self.maxRetries = maxRetries
         self.retryBaseDelayNs = retryBaseDelayNs
         self.providers = providers ?? [
-            .netease: LiveNeteaseFavoriteProvider(),
+            .netease: LiveNeteaseFavoriteProvider(mirrorStore: mirrorStore),
             .qq: LiveQqFavoriteProvider(mirrorStore: mirrorStore),
             .kugou: LiveKugouFavoriteProvider(mirrorStore: mirrorStore),
         ]
@@ -691,12 +694,16 @@ final class FavoriteCoordinator {
 
                 if succeeded {
                     self.lastErrorByOriginKey.removeValue(forKey: item.origin.strictKey)
-                    self.lastSyncNotice = item.desired
+                    let okMsg = item.desired
                         ? "已同步喜欢到\(platform.displayName)"
                         : "已从\(platform.displayName)取消喜欢"
+                    self.lastSyncNotice = okMsg
+                    self.onSyncResultNotice?(okMsg)
                 } else if let lastErrMsg {
                     self.lastErrorByOriginKey[item.origin.strictKey] = lastErrMsg
-                    self.lastSyncNotice = "\(platform.shortName)同步失败：\(lastErrMsg)"
+                    let failMsg = "\(platform.shortName)同步失败：\(lastErrMsg)"
+                    self.lastSyncNotice = failMsg
+                    self.onSyncResultNotice?(failMsg)
                 }
                 break
             }
@@ -712,10 +719,13 @@ private struct LiveNeteaseLibraryProvider: AccountLibraryProvider {
         guard let uid = Int(scope.accountKey), uid > 0 else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "无效的网易云 UID"])
         }
-        async let likedTask = NativeNeteaseService.shared.fetchUserLikedTracks(uid: uid, maxCount: 5000)
-        async let playlistsTask = NativeNeteaseService.shared.fetchUserPlaylists(uid: uid)
-
-        let (likedRes, plRes) = try await (likedTask, playlistsTask)
+        // 先取歌单列表拿到「我喜欢的音乐」真实 playlistId，再用该 ID 拉取实时无缓存曲目
+        let plRes = try await NativeNeteaseService.shared.fetchUserPlaylists(uid: uid)
+        let likedRes = try await NativeNeteaseService.shared.fetchUserLikedTracks(
+            uid: uid,
+            likedPlaylistId: plRes.likedPlaylistId,
+            maxCount: 5000
+        )
         var likedKeys = Set<String>()
         likedKeys.reserveCapacity(likedRes.orderedIds.count)
         for sid in likedRes.orderedIds {
@@ -798,12 +808,19 @@ private struct LiveKugouLibraryProvider: AccountLibraryProvider {
 }
 
 private struct LiveNeteaseFavoriteProvider: FavoriteSyncProvider {
+    let mirrorStore: LibraryMirrorStore
+
     func capabilities(in scope: AccountScope) async -> LibraryCapabilities {
         .full
     }
 
     func status(of origin: TrackOrigin, in scope: AccountScope) async throws -> RemoteFavoriteState {
         guard let uid = Int(scope.accountKey), uid > 0 else { return .unknown }
+        let cachedPid = await MainActor.run { mirrorStore.snapshot(for: .netease)?.likedContainerId }
+        if let pid = cachedPid, !pid.isEmpty,
+           let liveIds = try? await NativeNeteaseService.shared.fetchLikedPlaylistTrackIds(playlistId: pid) {
+            return liveIds.contains(origin.songID) ? .liked : .unliked
+        }
         let ids = try await NativeNeteaseService.shared.fetchUserLikedSongIds(uid: uid)
         return ids.contains(origin.songID) ? .liked : .unliked
     }
@@ -812,7 +829,13 @@ private struct LiveNeteaseFavoriteProvider: FavoriteSyncProvider {
         guard let uid = Int(scope.accountKey), uid > 0 else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "网易云未登录"])
         }
-        let ok = try await NativeNeteaseService.shared.setSongFavorite(songId: origin.songID, like: desired, uid: uid)
+        let cachedPid = await MainActor.run { mirrorStore.snapshot(for: .netease)?.likedContainerId }
+        let ok = try await NativeNeteaseService.shared.setSongFavorite(
+            songId: origin.songID,
+            like: desired,
+            uid: uid,
+            likedPlaylistId: cachedPid
+        )
         return ok ? .confirmed : .accepted
     }
 }
@@ -851,22 +874,25 @@ private struct LiveKugouFavoriteProvider: FavoriteSyncProvider {
     }
 
     func setFavorite(_ desired: Bool, track: TrackItem, origin: TrackOrigin, in scope: AccountScope) async throws -> FavoriteWriteReceipt {
-        let (listId, cachedFileId) = await MainActor.run { () -> (Int, String?) in
+        let (cachedListId, cachedFileId) = await MainActor.run { () -> (Int?, String?) in
             let snap = mirrorStore.snapshot(for: .kugou)
             let fid = snap?.kugouFileIdByHash[origin.songID.lowercased()]
-            return (snap?.likedDirId ?? 2, fid)
+            return (snap?.likedDirId, fid)
         }
+        var resolvedListId = cachedListId ?? 0
         var resolvedFileId = cachedFileId ?? track.kugouFileId
-        if !desired && (resolvedFileId == nil || resolvedFileId?.isEmpty == true) {
-            // 若缺少 fileid，先快速回查一次酷狗「我喜欢」补齐 fileid 再执行删除
+        if resolvedListId <= 0 || (!desired && (resolvedFileId == nil || resolvedFileId?.isEmpty == true)) {
             if let payload = try? await NativeKugouService.shared.fetchUserLibraryOverview() {
-                resolvedFileId = payload.likedTracks.first(where: { $0.resolvedOrigin.songID.lowercased() == origin.songID.lowercased() })?.kugouFileId
+                if resolvedListId <= 0 { resolvedListId = payload.likedListId }
+                if !desired && (resolvedFileId == nil || resolvedFileId?.isEmpty == true) {
+                    resolvedFileId = payload.likedTracks.first(where: { $0.resolvedOrigin.songID.lowercased() == origin.songID.lowercased() })?.kugouFileId
+                }
             }
         }
         let ok = try await NativeKugouService.shared.setSongFavorite(
             track: track,
             like: desired,
-            likedListId: listId,
+            likedListId: resolvedListId > 0 ? resolvedListId : 2,
             likedFileIdHint: resolvedFileId
         )
         return ok ? .confirmed : .accepted

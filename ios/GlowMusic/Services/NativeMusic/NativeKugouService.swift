@@ -60,8 +60,64 @@ actor NativeKugouService {
         if let sess = loadSession(), !sess.dfid.isEmpty, sess.dfid != "-" {
             return sess.dfid
         }
-        if let existing = UserDefaults.standard.string(forKey: Self.dfidDefaultsKey), !existing.isEmpty {
+        if let existing = UserDefaults.standard.string(forKey: Self.dfidDefaultsKey),
+           !existing.isEmpty, existing != "-" {
             return existing
+        }
+        return "-"
+    }
+
+    /// 酷狗云歌单网关（cloudlist / pubsongs）强制校验真实设备 dfid；若本地尚未注册 dfid，自动向 r_register_dev 申请并持久化
+    private func ensureDeviceDfid() async -> String {
+        let current = deviceDfid()
+        if !current.isEmpty && current != "-" {
+            return current
+        }
+        let ts = Int64(Date().timeIntervalSince1970)
+        let mid = deviceMid()
+        let bodyDict: [String: Any] = [
+            "mid": mid,
+            "uuid": "",
+            "appid": "\(Self.liteAppid)",
+            "userid": loadSession()?.userid ?? "0",
+        ]
+        guard let rawBody = try? JSONSerialization.data(withJSONObject: bodyDict) else {
+            return "-"
+        }
+        let b64Body = rawBody.base64EncodedString()
+        var params: [String: String] = [
+            "mid": mid,
+            "uuid": "",
+            "appid": "1014",
+            "p.token": "",
+            "platid": "4",
+            "clientver": "0",
+            "clienttime": "\(ts)",
+            "userid": loadSession()?.userid ?? "0",
+            "dfid": "-",
+        ]
+        params["signature"] = Self.signatureWeb(params, body: b64Body)
+        guard let url = Self.buildURL("https://userservice.kugou.com/risk/v1/r_register_dev", params: params) else {
+            return "-"
+        }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.httpMethod = "POST"
+        req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data(b64Body.utf8)
+
+        if let (data, resp) = try? await session.data(for: req),
+           (resp as? HTTPURLResponse)?.statusCode == 200,
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let d = json["data"] as? [String: Any],
+           let newDfid = (d["dfid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !newDfid.isEmpty, newDfid != "-" {
+            UserDefaults.standard.set(newDfid, forKey: Self.dfidDefaultsKey)
+            if var sess = loadSession() {
+                sess.dfid = newDfid
+                persistSession(sess)
+            }
+            return newDfid
         }
         return "-"
     }
@@ -790,7 +846,7 @@ actor NativeKugouService {
         }
         let ts = Int64(Date().timeIntervalSince1970)
         let mid = deviceMid()
-        let dfid = deviceDfid()
+        let dfid = await ensureDeviceDfid()
         let bodyDict: [String: Any] = [
             "userid": Int64(sess.userid) ?? 0,
             "token": sess.token,
@@ -807,7 +863,7 @@ actor NativeKugouService {
             "mid": mid,
             "uuid": "-",
             "appid": "\(Self.liteAppid)",
-            "clientver": "\(Self.liteClientver)",
+            "clientver": "11430",
             "clienttime": "\(ts)",
             "userid": sess.userid,
             "token": sess.token,
@@ -897,7 +953,7 @@ actor NativeKugouService {
         )
     }
 
-    /// 分页读取酷狗用户歌单全量曲目（三通道容灾：POST v4/get_list_all_file -> pubsongs v2 -> v3/get_list_all_file）
+    /// 分页读取酷狗用户歌单全量曲目（先确保合法 dfid，再三通道自动容灾：pubsongs v2 -> POST v4/get_list_all_file -> GET v4）
     func fetchUserPlaylistTracks(
         globalCollectionId: String,
         listId: Int,
@@ -906,33 +962,35 @@ actor NativeKugouService {
         guard let sess = loadSession() else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录酷狗概念版账号"])
         }
+        let dfid = await ensureDeviceDfid()
 
-        // 通道 1：优先走 cloudlist POST /v4/get_list_all_file（私有「我喜欢」最稳且附带 fileid）
-        if listId > 0 {
-            if let v4Tracks = await fetchUserPlaylistViaCloudlistV4(sess: sess, listId: listId, maxTracks: maxTracks) {
-                return v4Tracks
-            }
-        }
-
-        // 通道 2：走 pubsongs/v2/get_other_list_file_nofilt（使用 global_collection_id + begin_idx）
+        // 通道 1：优先走 pubsongs/v2/get_other_list_file_nofilt（KuGouMusicApi 实测最稳全量歌单曲目接口）
         if !globalCollectionId.isEmpty {
-            if let pubTracks = await fetchUserPlaylistViaPubsongs(sess: sess, globalCollectionId: globalCollectionId, maxTracks: maxTracks) {
+            if let pubTracks = await fetchUserPlaylistViaPubsongs(sess: sess, dfid: dfid, globalCollectionId: globalCollectionId, maxTracks: maxTracks) {
                 return pubTracks
             }
         }
 
-        // 通道 3：兜底 cloudlist GET /v4/get_list_all_file（兼容部分旧版服务端参数）
+        // 通道 2：走 cloudlist POST /v4/get_list_all_file（含 fileid）
         if listId > 0 {
-            if let legacyTracks = await fetchUserPlaylistViaCloudlistLegacyGet(sess: sess, listId: listId, maxTracks: maxTracks) {
+            if let v4Tracks = await fetchUserPlaylistViaCloudlistV4(sess: sess, dfid: dfid, listId: listId, maxTracks: maxTracks) {
+                return v4Tracks
+            }
+        }
+
+        // 通道 3：兜底 cloudlist GET /v4/get_list_all_file
+        if listId > 0 {
+            if let legacyTracks = await fetchUserPlaylistViaCloudlistLegacyGet(sess: sess, dfid: dfid, listId: listId, maxTracks: maxTracks) {
                 return legacyTracks
             }
         }
 
-        throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "读取酷狗歌单曲目失败，请检查酷狗概念版登录态或重新扫码"])
+        throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "读取酷狗歌单曲目失败，请重新扫码酷狗概念版后再试"])
     }
 
     private func fetchUserPlaylistViaCloudlistV4(
         sess: StoredSession,
+        dfid: String,
         listId: Int,
         maxTracks: Int
     ) async -> [TrackItem]? {
@@ -944,7 +1002,6 @@ actor NativeKugouService {
         while all.count < maxTracks {
             let ts = Int64(Date().timeIntervalSince1970)
             let mid = deviceMid()
-            let dfid = deviceDfid()
             let bodyDict: [String: Any] = [
                 "userid": Int64(sess.userid) ?? 0,
                 "token": sess.token,
@@ -997,6 +1054,7 @@ actor NativeKugouService {
 
     private func fetchUserPlaylistViaPubsongs(
         sess: StoredSession,
+        dfid: String,
         globalCollectionId: String,
         maxTracks: Int
     ) async -> [TrackItem]? {
@@ -1008,7 +1066,6 @@ actor NativeKugouService {
         while all.count < maxTracks {
             let ts = Int64(Date().timeIntervalSince1970)
             let mid = deviceMid()
-            let dfid = deviceDfid()
             var params: [String: String] = [
                 "dfid": dfid,
                 "mid": mid,
@@ -1030,7 +1087,7 @@ actor NativeKugouService {
             guard let url = Self.buildURL("https://gateway.kugou.com/pubsongs/v2/get_other_list_file_nofilt", params: params) else { break }
 
             var pageJson: [String: Any]?
-            for router in ["", "pubsongs.kugou.com"] {
+            for router in ["cloudlist.service.kugou.com", "", "pubsongs.kugou.com"] {
                 var req = URLRequest(url: url, timeoutInterval: 10)
                 Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
                 if !router.isEmpty {
@@ -1039,7 +1096,7 @@ actor NativeKugouService {
                 if let (data, resp) = try? await session.data(for: req),
                    (resp as? HTTPURLResponse)?.statusCode == 200,
                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   ((json["status"] as? Int) ?? 0) == 1 || json["data"] != nil {
+                   ((json["status"] as? Int) ?? 0) == 1 {
                     pageJson = json
                     break
                 }
@@ -1059,6 +1116,7 @@ actor NativeKugouService {
 
     private func fetchUserPlaylistViaCloudlistLegacyGet(
         sess: StoredSession,
+        dfid: String,
         listId: Int,
         maxTracks: Int
     ) async -> [TrackItem]? {
@@ -1070,7 +1128,6 @@ actor NativeKugouService {
         while all.count < maxTracks {
             let ts = Int64(Date().timeIntervalSince1970)
             let mid = deviceMid()
-            let dfid = deviceDfid()
             var params: [String: String] = [
                 "dfid": dfid,
                 "mid": mid,
@@ -1109,7 +1166,7 @@ actor NativeKugouService {
         return gotValidResponse ? all : nil
     }
 
-    /// 同步单曲红心到酷狗概念版「我喜欢」歌单（添加 / 删除）
+    /// 同步单曲红心到酷狗概念版「我喜欢」歌单（自动注册真实 dfid + 适配真实 listid）
     func setSongFavorite(track: TrackItem, like: Bool, likedListId: Int = 2, likedFileIdHint: String? = nil) async throws -> Bool {
         guard let sess = loadSession() else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录酷狗概念版账号"])
@@ -1120,13 +1177,13 @@ actor NativeKugouService {
         }
         let ts = Int64(Date().timeIntervalSince1970)
         let mid = deviceMid()
-        let dfid = deviceDfid()
+        let dfid = await ensureDeviceDfid()
         var params: [String: String] = [
             "dfid": dfid,
             "mid": mid,
             "uuid": "-",
             "appid": "\(Self.liteAppid)",
-            "clientver": "\(Self.liteClientver)",
+            "clientver": "11430",
             "clienttime": "\(ts)",
             "userid": sess.userid,
             "token": sess.token,
@@ -1201,7 +1258,43 @@ actor NativeKugouService {
         if errCode == 20018 || errCode == 20001 || errCode == 401 {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版登录态失效，请重新扫码"])
         }
-        let msg = (json["error"] as? String) ?? "酷狗概念版同步喜欢失败 (code \(errCode))"
+
+        // 若 v4/add_song 返回失败，自动兜底尝试 v2/add_song（data 数组格式，兼容旧版概念版网关）
+        if like {
+            let filename = "\(track.artist) - \(track.title)"
+            let albumId = Int64(track.kugouAlbumId ?? track.albumId ?? "0") ?? 0
+            let mixSongId = Int64(track.kugouAlbumAudioId ?? "0") ?? 0
+            let v2Body: [String: Any] = [
+                "userid": Int64(sess.userid) ?? 0,
+                "token": sess.token,
+                "listid": likedListId,
+                "list_ver": 0,
+                "type": 0,
+                "data": [[filename, hash, albumId, mixSongId]],
+            ]
+            if let v2Data = try? JSONSerialization.data(withJSONObject: v2Body),
+               let v2Str = String(data: v2Data, encoding: .utf8) {
+                var v2Params = params
+                v2Params.removeValue(forKey: "signature")
+                v2Params["signature"] = Self.signatureAndroid(v2Params, body: v2Str)
+                if let v2Url = Self.buildURL("https://gateway.kugou.com/v2/add_song", params: v2Params) {
+                    var v2Req = URLRequest(url: v2Url, timeoutInterval: 10)
+                    v2Req.httpMethod = "POST"
+                    Self.applyAndroidHeaders(&v2Req, dfid: dfid, mid: mid, ts: ts)
+                    v2Req.setValue("cloudlist.service.kugou.com", forHTTPHeaderField: "x-router")
+                    v2Req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    v2Req.httpBody = v2Data
+                    if let (d2, r2) = try? await session.data(for: v2Req),
+                       (r2 as? HTTPURLResponse)?.statusCode == 200,
+                       let j2 = try? JSONSerialization.jsonObject(with: d2) as? [String: Any],
+                       ((j2["status"] as? Int) ?? 0) == 1 && ((j2["error_code"] as? Int) ?? 0) == 0 {
+                        return true
+                    }
+                }
+            }
+        }
+
+        let msg = (json["error"] as? String) ?? "酷狗概念版同步喜欢失败 (status \(status), code \(errCode))"
         throw NSError(domain: "GlowMusic", code: errCode, userInfo: [NSLocalizedDescriptionKey: msg])
     }
 
