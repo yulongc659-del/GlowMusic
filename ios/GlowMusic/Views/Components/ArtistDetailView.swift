@@ -14,7 +14,8 @@ struct ArtistDetailView: View {
     @State private var profile: ArtistProfile?
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
-    @State private var themeColor: Color = Color(red: 0.24, green: 0.16, blue: 0.12)
+    @State private var themeColor: Color = Color(red: 0.34, green: 0.22, blue: 0.14)
+    @State private var hasInitializedTheme: Bool = false
     @State private var showBioSheet: Bool = false
     @State private var showAllTopSongs: Bool = false
     @State private var isArtistStarred: Bool = false
@@ -42,20 +43,22 @@ struct ArtistDetailView: View {
 
     var body: some View {
         ZStack {
-            // 动态提取的沉浸深色主题底色
+            // 温润连贯的动态主色背景（与原版一致：保持饱满温暖的主题色，不发黑死暗）
             LinearGradient(
-                colors: [
-                    themeColor.opacity(0.95),
-                    themeColor.opacity(0.86),
-                    Color.black.opacity(0.92),
+                stops: [
+                    .init(color: themeColor, location: 0.0),
+                    .init(color: themeColor.opacity(0.92), location: 0.55),
+                    .init(color: themeColor.opacity(0.76), location: 0.85),
+                    .init(color: Color.black.opacity(0.86), location: 1.0),
                 ],
                 startPoint: .top,
                 endPoint: .bottom
             )
+            .background(themeColor)
             .ignoresSafeArea()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 26) {
+                VStack(alignment: .leading, spacing: 28) {
                     heroHeader
 
                     if isLoading && activeProfile == nil {
@@ -126,57 +129,58 @@ struct ArtistDetailView: View {
                 )
             }
         }
+        .onAppear {
+            if !hasInitializedTheme, let palColor = player.albumPalette.colors.first {
+                themeColor = palColor
+                hasInitializedTheme = true
+            }
+        }
         .task(id: "\(backend)|\(artistId)|\(artistName)") {
             isArtistStarred = UserDefaults.standard.bool(forKey: favoriteArtistStorageKey)
             await loadProfile(force: false)
         }
     }
 
-    // MARK: - 顶部全出血人物头图 + 艺人名 + i / 播放 / ☆ 三联圆钮
+    // MARK: - 顶部全出血人物头图（带真实底部透明羽化遮罩，无缝消融融入主题色底）
 
     private var heroHeader: some View {
-        let heroHeight: CGFloat = isRegularWidth ? 440 : 410
+        let heroHeight: CGFloat = isRegularWidth ? 500 : 486
         return ZStack(alignment: .bottom) {
-            // 头图铺满顶部区域
-            GeometryReader { geo in
-                let minY = geo.frame(in: .named("scroll")).minY
-                let stretch = max(0, minY)
-                ArtworkImageView(
-                    urlString: displayArtworkUrl,
-                    cornerRadius: 0,
-                    bridgeBaseURL: player.bridgeBaseURL,
-                    maxPixelSize: 900
-                )
-                .frame(width: geo.size.width, height: heroHeight + stretch)
-                .clipped()
-                .offset(y: -stretch)
-            }
-            .frame(height: heroHeight)
-
-            // 底部柔和羽化融入主色底，避免生硬切线
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: themeColor.opacity(0.18), location: 0.45),
-                    .init(color: themeColor.opacity(0.78), location: 0.78),
-                    .init(color: themeColor.opacity(0.98), location: 1.0),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
+            // 人物头图本身使用垂直 alpha 羽化遮罩，底部完全透明消融到下层 themeColor，彻底消除硬切边线
+            ArtworkImageView(
+                urlString: displayArtworkUrl,
+                cornerRadius: 0,
+                bridgeBaseURL: player.bridgeBaseURL,
+                maxPixelSize: 900
             )
+            .frame(maxWidth: .infinity)
             .frame(height: heroHeight)
+            .clipped()
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0.0),
+                        .init(color: .black, location: 0.50),
+                        .init(color: .black.opacity(0.75), location: 0.66),
+                        .init(color: .black.opacity(0.28), location: 0.82),
+                        .init(color: .clear, location: 0.96),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
             .allowsHitTesting(false)
 
-            // 艺人名与三联圆钮
-            VStack(spacing: 16) {
+            // 艺人名与三联圆钮舒展居于羽化柔雾区下方
+            VStack(spacing: 18) {
                 Text(displayName)
-                    .font(.system(size: isRegularWidth ? 42 : 34, weight: .bold))
+                    .font(.system(size: isRegularWidth ? 42 : 35, weight: .bold))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
-                    .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
+                    .shadow(color: .black.opacity(0.28), radius: 12, y: 3)
                     .padding(.horizontal, 24)
 
-                HStack(spacing: 22) {
+                HStack(spacing: 24) {
                     // 简介按钮 i
                     Button {
                         showBioSheet = true
@@ -185,7 +189,7 @@ struct ArtistDetailView: View {
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 46, height: 46)
-                            .background(Circle().fill(Color.white.opacity(0.18)))
+                            .background(Circle().fill(Color.white.opacity(0.16)))
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.clear.interactive(), in: .circle)
@@ -205,7 +209,7 @@ struct ArtistDetailView: View {
                             .offset(x: 2)
                             .frame(width: 66, height: 66)
                             .background(Circle().fill(Color.white))
-                            .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+                            .shadow(color: .black.opacity(0.24), radius: 14, y: 6)
                     }
                     .buttonStyle(AppleMusicPressScaleStyle())
                     .disabled(activeProfile?.topSongs.isEmpty ?? true)
@@ -221,14 +225,14 @@ struct ArtistDetailView: View {
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(isArtistStarred ? Color.yellow : .white)
                             .frame(width: 46, height: 46)
-                            .background(Circle().fill(Color.white.opacity(0.18)))
+                            .background(Circle().fill(Color.white.opacity(0.16)))
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.clear.interactive(), in: .circle)
                     .accessibilityLabel(isArtistStarred ? "取消收藏艺人" : "收藏艺人")
                 }
             }
-            .padding(.bottom, 16)
+            .padding(.bottom, 6)
         }
     }
 
@@ -328,6 +332,17 @@ struct ArtistDetailView: View {
         }
     }
 
+    private func cleanTrackSubtitle(_ track: TrackItem) -> String {
+        let raw = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isNoisyPromo = raw.isEmpty
+            || raw.contains("勋章")
+            || raw.contains("上线")
+            || raw.contains("主题曲")
+            || raw.contains("国语版")
+            || raw.contains("叫一个")
+        return isNoisyPromo ? track.artist : raw
+    }
+
     private func artistSongRow(track: TrackItem, allTracks: [TrackItem]) -> some View {
         let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey
         let liked = player.isTrackFavorite(track)
@@ -343,16 +358,16 @@ struct ArtistDetailView: View {
                         bridgeBaseURL: player.bridgeBaseURL,
                         maxPixelSize: 200
                     )
-                    .frame(width: 50, height: 50)
+                    .frame(width: 48, height: 48)
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(track.title)
                             .font(.body.weight(isCurrent ? .semibold : .medium))
                             .foregroundStyle(isCurrent ? Color.accentColor : .white)
                             .lineLimit(1)
-                        Text(track.album.isEmpty ? track.artist : track.album)
+                        Text(cleanTrackSubtitle(track))
                             .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.62))
+                            .foregroundStyle(.white.opacity(0.64))
                             .lineLimit(1)
                     }
                     Spacer()
@@ -383,7 +398,7 @@ struct ArtistDetailView: View {
             }
         }
         .padding(.horizontal, horizontalPad)
-        .padding(.vertical, 8)
+        .padding(.vertical, 9)
     }
 
     // MARK: - 代表专辑（图 3）
@@ -582,26 +597,27 @@ struct ArtistBioSheetView: View {
                             bridgeBaseURL: player.bridgeBaseURL,
                             maxPixelSize: 900
                         )
-                        .frame(height: 360)
+                        .frame(height: 380)
                         .frame(maxWidth: .infinity)
                         .clipped()
-
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0.0),
-                                .init(color: themeColor.opacity(0.65), location: 0.72),
-                                .init(color: themeColor.opacity(0.98), location: 1.0),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: .black, location: 0.52),
+                                    .init(color: .black.opacity(0.65), location: 0.72),
+                                    .init(color: .clear, location: 0.96),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
                         )
-                        .frame(height: 360)
 
                         Text(profile.name)
                             .font(.system(size: 32, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 22)
-                            .padding(.bottom, 12)
+                            .padding(.bottom, 10)
                     }
 
                     // 元信息栏（来自 / 出生日期 / 类型）

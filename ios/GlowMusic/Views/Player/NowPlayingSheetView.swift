@@ -16,6 +16,7 @@ struct NowPlayingSheetView: View {
     @State private var isScrubbing: Bool = false
     @State private var showQueueSheet: Bool = false
     @State private var showManualGlowSheet: Bool = false
+    @State private var showTrackJumpPopover: Bool = false
     @State private var bottomControlsHeight: CGFloat = 290
     @State private var lyricOverlayHeight: CGFloat = 60
     @State private var currentRouteName: String = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
@@ -256,6 +257,50 @@ struct NowPlayingSheetView: View {
                                         .zIndex(20)
                                 }
                                 .frame(width: screenW, height: screenH)
+                            }
+
+                            // 原版同款独立液态玻璃浮层：点击歌名/艺人时原文字纹丝不动，凭空弹出「前往艺人 / 前往专辑」浮层
+                            if showTrackJumpPopover, let track = player.currentTrack {
+                                let hasAlbum = !track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                let popW: CGFloat = 246
+                                let popH: CGFloat = hasAlbum ? 126 : 64
+                                let anchorLeft: CGFloat = splitLandscape
+                                    ? min(68.0, max(36.0, screenW * 0.052))
+                                    : (player.showLyrics ? (compactArtLeft + compactArtSide + 14) : portraitSidePad)
+                                let clampedX = min(max(16, anchorLeft), screenW - popW - 16)
+                                let anchorY: CGFloat = {
+                                    if splitLandscape {
+                                        return min(screenH - popH - 36, max(safeTop + 80, screenH * 0.56))
+                                    }
+                                    if player.showLyrics {
+                                        return compactHeaderInsetBottom + 8
+                                    }
+                                    // 封面模式：优先弹在歌名正下方，若靠底则自动翻到歌名正上方
+                                    let belowY = expandedMetaY + expandedMetaH + 10
+                                    if belowY + popH < screenH - safeBottom - 20 {
+                                        return belowY
+                                    }
+                                    return max(safeTop + 44, expandedMetaY - popH - 10)
+                                }()
+
+                                ZStack(alignment: .topLeading) {
+                                    Color.black.opacity(0.001)
+                                        .ignoresSafeArea()
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                                showTrackJumpPopover = false
+                                            }
+                                            refreshAutoHideState()
+                                        }
+
+                                    trackJumpPopoverCard(track: track)
+                                        .frame(width: popW)
+                                        .offset(x: clampedX, y: anchorY)
+                                        .transition(.opacity.combined(with: .scale(scale: 0.86, anchor: .topLeading)))
+                                }
+                                .frame(width: screenW, height: screenH)
+                                .zIndex(40)
                             }
 
                             // 临时轻提示胶囊
@@ -761,14 +806,14 @@ struct NowPlayingSheetView: View {
 
         Section {
             Button {
-                player.navigateToArtist(from: track)
+                jumpToArtistAndDismiss(track, fromSystemMenu: true)
             } label: {
                 Label("前往艺人 · \(player.displayArtist(for: track))", systemImage: "music.mic")
             }
 
             if !track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button {
-                    player.navigateToAlbum(from: track)
+                    jumpToAlbumAndDismiss(track, fromSystemMenu: true)
                 } label: {
                     Label("前往专辑 · \(track.album)", systemImage: "square.stack")
                 }
@@ -784,35 +829,48 @@ struct NowPlayingSheetView: View {
         }
     }
 
-    /// 原版同款：点击歌名 / 艺人弹出液态玻璃菜单「前往艺人 / 前往专辑」（对应图 1）
+    /// 立刻把目标艺人页加入预取队列并平滑收起播放页，收起瞬间无缝推入艺人页
+    private func jumpToArtistAndDismiss(_ track: TrackItem, fromSystemMenu: Bool = false) {
+        showTrackJumpPopover = false
+        player.navigateToArtist(from: track)
+        if fromSystemMenu {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(90))
+                dismissWithFluidAnimation()
+            }
+        } else {
+            dismissWithFluidAnimation()
+        }
+    }
+
+    /// 立刻把目标专辑页加入预取队列并平滑收起播放页，收起瞬间无缝推入专辑页
+    private func jumpToAlbumAndDismiss(_ track: TrackItem, fromSystemMenu: Bool = false) {
+        showTrackJumpPopover = false
+        player.navigateToAlbum(from: track)
+        if fromSystemMenu {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(90))
+                dismissWithFluidAnimation()
+            }
+        } else {
+            dismissWithFluidAnimation()
+        }
+    }
+
+    /// 原版同款：点击歌名 / 艺人时原文字保持原地不动，凭空在下方弹出液态玻璃浮层（对照录屏 2）
     private func trackTitleArtistMenu(track: TrackItem, artistFontSize: CGFloat) -> some View {
         let titleText = player.displayTitle(for: track)
         let artistText = player.displayArtist(for: track)
-        let albumText = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return Menu {
-            Button {
-                player.navigateToArtist(from: track)
-            } label: {
-                Label {
-                    Text("前往艺人")
-                    Text(artistText)
-                } icon: {
-                    Image(systemName: "music.mic")
-                }
+        return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                showTrackJumpPopover.toggle()
             }
-
-            if !albumText.isEmpty {
-                Button {
-                    player.navigateToAlbum(from: track)
-                } label: {
-                    Label {
-                        Text("前往专辑")
-                        Text(albumText)
-                    } icon: {
-                        Image(systemName: "square.stack")
-                    }
-                }
+            if showTrackJumpPopover {
+                revealControlsAndPauseAutoHide()
+            } else {
+                refreshAutoHideState()
             }
         } label: {
             VStack(alignment: .leading, spacing: 2) {
@@ -828,6 +886,80 @@ struct NowPlayingSheetView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    /// 凭空弹出的独立液态玻璃卡片（含副标题艺人名 / 专辑名）
+    private func trackJumpPopoverCard(track: TrackItem) -> some View {
+        let artistText = player.displayArtist(for: track)
+        let albumText = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(spacing: 0) {
+            Button {
+                jumpToArtistAndDismiss(track)
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "music.mic")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("前往艺人")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(.white)
+                        Text(artistText)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !albumText.isEmpty {
+                Divider()
+                    .overlay(Color.white.opacity(0.14))
+                    .padding(.leading, 56)
+
+                Button {
+                    jumpToAlbumAndDismiss(track)
+                } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName: "square.stack")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("前往专辑")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(.white)
+                            Text(albumText)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.white.opacity(0.62))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(Color.black.opacity(0.26))
+        )
+        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(0.32), radius: 22, y: 12)
     }
 
     private func headerAccessoryButtons(track: TrackItem) -> some View {

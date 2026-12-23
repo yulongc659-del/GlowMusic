@@ -712,7 +712,7 @@ private struct LiveNeteaseLibraryProvider: AccountLibraryProvider {
         guard let uid = Int(scope.accountKey), uid > 0 else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "无效的网易云 UID"])
         }
-        async let likedTask = NativeNeteaseService.shared.fetchUserLikedTracks(uid: uid, maxCount: 300)
+        async let likedTask = NativeNeteaseService.shared.fetchUserLikedTracks(uid: uid, maxCount: 5000)
         async let playlistsTask = NativeNeteaseService.shared.fetchUserPlaylists(uid: uid)
 
         let (likedRes, plRes) = try await (likedTask, playlistsTask)

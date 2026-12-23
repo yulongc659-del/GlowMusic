@@ -1092,6 +1092,26 @@ actor NativeQqService {
         var created: [CatalogCard] = []
         var collected: [CatalogCard] = []
 
+        // 0) 优先走 musicu GetUserDissList / PlaylistBaseRead（对 64 位微信 uin 和 QQ 号同样稳定可靠）
+        if let uinInt = Int64(fields.uin),
+           let muRes = try? await qqMusicu([
+               "req": [
+                   "module": "music.musicasset.PlaylistBaseRead",
+                   "method": "GetPlaylistBase",
+                   "param": ["uin": uinInt, "v_dirId": [201]],
+               ],
+           ], cookie: normCookie, timeout: 8) {
+            let mapData = (((muRes["req"] as? [String: Any])?["data"] as? [String: Any])?["map_playlist"] as? [String: Any])
+                ?? (((muRes["req"] as? [String: Any])?["data"] as? [String: Any])?["v_playlist"] as? [[String: Any]])?.first
+            if let entry = (mapData?["201"] as? [String: Any]) ?? mapData {
+                let tid = (entry["tid"] ?? entry["disstid"]).map { "\($0)" } ?? ""
+                if !tid.isEmpty && tid != "0" {
+                    likedDisstid = tid
+                    likedDirId = 201
+                }
+            }
+        }
+
         // 1) 通过 profile_homepage 获取系统「我喜欢」的 tid（dirid == 201）及自建歌单
         if let hpURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/rsc/fcgi-bin/fcg_get_profile_homepage.fcg", query: [
             ("g_tk", "\(gtk)"), ("uin", fields.uin), ("format", "json"),
@@ -1107,8 +1127,7 @@ actor NativeQqService {
                (resp as? HTTPURLResponse)?.statusCode == 200,
                let root = Self.decodeQQJSONObject(from: data),
                let d = root["data"] as? [String: Any] {
-                // 系统「我喜欢」常位于 mymusic 数组中 type == 1 / title 含我喜欢，或 mydiss.list 中 dirid == 201
-                if let mymusic = d["mymusic"] as? [[String: Any]] {
+                if likedDisstid.isEmpty, let mymusic = d["mymusic"] as? [[String: Any]] {
                     for entry in mymusic {
                         let idStr = entry["id"].map { "\($0)" } ?? ""
                         let title = NativeLyricsCrypto.decodeEntities((entry["title"] as? String) ?? "")
@@ -1126,7 +1145,7 @@ actor NativeQqService {
                         let pic = Self.upgradeHttps((item["picurl"] as? String) ?? "")
                         let sub = NativeLyricsCrypto.decodeEntities((item["subtitle"] as? String) ?? "")
                         if dirid == 201 {
-                            if !tid.isEmpty && tid != "0" { likedDisstid = tid }
+                            if likedDisstid.isEmpty && !tid.isEmpty && tid != "0" { likedDisstid = tid }
                             likedDirId = 201
                             continue
                         }
@@ -1142,8 +1161,8 @@ actor NativeQqService {
             }
         }
 
-        // 2) 兜底：通过 musicu ReadUserPlaylist / fcg_get_created_songlist 补齐自建歌单与系统「我喜欢」
-        if likedDisstid.isEmpty {
+        // 2) 兜底：通过 fcg_user_created_diss 补齐自建歌单与系统「我喜欢」
+        if likedDisstid.isEmpty || created.isEmpty {
             if let createdURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/rsc/fcgi-bin/fcg_user_created_diss", query: [
                 ("hostuin", fields.uin), ("sin", "0"), ("size", "60"),
                 ("g_tk", "\(gtk)"), ("format", "json"), ("inCharset", "utf8"),
@@ -1164,7 +1183,7 @@ actor NativeQqService {
                         let count = (item["song_cnt"] as? Int) ?? 0
                         let pic = Self.upgradeHttps((item["diss_cover"] as? String) ?? "")
                         if dirid == 201 || name == "我喜欢" {
-                            if !tid.isEmpty && tid != "0" { likedDisstid = tid }
+                            if likedDisstid.isEmpty && !tid.isEmpty && tid != "0" { likedDisstid = tid }
                             likedDirId = dirid > 0 ? dirid : 201
                             continue
                         }
@@ -1215,10 +1234,10 @@ actor NativeQqService {
             }
         }
 
-        // 4) 拉取「我喜欢」曲目列表（分页读取，保留原序与重复项）
+        // 4) 拉取「我喜欢」全量曲目列表（分页读取，保留原序与重复项，取消 300 首限制）
         var likedTracks: [TrackItem] = []
         if !likedDisstid.isEmpty, let tidInt = Int64(likedDisstid), tidInt > 0 {
-            likedTracks = try await fetchPlaylistTracksPaginated(disstid: tidInt, cookie: normCookie, maxTracks: 300)
+            likedTracks = try await fetchPlaylistTracksPaginated(disstid: tidInt, cookie: normCookie, maxTracks: 5000)
         }
 
         return QQUserLibraryPayload(

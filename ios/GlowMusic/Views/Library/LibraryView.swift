@@ -1,10 +1,17 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 资料库内部二级页面路由
+private enum LibraryHubRoute: Hashable {
+    case platformLikedHub
+    case platformPlaylistsHub
+}
+
 /// 资料库 Tab：
-/// - 保留 Glow Music 本地「喜爱歌曲 / 最近播放 / 最近添加」与桌面端 JSON 备份互通
-/// - 专属「平台我喜欢」栏：网易云音乐 / QQ 音乐 / 酷狗概念版三个喜欢列表完全分开展示并支持直连播放与同步刷新
-/// - 已登录平台的个人歌单（自建/收藏）按平台分组展示，点开直接播放
+/// - 顶部保持原版极简列表：喜爱歌曲 / 最近播放 / 平台我喜欢 / 平台歌单（不再在首页冗长展开）
+/// - 点进「平台我喜欢」分开展示 网易云 / QQ 音乐 / 酷狗 三个独立喜欢列表
+/// - 点进「平台歌单」按三平台分组展示各自的自建与收藏歌单
+/// - 下方直接展示清爽的「最近添加」封面网格
 struct LibraryView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
@@ -38,6 +45,17 @@ struct LibraryView: View {
         ]
     }
 
+    private var totalPlatformPlaylistsCount: Int {
+        SyncPlatform.allCases.reduce(0) { acc, p in
+            guard isLoggedIn(p), let snap = player.mirrorStore.snapshot(for: p) else { return acc }
+            return acc + snap.createdPlaylists.count + snap.collectedPlaylists.count
+        }
+    }
+
+    private var loggedInPlatformCount: Int {
+        SyncPlatform.allCases.filter { isLoggedIn($0) }.count
+    }
+
     var body: some View {
         NavigationStack(path: $navPath) {
             ScrollView {
@@ -56,7 +74,7 @@ struct LibraryView: View {
                         .padding(.horizontal, horizontalPad)
                     }
 
-                    // 1. 顶部快捷分组（Glow Music 本地资料库）
+                    // 顶部极简 4 项入口：喜爱歌曲 / 最近播放 / 平台我喜欢（收起）/ 平台歌单（收起）
                     VStack(spacing: 0) {
                         NavigationLink {
                             LibraryTrackListView(
@@ -95,6 +113,34 @@ struct LibraryView: View {
                             )
                         }
                         .buttonStyle(.plain)
+
+                        Divider().padding(.leading, 56)
+
+                        NavigationLink(value: LibraryHubRoute.platformLikedHub) {
+                            libraryQuickRow(
+                                icon: "heart.text.square.fill",
+                                iconColor: .accentColor,
+                                title: "平台我喜欢",
+                                subtitle: loggedInPlatformCount > 0 ? "网易云 · QQ 音乐 · 酷狗" : "点击登录同步各平台喜欢列表",
+                                trailingText: loggedInPlatformCount > 0 ? "\(loggedInPlatformCount)/3" : nil,
+                                isLoading: !player.mirrorStore.loadingPlatforms.isEmpty
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        Divider().padding(.leading, 56)
+
+                        NavigationLink(value: LibraryHubRoute.platformPlaylistsHub) {
+                            libraryQuickRow(
+                                icon: "music.note.list",
+                                iconColor: .accentColor,
+                                title: "平台歌单",
+                                subtitle: nil,
+                                trailingText: totalPlatformPlaylistsCount > 0 ? "\(totalPlatformPlaylistsCount)" : nil,
+                                isLoading: false
+                            )
+                        }
+                        .buttonStyle(.plain)
                     }
                     .background(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -102,18 +148,7 @@ struct LibraryView: View {
                     )
                     .padding(.horizontal, horizontalPad)
 
-                    // 2. 专属「平台我喜欢」分组栏（网易云 / QQ 音乐 / 酷狗概念版三个喜欢列表完全独立分开）
-                    platformLikedSection
-
-                    // 3. 按平台分组展示已登录平台的个人歌单（自建 + 收藏）
-                    ForEach(SyncPlatform.allCases) { platform in
-                        let playlists = allPlaylists(for: platform)
-                        if isLoggedIn(platform), !playlists.isEmpty {
-                            platformPlaylistsShelf(platform: platform, playlists: playlists)
-                        }
-                    }
-
-                    // 4. Glow Music 本地「最近添加」网格
+                    // 下方直接呈现原版清爽「最近添加」封面网格
                     VStack(alignment: .leading, spacing: 14) {
                         Text("最近添加")
                             .font(.title3.bold())
@@ -205,6 +240,14 @@ struct LibraryView: View {
                 .padding(.bottom, 130)
             }
             .navigationTitle("资料库")
+            .navigationDestination(for: LibraryHubRoute.self) { route in
+                switch route {
+                case .platformLikedHub:
+                    PlatformLikedHubView(showSettingsSheet: $showSettingsSheet)
+                case .platformPlaylistsHub:
+                    PlatformPlaylistsHubView(showSettingsSheet: $showSettingsSheet)
+                }
+            }
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogCardDestinationView(card: card)
             }
@@ -277,137 +320,6 @@ struct LibraryView: View {
         }
     }
 
-    // MARK: - 专属「平台我喜欢」分组栏（三平台完全独立分开）
-
-    private var platformLikedSection: some View {
-        let anyLoggedIn = SyncPlatform.allCases.contains { isLoggedIn($0) }
-        let anyLoading = !player.mirrorStore.loadingPlatforms.isEmpty
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("平台我喜欢")
-                    .font(.title3.bold())
-                Spacer()
-                if anyLoggedIn {
-                    Button {
-                        Task { await player.mirrorStore.refreshAllLoggedIn(force: true) }
-                    } label: {
-                        if anyLoading {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Label("刷新", systemImage: "arrow.clockwise")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, horizontalPad)
-
-            VStack(spacing: 0) {
-                ForEach(Array(SyncPlatform.allCases.enumerated()), id: \.element.id) { idx, platform in
-                    platformLikedRow(platform)
-                    if idx < SyncPlatform.allCases.count - 1 {
-                        Divider().padding(.leading, 56)
-                    }
-                }
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color(.secondarySystemGroupedBackground))
-            )
-            .padding(.horizontal, horizontalPad)
-        }
-    }
-
-    @ViewBuilder
-    private func platformLikedRow(_ platform: SyncPlatform) -> some View {
-        let loggedIn = isLoggedIn(platform)
-        let snap = player.mirrorStore.snapshot(for: platform)
-        let loading = player.mirrorStore.isLoading(platform)
-        let err = player.mirrorStore.errorMessage(for: platform)
-        let count = snap?.likedTracks.count ?? 0
-
-        if loggedIn {
-            NavigationLink(value: platform) {
-                libraryQuickRow(
-                    icon: platform.systemIcon,
-                    iconColor: platformAccentColor(platform),
-                    title: platform.likedListTitle,
-                    subtitle: err ?? accountNickname(for: platform),
-                    trailingText: count > 0 ? "\(count)" : (loading ? nil : "0"),
-                    isLoading: loading
-                )
-            }
-            .buttonStyle(.plain)
-        } else {
-            Button {
-                showSettingsSheet = true
-            } label: {
-                libraryQuickRow(
-                    icon: platform.systemIcon,
-                    iconColor: platformAccentColor(platform).opacity(0.55),
-                    title: platform.likedListTitle,
-                    subtitle: "未登录 · 点击前往扫码绑定",
-                    trailingText: "去登录",
-                    isLoading: false
-                )
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    // MARK: - 按平台分组展示个人歌单
-
-    private func platformPlaylistsShelf(platform: SyncPlatform, playlists: [CatalogCard]) -> some View {
-        let cardSide: CGFloat = isRegularWidth ? 164 : 138
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("\(platform.shortName) · 我的歌单")
-                    .font(.title3.bold())
-                Spacer()
-                Text("\(playlists.count) 个歌单")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, horizontalPad)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: isRegularWidth ? 18 : 14) {
-                    ForEach(playlists) { card in
-                        NavigationLink(value: card) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ArtworkImageView(
-                                    urlString: card.artworkUrl,
-                                    cornerRadius: 12,
-                                    bridgeBaseURL: player.bridgeBaseURL
-                                )
-                                .frame(width: cardSide, height: cardSide)
-
-                                Text(card.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(card.subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(width: cardSide, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .hoverEffect(.lift)
-                    }
-                }
-                .padding(.horizontal, horizontalPad)
-            }
-        }
-    }
-
-    // MARK: - Helpers
-
     private func consumePendingRouteIfActive(_ target: CatalogRouteTarget?) {
         guard isSelectedTab, let target else { return }
         player.pendingRouteTarget = nil
@@ -419,27 +331,6 @@ struct LibraryView: View {
         case .netease: return player.accounts.netease.loggedIn
         case .qq: return player.accounts.qq.loggedIn
         case .kugou: return player.accounts.kugou.loggedIn
-        }
-    }
-
-    private func accountNickname(for platform: SyncPlatform) -> String {
-        switch platform {
-        case .netease: return player.accounts.netease.nickname
-        case .qq: return player.accounts.qq.nickname
-        case .kugou: return player.accounts.kugou.nickname
-        }
-    }
-
-    private func allPlaylists(for platform: SyncPlatform) -> [CatalogCard] {
-        guard let snap = player.mirrorStore.snapshot(for: platform) else { return [] }
-        return snap.createdPlaylists + snap.collectedPlaylists
-    }
-
-    private func platformAccentColor(_ platform: SyncPlatform) -> Color {
-        switch platform {
-        case .netease: return Color(hex: "#E60026")
-        case .qq: return Color(hex: "#12B76A")
-        case .kugou: return Color(hex: "#2589FF")
         }
     }
 
@@ -503,7 +394,7 @@ struct LibraryView: View {
             Text("本地收藏还是空的")
                 .font(.headline)
 
-            Text("你可以直接从上方进入各平台的「我喜欢」听歌，或在播放页点亮星标收藏并同步到原平台。")
+            Text("你可以从上方「平台我喜欢 / 平台歌单」直接听各平台歌单，或在播放页点星标收藏并同步到原平台。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -542,6 +433,249 @@ struct LibraryView: View {
             if toastMessage == text {
                 withAnimation { toastMessage = nil }
             }
+        }
+    }
+}
+
+// MARK: - 二级页：平台我喜欢（三个平台的喜欢列表完全分开独立展示）
+
+struct PlatformLikedHubView: View {
+    @Environment(PlayerStore.self) private var player
+    @Binding var showSettingsSheet: Bool
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(SyncPlatform.allCases) { platform in
+                    platformRow(platform)
+                }
+            } footer: {
+                Text("三个平台的喜欢列表相互独立，互不混排；在任意歌曲上点亮或取消星标时，会自动同步回对应的原平台账号。")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("平台我喜欢")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await player.mirrorStore.refreshAllLoggedIn(force: true) }
+                } label: {
+                    if !player.mirrorStore.loadingPlatforms.isEmpty {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .accessibilityLabel("刷新三平台喜欢列表")
+            }
+        }
+        .refreshable {
+            await player.mirrorStore.refreshAllLoggedIn(force: true)
+        }
+        .task {
+            await player.mirrorStore.refreshAllLoggedIn(force: false)
+        }
+    }
+
+    @ViewBuilder
+    private func platformRow(_ platform: SyncPlatform) -> some View {
+        let loggedIn = isLoggedIn(platform)
+        let snap = player.mirrorStore.snapshot(for: platform)
+        let loading = player.mirrorStore.isLoading(platform)
+        let err = player.mirrorStore.errorMessage(for: platform)
+        let count = snap?.likedTracks.count ?? 0
+
+        if loggedIn {
+            NavigationLink(value: platform) {
+                HStack(spacing: 14) {
+                    Image(systemName: platform.systemIcon)
+                        .font(.title2)
+                        .foregroundStyle(platformAccentColor(platform))
+                        .frame(width: 30)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(platform.likedListTitle)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text(err ?? nickname(for: platform))
+                            .font(.caption)
+                            .foregroundStyle(err == nil ? Color.secondary : Color.orange)
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+
+                    if loading {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("\(count) 首")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        } else {
+            Button {
+                showSettingsSheet = true
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: platform.systemIcon)
+                        .font(.title2)
+                        .foregroundStyle(platformAccentColor(platform).opacity(0.5))
+                        .frame(width: 30)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(platform.likedListTitle)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text("未登录 · 点击前往扫码绑定")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Text("去登录")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                }
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func isLoggedIn(_ platform: SyncPlatform) -> Bool {
+        switch platform {
+        case .netease: return player.accounts.netease.loggedIn
+        case .qq: return player.accounts.qq.loggedIn
+        case .kugou: return player.accounts.kugou.loggedIn
+        }
+    }
+
+    private func nickname(for platform: SyncPlatform) -> String {
+        switch platform {
+        case .netease: return player.accounts.netease.nickname
+        case .qq: return player.accounts.qq.nickname
+        case .kugou: return player.accounts.kugou.nickname
+        }
+    }
+
+    private func platformAccentColor(_ platform: SyncPlatform) -> Color {
+        switch platform {
+        case .netease: return Color(hex: "#E60026")
+        case .qq: return Color(hex: "#12B76A")
+        case .kugou: return Color(hex: "#2589FF")
+        }
+    }
+}
+
+// MARK: - 二级页：平台歌单（按网易云 / QQ 音乐 / 酷狗分组展示全部自建与收藏歌单）
+
+struct PlatformPlaylistsHubView: View {
+    @Environment(PlayerStore.self) private var player
+    @Binding var showSettingsSheet: Bool
+
+    private var hasAnyLoggedIn: Bool {
+        SyncPlatform.allCases.contains { isLoggedIn($0) }
+    }
+
+    var body: some View {
+        Group {
+            if !hasAnyLoggedIn {
+                ContentUnavailableView {
+                    Label("未登录音乐平台", systemImage: "music.note.list")
+                } description: {
+                    Text("登录后即可在此浏览并直接播放网易云、QQ 音乐、酷狗概念版的自建与收藏歌单。")
+                } actions: {
+                    GlassCapsuleActionButton(title: "前往登录", systemImage: "qrcode", tint: .accentColor, prominent: true) {
+                        showSettingsSheet = true
+                    }
+                }
+            } else {
+                List {
+                    ForEach(SyncPlatform.allCases) { platform in
+                        if isLoggedIn(platform) {
+                            let snap = player.mirrorStore.snapshot(for: platform)
+                            let playlists = (snap?.createdPlaylists ?? []) + (snap?.collectedPlaylists ?? [])
+                            Section {
+                                if player.mirrorStore.isLoading(platform) && playlists.isEmpty {
+                                    HStack(spacing: 10) {
+                                        ProgressView().controlSize(.small)
+                                        Text("正在同步\(platform.displayName)歌单…")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else if playlists.isEmpty {
+                                    Text("暂无自建或收藏歌单")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    ForEach(playlists) { card in
+                                        NavigationLink(value: card) {
+                                            HStack(spacing: 12) {
+                                                ArtworkImageView(
+                                                    urlString: card.artworkUrl,
+                                                    cornerRadius: 8,
+                                                    bridgeBaseURL: player.bridgeBaseURL
+                                                )
+                                                .frame(width: 52, height: 52)
+                                                VStack(alignment: .leading, spacing: 3) {
+                                                    Text(card.title)
+                                                        .font(.body.weight(.medium))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    Text(card.subtitle)
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            .padding(.vertical, 2)
+                                        }
+                                    }
+                                }
+                            } header: {
+                                Text("\(platform.displayName)（\(playlists.count)）")
+                            }
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .safeAreaPadding(.bottom, 110)
+            }
+        }
+        .navigationTitle("平台歌单")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await player.mirrorStore.refreshAllLoggedIn(force: true) }
+                } label: {
+                    if !player.mirrorStore.loadingPlatforms.isEmpty {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .accessibilityLabel("刷新平台歌单")
+            }
+        }
+        .refreshable {
+            await player.mirrorStore.refreshAllLoggedIn(force: true)
+        }
+        .task {
+            await player.mirrorStore.refreshAllLoggedIn(force: false)
+        }
+    }
+
+    private func isLoggedIn(_ platform: SyncPlatform) -> Bool {
+        switch platform {
+        case .netease: return player.accounts.netease.loggedIn
+        case .qq: return player.accounts.qq.loggedIn
+        case .kugou: return player.accounts.kugou.loggedIn
         }
     }
 }
@@ -613,7 +747,7 @@ struct PlatformLikedTracksView: View {
                         .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     } header: {
                         HStack {
-                            Text("\(tracks.count) 首歌曲 · 与\(platform.displayName)实时同步")
+                            Text("\(tracks.count) 首歌曲 · 与\(platform.displayName)同步")
                             if let err = errorMsg {
                                 Spacer()
                                 Text(err)

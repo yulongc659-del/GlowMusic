@@ -16,6 +16,8 @@ final class PlayerStore {
 
     /// 跨 Tab / 播放页「前往艺人 / 前往专辑」待执行的路由目标
     var pendingRouteTarget: CatalogRouteTarget? = nil
+    /// 播放页收起动画完成后立即交付给前台 NavigationStack 的路由目标（避免被 fullScreen 遮盖时 push 卡黑）
+    var deferredRouteAfterDismiss: CatalogRouteTarget? = nil
 
     // MARK: - Playback State
     var currentTrack: TrackItem?
@@ -374,12 +376,10 @@ final class PlayerStore {
             name: primaryArtist.isEmpty ? track.artist : primaryArtist,
             artworkUrl: track.artworkUrl
         )
+        prefetchRouteTarget(target)
         if isPlayerExpanded {
+            deferredRouteAfterDismiss = target
             isPlayerExpanded = false
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(260))
-                self.pendingRouteTarget = target
-            }
         } else {
             pendingRouteTarget = target
         }
@@ -398,14 +398,33 @@ final class PlayerStore {
             artist: track.artist,
             artworkUrl: track.artworkUrl
         )
+        prefetchRouteTarget(target)
         if isPlayerExpanded {
+            deferredRouteAfterDismiss = target
             isPlayerExpanded = false
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(260))
-                self.pendingRouteTarget = target
-            }
         } else {
             pendingRouteTarget = target
+        }
+    }
+
+    /// 在全屏播放页完全收起、底层 NavigationStack 回到前台时立即交付路由（丝滑 push，杜绝卡黑）
+    func flushDeferredRouteAfterDismiss() {
+        guard let target = deferredRouteAfterDismiss else { return }
+        deferredRouteAfterDismiss = nil
+        pendingRouteTarget = target
+    }
+
+    /// 抢先在后台预热目标艺人/专辑档案，缩短播放页收起后的首帧等待
+    func prefetchRouteTarget(_ target: CatalogRouteTarget) {
+        Task { @MainActor in
+            switch target {
+            case .artist(let backend, let id, let name, _):
+                _ = try? await self.fetchArtistProfile(backend: backend, id: id, nameHint: name, forceRefresh: false)
+            case .album(let backend, let id, let title, let artist, _):
+                _ = try? await self.fetchAlbumProfile(backend: backend, id: id, titleHint: title, artistHint: artist, forceRefresh: false)
+            case .catalog:
+                break
+            }
         }
     }
 

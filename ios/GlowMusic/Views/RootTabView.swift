@@ -425,6 +425,7 @@ private final class ZoomPlayerPresenter {
                 if player?.isPlayerExpanded == true {
                     player?.isPlayerExpanded = false
                 }
+                player?.flushDeferredRouteAfterDismiss()
             }
             vc.modalPresentationStyle = .fullScreen
             vc.transitioningDelegate = transitionDelegate
@@ -434,18 +435,22 @@ private final class ZoomPlayerPresenter {
             presentedVC = vc
             hostVC.present(vc, animated: true)
         } else {
-            dismissPresentedPlayer()
+            dismissPresentedPlayer(player: player)
         }
     }
 
-    func dismissPresentedPlayer() {
-        guard let vc = presentedVC else { return }
+    func dismissPresentedPlayer(player: PlayerStore? = nil) {
+        guard let vc = presentedVC else {
+            player?.flushDeferredRouteAfterDismiss()
+            return
+        }
         if !vc.isBeingDismissed {
             transitionDelegate.interactiveDismissController = nil
-            vc.dismiss(animated: true) { [weak self] in
+            vc.dismiss(animated: true) { [weak self, weak player] in
                 if self?.presentedVC === vc {
                     self?.presentedVC = nil
                 }
+                (player ?? self?.transitionDelegate.player)?.flushDeferredRouteAfterDismiss()
             }
         }
     }

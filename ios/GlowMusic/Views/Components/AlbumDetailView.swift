@@ -14,7 +14,8 @@ struct AlbumDetailView: View {
     @State private var profile: AlbumProfile?
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
-    @State private var themeColor: Color = Color(red: 0.16, green: 0.11, blue: 0.09)
+    @State private var themeColor: Color = Color(red: 0.20, green: 0.14, blue: 0.12)
+    @State private var hasInitializedTheme: Bool = false
 
     private var isRegularWidth: Bool { horizontalSizeClass == .regular }
     private var horizontalPad: CGFloat { isRegularWidth ? 32 : 20 }
@@ -110,6 +111,12 @@ struct AlbumDetailView: View {
         .toolbarBackground(.hidden, for: .navigationBar)
         .refreshable {
             await loadProfile(force: true)
+        }
+        .onAppear {
+            if !hasInitializedTheme, let palColor = player.albumPalette.colors.first {
+                themeColor = palColor
+                hasInitializedTheme = true
+            }
         }
         .task(id: "\(backend)|\(albumId)|\(albumTitle)") {
             await loadProfile(force: false)

@@ -489,24 +489,66 @@ actor NativeNeteaseService {
     }
 
     private func fetchSongsDetailBatch(ids: [String], cookie: String) async -> [TrackItem] {
-        var out: [TrackItem] = []
+        guard !ids.isEmpty else { return [] }
+        let chunkSize = 200
+        var chunks: [[String]] = []
         var idx = 0
         while idx < ids.count {
-            let end = min(idx + 120, ids.count)
-            let chunk = Array(ids[idx..<end])
-            let cParam = "[" + chunk.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
-            if let json = try? await fetchJSON(
-                "https://music.163.com/api/v3/song/detail",
-                method: "POST",
-                form: [("c", cParam)],
-                cookie: cookie
-            ),
-            let songs = json["songs"] as? [[String: Any]] {
-                out.append(contentsOf: songs.compactMap { Self.parseSong($0) })
-            }
+            let end = min(idx + chunkSize, ids.count)
+            chunks.append(Array(ids[idx..<end]))
             idx = end
         }
+
+        // 限制 4 并发批量补全曲目详情，1000+ 首我喜欢可在 1 秒左右完整拉齐
+        var resultsByChunk: [Int: [TrackItem]] = [:]
+        let maxConcurrency = 4
+        var nextIndex = 0
+        await withTaskGroup(of: (Int, [TrackItem]).self) { group in
+            while nextIndex < min(maxConcurrency, chunks.count) {
+                let cIdx = nextIndex
+                let chunk = chunks[cIdx]
+                nextIndex += 1
+                group.addTask {
+                    let items = await self.fetchSingleSongDetailChunk(chunk, cookie: cookie)
+                    return (cIdx, items)
+                }
+            }
+            while let (cIdx, items) = await group.next() {
+                resultsByChunk[cIdx] = items
+                if nextIndex < chunks.count {
+                    let nextIdx = nextIndex
+                    let chunk = chunks[nextIdx]
+                    nextIndex += 1
+                    group.addTask {
+                        let fetched = await self.fetchSingleSongDetailChunk(chunk, cookie: cookie)
+                        return (nextIdx, fetched)
+                    }
+                }
+            }
+        }
+        var out: [TrackItem] = []
+        out.reserveCapacity(ids.count)
+        for i in 0..<chunks.count {
+            if let part = resultsByChunk[i] {
+                out.append(contentsOf: part)
+            }
+        }
         return out
+    }
+
+    private func fetchSingleSongDetailChunk(_ chunk: [String], cookie: String) async -> [TrackItem] {
+        let cParam = "[" + chunk.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
+        guard let json = try? await fetchJSON(
+            "https://music.163.com/api/v3/song/detail",
+            method: "POST",
+            form: [("c", cParam)],
+            cookie: cookie,
+            timeout: 12
+        ),
+        let songs = json["songs"] as? [[String: Any]] else {
+            return []
+        }
+        return songs.compactMap { Self.parseSong($0) }
     }
 
     func searchCatalog(query: String) async -> CatalogSearchBucket {
@@ -737,14 +779,15 @@ actor NativeNeteaseService {
         return rawIds.map { "\($0)" }.filter { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
     }
 
-    /// 读取网易云「我喜欢的音乐」完整曲目（严格按原序重排）
-    func fetchUserLikedTracks(uid: Int, maxCount: Int = 300) async throws -> (orderedIds: [String], tracks: [TrackItem]) {
+    /// 读取网易云「我喜欢的音乐」完整曲目（严格按原序重排，支持数千首全量拉取）
+    func fetchUserLikedTracks(uid: Int, maxCount: Int = 5000) async throws -> (orderedIds: [String], tracks: [TrackItem]) {
         let cookie = savedCookie()
         let ids = try await fetchUserLikedSongIds(uid: uid)
         guard !ids.isEmpty else { return ([], []) }
-        let targetIds = Array(ids.prefix(maxCount))
+        let targetIds = ids.count > maxCount ? Array(ids.prefix(maxCount)) : ids
         let hydrated = await fetchSongsDetailBatch(ids: targetIds, cookie: cookie)
         var byId: [String: TrackItem] = [:]
+        byId.reserveCapacity(hydrated.count)
         for t in hydrated { byId[t.rawId] = t }
         let orderedTracks = targetIds.compactMap { byId[$0] }
         return (ids, orderedTracks)
