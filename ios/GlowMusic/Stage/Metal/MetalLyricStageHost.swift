@@ -179,7 +179,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.handleAppBackgrounding()
+                self?.handleAppBackgrounding(releaseOffscreenTextures: false)
             }
         }
         let didEnterBg = nc.addObserver(
@@ -188,7 +188,16 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.handleAppBackgrounding()
+                self?.handleAppBackgrounding(releaseOffscreenTextures: true)
+            }
+        }
+        let memWarn = nc.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.renderer?.releaseOffscreenTexturesForBackground()
             }
         }
         let willEnterFg = nc.addObserver(
@@ -209,14 +218,17 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                 self?.handleAppForegrounding()
             }
         }
-        lifecycleObservers = [willResign, didEnterBg, willEnterFg, didBecomeActive]
+        lifecycleObservers = [willResign, didEnterBg, memWarn, willEnterFg, didBecomeActive]
     }
 
-    private func handleAppBackgrounding() {
+    private func handleAppBackgrounding(releaseOffscreenTextures: Bool) {
         isAppActiveForGPU = false
         stopInertia()
         mtkView?.isPaused = true
         lastFramePerfSec = nil
+        if releaseOffscreenTextures {
+            renderer?.releaseOffscreenTexturesForBackground()
+        }
     }
 
     private func handleAppForegrounding() {
@@ -375,9 +387,14 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
         let desiredFps: Int
         if !showingLyrics {
-            // 封面模式仅运行原版真实封面流体背景（跳过全部字形与外光 Pass）：
-            // 播放/切歌过渡期间锁 30fps（与背景刷新率 1:1 对齐零空转），暂停时 10fps 轻柔呼吸
-            desiredFps = (clock.isPlaying || isTransitioning) ? 30 : 10
+            // 封面模式仅运行真实封面流体背景（跳过全部字形与外光 Pass）：
+            // 真实低频鼓点活跃时动态升至 60fps 丝滑跟拍，常规播放/切歌过渡锁 30fps，暂停时 10fps 轻柔呼吸
+            let beatActive = renderer?.isBeatBackdropActive ?? false
+            if clock.isPlaying && beatActive {
+                desiredFps = 60
+            } else {
+                desiredFps = (clock.isPlaying || isTransitioning) ? 30 : 10
+            }
         } else {
             let isBottomInsetAnimating = abs(targetBottomInsetPx - displayedBottomInsetPx) > 0.25
                 || abs(bottomInsetVelocity) > 0.5
@@ -502,7 +519,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                         self.glowChoices = choices
                         self.syncManualGlowGlyphs()
                         if let r = self.renderer {
-                            self.applyLayoutAndResizeIfReady()
+                            self.applyLayoutAndResizeIfReady(relayoutExisting: false)
                             r.setLines(
                                 self.lines,
                                 config: self.config,
@@ -816,7 +833,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         }
     }
 
-    private func applyLayoutAndResizeIfReady() {
+    private func applyLayoutAndResizeIfReady(relayoutExisting: Bool = true) {
         guard let r = renderer, let view = mtkView else { return }
         let bounds = view.bounds
         let w = max(240.0, Double(bounds.width))
@@ -834,7 +851,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         let bottom = min(0.86 - top, max(0, displayedBottomInsetPx / h))
         scroll.setAnchorYRatio(max(0.25, top + 0.08))
 
-        r.resize(cssWidth: w, cssHeight: h, drawableWidth: fbW, drawableHeight: fbH, config: config)
+        r.resize(cssWidth: w, cssHeight: h, drawableWidth: fbW, drawableHeight: fbH, config: config, relayoutExisting: relayoutExisting)
         let stageLayout = MetalStageLayout(
             contentLeftPx: left,
             contentWidthPx: max(0, w - left - right),
@@ -846,14 +863,16 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             mobileTypography: true,
             widescreen: false
         )
-        _ = r.setStageLayout(stageLayout, config: config)
-        scroll.updateLayoutMetrics(
-            lineLayoutYs: r.lineDocYs,
-            viewportHeight: h,
-            totalContentHeight: r.totalContentHeight,
-            firstLineDocY: r.firstLineDocY,
-            actualContentBottom: r.actualContentBottom
-        )
+        _ = r.setStageLayout(stageLayout, config: config, relayoutExisting: relayoutExisting)
+        if relayoutExisting {
+            scroll.updateLayoutMetrics(
+                lineLayoutYs: r.lineDocYs,
+                viewportHeight: h,
+                totalContentHeight: r.totalContentHeight,
+                firstLineDocY: r.firstLineDocY,
+                actualContentBottom: r.actualContentBottom
+            )
+        }
     }
 
     private func stepBottomInsetSpring(nowPerfSec: Double, dtSec: Double, renderer: MetalLyricRenderer) {

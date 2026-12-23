@@ -1,4 +1,3 @@
-import * as OpenCC from 'opencc-js';
 import type { ManualGlowGlyphs } from './manualGlow';
 import type { LyricLine, LyricSyllable } from './types';
 
@@ -6,19 +5,39 @@ export type ChineseScriptMode = 'original' | 'simplified' | 'traditional';
 
 const STORAGE_KEY = 'glow-music.track-chinese-script.v1';
 
+let openccModule: typeof import('opencc-js') | null = null;
+let openccLoadPromise: Promise<typeof import('opencc-js')> | null = null;
 let toSimplifiedFn: ((text: string) => string) | null = null;
 let toTraditionalFn: ((text: string) => string) | null = null;
 
-function getToSimplified(): (text: string) => string {
+/** 按需动态加载 opencc-js 辞典（移出 Web 首屏包，节省 ~1.2MB 首屏体积） */
+export async function ensureChineseScriptLoaded(): Promise<void> {
+  if (openccModule) return;
+  if (!openccLoadPromise) {
+    openccLoadPromise = import('opencc-js').then((mod) => {
+      openccModule = mod;
+      return mod;
+    });
+  }
+  await openccLoadPromise;
+}
+
+export function isChineseScriptLoaded(): boolean {
+  return openccModule !== null;
+}
+
+function getToSimplified(): ((text: string) => string) | null {
+  if (!openccModule) return null;
   if (!toSimplifiedFn) {
-    toSimplifiedFn = OpenCC.Converter({ from: 't', to: 'cn' });
+    toSimplifiedFn = openccModule.Converter({ from: 't', to: 'cn' });
   }
   return toSimplifiedFn;
 }
 
-function getToTraditional(): (text: string) => string {
+function getToTraditional(): ((text: string) => string) | null {
+  if (!openccModule) return null;
   if (!toTraditionalFn) {
-    toTraditionalFn = OpenCC.Converter({ from: 'cn', to: 'tw' });
+    toTraditionalFn = openccModule.Converter({ from: 'cn', to: 'tw' });
   }
   return toTraditionalFn;
 }
@@ -34,7 +53,8 @@ export function convertChineseScript(
 ): string {
   if (!text || mode === 'original') return text;
   if (protectJapanese && containsJapaneseKana(text)) return text;
-  return mode === 'simplified' ? getToSimplified()(text) : getToTraditional()(text);
+  const fn = mode === 'simplified' ? getToSimplified() : getToTraditional();
+  return fn ? fn(text) : text;
 }
 
 export function nextChineseScriptMode(mode: ChineseScriptMode): ChineseScriptMode {

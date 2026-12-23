@@ -70,6 +70,29 @@ enum NativeLyricsMatcher {
     private static let auxWindowMs: Double = 1200
     private static let bridgeWindowMs: Double = 12000
 
+    // 预编译热路径正则表达式，消除每次匹配/解析逐行动态编译 NSRegularExpression 的 CPU 开销
+    private static let reNormalizeEditionBracket = try! NSRegularExpression(pattern: #"[（(\[].*?(?:live|remaster|版|伴奏|纯音乐|翻唱).*?[）)\]]"#, options: [.caseInsensitive])
+    private static let reNonAlnum = try! NSRegularExpression(pattern: #"[^\p{L}\p{N}]"#)
+    private static let reNonAlnumMark = try! NSRegularExpression(pattern: #"[^\p{L}\p{N}\p{M}]"#)
+    private static let reWhitespace = try! NSRegularExpression(pattern: #"\s+"#)
+    private static let reParen = try! NSRegularExpression(pattern: #"\s*[（(][^）)]*[）)]\s*"#)
+    private static let reSquareBracket = try! NSRegularExpression(pattern: #"\s*[【\[].*?[】\]]\s*"#)
+    private static let reFeatSuffix = try! NSRegularExpression(pattern: #"\s*(?:-|/)?\s*(?:feat\.?|ft\.?|with)\s+.+$"#, options: [.caseInsensitive])
+    private static let reTagLine = try! NSRegularExpression(pattern: #"^\s*\[([a-zA-Z][\w-]*):([^\]]*)\]\s*$"#)
+    private static let reTimestamp = try! NSRegularExpression(pattern: #"^(\d{1,4}):(\d{1,2})(?:[.:](\d{1,9}))?$"#)
+    private static let reCompactTimestamp = try! NSRegularExpression(pattern: #"^(\d{1,4}):(\d{3,4})$"#)
+    private static let reLeadTimestamp = try! NSRegularExpression(pattern: #"^\[([\d:.]+)\]"#)
+    private static let reInlineTimestamp = try! NSRegularExpression(pattern: #"<([\d:.]+)>|\[([\d:.]+)\]"#)
+    private static let reWordLine = try! NSRegularExpression(pattern: #"^\s*\[(\d+),(\d+)\](.*)$"#)
+    private static let reKrcToken = try! NSRegularExpression(pattern: #"(?:\[\d+,\d+\])?<(\d+),(\d+),\d+>"#)
+    private static let reYrcToken = try! NSRegularExpression(pattern: #"(?:\[\d+,\d+\])?\((\d+),(\d+)(?:,\d+)?\)"#)
+
+    @inline(__always)
+    private static func replaceRegex(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
+    }
+
     private static let timingShiftEditionTags: [String] = [
         "live", "现场", "演唱会", "音乐节", "concert", "remix", "伴奏",
         "instrumental", "karaoke", "off vocal", "less vocal", "backing track",
@@ -112,37 +135,26 @@ enum NativeLyricsMatcher {
         let simp = NativeLyricsCrypto.toSimplifiedChinese(value)
             .precomposedStringWithCompatibilityMapping
             .lowercased()
-        let strippedBrackets = simp.replacingOccurrences(
-            of: #"[（(\[].*?(?:live|remaster|版|伴奏|纯音乐|翻唱).*?[）)\]]"#,
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
-        )
-        return strippedBrackets.replacingOccurrences(
-            of: #"[^\p{L}\p{N}]"#,
-            with: "",
-            options: .regularExpression
-        )
+        let strippedBrackets = replaceRegex(reNormalizeEditionBracket, in: simp, with: "")
+        return replaceRegex(reNonAlnum, in: strippedBrackets, with: "")
     }
 
     static func normalizedParserKey(_ value: String) -> String {
-        value.precomposedStringWithCompatibilityMapping
-            .lowercased()
-            .replacingOccurrences(of: #"[^\p{L}\p{N}\p{M}]"#, with: "", options: .regularExpression)
+        let lower = value.precomposedStringWithCompatibilityMapping.lowercased()
+        return replaceRegex(reNonAlnumMark, in: lower, with: "")
     }
 
     static func titleIdentityKey(_ value: String) -> String {
         let alnum = normalize(value)
         if !alnum.isEmpty { return alnum }
-        return value.precomposedStringWithCompatibilityMapping
-            .lowercased()
-            .replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+        let lower = value.precomposedStringWithCompatibilityMapping.lowercased()
+        return replaceRegex(reWhitespace, in: lower, with: "")
     }
 
     static func coreTitle(_ value: String) -> String {
-        var out = value
-        out = out.replacingOccurrences(of: #"\s*[（(][^）)]*[）)]\s*"#, with: " ", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"\s*[【\[].*?[】\]]\s*"#, with: " ", options: .regularExpression)
-        out = out.replacingOccurrences(of: #"\s*(?:-|/)?\s*(?:feat\.?|ft\.?|with)\s+.+$"#, with: " ", options: [.regularExpression, .caseInsensitive])
+        var out = replaceRegex(reParen, in: value, with: " ")
+        out = replaceRegex(reSquareBracket, in: out, with: " ")
+        out = replaceRegex(reFeatSuffix, in: out, with: " ")
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -724,37 +736,30 @@ enum NativeLyricsMatcher {
     }
 
     private static func parseTag(_ line: String) -> (String, String)? {
-        guard let regex = try? NSRegularExpression(pattern: #"^\s*\[([a-zA-Z][\w-]*):([^\]]*)\]\s*$"#) else {
-            return nil
-        }
         let ns = line as NSString
-        guard let m = regex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        guard let m = reTagLine.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { return nil }
         return (ns.substring(with: m.range(at: 1)).lowercased(), ns.substring(with: m.range(at: 2)))
     }
 
     private static func parseTimestampMs(_ value: String, compact: Bool = false) -> Double? {
-        if let regex = try? NSRegularExpression(pattern: #"^(\d{1,4}):(\d{1,2})(?:[.:](\d{1,9}))?$"#) {
-            let ns = value as NSString
-            if let m = regex.firstMatch(in: value, range: NSRange(location: 0, length: ns.length)) {
-                let minVal = Double(ns.substring(with: m.range(at: 1))) ?? 0
-                let secVal = Double(ns.substring(with: m.range(at: 2))) ?? 0
-                if secVal < 60 {
-                    let fracStr = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : "0"
-                    let frac = (Double("0." + fracStr) ?? 0) * 1000.0
-                    let ms = minVal * 60000.0 + secVal * 1000.0 + floor(frac + 0.00001)
-                    return (ms >= 0 && ms <= maxTimeMs) ? ms : nil
-                }
+        let ns = value as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        if let m = reTimestamp.firstMatch(in: value, range: fullRange) {
+            let minVal = Double(ns.substring(with: m.range(at: 1))) ?? 0
+            let secVal = Double(ns.substring(with: m.range(at: 2))) ?? 0
+            if secVal < 60 {
+                let fracStr = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : "0"
+                let frac = (Double("0." + fracStr) ?? 0) * 1000.0
+                let ms = minVal * 60000.0 + secVal * 1000.0 + floor(frac + 0.00001)
+                return (ms >= 0 && ms <= maxTimeMs) ? ms : nil
             }
         }
-        if compact, let regex = try? NSRegularExpression(pattern: #"^(\d{1,4}):(\d{3,4})$"#) {
-            let ns = value as NSString
-            if let m = regex.firstMatch(in: value, range: NSRange(location: 0, length: ns.length)) {
-                let minVal = Double(ns.substring(with: m.range(at: 1))) ?? 0
-                let packed = Double(ns.substring(with: m.range(at: 2))) ?? 0
-                if packed < 6000 {
-                    let ms = minVal * 60000.0 + packed * 10.0
-                    return (ms >= 0 && ms <= maxTimeMs) ? ms : nil
-                }
+        if compact, let m = reCompactTimestamp.firstMatch(in: value, range: fullRange) {
+            let minVal = Double(ns.substring(with: m.range(at: 1))) ?? 0
+            let packed = Double(ns.substring(with: m.range(at: 2))) ?? 0
+            if packed < 6000 {
+                let ms = minVal * 60000.0 + packed * 10.0
+                return (ms >= 0 && ms <= maxTimeMs) ? ms : nil
             }
         }
         return nil
@@ -763,8 +768,8 @@ enum NativeLyricsMatcher {
     private static func parseLrc(_ content: String, compact: Bool = false) -> (lines: [TempLine], tags: [String: String]) {
         var lines: [TempLine] = []
         var tags: [String: String] = [:]
-        let leadRegex = try? NSRegularExpression(pattern: #"^\[([\d:.]+)\]"#)
-        let inlineRegex = try? NSRegularExpression(pattern: #"<([\d:.]+)>|\[([\d:.]+)\]"#)
+        let leadRegex = reLeadTimestamp
+        let inlineRegex = reInlineTimestamp
 
         for raw in splitSourceLines(content) {
             if let (k, v) = parseTag(raw) {
@@ -773,7 +778,7 @@ enum NativeLyricsMatcher {
             }
             var body = raw.trimmingCharacters(in: .whitespaces)
             var starts: [Double] = []
-            while let leadRegex {
+            while true {
                 let ns = body as NSString
                 guard let m = leadRegex.firstMatch(in: body, range: NSRange(location: 0, length: ns.length)),
                       let ts = parseTimestampMs(ns.substring(with: m.range(at: 1)), compact: compact) else {
@@ -792,7 +797,7 @@ enum NativeLyricsMatcher {
 
             var parsedText = body
             var parsedWords: [TempWord] = []
-            if let inlineRegex {
+            do {
                 let ns = body as NSString
                 let ms = inlineRegex.matches(in: body, range: NSRange(location: 0, length: ns.length))
                 if !ms.isEmpty {
@@ -840,18 +845,14 @@ enum NativeLyricsMatcher {
     private static func parseWordFormat(_ content: String, isKrc: Bool) -> (lines: [TempLine], tags: [String: String]) {
         var lines: [TempLine] = []
         var tags: [String: String] = [:]
-        let lineRegex = try? NSRegularExpression(pattern: #"^\s*\[(\d+),(\d+)\](.*)$"#)
-        let tokenPattern = isKrc
-            ? #"(?:\[\d+,\d+\])?<(\d+),(\d+),\d+>"#
-            : #"(?:\[\d+,\d+\])?\((\d+),(\d+)(?:,\d+)?\)"#
-        let tokenRegex = try? NSRegularExpression(pattern: tokenPattern)
+        let lineRegex = reWordLine
+        let tokenRegex: NSRegularExpression? = isKrc ? reKrcToken : reYrcToken
 
         for raw in splitSourceLines(content) {
             if let (k, v) = parseTag(raw) {
                 tags[k] = v
                 continue
             }
-            guard let lineRegex else { continue }
             let ns = raw as NSString
             guard let m = lineRegex.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)),
                   let start = Double(ns.substring(with: m.range(at: 1))),

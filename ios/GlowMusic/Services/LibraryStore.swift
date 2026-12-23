@@ -91,7 +91,11 @@ private final class LibraryDiskWriter: @unchecked Sendable {
 @Observable
 @MainActor
 final class LibraryStore {
-    private(set) var favorites: [TrackItem] = []
+    private(set) var favorites: [TrackItem] = [] {
+        didSet {
+            favoriteKeysDirty = true
+        }
+    }
     private(set) var recent: [TrackItem] = []
     /// 最近一次写盘或解码失败详情（nil 表示正常）(F22)
     private(set) var lastPersistenceError: String?
@@ -101,6 +105,20 @@ final class LibraryStore {
     private let fileURL: URL
     private let backupFileURL: URL
     private var writeVersion: UInt64 = 0
+    @ObservationIgnored private var favoriteKeysCache: Set<String> = []
+    @ObservationIgnored private var favoriteKeysDirty: Bool = true
+
+    private func ensureFavoriteKeysCache() {
+        guard favoriteKeysDirty else { return }
+        var keys = Set<String>()
+        keys.reserveCapacity(favorites.count * 2)
+        for item in favorites {
+            keys.insert(item.canonicalKey)
+            keys.insert("\(item.title.lowercased())::\(item.artist.lowercased())")
+        }
+        favoriteKeysCache = keys
+        favoriteKeysDirty = false
+    }
 
     init(storageDirectory: URL? = nil) {
         let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -110,10 +128,13 @@ final class LibraryStore {
         self.fileURL = folder.appendingPathComponent("library-state.json")
         self.backupFileURL = folder.appendingPathComponent("library-state.backup.json")
         loadFromDisk()
+        favoriteKeysDirty = true
     }
 
     func isFavorite(_ track: TrackItem) -> Bool {
-        favorites.contains { matches($0, track) }
+        ensureFavoriteKeysCache()
+        return favoriteKeysCache.contains(track.canonicalKey)
+            || favoriteKeysCache.contains("\(track.title.lowercased())::\(track.artist.lowercased())")
     }
 
     func toggleFavorite(_ track: TrackItem) {
@@ -130,11 +151,13 @@ final class LibraryStore {
             }
             favorites.insert(item, at: 0)
         }
+        favoriteKeysDirty = true
         saveToDisk()
     }
 
     func removeFavorite(_ track: TrackItem) {
         favorites.removeAll { matches($0, track) }
+        favoriteKeysDirty = true
         saveToDisk()
     }
 

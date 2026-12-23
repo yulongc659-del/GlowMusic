@@ -855,7 +855,7 @@ private struct NowPlayingProgressScrubber: View {
         let anchor = player.progressAnchor
         let shouldAnimateSmoothly = isVisible && !isScrubbing && anchor.isAdvancing && player.isAppForeground
 
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !shouldAnimateSmoothly)) { _ in
+        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimateSmoothly)) { _ in
             let dur = max(1.0, max(player.durationSec, anchor.durationSec))
             let hostNow = CACurrentMediaTime()
             let liveSec: Double = isVisible ? anchor.interpolatedTime(at: hostNow) : frozenTimeSec

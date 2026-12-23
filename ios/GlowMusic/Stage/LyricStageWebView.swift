@@ -495,6 +495,23 @@ final class LyricStageController {
             chineseScriptMode: chineseScriptMode
         )
 
+        if backend == .metal {
+            // 默认 Metal 模式下跳过 WebView 专用同步繁简转换与字典构造，切回 WebView 时由 lastLoadedTrackMeta 懒构建
+            pendingTrackPayload = nil
+            metalStage.loadTrack(
+                id: id,
+                durationSec: durationSec,
+                coverDataUrl: coverDataUrl,
+                lyricFormat: lyricFormat,
+                lyricContent: lyricContent,
+                translationLrc: translationLrc,
+                manualGlowTrackKey: manualGlowTrackKey,
+                albumPalette: lastAlbumPalette,
+                chineseScriptMode: chineseScriptMode
+            )
+            return
+        }
+
         let jsContent: String
         if chineseScriptMode == .original {
             jsContent = lyricContent
@@ -527,19 +544,7 @@ final class LyricStageController {
         }
         pendingTrackPayload = payload
 
-        if backend == .metal {
-            metalStage.loadTrack(
-                id: id,
-                durationSec: durationSec,
-                coverDataUrl: coverDataUrl,
-                lyricFormat: lyricFormat,
-                lyricContent: lyricContent,
-                translationLrc: translationLrc,
-                manualGlowTrackKey: manualGlowTrackKey,
-                albumPalette: lastAlbumPalette,
-                chineseScriptMode: chineseScriptMode
-            )
-        } else if isReady {
+        if isReady {
             sendJS(method: "loadTrack", payload: payload)
         }
     }
@@ -554,6 +559,21 @@ final class LyricStageController {
         discontinuity: Bool = false,
         wakeInteractiveFrameRate: Bool = false
     ) {
+        if backend == .metal {
+            // 默认 Metal 模式下直接透传原生时钟，避免 4Hz 分配 WebView 字典
+            metalStage.syncClock(
+                trackKey: trackKey,
+                positionSec: positionSec,
+                durationSec: durationSec,
+                isPlaying: isPlaying,
+                timelineSeq: timelineSeq,
+                positionCalibrated: positionCalibrated,
+                discontinuity: discontinuity,
+                wakeInteractiveFrameRate: wakeInteractiveFrameRate
+            )
+            return
+        }
+
         var payload: [String: Any] = [
             "trackKey": trackKey,
             "positionSec": positionSec,
@@ -567,18 +587,7 @@ final class LyricStageController {
         }
         pendingClockPayload = payload
 
-        if backend == .metal {
-            metalStage.syncClock(
-                trackKey: trackKey,
-                positionSec: positionSec,
-                durationSec: durationSec,
-                isPlaying: isPlaying,
-                timelineSeq: timelineSeq,
-                positionCalibrated: positionCalibrated,
-                discontinuity: discontinuity,
-                wakeInteractiveFrameRate: wakeInteractiveFrameRate
-            )
-        } else if isReady {
+        if isReady {
             sendJS(
                 method: "syncClock",
                 payload: payload,

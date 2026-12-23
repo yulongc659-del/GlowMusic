@@ -297,8 +297,14 @@ private final class ZoomPlayerPresenter {
             if let existing = presentedVC, !existing.isBeingDismissed {
                 return
             }
-            guard let hostVC = findRootPresentingController() else { return }
-            if hostVC.presentedViewController != nil { return }
+            guard let hostVC = findRootPresentingController() else {
+                player.isPlayerExpanded = false
+                return
+            }
+            if hostVC.presentedViewController != nil {
+                player.isPlayerExpanded = false
+                return
+            }
 
             transitionDelegate.sourceView = sourceView
             transitionDelegate.player = player
@@ -367,17 +373,19 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
     var lastKnownContentInsetRect: CGRect = .zero
     var cachedMiniSnapshotImage: UIImage?
     var cachedMiniSnapshotKey: String = ""
+    weak var cachedMiniSnapshotArtwork: UIImage?
     var interactiveDismissController: UIPercentDrivenInteractiveTransition?
 
     private func currentMiniSnapshotKey(size: CGSize, isDarkMode: Bool, isInlineCompact: Bool) -> String {
         guard let player else { return "" }
-        let trackId = player.currentTrack?.id ?? ""
-        let title = player.currentTrack?.title ?? ""
-        let artist = player.currentTrack?.artist ?? ""
-        let artId = player.currentArtworkImage.map { String(ObjectIdentifier($0).hashValue) } ?? "nil"
+        let track = player.currentTrack
+        let trackId = track?.id ?? ""
+        let title = track.map { player.displayTitle(for: $0) } ?? ""
+        let artist = track.map { player.displayArtist(for: $0) } ?? ""
+        let hasArt = player.currentArtworkImage != nil
         let w = Int(size.width.rounded())
         let h = Int(size.height.rounded())
-        return "\(trackId)|\(title)|\(artist)|\(artId)|\(player.isPlaying)|\(isDarkMode)|\(isInlineCompact)|\(w)x\(h)"
+        return "\(trackId)|\(title)|\(artist)|\(hasArt)|\(player.isPlaying)|\(isDarkMode)|\(isInlineCompact)|\(w)x\(h)"
     }
 
     /// 使用 SwiftUI 原生 ImageRenderer 零卡顿离屏渲染当前迷你条前景（透明底，直接呈现最新封面/歌名/播控状态），
@@ -389,7 +397,10 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
         }
         let isInlineCompact = targetSize.width < 290
         let key = currentMiniSnapshotKey(size: targetSize, isDarkMode: isDarkMode, isInlineCompact: isInlineCompact)
-        if let cached = cachedMiniSnapshotImage, !key.isEmpty, key == cachedMiniSnapshotKey {
+        if let cached = cachedMiniSnapshotImage,
+           !key.isEmpty,
+           key == cachedMiniSnapshotKey,
+           cachedMiniSnapshotArtwork === player.currentArtworkImage {
             return cached
         }
         let content = MiniPlayerBarView(
@@ -407,6 +418,7 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
         }
         cachedMiniSnapshotImage = image
         cachedMiniSnapshotKey = key
+        cachedMiniSnapshotArtwork = player.currentArtworkImage
         return image
     }
 

@@ -1742,6 +1742,115 @@ final class AuditRegressionTests: XCTestCase {
         }
     }
 
+    func testSelectMirrorTargetsPreservesDistinctUrlsOnSameHost() async {
+        let clock = MutableTestClock(now: Date(timeIntervalSince1970: 2_000))
+        let service = NativeLyricsService(nowProvider: { clock.now })
+        let id1 = URL(string: "https://cdn.example/ttml/111111.ttml")!
+        let id2 = URL(string: "https://cdn.example/ttml/222222.ttml")!
+        let dup1 = URL(string: "https://cdn.example/ttml/111111.ttml")!
+
+        let sel = await service.selectMirrorTargets(from: [id1, id2, dup1])
+        XCTAssertEqual(sel.targets, [id1, id2], "同镜像域名下不同候选 appleId 路径必须全部保留，仅去重完全相同 URL")
+        XCTAssertNil(sel.probeHost)
+    }
+
+    @MainActor
+    func testCanReuseSnapshotRejectsMismatchAfterOverflowAndMeasurerOffsetsMatch() throws {
+        // 1) 单 CTLine O(N) 字素偏移测量校验（中英混排单调递增且落在总宽内）
+        let measurer = MetalTextMeasurer()
+        let sample = "天青色等烟雨 Hello"
+        let (totalW, offsets) = measurer.measureGraphemeOffsets(sample, fontSize: 34, fontWeight: 700)
+        XCTAssertEqual(offsets.count, sample.count)
+        XCTAssertGreaterThan(totalW, 100)
+        XCTAssertEqual(offsets.first ?? -1, 0, accuracy: 0.5)
+        for i in 1..<offsets.count {
+            XCTAssertGreaterThanOrEqual(offsets[i], offsets[i - 1] - 0.1)
+            XCTAssertLessThanOrEqual(offsets[i], totalW + 0.5)
+        }
+
+        // 2) 图集溢出降级快照在字号或新字变更时严禁误复用导致空白歌词
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            return
+        }
+        let renderer = try MetalLyricRenderer(device: device, colorPixelFormat: .bgra8Unorm)
+        _ = renderer
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: 16, height: 16, mipmapped: false)
+        let dummyTex = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        let kA = MetalGlyphAtlas.keyOf(char: "天", fontSize: 34, fontWeight: 700)
+        let kB = MetalGlyphAtlas.keyOf(char: "青", fontSize: 34, fontWeight: 700)
+        let overflowSnapshot = MetalGlyphAtlas.BakedSnapshot(
+            glyphTable: [],
+            glyphIndexByKey: [kA: 0],
+            dotGlyphIndex: -1,
+            pillGlyphIndex: -1,
+            atlasWidth: 16,
+            atlasHeight: 16,
+            atlasScale: 1.0,
+            mobileTypography: true,
+            sharpTexture: dummyTex,
+            droppedGlyphCount: 1,
+            requestedKeys: [kA, kB]
+        )
+        let lib = try MetalLyricShaderLibrary.makeLibrary(device: device)
+        let pDesc = MTLRenderPipelineDescriptor()
+        pDesc.vertexFunction = lib.makeFunction(name: "fullscreenVertex")
+        pDesc.fragmentFunction = lib.makeFunction(name: "kawaseDownFragment")
+        pDesc.colorAttachments[0].pixelFormat = .r8Unorm
+        let pipe = try device.makeRenderPipelineState(descriptor: pDesc)
+        let samp = try XCTUnwrap(device.makeSamplerState(descriptor: MTLSamplerDescriptor()))
+        let atlas = MetalGlyphAtlas(
+            device: device,
+            commandQueue: queue,
+            downPipeline: pipe,
+            upPipeline: pipe,
+            linearSampler: samp,
+            measurer: measurer
+        )
+        let sameReqs = [
+            MetalGlyphRequest(char: "天", fontSize: 34, fontWeight: 700),
+            MetalGlyphRequest(char: "青", fontSize: 34, fontWeight: 700),
+        ]
+        XCTAssertTrue(atlas.canReuseSnapshot(overflowSnapshot, for: sameReqs, mobileTypography: true))
+
+        let changedFontReqs = [
+            MetalGlyphRequest(char: "天", fontSize: 30, fontWeight: 700),
+        ]
+        XCTAssertFalse(atlas.canReuseSnapshot(overflowSnapshot, for: changedFontReqs, mobileTypography: true), "字号变更后不得误复用溢出旧快照")
+
+        let newGlyphReqs = [
+            MetalGlyphRequest(char: "天", fontSize: 34, fontWeight: 700),
+            MetalGlyphRequest(char: "雨", fontSize: 34, fontWeight: 700),
+        ]
+        XCTAssertFalse(atlas.canReuseSnapshot(overflowSnapshot, for: newGlyphReqs, mobileTypography: true), "新增未收录字形时不得误复用溢出旧快照")
+    }
+
+    @MainActor
+    func testLibraryFavoriteSetCacheStaysConsistent() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glow-fav-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(storageDirectory: dir)
+        let track = TrackItem(
+            id: "ne:998877",
+            rawId: "998877",
+            backend: "netease",
+            title: "青花瓷",
+            artist: "周杰伦",
+            album: "我很忙",
+            durationSec: 239,
+            artworkUrl: ""
+        )
+        XCTAssertFalse(store.isFavorite(track))
+        store.toggleFavorite(track)
+        XCTAssertTrue(store.isFavorite(track))
+        store.removeFavorite(track)
+        XCTAssertFalse(store.isFavorite(track))
+        store.toggleFavorite(track)
+        XCTAssertTrue(store.isFavorite(track))
+        store.clearAll()
+        XCTAssertFalse(store.isFavorite(track))
+    }
+
 }
 
 private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {

@@ -252,22 +252,32 @@ actor NativeLyricsService {
                 await self.fetchPlatformsInParallel(providers: ["qq", "kugou", "netease"], song: songQuery)
             }
 
-            let fastBatch = await platformBranch.value
+            let (fastBatch, ttmlOutcome): (ParallelPlatformBatch, TtmlBranchResult?) = await withTaskCancellationHandler {
+                let batch = await platformBranch.value
+                var candidateHit = bestHit
+                if let hit = batch.bestHit, candidateHit == nil || hit.quality > candidateHit!.quality {
+                    candidateHit = hit
+                }
+                let hasRichFastHit = candidateHit.map { NativeLyricsMatcher.isRichWordHit($0.parsed) } ?? false
+                let outcome: TtmlBranchResult?
+                if hasRichFastHit {
+                    // 已有高质量逐字结果：仅给精校 TTML 0.65s 极短优先宽限期，不拖慢首帧出词
+                    outcome = await awaitWithTimeout(seconds: 0.65, task: ttmlBranch)
+                } else {
+                    outcome = await ttmlBranch.value
+                }
+                return (batch, outcome)
+            } onCancel: {
+                ttmlBranch.cancel()
+                platformBranch.cancel()
+            }
+
             if fastBatch.sawInstrumental { sawInstrumental = true }
             if !fastBatch.neteaseTranslation.isEmpty {
                 harvestedNeteaseTranslation = fastBatch.neteaseTranslation
             }
             if let hit = fastBatch.bestHit, bestHit == nil || hit.quality > bestHit!.quality {
                 bestHit = hit
-            }
-
-            let hasRichFastHit = bestHit.map { NativeLyricsMatcher.isRichWordHit($0.parsed) } ?? false
-            var ttmlOutcome: TtmlBranchResult?
-            if hasRichFastHit {
-                // 已有高质量逐字结果：仅给精校 TTML 0.65s 极短优先宽限期，不拖慢首帧出词
-                ttmlOutcome = await awaitWithTimeout(seconds: 0.65, task: ttmlBranch)
-            } else {
-                ttmlOutcome = await ttmlBranch.value
             }
 
             if let ttmlRes = ttmlOutcome?.ttmlResult {
@@ -666,11 +676,19 @@ actor NativeLyricsService {
         pref: LyricSourcePref
     ) async -> AutoLyricsResponse? {
         guard !Task.isCancelled else { return nil }
-        async let lb = fetchFromLunaBeat(query: query, appleIds: appleIds, altQueries: altQueries, pref: pref)
-        async let am = fetchFromAmLyrics(query: query, appleIds: appleIds, altQueries: altQueries, pref: pref)
-        async let amll = fetchFromAmllDb(query: query, appleIds: appleIds, pref: pref)
-        let (lbRes, amRes, amllRes) = await (lb, am, amll)
-        return lbRes ?? amRes ?? amllRes
+        // TaskGroup 并发竞速：任一精校 TTML 源率先命中即刻取消其余慢源并返回，避免被单个超时镜像拖垮 0.65s 宽限窗
+        return await withTaskGroup(of: AutoLyricsResponse?.self) { group in
+            group.addTask { await self.fetchFromLunaBeat(query: query, appleIds: appleIds, altQueries: altQueries, pref: pref) }
+            group.addTask { await self.fetchFromAmLyrics(query: query, appleIds: appleIds, altQueries: altQueries, pref: pref) }
+            group.addTask { await self.fetchFromAmllDb(query: query, appleIds: appleIds, pref: pref) }
+            for await candidate in group {
+                if let hit = candidate {
+                    group.cancelAll()
+                    return hit
+                }
+            }
+            return nil
+        }
     }
 
     private func fetchPlatformsInParallel(providers: [String], song: LyricSongQuery) async -> ParallelPlatformBatch {
@@ -1026,6 +1044,10 @@ actor NativeLyricsService {
         return decoded
     }
 
+    private var diskCacheWriteCount: Int = 0
+    private static let maxDiskCacheFiles = 500
+    private static let maxDiskCacheBytes = 25 * 1024 * 1024
+
     private func writeCachedResponse(_ resp: AutoLyricsResponse, to url: URL) {
         // F39: 严禁将损坏 XML 或 HTML 报错页写入正缓存，避免污染磁盘缓存
         if resp.found, resp.format == .ttml {
@@ -1035,6 +1057,39 @@ actor NativeLyricsService {
         }
         if let data = try? JSONEncoder().encode(resp) {
             try? data.write(to: url, options: .atomic)
+            diskCacheWriteCount += 1
+            if diskCacheWriteCount % 32 == 0 {
+                let dir = url.deletingLastPathComponent()
+                Task.detached(priority: .utility) {
+                    Self.pruneDiskCacheDirectory(dir)
+                }
+            }
+        }
+    }
+
+    private static func pruneDiskCacheDirectory(_ dir: URL) {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else {
+            return
+        }
+        var items: [(url: URL, mod: Date, size: Int)] = []
+        var totalSize = 0
+        for u in urls where u.pathExtension.lowercased() == "json" {
+            guard let vals = try? u.resourceValues(forKeys: keys), vals.isRegularFile == true else { continue }
+            let sz = vals.fileSize ?? 0
+            totalSize += sz
+            items.append((u, vals.contentModificationDate ?? .distantPast, sz))
+        }
+        guard items.count > maxDiskCacheFiles || totalSize > maxDiskCacheBytes else { return }
+        items.sort { $0.mod < $1.mod }
+        var remainingCount = items.count
+        var remainingBytes = totalSize
+        for entry in items {
+            guard remainingCount > maxDiskCacheFiles || remainingBytes > maxDiskCacheBytes else { break }
+            try? fm.removeItem(at: entry.url)
+            remainingCount -= 1
+            remainingBytes -= entry.size
         }
     }
 
@@ -1079,22 +1134,21 @@ actor NativeLyricsService {
         }
     }
 
-    /// 按主机去重并选出本轮竞速目标（F37）：
+    /// 按完整 URL 去重并选出本轮竞速目标（F37）：
+    /// - 保留同镜像域名下不同候选 appleId 的独立路径，避免误丢次选 ID；
     /// - 有未冷却主机时全部参与竞速；
-    /// - 全部主机冷却时不再固定死磕 parsed[0]，而是选择「冷却最早到期」的单个主机做单飞试探；
-    /// - 试探失败后为该主机设置短冷却并顺延排到队尾，保证下一轮自动轮换到其他已恢复主机。
+    /// - 全部主机冷却时选择「冷却最早到期」的单个主机做单飞试探，失败后自动轮换到其他主机。
     func selectMirrorTargets(from parsed: [URL]) -> (targets: [URL], probeHost: String?) {
-        var uniqueByHost: [URL] = []
-        var seenHosts = Set<String>()
+        var uniqueUrls: [URL] = []
+        var seenUrls = Set<String>()
         for url in parsed {
-            let host = (url.host ?? url.absoluteString).lowercased()
-            if seenHosts.insert(host).inserted {
-                uniqueByHost.append(url)
+            if seenUrls.insert(url.absoluteString).inserted {
+                uniqueUrls.append(url)
             }
         }
-        guard !uniqueByHost.isEmpty else { return ([], nil) }
+        guard !uniqueUrls.isEmpty else { return ([], nil) }
 
-        let healthy = uniqueByHost.filter { !isHostCoolingDown($0) }
+        let healthy = uniqueUrls.filter { !isHostCoolingDown($0) }
         if !healthy.isEmpty {
             return (healthy, nil)
         }
@@ -1103,11 +1157,11 @@ actor NativeLyricsService {
         if activeProbeHost != nil {
             return ([], nil)
         }
-        let chosen = uniqueByHost.min { lhs, rhs in
+        let chosen = uniqueUrls.min { lhs, rhs in
             let lUntil = failedHostUntil[(lhs.host ?? "").lowercased()] ?? .distantPast
             let rUntil = failedHostUntil[(rhs.host ?? "").lowercased()] ?? .distantPast
             return lUntil < rUntil
-        } ?? uniqueByHost[0]
+        } ?? uniqueUrls[0]
         let chosenHost = (chosen.host ?? chosen.absoluteString).lowercased()
         activeProbeHost = chosenHost
         return ([chosen], chosenHost)

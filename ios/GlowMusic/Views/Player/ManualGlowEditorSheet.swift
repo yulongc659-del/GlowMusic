@@ -15,6 +15,8 @@ struct ManualGlowEditorSheet: View {
     @State private var showExportSheet = false
     @State private var exportDoc: LibraryJSONDocument?
     @State private var feedbackText: String?
+    @State private var cachedLineChoices: [PlayerStore.ManualGlowLineChoice] = []
+    @State private var cachedDisplayTextByLineKey: [String: String] = [:]
 
     private var trackKey: String {
         player.currentManualGlowKey
@@ -24,12 +26,10 @@ struct ManualGlowEditorSheet: View {
         player.manualGlowBackup[trackKey] ?? []
     }
 
-    private var allLineChoices: [PlayerStore.ManualGlowLineChoice] {
-        player.currentParsedLyricLineGroups()
-    }
-
-    private var displayTextByLineKey: [String: String] {
-        Dictionary(uniqueKeysWithValues: allLineChoices.map { ($0.lineKey, $0.displayText) })
+    private func reloadLineChoices() {
+        let choices = player.currentParsedLyricLineGroups()
+        cachedLineChoices = choices
+        cachedDisplayTextByLineKey = Dictionary(uniqueKeysWithValues: choices.map { ($0.lineKey, $0.displayText) })
     }
 
     private func simplifiedText(_ text: String) -> String {
@@ -42,8 +42,8 @@ struct ManualGlowEditorSheet: View {
 
     private var filteredLines: [PlayerStore.ManualGlowLineChoice] {
         let qNorm = simplifiedNorm(searchText).lowercased()
-        guard !qNorm.isEmpty else { return allLineChoices }
-        return allLineChoices.filter { choice in
+        guard !qNorm.isEmpty else { return cachedLineChoices }
+        return cachedLineChoices.filter { choice in
             simplifiedNorm(choice.displayText).lowercased().contains(qNorm)
                 || choice.displayText.localizedCaseInsensitiveContains(searchText)
         }
@@ -60,7 +60,7 @@ struct ManualGlowEditorSheet: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(currentMarks) { mark in
-                            let readableLine = displayTextByLineKey[mark.lineKey] ?? simplifiedText(mark.displayLineText)
+                            let readableLine = cachedDisplayTextByLineKey[mark.lineKey] ?? simplifiedText(mark.displayLineText)
                             let readablePhrase = simplifiedText(mark.phrase)
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -117,7 +117,7 @@ struct ManualGlowEditorSheet: View {
                     }
 
                     if filteredLines.isEmpty {
-                        Text(allLineChoices.isEmpty ? "当前歌曲尚未加载歌词，请等待歌词匹配后再标记。" : "没有搜索到匹配的歌词句")
+                        Text(cachedLineChoices.isEmpty ? "当前歌曲尚未加载歌词，请等待歌词匹配后再标记。" : "没有搜索到匹配的歌词句")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -200,6 +200,12 @@ struct ManualGlowEditorSheet: View {
             }
             .navigationTitle("手动长音特效")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                reloadLineChoices()
+            }
+            .onChange(of: trackKey) { _, _ in
+                reloadLineChoices()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {

@@ -59,7 +59,8 @@ struct ArtworkImageView: View {
                     urlString: trimmed,
                     bridgeBaseURL: bridgeBaseURL,
                     includeDataUrl: false,
-                    maxPixelSize: maxPixelSize
+                    maxPixelSize: maxPixelSize,
+                    includePalette: false
                 )
                 guard !Task.isCancelled else { return }
                 loadedImage = result.image

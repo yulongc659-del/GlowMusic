@@ -6,6 +6,8 @@ import { extractPaletteFromImage } from '../core/colorExtractor';
 import {
   convertChineseScript,
   convertLyricsWithScript,
+  ensureChineseScriptLoaded,
+  isChineseScriptLoaded,
   loadTrackScriptModes,
   nextChineseScriptMode,
   saveTrackScriptModes,
@@ -208,9 +210,30 @@ export const PhoneStage = React.memo(
         loadTrackScriptModes()
       );
       const currentScriptMode: ChineseScriptMode = scriptModeMap[track.id] ?? 'original';
+      const [scriptConverterReady, setScriptConverterReady] = useState<boolean>(() =>
+        isChineseScriptLoaded()
+      );
+
+      useEffect(() => {
+        if (currentScriptMode === 'original' || scriptConverterReady) return;
+        let active = true;
+        ensureChineseScriptLoaded()
+          .then(() => {
+            if (active) setScriptConverterReady(true);
+          })
+          .catch(() => {});
+        return () => {
+          active = false;
+        };
+      }, [currentScriptMode, scriptConverterReady]);
 
       const handleCycleScriptMode = useCallback(() => {
         const next = nextChineseScriptMode(currentScriptMode);
+        if (next !== 'original' && !isChineseScriptLoaded()) {
+          ensureChineseScriptLoaded()
+            .then(() => setScriptConverterReady(true))
+            .catch(() => {});
+        }
         setScriptModeMap((prev) => {
           const updated = { ...prev };
           if (next === 'original') {
@@ -225,11 +248,11 @@ export const PhoneStage = React.memo(
 
       const convertedStageData = useMemo(
         () => convertLyricsWithScript(track.lines, currentScriptMode, manualGlowGlyphs),
-        [track.lines, currentScriptMode, manualGlowGlyphs]
+        [track.lines, currentScriptMode, manualGlowGlyphs, scriptConverterReady]
       );
 
       const displayTrack = useMemo(() => {
-        if (currentScriptMode === 'original') return track;
+        if (currentScriptMode === 'original' || !scriptConverterReady) return track;
         return {
           ...track,
           title: convertChineseScript(track.title, currentScriptMode, true),
@@ -237,7 +260,7 @@ export const PhoneStage = React.memo(
           album: track.album ? convertChineseScript(track.album, currentScriptMode, true) : track.album,
           lines: convertedStageData.lines,
         };
-      }, [track, currentScriptMode, convertedStageData.lines]);
+      }, [track, currentScriptMode, scriptConverterReady, convertedStageData.lines]);
 
       const manualGlowGlyphsRef = useRef(convertedStageData.manualGlowGlyphs);
       manualGlowGlyphsRef.current = convertedStageData.manualGlowGlyphs;

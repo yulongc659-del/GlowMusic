@@ -473,12 +473,42 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         }
     }
 
+    /// 批量写入实时音频帧（单次加锁提交整个 CoreAudio 回调周期内的全部 10ms 能量帧，将音频线程锁竞争降低 ~9×）
+    fileprivate func pushTimedLiveBatch(
+        generation: UInt64,
+        frames: [(mediaTimeSec: Double?, bass: Float, mid: Float, hi: Float)],
+        count: Int,
+        nowSec: Double
+    ) {
+        guard count > 0 else { return }
+        stateLock.withLock { st in
+            guard st.activeGeneration == generation else { return }
+            let dt = st.updatedAtSec.isFinite ? max(0.0, min(0.5, nowSec - st.updatedAtSec)) : 0.5
+            var heldBass = st.bass * Float(exp(-8.5 * dt))
+            var lastMid = st.mid
+            var lastHi = st.hi
+            for i in 0..<count {
+                let f = frames[i]
+                if let mt = f.mediaTimeSec, mt.isFinite, mt >= 0 {
+                    st.appendTimedFrame(mediaTimeSec: mt, bass: f.bass, mid: f.mid, hi: f.hi)
+                }
+                if f.bass > heldBass { heldBass = f.bass }
+                lastMid = f.mid
+                lastHi = f.hi
+            }
+            st.bass = heldBass
+            st.mid = lastMid
+            st.hi = lastHi
+            st.updatedAtSec = nowSec
+        }
+    }
+
     /// 供自动化测试获取当前有效会话代次以注入带时间戳的实时音频帧
     func debugActiveGeneration() -> UInt64 {
         stateLock.withLock { $0.activeGeneration }
     }
 
-    /// 每帧在渲染线程调用（零分配、纳秒级锁读取），返回平滑后的三频段 [0..1] 能量
+    /// 每帧在渲染线程调用（零分配、O(log N) 二分查表），返回平滑后的三频段 [0..1] 能量
     /// - `playbackTimeSec`：必须传入纯音频时钟 `rawAudioSec`（不含 +0.10s 歌词提前量与用户偏移）
     func sampleFrame(
         dtSec: Double,
@@ -488,23 +518,42 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         isPlaying: Bool,
         nowPerfSec: Double = CACurrentMediaTime()
     ) -> Bands {
-        let live = stateLock.withLock { st -> (bass: Float, mid: Float, hi: Float, active: Bool, bpm: Double, phaseAnchor: Double) in
+        let live = stateLock.withLock { st -> (bass: Float, mid: Float, hi: Float, active: Bool) in
             let age = nowPerfSec - st.updatedAtSec
-            let fresh = age < 0.75
-            let chosenRawBpm = Self.pickEffectiveRawBPM(state: st)
-            let visualBpm = Self.normalizedVisualBPM(chosenRawBpm)
-            let phaseAnchor = st.beatPhaseAnchorSec
-
-            guard fresh else {
-                return (0, 0, 0, false, visualBpm, phaseAnchor)
+            guard age < 0.75 else {
+                return (0, 0, 0, false)
             }
 
             // 优先使用 CMTimeRange 媒体时间戳环形缓冲与当前可听 rawAudioSec 精确对齐（彻底抵消 AVPlayer/AirPods 预缓冲抢拍）
-            if st.ringCount > 0, let rawSec = playbackTimeSec, rawSec.isFinite, rawSec >= 0 {
-                // 补偿约 18ms 视觉平滑器起拍延迟，让四角亮起峰值精准落在人耳听到底鼓的瞬间
+            let count = st.ringCount
+            if count > 0, let rawSec = playbackTimeSec, rawSec.isFinite, rawSec >= 0 {
+                // 补偿约 18ms 视觉平滑器起拍延迟，让色块膨胀峰值精准落在人耳听到底鼓的瞬间
                 let queryTime = rawSec + 0.018
-                var earliest = Double.infinity
-                var latest = -Double.infinity
+                let cap = Self.ringCapacity
+                let startIdx = (st.ringWriteIndex - count + cap) % cap
+                @inline(__always) func frameAt(_ logicalIdx: Int) -> TimedFrame {
+                    st.ring[(startIdx + logicalIdx) % cap]
+                }
+
+                let earliest = frameAt(0).mediaTimeSec
+                if earliest.isFinite && queryTime < earliest - 0.04 {
+                    // Tap 正在解码未来预缓冲帧，当前听觉时刻尚未到达该批鼓点 -> 静候对齐，绝不提前抢拍
+                    return (0, 0, 0, true)
+                }
+
+                // 环形缓冲按时间戳单调递增（回退 seek 时已 resetRing）：O(log N) 二分定位 queryTime 邻域
+                var lo = 0
+                var hiIdx = count - 1
+                while lo < hiIdx {
+                    let midIdx = (lo + hiIdx) >> 1
+                    if frameAt(midIdx).mediaTimeSec < queryTime {
+                        lo = midIdx + 1
+                    } else {
+                        hiIdx = midIdx
+                    }
+                }
+
+                // 仅在 queryTime 邻域 [-0.032, +0.018] 窗口内向左/右扫描少量帧，极大缩短持锁时长
                 var hasWindowHit = false
                 var windowBass: Float = 0
                 var windowMid: Float = 0
@@ -512,12 +561,11 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
                 var nearestDist = Double.infinity
                 var nearestFrame = TimedFrame()
 
-                for i in 0..<st.ringCount {
-                    let f = st.ring[i]
+                let scanLo = max(0, lo - 8)
+                let scanHi = min(count - 1, lo + 4)
+                for j in scanLo...scanHi {
+                    let f = frameAt(j)
                     guard f.mediaTimeSec.isFinite else { continue }
-                    if f.mediaTimeSec < earliest { earliest = f.mediaTimeSec }
-                    if f.mediaTimeSec > latest { latest = f.mediaTimeSec }
-
                     let diff = f.mediaTimeSec - queryTime
                     if diff >= -0.032 && diff <= 0.018 {
                         if !hasWindowHit || f.bass >= windowBass {
@@ -535,26 +583,22 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
                 }
 
                 if hasWindowHit {
-                    return (windowBass, windowMid, windowHi, true, visualBpm, phaseAnchor)
-                }
-                if queryTime < earliest - 0.04 {
-                    // Tap 正在解码未来预缓冲帧，当前听觉时刻尚未到达该批鼓点 -> 静候对齐，绝不提前抢闪
-                    return (0, 0, 0, true, visualBpm, phaseAnchor)
+                    return (windowBass, windowMid, windowHi, true)
                 }
                 if nearestDist <= 0.10 {
                     let decay = Float(exp(-7.5 * nearestDist))
-                    return (nearestFrame.bass * decay, nearestFrame.mid, nearestFrame.hi, true, visualBpm, phaseAnchor)
+                    return (nearestFrame.bass * decay, nearestFrame.mid, nearestFrame.hi, true)
                 }
                 // 超出环形缓冲尾部说明刚发生大幅跳转或流尚未恢复，按新鲜度平滑衰减
                 if age < 0.25 {
                     let decayed = st.bass * Float(exp(-8.0 * max(0.0, age)))
-                    return (decayed, st.mid, st.hi, true, visualBpm, phaseAnchor)
+                    return (decayed, st.mid, st.hi, true)
                 }
-                return (0, 0, 0, true, visualBpm, phaseAnchor)
+                return (0, 0, 0, true)
             }
 
             let decayedBass = st.bass * Float(exp(-6.5 * max(0.0, age)))
-            return (decayedBass, st.mid, st.hi, true, visualBpm, phaseAnchor)
+            return (decayedBass, st.mid, st.hi, true)
         }
 
         let targetBass: Float
@@ -936,10 +980,24 @@ private final class AudioTapDSPContext {
     let extractor = AudioSpectrumBeatExtractor()
 
     private var monoScratch: [Float] = [Float](repeating: 0, count: 4096)
+    /// 音频线程零分配预留批处理缓冲：收集完本次回调全部 10ms 帧后单次加锁提交
+    private var batchBuffer: [(mediaTimeSec: Double?, bass: Float, mid: Float, hi: Float)] =
+        Array(repeating: (nil, 0, 0, 0), count: 64)
 
     init(analyzer: AudioBeatAnalyzer, generation: UInt64) {
         self.analyzer = analyzer
         self.generation = generation
+    }
+
+    func prepare(maxFrames: Int, sampleRate: Double) {
+        if sampleRate > 8000 && sampleRate.isFinite {
+            extractor.sampleRate = sampleRate
+        }
+        let targetLen = max(4096, min(65536, maxFrames))
+        if monoScratch.count < targetLen {
+            monoScratch = [Float](repeating: 0, count: targetLen)
+        }
+        extractor.reset()
     }
 
     func analyze(
@@ -989,32 +1047,27 @@ private final class AudioTapDSPContext {
 
         guard actualFrames > 0 else { return }
         let nowPerf = CACurrentMediaTime()
-        let analyzerRef = analyzer
-        let gen = generation
-        var pushedAnyFrame = false
+        var batchCount = 0
+        let batchCap = batchBuffer.count
         let fallbackBands = monoScratch.withUnsafeBufferPointer { buf -> AudioBeatAnalyzer.Bands in
             guard let base = buf.baseAddress else { return .zero }
             return extractor.processMonoSamples(base, count: actualFrames, startMediaTimeSec: startMediaTimeSec) { frameTime, frameBands in
-                pushedAnyFrame = true
-                analyzerRef.pushTimedLiveFrame(
-                    generation: gen,
-                    mediaTimeSec: frameTime,
-                    bass: frameBands.bass,
-                    mid: frameBands.mid,
-                    hi: frameBands.hi,
-                    nowSec: nowPerf
-                )
+                if batchCount < batchCap {
+                    self.batchBuffer[batchCount] = (frameTime, frameBands.bass, frameBands.mid, frameBands.hi)
+                    batchCount += 1
+                } else {
+                    // 极端超长缓冲超过 640ms 时先冲刷一批再继续
+                    self.analyzer.pushTimedLiveBatch(generation: self.generation, frames: self.batchBuffer, count: batchCount, nowSec: nowPerf)
+                    self.batchBuffer[0] = (frameTime, frameBands.bass, frameBands.mid, frameBands.hi)
+                    batchCount = 1
+                }
             }
         }
-        if !pushedAnyFrame {
-            analyzerRef.pushTimedLiveFrame(
-                generation: gen,
-                mediaTimeSec: startMediaTimeSec,
-                bass: fallbackBands.bass,
-                mid: fallbackBands.mid,
-                hi: fallbackBands.hi,
-                nowSec: nowPerf
-            )
+        if batchCount > 0 {
+            analyzer.pushTimedLiveBatch(generation: generation, frames: batchBuffer, count: batchCount, nowSec: nowPerf)
+        } else {
+            batchBuffer[0] = (startMediaTimeSec, fallbackBands.bass, fallbackBands.mid, fallbackBands.hi)
+            analyzer.pushTimedLiveBatch(generation: generation, frames: batchBuffer, count: 1, nowSec: nowPerf)
         }
     }
 }
@@ -1039,11 +1092,7 @@ private func audioTapPrepare(
 ) {
     let storage = MTAudioProcessingTapGetStorage(tap)
     let ctx = Unmanaged<AudioTapDSPContext>.fromOpaque(storage).takeUnretainedValue()
-    let sr = processingFormat.pointee.mSampleRate
-    if sr > 8000 && sr.isFinite {
-        ctx.extractor.sampleRate = sr
-    }
-    ctx.extractor.reset()
+    ctx.prepare(maxFrames: Int(maxFrames), sampleRate: processingFormat.pointee.mSampleRate)
 }
 
 private func audioTapUnprepare(tap: MTAudioProcessingTap) {

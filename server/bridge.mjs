@@ -48,7 +48,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = path.join(__dirname, 'smtc-worker.ps1');
 const CMD_FILE = path.join(__dirname, '.smtc-cmd.txt');
 const PORT = Number(process.env.BRIDGE_PORT || 5174);
-const HOST = process.env.BRIDGE_HOST || '0.0.0.0';
+const LAN_ENABLED = process.argv.includes('--lan') || process.env.BRIDGE_LAN === '1';
+const HOST = process.env.BRIDGE_HOST || (LAN_ENABLED ? '0.0.0.0' : '127.0.0.1');
 
 function getLanUrls(port) {
   const urls = [];
@@ -297,18 +298,33 @@ function sendControlAsync(payload = {}) {
 }
 
 function readJsonBody(req, maxBytes = 262144) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let data = '';
+    let settled = false;
     req.on('data', (c) => {
+      if (settled) return;
       data += c;
-      if (data.length > maxBytes) req.destroy();
+      if (Buffer.byteLength(data, 'utf8') > maxBytes) {
+        settled = true;
+        const err = new Error('Payload too large');
+        err.statusCode = 413;
+        req.destroy();
+        reject(err);
+      }
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
         resolve(JSON.parse(data || '{}'));
       } catch {
         resolve({});
       }
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
     });
   });
 }
@@ -729,8 +745,28 @@ function isAllowedArtworkUrl(rawUrl) {
   }
 }
 
+function isAllowedCorsOrigin(origin) {
+  if (!origin) return false;
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
+    if (LAN_ENABLED && (/^192\.168\.\d+\.\d+$/.test(h) || /^10\.\d+\.\d+\.\d+$/.test(h) || /^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(h))) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const reqOrigin = req.headers.origin || '';
+  if (isAllowedCorsOrigin(reqOrigin)) {
+    res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
   res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
@@ -1517,16 +1553,36 @@ const server = http.createServer(async (req, res) => {
             ? 'https://y.qq.com/'
             : 'https://music.163.com/',
         },
+        redirect: 'manual',
         signal: AbortSignal.timeout(8000),
       });
+      if (upstream.status >= 300 && upstream.status < 400) {
+        sendJson(res, 403, { error: 'Redirects are blocked for artwork proxy' });
+        return;
+      }
       if (!upstream.ok) {
         res.writeHead(upstream.status);
         res.end();
         return;
       }
+      const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (!ctype.startsWith('image/')) {
+        sendJson(res, 415, { error: 'Upstream artwork is not an image' });
+        return;
+      }
+      const contentLenHeader = Number(upstream.headers.get('content-length') || 0);
+      const maxArtworkBytes = 10 * 1024 * 1024;
+      if (contentLenHeader > maxArtworkBytes) {
+        sendJson(res, 413, { error: 'Artwork exceeds 10MB limit' });
+        return;
+      }
       const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.length > maxArtworkBytes) {
+        sendJson(res, 413, { error: 'Artwork exceeds 10MB limit' });
+        return;
+      }
       res.writeHead(200, {
-        'Content-Type': upstream.headers.get('content-type') || 'image/jpeg',
+        'Content-Type': ctype || 'image/jpeg',
         'Cache-Control': 'public, max-age=3600',
         'Content-Length': String(buf.length),
       });
@@ -1536,9 +1592,10 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 404, { error: 'Not found' });
   } catch (err) {
+    const status = Number(err?.statusCode) || 500;
     console.error(`[bridge] ${req.method} ${pathname} error:`, err?.message || err);
     if (!res.headersSent) {
-      sendJson(res, 500, { ok: false, error: err?.message || 'Internal server error' });
+      sendJson(res, status, { ok: false, error: err?.message || 'Internal server error' });
     } else {
       try {
         res.end();

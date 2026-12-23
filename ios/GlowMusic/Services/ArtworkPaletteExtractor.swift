@@ -41,7 +41,7 @@ actor ArtworkCacheActor {
     private var imageCache: [String: CachedImageEntry] = [:]
     private var paletteCache: [String: CachedPaletteEntry] = [:]
     private var dataUrlCache: [String: CachedDataUrlEntry] = [:]
-    private var inflightLoads: [String: Task<(UIImage?, AlbumPalette, Bool), Never>] = [:]
+    private var inflightLoads: [String: Task<(UIImage?, AlbumPalette?, Bool), Never>] = [:]
     private var memoryWarningObserver: NSObjectProtocol?
 
     init(
@@ -234,16 +234,23 @@ actor ArtworkCacheActor {
         urlString: String,
         bridgeBaseURL: String,
         includeDataUrl: Bool = false,
-        maxPixelSize: Int = 640
+        maxPixelSize: Int = 640,
+        includePalette: Bool = true
     ) async -> (image: UIImage?, dataUrl: String?, palette: AlbumPalette) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return (nil, nil, .defaultDarkVelvet)
         }
 
-        if let img = cachedImage(for: trimmed, minPixelSize: maxPixelSize), let pal = cachedPalette(for: trimmed) {
-            let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
-            return (img, dataUrl, pal)
+        if let img = cachedImage(for: trimmed, minPixelSize: maxPixelSize) {
+            if !includePalette {
+                let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
+                return (img, dataUrl, cachedPalette(for: trimmed) ?? .defaultDarkVelvet)
+            }
+            if let pal = cachedPalette(for: trimmed) {
+                let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
+                return (img, dataUrl, pal)
+            }
         }
 
         if trimmed.hasPrefix("demo://") {
@@ -310,13 +317,14 @@ actor ArtworkCacheActor {
             return (nil, nil, .defaultDarkVelvet)
         }
 
-        // 同键并发请求去重：避免同一封面被列表与播放器同时重复拉取与解码 (F19)
-        let inflightKey = "\(url.absoluteString)|\(maxPixelSize)"
-        let sharedTask: Task<(UIImage?, AlbumPalette, Bool), Never>
+        // 同键并发请求去重：避免同一封面被列表与播放器同时重复拉取与解码 (F19)；列表仅解码缩略图时不阻塞提取色盘
+        let inflightKey = "\(url.absoluteString)|\(maxPixelSize)|\(includePalette ? 1 : 0)"
+        let sharedTask: Task<(UIImage?, AlbumPalette?, Bool), Never>
         if let existing = inflightLoads[inflightKey] {
             sharedTask = existing
         } else {
-            let task = Task<(UIImage?, AlbumPalette, Bool), Never> {
+            let needPalette = includePalette
+            let task = Task.detached(priority: .userInitiated) { () -> (UIImage?, AlbumPalette?, Bool) in
                 do {
                     var req = URLRequest(url: url, timeoutInterval: 10)
                     req.cachePolicy = .returnCacheDataElseLoad
@@ -329,19 +337,19 @@ actor ArtworkCacheActor {
                     let (data, resp) = try await URLSession.shared.data(for: req)
                     guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                           let decoded = Self.decodeDownsampledImageWithMeta(data: data, maxPixelSize: maxPixelSize) else {
-                        return (nil, .defaultDarkVelvet, false)
+                        return (nil, nil, false)
                     }
-                    let pal = Self.extractPalette(from: decoded.image)
+                    let pal: AlbumPalette? = needPalette ? Self.extractPalette(from: decoded.image) : nil
                     return (decoded.image, pal, decoded.isFullSource)
                 } catch {
-                    return (nil, .defaultDarkVelvet, false)
+                    return (nil, nil, false)
                 }
             }
             inflightLoads[inflightKey] = task
             sharedTask = task
         }
 
-        let (img, pal, isFullSource) = await sharedTask.value
+        let (img, maybePal, isFullSource) = await sharedTask.value
         if inflightLoads[inflightKey] == sharedTask {
             inflightLoads.removeValue(forKey: inflightKey)
         }
@@ -349,10 +357,20 @@ actor ArtworkCacheActor {
             return (nil, nil, .defaultDarkVelvet)
         }
         storeImage(img, for: trimmed, isFullSourceResolution: isFullSource)
-        storePalette(pal, for: trimmed)
+        let resolvedPal: AlbumPalette
+        if let pal = maybePal {
+            storePalette(pal, for: trimmed)
+            resolvedPal = pal
+        } else if includePalette {
+            let extracted = Self.extractPalette(from: img)
+            storePalette(extracted, for: trimmed)
+            resolvedPal = extracted
+        } else {
+            resolvedPal = cachedPalette(for: trimmed) ?? .defaultDarkVelvet
+        }
         let bestImg = cachedImage(for: trimmed) ?? img
         let dataUrl = cachedOrEncodedDataUrl(for: bestImg, key: trimmed, includeDataUrl: includeDataUrl)
-        return (bestImg, dataUrl, pal)
+        return (bestImg, dataUrl, resolvedPal)
     }
 
     nonisolated static func downsampleImageIfNeeded(_ image: UIImage, maxPixelSize: Int = 640) -> UIImage {
@@ -495,9 +513,12 @@ actor ArtworkCacheActor {
     }
 
     nonisolated static func encodeDataUrl(_ image: UIImage) -> String? {
-        // 压缩至 256px 供 WebGL2 调色板快速提取，减少桥接负载
+        // 压缩至 256px（scale = 1.0 避免 3× Retina 屏膨胀 9 倍像素）供 WebGL2 调色板快速提取，减少桥接负载
         let target = CGSize(width: 256, height: 256)
-        let renderer = UIGraphicsImageRenderer(size: target)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: target, format: format)
         let scaled = renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: target))
         }
@@ -507,7 +528,10 @@ actor ArtworkCacheActor {
 
     nonisolated static func renderDemoArtwork(scheme: String) -> UIImage {
         let size = CGSize(width: 512, height: 512)
-        let renderer = UIGraphicsImageRenderer(size: size)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
         let isCrimson = scheme.contains("crimson")
         let colors: [UIColor] = isCrimson
             ? [

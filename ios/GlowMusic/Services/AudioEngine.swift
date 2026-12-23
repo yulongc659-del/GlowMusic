@@ -882,7 +882,6 @@ final class AudioEngine {
         AudioBeatAnalyzer.shared.markLiveAudioInactive()
         mode = .systemAppleMusic
         if let snap = snapshot {
-            AudioBeatAnalyzer.shared.setTrackMetadata(bpm: snap.bpm)
             currentTimeSec = snap.positionSec
             if snap.durationSec > 0 {
                 durationSec = snap.durationSec
@@ -1204,7 +1203,6 @@ final class AudioEngine {
             durationSec = dur
             isPlaying = playing
             isClockAdvancing = playing
-            AudioBeatAnalyzer.shared.setTrackMetadata(bpm: itemBpm)
         }
         onSystemAppleMusicSnapshot?(SystemMusicSnapshot(
             hasSession: true,

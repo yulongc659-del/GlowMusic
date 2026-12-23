@@ -201,54 +201,55 @@ fragment float4 fluidCompositeFragment(
     pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(t * 0.15 + 1.4) * 0.36, -0.05);
     float2 warpedUv = clamp(float2(pw.x / max(0.001, aspect) + 0.5, pw.y + 0.5), float2(0.015), float2(0.985));
 
-    float3 c = bgTex.sample(linearSampler, warpedUv).rgb;
+    half3 c = half3(bgTex.sample(linearSampler, warpedUv).rgb);
 
-    // 2) Step A: Vibrance 曲线饱和度补偿（低彩度保护白/灰不发绿，中彩度对抗模糊发灰，高彩度防霓虹溢色）
-    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
-    float maxC = max(c.r, max(c.g, c.b));
-    float minC = min(c.r, min(c.g, c.b));
-    float chroma = maxC - minC;
-    float lowGate = smoothstep(0.008, 0.068, chroma);
-    float highCalm = 1.0 - smoothstep(0.45, 0.88, chroma);
-    float baseSatBoost = mix(1.04, mix(1.10, 1.72, highCalm), lowGate);
-    float satFactor = clamp(u.bgSaturation, 0.15, 1.80) * baseSatBoost;
-    c = clamp(mix(float3(luma), c, satFactor), 0.0, 1.0);
+    // 2) Step A: Vibrance 曲线饱和度补偿（FP16 管线，低彩度保护白/灰不发绿，中彩度对抗模糊发灰，高彩度防霓虹溢色）
+    const half3 kLumaW = half3(0.2126h, 0.7152h, 0.0722h);
+    half luma = dot(c, kLumaW);
+    half maxC = max(c.r, max(c.g, c.b));
+    half minC = min(c.r, min(c.g, c.b));
+    half chroma = maxC - minC;
+    half lowGate = smoothstep(0.008h, 0.068h, chroma);
+    half highCalm = 1.0h - smoothstep(0.45h, 0.88h, chroma);
+    half baseSatBoost = mix(1.04h, mix(1.10h, 1.72h, highCalm), lowGate);
+    half satFactor = half(clamp(u.bgSaturation, 0.15, 1.80)) * baseSatBoost;
+    c = clamp(mix(half3(luma), c, satFactor), 0.0h, 1.0h);
 
-    // 3) Step B: 原版 BackdropLUT 同款数学防溢色曲线（灰阶 100% 恒等，柔和收敛纯红/纯蓝为丝绒质感）
-    float excessR = max(0.0, c.r - max(c.g, c.b));
-    float redPull = excessR * excessR * 0.30;
+    // 3) Step B: BackdropLUT 同款数学防溢色曲线（灰阶 100% 恒等，柔和收敛纯红/纯蓝为丝绒质感）
+    half excessR = max(0.0h, c.r - max(c.g, c.b));
+    half redPull = excessR * excessR * 0.30h;
     c.r -= redPull;
-    c.gb += redPull * 0.20;
+    c.gb += redPull * 0.20h;
 
-    float excessB = max(0.0, c.b - max(c.r, c.g));
-    float bluePull = excessB * excessB * 0.28;
+    half excessB = max(0.0h, c.b - max(c.r, c.g));
+    half bluePull = excessB * excessB * 0.28h;
     c.b -= bluePull;
-    c.rg += bluePull * 0.16;
-    c = clamp(c, 0.0, 1.0);
+    c.rg += bluePull * 0.16h;
+    c = clamp(c, 0.0h, 1.0h);
 
     // 4) Step C: 色相保持的柔和层次对比度（代数化简 S-curve 缩放，全域 C∞ 连续、零除零、零硬阈值纯黑斑块断层）
-    float l2 = dot(c, float3(0.2126, 0.7152, 0.0722));
-    float contrast = clamp(u.bgContrast, 0.50, 1.55);
-    float cAmt = clamp(contrast - 1.0, -0.50, 0.55) * 1.15;
-    float lScale = 1.0 + (l2 * (3.0 - 2.0 * l2) - 1.0) * cAmt;
-    c = clamp(c * lScale, 0.0, 1.0);
+    half l2 = dot(c, kLumaW);
+    half contrast = half(clamp(u.bgContrast, 0.50, 1.55));
+    half cAmt = clamp(contrast - 1.0h, -0.50h, 0.55h) * 1.15h;
+    half lScale = 1.0h + (l2 * (3.0h - 2.0h * l2) - 1.0h) * cAmt;
+    c = clamp(c * lScale, 0.0h, 1.0h);
 
-    // 5) Step D: 原版自适应线性黑色幕布（默认 scrimStrength=0.22 -> 基础 blackScrim ≈ 0.358，对齐原版 0.35）
-    //    亮白封面平滑追加少量保护黑幕保证白字清晰，暗封面保留深邃光影不被碾平
-    float l3 = dot(c, float3(0.2126, 0.7152, 0.0722));
-    float userScrim = clamp(u.scrimStrength, 0.0, 0.85);
-    float baseScrim = clamp(userScrim * 0.90 + 0.16, 0.04, 0.86);
-    float brightGuard = smoothstep(0.45, 0.95, l3) * mix(0.10, 0.17, clamp(u.lyricsMode, 0.0, 1.0));
-    float totalBlackScrim = clamp(baseScrim + brightGuard + 0.02 * clamp(u.lyricsMode, 0.0, 1.0), 0.04, 0.88);
-    c *= (1.0 - totalBlackScrim);
+    // 5) Step D: 自适应线性黑色幕布（默认 scrimStrength=0.22 -> 基础 blackScrim ≈ 0.358）
+    half l3 = dot(c, kLumaW);
+    half userScrim = half(clamp(u.scrimStrength, 0.0, 0.85));
+    half baseScrim = clamp(userScrim * 0.90h + 0.16h, 0.04h, 0.86h);
+    half lMode = half(clamp(u.lyricsMode, 0.0, 1.0));
+    half brightGuard = smoothstep(0.45h, 0.95h, l3) * mix(0.10h, 0.17h, lMode);
+    half totalBlackScrim = clamp(baseScrim + brightGuard + 0.02h * lMode, 0.04h, 0.88h);
+    c *= (1.0h - totalBlackScrim);
 
     // 极轻柔底部播控护眼压暗，不吃掉四周与顶部的明亮流光带
-    float bottomShade = smoothstep(0.70, 1.0, in.uv.y) * 0.08;
-    c *= (1.0 - bottomShade);
+    half bottomShade = smoothstep(0.70h, 1.0h, half(in.uv.y)) * 0.08h;
+    c *= (1.0h - bottomShade);
 
     // 6) 交错梯度抖动，消除 8-bit 屏幕暗部渐变色带
     float dither = fract(52.9829189 * fract(dot(in.position.xy, float2(0.06711056, 0.00583715)))) - 0.5;
-    return float4(clamp(c + dither / 255.0, 0.0, 1.0), 1.0);
+    return float4(clamp(float3(c) + dither / 255.0, 0.0, 1.0), 1.0);
 }
 
 // MARK: - 4. Dual-Kawase 降采样与升采样 (kawaseDown / kawaseUp)
@@ -289,10 +290,15 @@ fragment float4 kawaseUpFragment(
 
 // MARK: - 5. Apple 轮廓外光可分离高斯模糊与合成 (CALayer.shadowRadius 1:1 对齐)
 
-constant float kGlowGaussianWeights[15] = {
-    0.0692782f, 0.0682677f, 0.0653237f, 0.0606964f, 0.0547637f,
-    0.0479799f, 0.0408191f, 0.0337213f, 0.0270509f, 0.0210716f,
-    0.0159386f, 0.0117068f, 0.0083496f, 0.0057827f, 0.0038889f
+// 硬件双线性采样合并后的 15-tap 无损等价权重（原 29 taps 两两合并为 7 对偏移+权重，画质数学等价、带宽直降 48%）
+constant float kGlowCenterWeight = 0.0692782f;
+constant float kGlowBilinearOffsets[7] = {
+    1.4889813f, 3.4743084f, 5.4596797f, 7.4451196f,
+    9.4306543f, 11.4163060f, 13.4020948f
+};
+constant float kGlowBilinearWeights[7] = {
+    0.1335914f, 0.1154601f, 0.0887990f, 0.0607722f,
+    0.0370102f, 0.0200564f, 0.0096716f
 };
 
 fragment float4 glowGaussianBlurFragment(
@@ -301,10 +307,10 @@ fragment float4 glowGaussianBlurFragment(
     sampler linearSampler [[sampler(0)]],
     constant GlowBlurUniforms &u [[buffer(0)]]
 ) {
-    float sum = srcTex.sample(linearSampler, in.uv).r * kGlowGaussianWeights[0];
-    for (int i = 1; i <= 14; i++) {
-        float2 off = u.stepUv * float(i);
-        float w = kGlowGaussianWeights[i];
+    float sum = srcTex.sample(linearSampler, in.uv).r * kGlowCenterWeight;
+    for (int i = 0; i < 7; i++) {
+        float2 off = u.stepUv * kGlowBilinearOffsets[i];
+        float w = kGlowBilinearWeights[i];
         sum += (srcTex.sample(linearSampler, in.uv + off).r + srcTex.sample(linearSampler, in.uv - off).r) * w;
     }
     return float4(sum, sum, sum, 1.0);

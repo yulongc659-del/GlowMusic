@@ -155,6 +155,12 @@ struct SearchView: View {
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheetView()
             }
+            .onDisappear {
+                searchTask?.cancel()
+                searchTask = nil
+                inFlightQuery = ""
+                isSearching = false
+            }
             #if DEBUG
             .onAppear {
                 let args = ProcessInfo.processInfo.arguments
@@ -659,6 +665,11 @@ struct SearchView: View {
 
         if !force {
             if trimmed == completedQuery && searchResult != nil && searchError == nil {
+                // 快速退格回到已完成关键词时立即取消在途旧请求，防止晚到结果反向覆盖当前列表
+                searchTask?.cancel()
+                searchTask = nil
+                inFlightQuery = ""
+                isSearching = false
                 return
             }
             if isSearching && trimmed == inFlightQuery {

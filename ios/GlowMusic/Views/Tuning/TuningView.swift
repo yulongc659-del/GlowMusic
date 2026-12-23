@@ -382,10 +382,15 @@ struct TuningView: View {
                     get: { min(range.upperBound, max(range.lowerBound, value.wrappedValue)) },
                     set: { newVal in
                         value.wrappedValue = newVal
-                        player.applyEngineConfig()
+                        player.stage.updateEngineConfig(player.engineConfig)
                     }
                 ),
-                in: range
+                in: range,
+                onEditingChanged: { editing in
+                    if !editing {
+                        player.applyEngineConfig()
+                    }
+                }
             )
         }
     }

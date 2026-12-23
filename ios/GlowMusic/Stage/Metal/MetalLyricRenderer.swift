@@ -328,7 +328,8 @@ final class MetalLyricRenderer {
     private var lastFluidSaturation: Double = .nan
     private var lastFluidContrast: Double = .nan
     private var lastFluidBass: Float = 0
-    private var lastFluidHi: Float = 0
+    /// 低频鼓点色块活跃标记（供 StageHost 在封面模式下动态解锁 60fps 丝滑跟拍，人声/平静段落自动回落 30fps）
+    private(set) var isBeatBackdropActive: Bool = false
 
     // 真实专辑封面共享纹理与切歌 crossfade 状态（CPU 写入 .shared 零后台 GPU 提交）
     private let fallbackArtTex: MTLTexture
@@ -336,7 +337,36 @@ final class MetalLyricRenderer {
     private var destArtworkTex: MTLTexture?
     private var artworkTransitionMix: Float = 1.0
     private var hasArtworkTexture: Bool = false
-    private var lastArtworkImageRef: ObjectIdentifier?
+    /// 复用离屏 RenderPassDescriptor，消除 120Hz 帧循环每帧新建 10+ 个 Obj-C 描述符对象
+    private let rotPassDesc: MTLRenderPassDescriptor = {
+        let d = MTLRenderPassDescriptor()
+        d.colorAttachments[0].loadAction = .dontCare
+        d.colorAttachments[0].storeAction = .store
+        return d
+    }()
+    private let kawasePassDesc: MTLRenderPassDescriptor = {
+        let d = MTLRenderPassDescriptor()
+        d.colorAttachments[0].loadAction = .dontCare
+        d.colorAttachments[0].storeAction = .store
+        return d
+    }()
+    private let emissivePassDesc: MTLRenderPassDescriptor = {
+        let d = MTLRenderPassDescriptor()
+        d.colorAttachments[0].loadAction = .clear
+        d.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        d.colorAttachments[0].storeAction = .store
+        return d
+    }()
+    private let glowBlurPassDesc: MTLRenderPassDescriptor = {
+        let d = MTLRenderPassDescriptor()
+        d.colorAttachments[0].loadAction = .dontCare
+        d.colorAttachments[0].storeAction = .store
+        return d
+    }()
+    private static let backdropKawaseDownOffsets: [Float] = [1.5, 2.0, 2.5, 3.0]
+    private static let backdropKawaseUpOffsets: [Float] = [2.5, 2.0, 1.5, 1.0]
+
+    private weak var lastArtworkImage: UIImage?
 
     // 背景时间推进与封面⇄歌词平滑淡入状态
     private var backdropTimeSec: Double = 0.0
@@ -529,17 +559,16 @@ final class MetalLyricRenderer {
                 sourceArtworkTex = nil
                 destArtworkTex = nil
                 artworkTransitionMix = 1.0
-                lastArtworkImageRef = nil
+                lastArtworkImage = nil
                 fluidDirty = true
             }
             return
         }
-        let imgRef = ObjectIdentifier(image)
-        if lastArtworkImageRef == imgRef && hasArtworkTexture {
+        if lastArtworkImage === image && hasArtworkTexture {
             return
         }
         guard let newTex = makeArtworkTexture(from: image) else { return }
-        lastArtworkImageRef = imgRef
+        lastArtworkImage = image
         if immediate || !hasArtworkTexture || destArtworkTex == nil {
             sourceArtworkTex = newTex
             destArtworkTex = newTex
@@ -605,6 +634,15 @@ final class MetalLyricRenderer {
         fluidDirty = true
     }
 
+    /// 退后台或收到系统内存警告时释放高占用离屏 GPU 纹理（3 级景深模糊 + 3 张发光缓冲，可释放 ~25–50 MiB），回前台按需懒重建防 Jetsam 杀后台
+    func releaseOffscreenTexturesForBackground() {
+        atlas.releaseBlurTexturesForBackground()
+        emissiveTarget = nil
+        glowBlurTempTarget = nil
+        glowBlurTarget = nil
+        fluidDirty = true
+    }
+
     var isPaletteTransitioning: Bool {
         if artworkTransitionMix < 0.998 { return true }
         let targetLyricA: Float = targetLyricsLayerVisible ? 1.0 : 0.0
@@ -619,7 +657,7 @@ final class MetalLyricRenderer {
         targetLyricsLayerVisible || lyricsLayerAlpha > 0.003
     }
 
-    func setStageLayout(_ layout: MetalStageLayout, config: EngineConfigModel) -> Bool {
+    func setStageLayout(_ layout: MetalStageLayout, config: EngineConfigModel, relayoutExisting: Bool = true) -> Bool {
         let prevLeft = contentLeftPx
         let prevWidth = contentWidthPx
         let prevWidescreen = stageLayout.widescreen
@@ -634,7 +672,7 @@ final class MetalLyricRenderer {
             || prevWidescreen != layout.widescreen
             || prevMobile != layout.mobileTypography
             || prevTrans != layout.showTranslation
-        if changed && !lines.isEmpty {
+        if relayoutExisting && changed && !lines.isEmpty {
             relayout(config: config)
         }
         return changed
@@ -657,7 +695,7 @@ final class MetalLyricRenderer {
     }
 
     @discardableResult
-    func resize(cssWidth: Double, cssHeight: Double, drawableWidth: Int, drawableHeight: Int, config: EngineConfigModel) -> Bool {
+    func resize(cssWidth: Double, cssHeight: Double, drawableWidth: Int, drawableHeight: Int, config: EngineConfigModel, relayoutExisting: Bool = true) -> Bool {
         let w = max(240, cssWidth)
         let h = max(320, cssHeight)
         let fbW = max(2, drawableWidth)
@@ -680,7 +718,7 @@ final class MetalLyricRenderer {
                 emH: max(4, Int(round(h * Self.bloomEmissiveScale)))
             )
         }
-        if layoutChanged && !lines.isEmpty {
+        if relayoutExisting && layoutChanged && !lines.isEmpty {
             relayout(config: config)
         }
         return true
@@ -696,12 +734,6 @@ final class MetalLyricRenderer {
         self.lines = lines
         self.manualGlowGlyphs = manualGlowGlyphs
         self.cachedManualGlowVersion = manualGlowVersion
-        let leadStarts = lines.filter { $0.role != .backing }.map(\.startTime)
-        AudioBeatAnalyzer.shared.setEstimatedLyricTiming(
-            bpm: AudioBeatAnalyzer.estimateBPMFromLyrics(lines),
-            phaseAnchorSec: leadStarts.first ?? 0,
-            leadLineStarts: leadStarts
-        )
         relayout(config: config, prebakedAtlas: prebakedAtlas)
     }
 
@@ -914,7 +946,7 @@ final class MetalLyricRenderer {
                 let metrics = measurer.measure(glyph.char, fontSize: fontSize, fontWeight: fontWeight)
                 glyph.advance = metrics.width
                 if let prev = previous {
-                    let pairW = measurer.measure(prev.glyph.char + glyph.char, fontSize: fontSize, fontWeight: fontWeight).width
+                    let pairW = measurer.measureWidth(prev.glyph.char + glyph.char, fontSize: fontSize, fontWeight: fontWeight)
                     let naturalAdvance = pairW - metrics.width
                     let naturalGap = naturalAdvance - prev.metrics.actualBoundingBoxRight - metrics.actualBoundingBoxLeft
                     let tightening = min(maxTightening, max(0, naturalGap - minInkGap))
@@ -1479,7 +1511,7 @@ final class MetalLyricRenderer {
                 englishTrackingGlyphs = MetalLongNoteEngine.resolveLineLongNoteUnits(line: line, config: minCfg).map
             }
 
-            let spaceWidth = measurer.measure(" ", fontSize: fontSize, fontWeight: fontWeight).width
+            let spaceWidth = measurer.measureWidth(" ", fontSize: fontSize, fontWeight: fontWeight)
             let hanTracking = mobileTypography ? 0.0 : fontSize * 0.015
             let mixedHanTracking = fontSize * (mobileTypography ? 0.075 : MetalLongNoteConstants.hanTrackingEm)
             let englishTrackingLimit = fontSize * MetalLongNoteConstants.englishLongNoteTrackingEm
@@ -1488,11 +1520,12 @@ final class MetalLyricRenderer {
             var ordinaryLiftUnits: [OrdinaryLiftUnit] = []
 
             for (sIdx, syl) in line.syllables.enumerated() {
-                let wordW = measurer.measure(syl.text, fontSize: fontSize, fontWeight: fontWeight).width
+                let (wordW, graphemeOffsets) = measurer.measureGraphemeOffsets(syl.text, fontSize: fontSize, fontWeight: fontWeight)
                 let trail = (syl.hasTrailingSpace && sIdx < line.syllables.count - 1) ? spaceWidth : 0.0
 
                 let graphemes = Array(syl.text)
                 var chars: [LaidOutChar] = []
+                chars.reserveCapacity(graphemes.count)
                 let sylDur = max(0.04, syl.endTime - syl.startTime)
                 let trackingGlyphs = englishTrackingGlyphs?[syl.id]
 
@@ -1504,10 +1537,8 @@ final class MetalLyricRenderer {
                     let word = trackingGlyphs?[k]?.unit
                     glyphRequests.append(MetalGlyphRequest(char: chStr, fontSize: fontSize, fontWeight: fontWeight))
 
-                    let prefixW = k == 0 ? 0.0 : measurer.measure(String(graphemes[0..<k]), fontSize: fontSize, fontWeight: fontWeight).width
-                    let nextPrefixW = (k == graphemes.count - 1)
-                        ? wordW
-                        : measurer.measure(String(graphemes[0...k]), fontSize: fontSize, fontWeight: fontWeight).width
+                    let prefixW = k < graphemeOffsets.count ? graphemeOffsets[k] : 0.0
+                    let nextPrefixW = (k + 1 < graphemeOffsets.count) ? graphemeOffsets[k + 1] : wordW
                     let advance = max(1.0, nextPrefixW - prefixW)
 
                     if needsHanTracking(left: previousChar, rightChar: chStr, rightHan: han) {
@@ -1704,7 +1735,7 @@ final class MetalLyricRenderer {
                 let wrappedTrans = wrapPlainText(trans, maxWidth: maxWidthForLine, fontSize: lineTransFontSize, fontWeight: transFontWeight)
                 let transStartY = lineTotalHeight + 3.0 + lineTransFontSize * 0.86
                 for (tIdx, txt) in wrappedTrans.enumerated() {
-                    let rowW = measurer.measure(txt, fontSize: lineTransFontSize, fontWeight: transFontWeight).width
+                    let (rowW, transOffsets) = measurer.measureGraphemeOffsets(txt, fontSize: lineTransFontSize, fontWeight: transFontWeight)
                     let rowX = isRightAligned ? (backingX - rowW) : leadX
                     let rowY = transStartY + Double(tIdx) * lineTransLineHeight
                     let gs = Array(txt)
@@ -1712,7 +1743,7 @@ final class MetalLyricRenderer {
                         let chStr = String(gs[k])
                         if MetalUnicode.isWhitespaceOnly(chStr) { continue }
                         glyphRequests.append(MetalGlyphRequest(char: chStr, fontSize: lineTransFontSize, fontWeight: transFontWeight))
-                        let px = k == 0 ? 0.0 : measurer.measure(String(gs[0..<k]), fontSize: lineTransFontSize, fontWeight: transFontWeight).width
+                        let px = k < transOffsets.count ? transOffsets[k] : 0.0
                         transChars.append(LaidOutTransChar(char: chStr, x: rowX + px, y: rowY))
                     }
                 }
@@ -1830,7 +1861,7 @@ final class MetalLyricRenderer {
     }
 
     private func wrapPlainText(_ text: String, maxWidth: Double, fontSize: Double, fontWeight: Int) -> [String] {
-        if measurer.measure(text, fontSize: fontSize, fontWeight: fontWeight).width <= maxWidth {
+        if measurer.measureWidth(text, fontSize: fontSize, fontWeight: fontWeight) <= maxWidth {
             return [text]
         }
         var parts: [String] = []
@@ -1854,7 +1885,7 @@ final class MetalLyricRenderer {
         var out: [String] = []
         var cur = ""
         for part in parts {
-            if measurer.measure(cur + part, fontSize: fontSize, fontWeight: fontWeight).width <= maxWidth {
+            if measurer.measureWidth(cur + part, fontSize: fontSize, fontWeight: fontWeight) <= maxWidth {
                 cur += part
                 continue
             }
@@ -1864,7 +1895,7 @@ final class MetalLyricRenderer {
             let trimmedPart = String(part.drop(while: { $0.isWhitespace }))
             for ch in trimmedPart {
                 let chStr = String(ch)
-                if !cur.isEmpty && measurer.measure(cur + chStr, fontSize: fontSize, fontWeight: fontWeight).width > maxWidth {
+                if !cur.isEmpty && measurer.measureWidth(cur + chStr, fontSize: fontSize, fontWeight: fontWeight) > maxWidth {
                     out.append(cur)
                     cur = ""
                 }
@@ -2747,26 +2778,24 @@ final class MetalLyricRenderer {
         }
 
         let edgeMaskVec = SIMD4<Float>(Float(edgeTopStart), Float(edgeTopSolid), Float(edgeBotSolid), Float(edgeBotEnd))
-        let sectionEnergy = lyricSectionEnergy(at: nowSec, activeLineIndex: activeLineIndex)
         // 背景律动严格对齐纯音频时钟 rawAudioSec（不受 +0.10s 歌词提前量与用户手动歌词偏移影响）
         let beatBands = AudioBeatAnalyzer.shared.sampleFrame(
             dtSec: safeDt,
             timeSec: backdropTimeSec,
             playbackTimeSec: rawAudioSec ?? nowSec,
-            sectionEnergy: sectionEnergy,
+            sectionEnergy: 1.0,
             isPlaying: isPlayingBackdrop
         )
         let backdropUniforms = makeFluidUniforms(config: config, beatBands: beatBands)
 
         // =====================================================================
-        // PASS 0: 真实封面 4 层旋转（随鼓点动态升至 60Hz，平静/待机保持 30Hz）+ 4 级 Dual-Kawase 重度模糊缓存
+        // PASS 0: 真实封面 4 层旋转（仅在真实低频鼓点活跃时升至 60Hz，人声齿音/平静/待机保持 30Hz）+ 4 级 Dual-Kawase 重度模糊缓存
         // =====================================================================
+        let beatMoved = beatBands.isLive
+            && (abs(beatBands.bass - lastFluidBass) > 0.006 || beatBands.bass > 0.015)
+        isBeatBackdropActive = beatMoved
         if fluidTarget == nil || fluidBlurPyr.count < 4 { resizeFluidTarget() }
         if let fTarget = fluidTarget {
-            let beatMoved = beatBands.isLive
-                && (abs(beatBands.bass - lastFluidBass) > 0.006
-                    || abs(beatBands.hi - lastFluidHi) > 0.015
-                    || beatBands.bass > 0.015)
             let fluidInterval = beatMoved ? Self.beatActiveFluidInterval : Self.mobileFluidInterval
             let needsFluidUpdate = fluidDirty
                 || elapsedPerfSec < lastFluidTime
@@ -2784,13 +2813,18 @@ final class MetalLyricRenderer {
                 lastFluidSaturation = config.bgSaturation
                 lastFluidContrast = config.bgDepthContrast
                 lastFluidBass = beatBands.bass
-                lastFluidHi = beatBands.hi
             }
         }
 
         // =====================================================================
-        // PASS 1: Apple 轮廓外光 2-Pass 可分离高斯模糊（封面模式/无长音发光时完全跳过零开销）
+        // PASS 1: Apple 轮廓外光 2-Pass 可分离高斯模糊（封面模式/无长音发光时完全跳过零开销；退后台释放后按需懒重建）
         // =====================================================================
+        if emissiveCount > 0 && bloomEnabled && (emissiveTarget == nil || glowBlurTempTarget == nil || glowBlurTarget == nil) {
+            rebuildBloomTargets(
+                emW: max(4, Int(round(cssWidth * Self.bloomEmissiveScale))),
+                emH: max(4, Int(round(cssHeight * Self.bloomEmissiveScale)))
+            )
+        }
         let bloomSkipped = (emissiveCount == 0) || !bloomEnabled
             || emissiveTarget == nil || glowBlurTempTarget == nil || glowBlurTarget == nil
         if !bloomSkipped,
@@ -2905,11 +2939,8 @@ final class MetalLyricRenderer {
 
     private func encodeFluidPass(cmd: MTLCommandBuffer, target: MTLTexture, uniforms: MetalFluidUniforms) {
         // 0a. 4 层真实封面旋转铺底渲染到 target (~168x336)
-        let rotPass = MTLRenderPassDescriptor()
-        rotPass.colorAttachments[0].texture = target
-        rotPass.colorAttachments[0].loadAction = .dontCare
-        rotPass.colorAttachments[0].storeAction = .store
-        if let enc = cmd.makeRenderCommandEncoder(descriptor: rotPass) {
+        rotPassDesc.colorAttachments[0].texture = target
+        if let enc = cmd.makeRenderCommandEncoder(descriptor: rotPassDesc) {
             enc.setRenderPipelineState(fluidPipeline)
             var u = uniforms
             enc.setFragmentBytes(&u, length: MemoryLayout<MetalFluidUniforms>.stride, index: 0)
@@ -2924,17 +2955,15 @@ final class MetalLyricRenderer {
         guard fluidBlurPyr.count == 4 else { return }
         let blurMetric = StagePerformance.begin("Backdrop Blur Encode")
         defer { StagePerformance.end("Backdrop Blur Encode", blurMetric) }
-        let downOffsets: [Float] = [1.5, 2.0, 2.5, 3.0]
         var src: MTLTexture = target
         for level in 0..<4 {
             let dst = fluidBlurPyr[level]
-            encodeBackdropKawase(cmd: cmd, pipeline: kawaseDownPipeline, src: src, dst: dst, offset: downOffsets[level])
+            encodeBackdropKawase(cmd: cmd, pipeline: kawaseDownPipeline, src: src, dst: dst, offset: Self.backdropKawaseDownOffsets[level])
             src = dst
         }
-        let upOffsets: [Float] = [2.5, 2.0, 1.5, 1.0]
         for idx in (0..<4).reversed() {
             let dst: MTLTexture = (idx == 0) ? target : fluidBlurPyr[idx - 1]
-            encodeBackdropKawase(cmd: cmd, pipeline: kawaseUpPipeline, src: src, dst: dst, offset: upOffsets[3 - idx])
+            encodeBackdropKawase(cmd: cmd, pipeline: kawaseUpPipeline, src: src, dst: dst, offset: Self.backdropKawaseUpOffsets[3 - idx])
             src = dst
         }
     }
@@ -2946,11 +2975,8 @@ final class MetalLyricRenderer {
         dst: MTLTexture,
         offset: Float
     ) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = dst
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
-        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+        kawasePassDesc.colorAttachments[0].texture = dst
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: kawasePassDesc) else { return }
         if StagePerformance.enabled { enc.label = "Backdrop Blur" }
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentTexture(src, index: 0)
@@ -2977,12 +3003,8 @@ final class MetalLyricRenderer {
         guard let tex0 = atlas.textures[0] else { return }
 
         // 1a. Emissive silhouette pass (.max 混合防止相邻字形框交叠处叠加亮条)
-        let emPass = MTLRenderPassDescriptor()
-        emPass.colorAttachments[0].texture = emissiveTarget
-        emPass.colorAttachments[0].loadAction = .clear
-        emPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        emPass.colorAttachments[0].storeAction = .store
-        if let enc = cmd.makeRenderCommandEncoder(descriptor: emPass) {
+        emissivePassDesc.colorAttachments[0].texture = emissiveTarget
+        if let enc = cmd.makeRenderCommandEncoder(descriptor: emissivePassDesc) {
             enc.setRenderPipelineState(glyphEmissivePipeline)
             var glyphU = MetalGlyphUniforms(
                 viewport: SIMD2<Float>(Float(cssWidth), Float(cssHeight)),
@@ -3030,11 +3052,8 @@ final class MetalLyricRenderer {
         dst: MTLTexture,
         stepUv: SIMD2<Float>
     ) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = dst
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
-        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+        glowBlurPassDesc.colorAttachments[0].texture = dst
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: glowBlurPassDesc) else { return }
         if StagePerformance.enabled { enc.label = "Glow Blur" }
         enc.setRenderPipelineState(glowBlurPipeline)
         enc.setFragmentTexture(src, index: 0)

@@ -58,6 +58,8 @@ struct MetalKawaseUniforms {
 /// CoreText 精确文字度量辅助器（等价 CanvasRenderingContext2D.measureText，且缓存 UIFont/CTFont 零重复开销）
 final class MetalTextMeasurer {
     private var fontCache: [String: UIFont] = [:]
+    private var widthCache: [String: Double] = [:]
+    private var measureCache: [String: MetalTextMeasurement] = [:]
 
     func font(size: Double, weight: Int) -> UIFont {
         let key = "\(weight):\(Int(round(size * 10)))"
@@ -68,28 +70,69 @@ final class MetalTextMeasurer {
         return f
     }
 
+    /// 纯排版前进宽度测量（仅调用 CTLineGetTypographicBounds，不构建矢量 CGPath，带上限缓存）
+    func measureWidth(_ text: String, fontSize: Double, fontWeight: Int) -> Double {
+        guard !text.isEmpty else { return 0 }
+        let cacheKey = "\(fontWeight):\(Int(round(fontSize * 10))):\(text)"
+        if let cached = widthCache[cacheKey] { return cached }
+        let f = font(size: fontSize, weight: fontWeight)
+        let attr = NSAttributedString(string: text, attributes: [.font: f])
+        let line = CTLineCreateWithAttributedString(attr)
+        let advance = CTLineGetTypographicBounds(line, nil, nil, nil)
+        if widthCache.count >= 8192 { widthCache.removeAll(keepingCapacity: true) }
+        widthCache[cacheKey] = advance
+        return advance
+    }
+
+    /// 单 CTLine O(N) 测量整串每个字素（Character）的前缀起始 X 偏移与总宽，彻底消除切歌主线程 O(N²) 矢量路径重测
+    func measureGraphemeOffsets(_ text: String, fontSize: Double, fontWeight: Int) -> (totalWidth: Double, offsets: [Double]) {
+        guard !text.isEmpty else { return (0, []) }
+        let f = font(size: fontSize, weight: fontWeight)
+        let attr = NSAttributedString(string: text, attributes: [.font: f])
+        let line = CTLineCreateWithAttributedString(attr)
+        let totalWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
+        var offsets: [Double] = []
+        offsets.reserveCapacity(text.count)
+        let utf16 = text.utf16
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let utf16Off = utf16.distance(from: text.startIndex, to: idx)
+            let x = Double(CTLineGetOffsetForStringIndex(line, utf16Off, nil))
+            offsets.append(x)
+            idx = text.index(after: idx)
+        }
+        return (totalWidth, offsets)
+    }
+
     func measure(_ text: String, fontSize: Double, fontWeight: Int) -> MetalTextMeasurement {
+        let cacheKey = "\(fontWeight):\(Int(round(fontSize * 10))):\(text)"
+        if let cached = measureCache[cacheKey] { return cached }
         let f = font(size: fontSize, weight: fontWeight)
         let attr = NSAttributedString(string: text, attributes: [.font: f])
         let line = CTLineCreateWithAttributedString(attr)
         let advance = CTLineGetTypographicBounds(line, nil, nil, nil)
         let bounds = CTLineGetBoundsWithOptions(line, [.useGlyphPathBounds])
+        let result: MetalTextMeasurement
         if bounds.isNull || bounds.isEmpty {
-            return MetalTextMeasurement(
+            result = MetalTextMeasurement(
                 width: advance,
                 actualBoundingBoxLeft: 0,
                 actualBoundingBoxRight: advance,
                 actualBoundingBoxAscent: fontSize * 0.85,
                 actualBoundingBoxDescent: fontSize * 0.22
             )
+        } else {
+            result = MetalTextMeasurement(
+                width: advance,
+                actualBoundingBoxLeft: Double(-bounds.minX),
+                actualBoundingBoxRight: Double(bounds.maxX),
+                actualBoundingBoxAscent: Double(bounds.maxY),
+                actualBoundingBoxDescent: Double(-bounds.minY)
+            )
         }
-        return MetalTextMeasurement(
-            width: advance,
-            actualBoundingBoxLeft: Double(-bounds.minX),
-            actualBoundingBoxRight: Double(bounds.maxX),
-            actualBoundingBoxAscent: Double(bounds.maxY),
-            actualBoundingBoxDescent: Double(-bounds.minY)
-        )
+        if measureCache.count >= 4096 { measureCache.removeAll(keepingCapacity: true) }
+        measureCache[cacheKey] = result
+        return result
     }
 }
 
@@ -114,6 +157,7 @@ final class MetalGlyphAtlas {
         let mobileTypography: Bool
         let sharpTexture: MTLTexture
         let droppedGlyphCount: Int
+        let requestedKeys: Set<String>
     }
 
     /// 连续数组存储已烘焙字形度量，供 120Hz 渲染循环通过整数下标 O(1) 直读（零字符串构造与哈希查表）
@@ -185,7 +229,7 @@ final class MetalGlyphAtlas {
         return metric(at: idx)
     }
 
-    /// 校验后台预烘焙快照是否与当前排版字形请求及排版风格完全一致（防止后台计算期间视口缩放导致错配）
+    /// 校验后台预烘焙快照是否与当前排版字形请求及排版风格完全一致（防止后台计算期间视口缩放或溢出后错配）
     func canReuseSnapshot(
         _ snapshot: BakedSnapshot,
         for requests: [MetalGlyphRequest],
@@ -196,7 +240,8 @@ final class MetalGlyphAtlas {
             if r.char.isEmpty || MetalUnicode.isWhitespaceOnly(r.char) { continue }
             let k = Self.keyOf(char: r.char, fontSize: r.fontSize, fontWeight: r.fontWeight)
             if snapshot.glyphIndexByKey[k] == nil {
-                if snapshot.droppedGlyphCount > 0 { continue }
+                // F24 溢出降级快照仅允许在请求签名严格命中原烘焙集合时复用，防止字号/译文变更后误复用导致空白歌词
+                if snapshot.droppedGlyphCount > 0 && snapshot.requestedKeys.contains(k) { continue }
                 return false
             }
         }
@@ -543,8 +588,9 @@ final class MetalGlyphAtlas {
             }
         }
 
-        // 创建锐利单通道 R8 主图集纹理（带 Mipmap，显存降低 75%，并供全分辨率 MPS 精确高斯直接采样）
-        let mipCount = Int(floor(log2(Double(max(chosenW, chosenH))))) + 1
+        // 创建锐利单通道 R8 主图集纹理（仅保留 3 级 Mipmap，满足缩放抗锯齿同时省去冗余 Mip 显存与生成开销）
+        let fullMipCount = Int(floor(log2(Double(max(chosenW, chosenH))))) + 1
+        let mipCount = min(3, max(1, fullMipCount))
         let sharpDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .r8Unorm,
             width: chosenW,
@@ -562,6 +608,13 @@ final class MetalGlyphAtlas {
             bytesPerRow: bytesPerRow
         )
 
+        var requestedKeys = Set<String>()
+        requestedKeys.reserveCapacity(requests.count)
+        for r in requests {
+            if r.char.isEmpty || MetalUnicode.isWhitespaceOnly(r.char) { continue }
+            requestedKeys.insert(Self.keyOf(char: r.char, fontSize: r.fontSize, fontWeight: r.fontWeight))
+        }
+
         return BakedSnapshot(
             glyphTable: newTable,
             glyphIndexByKey: newIndexByKey,
@@ -572,7 +625,8 @@ final class MetalGlyphAtlas {
             atlasScale: atlasScale,
             mobileTypography: mobileTypography,
             sharpTexture: sharpTex,
-            droppedGlyphCount: droppedGlyphCount
+            droppedGlyphCount: droppedGlyphCount,
+            requestedKeys: requestedKeys
         )
     }
 
@@ -633,6 +687,14 @@ final class MetalGlyphAtlas {
         needsBlurBake = (blurBakeFailureCount < Self.maxBlurBakeRetries)
     }
 
+    /// 退后台或收到系统内存警告时主动释放 3 级景深离屏纹理（保留锐利主图集，回前台自动懒重建），显著降低后台听歌 Jetsam 风险
+    func releaseBlurTexturesForBackground() {
+        guard let sharpTex = textures[0] else { return }
+        textures = [sharpTex, sharpTex, sharpTex, sharpTex]
+        needsBlurBake = true
+        blurBakeFailureCount = 0
+    }
+
     private func gaussianKernel(sigmaPx: Float) -> MPSImageGaussianBlur {
         let clamped = max(0.5, sigmaPx)
         let key = Int(round(clamped * 20.0))
@@ -646,35 +708,38 @@ final class MetalGlyphAtlas {
     }
 
     /// 在前台活动渲染帧的同一 MTLCommandBuffer 内，使用 Apple 硬件级 MPSImageGaussianBlur
-    /// 全分辨率级联烘焙 3 级精确连续高斯景深图集（1:1 对齐原版 CoreAnimation gaussianBlur，零降采样马赛克/网格重影）
+    /// 级联烘焙 3 级精确连续高斯景深图集（b1 全分辨率保证 +1 行近景锐润，b2/b3 重度散景半分辨率省 50% 模糊显存与 ~2/3 耗时，零串字）
     @discardableResult
     func encodeBlurBakeIfNeeded(cmd: MTLCommandBuffer) -> Bool {
         guard needsBlurBake, let sharpTex = textures[0], atlasWidth > 0, atlasHeight > 0 else {
             return false
         }
+        let halfW = max(2, atlasWidth / 2)
+        let halfH = max(2, atlasHeight / 2)
         guard let b1 = makeBlurTexture(width: atlasWidth, height: atlasHeight),
-              let b2 = makeBlurTexture(width: atlasWidth, height: atlasHeight),
-              let b3 = makeBlurTexture(width: atlasWidth, height: atlasHeight) else {
+              let b2 = makeBlurTexture(width: halfW, height: halfH),
+              let b3 = makeBlurTexture(width: halfW, height: halfH) else {
             textures = [sharpTex, sharpTex, sharpTex, sharpTex]
             blurBakeFailureCount += 1
             needsBlurBake = (blurBakeFailureCount < Self.maxBlurBakeRetries)
             return false
         }
 
-        // 1:1 对齐 iOS 26.1 Apple Music 实机高斯景深半径（MusicApplication 0x98bc78..0x98c220）：
-        // Level 1: 2.00pt（+1 行纯高斯，零锐利+模糊双重重影）
-        // Level 2: 3.00pt（+2 行与全部已唱行，级联增量 sqrt(3.00^2 - 2.00^2) = sqrt(5) ≈ 2.236068pt）
-        // Level 3: 4.00pt（+3 及更远行上限，级联增量 sqrt(4.00^2 - 3.00^2) = sqrt(7) ≈ 2.645751pt）
-        // 3σ_max = 12.0pt < padCss 24pt，100% 零串字
+        // Level 1: 2.00pt 全分辨率纯高斯（+1 行）
+        // Level 2: 3.00pt 半分辨率（先由 b1 双线性降采样到 b3 作临时半尺寸源，再施加级联增量 sqrt(5) * 0.5）
+        // Level 3: 4.00pt 半分辨率（由 b2 施加级联增量 sqrt(7) * 0.5 输出到 b3）
+        // 3σ_max = 12.0pt < padCss 24pt，归一化 UV 采样无缝对接且 100% 零串字
         let scale = Float(atlasScale)
         let k1 = gaussianKernel(sigmaPx: 2.00 * scale)
-        let k2 = gaussianKernel(sigmaPx: 2.236068 * scale)
-        let k3 = gaussianKernel(sigmaPx: 2.645751 * scale)
+        let k2 = gaussianKernel(sigmaPx: 2.236068 * scale * 0.5)
+        let k3 = gaussianKernel(sigmaPx: 2.645751 * scale * 0.5)
+        let downScaler = MPSImageBilinearScale(device: device)
 
         let metric = StagePerformance.begin("Atlas Blur Encode")
         defer { StagePerformance.end("Atlas Blur Encode", metric) }
         k1.encode(commandBuffer: cmd, sourceTexture: sharpTex, destinationTexture: b1)
-        k2.encode(commandBuffer: cmd, sourceTexture: b1, destinationTexture: b2)
+        downScaler.encode(commandBuffer: cmd, sourceTexture: b1, destinationTexture: b3)
+        k2.encode(commandBuffer: cmd, sourceTexture: b3, destinationTexture: b2)
         k3.encode(commandBuffer: cmd, sourceTexture: b2, destinationTexture: b3)
 
         if let blit = cmd.makeBlitCommandEncoder() {
