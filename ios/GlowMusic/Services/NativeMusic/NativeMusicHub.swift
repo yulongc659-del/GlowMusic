@@ -15,6 +15,7 @@ actor NativeMusicHub {
         var headers: [String: String]
         var fallbackUsed: Bool
         var fallbackReason: String?
+        var backupUrls: [URL] = []
     }
 
     private let session: URLSession
@@ -393,7 +394,8 @@ actor NativeMusicHub {
             isTrial: s.isTrial,
             headers: s.headers,
             fallbackUsed: fallbackUsed,
-            fallbackReason: reason
+            fallbackReason: reason,
+            backupUrls: s.backupUrls
         )
     }
 }

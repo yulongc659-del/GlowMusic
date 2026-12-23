@@ -573,6 +573,7 @@ actor NativeNeteaseService {
         var bitrateKbps: Int
         var isTrial: Bool
         var headers: [String: String]
+        var backupUrls: [URL] = []
     }
 
     func resolveStream(rawSongId: String, quality: NetEaseQuality) async -> DirectStream? {

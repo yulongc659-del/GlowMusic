@@ -121,6 +121,9 @@ final class PlayerStore {
     private var lastObservedSystemTrackId: String = ""
     private var playbackSessionId: Int = 0
     private var lastRecoveredSessionId: Int = -1
+    private var pendingBackupStreamUrls: [URL] = []
+    private var pendingBackupStreamHeaders: [String: String] = [:]
+    private var pendingBackupStreamMime: String?
     private var isSwitchingTrack: Bool = false
     private var isPlayingAppQueue: Bool = false
     @ObservationIgnored private(set) var isUserScrubbing: Bool = false
@@ -565,6 +568,9 @@ final class PlayerStore {
 
     func playTrack(_ track: TrackItem, inQueue list: [TrackItem]? = nil, openFullPlayer: Bool = false) {
         playbackSessionId &+= 1
+        pendingBackupStreamUrls = []
+        pendingBackupStreamHeaders = [:]
+        pendingBackupStreamMime = nil
         let sessionId = playbackSessionId
         isSwitchingTrack = true
         isUserScrubbing = false
@@ -735,6 +741,9 @@ final class PlayerStore {
             ) {
                 guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
                 qualityBadge = direct.qualityLabel
+                pendingBackupStreamUrls = direct.backupUrls
+                pendingBackupStreamHeaders = direct.headers
+                pendingBackupStreamMime = direct.mimeType
                 if direct.fallbackUsed, let reason = direct.fallbackReason, !reason.isEmpty {
                     showTransientBanner(reason)
                 }
@@ -1681,7 +1690,24 @@ final class PlayerStore {
         audio.onPlaybackFailed = { [weak self] reason in
             guard let self else { return }
             let failedSession = self.playbackSessionId
-            // 若当前为酷狗直连流首次起播失败（常见于无损 FLAC 节点中途断流），自动降级 128k 或跨源重连一次
+            // 1. 优先尝试同音质备用 CDN 节点（如酷狗 backupUrl），无损直切零降质
+            if !self.pendingBackupStreamUrls.isEmpty,
+               let track = self.currentTrack {
+                let nextUrl = self.pendingBackupStreamUrls.removeFirst()
+                let headers = self.pendingBackupStreamHeaders
+                let mime = self.pendingBackupStreamMime
+                self.playbackErrorText = nil
+                self.audio.loadStream(
+                    url: nextUrl,
+                    fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
+                    autoPlay: true,
+                    httpHeaders: headers,
+                    overrideMIMEType: mime
+                )
+                return
+            }
+
+            // 2. 若当前为酷狗直连流全部同档 CDN 均失败，自动降级 320k/128k 或跨源重连一次
             if let track = self.currentTrack,
                track.backend == "kugou",
                self.lastRecoveredSessionId != failedSession {
@@ -1691,12 +1717,16 @@ final class PlayerStore {
                     guard let self,
                           self.playbackSessionId == failedSession,
                           self.currentTrack?.canonicalKey == track.canonicalKey else { return }
-                    let fallbackStream = await NativeKugouService.shared.resolveStream(track: track, quality: .mp3_128)
+                    let downgradeQuality: KugouQuality = (self.kugouQuality == .flac) ? .mp3_320 : .mp3_128
+                    let fallbackStream = await NativeKugouService.shared.resolveStream(track: track, quality: downgradeQuality)
                     guard self.playbackSessionId == failedSession,
                           self.currentTrack?.canonicalKey == track.canonicalKey else { return }
                     if let s = fallbackStream, !s.isTrial {
                         self.qualityBadge = s.qualityLabel
                         self.playbackErrorText = nil
+                        self.pendingBackupStreamUrls = s.backupUrls
+                        self.pendingBackupStreamHeaders = s.headers
+                        self.pendingBackupStreamMime = NativeMusicHub.mimeType(for: s.ext)
                         self.audio.loadStream(
                             url: s.url,
                             fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
