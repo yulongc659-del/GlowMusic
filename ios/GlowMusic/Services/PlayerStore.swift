@@ -120,6 +120,7 @@ final class PlayerStore {
     private(set) var isAppForeground: Bool = true
     private var lastObservedSystemTrackId: String = ""
     private var playbackSessionId: Int = 0
+    private var lastRecoveredSessionId: Int = -1
     private var isSwitchingTrack: Bool = false
     private var isPlayingAppQueue: Bool = false
     @ObservationIgnored private(set) var isUserScrubbing: Bool = false
@@ -1679,6 +1680,74 @@ final class PlayerStore {
 
         audio.onPlaybackFailed = { [weak self] reason in
             guard let self else { return }
+            let failedSession = self.playbackSessionId
+            // 若当前为酷狗直连流首次起播失败（常见于无损 FLAC 节点中途断流），自动降级 128k 或跨源重连一次
+            if let track = self.currentTrack,
+               track.backend == "kugou",
+               self.lastRecoveredSessionId != failedSession {
+                self.lastRecoveredSessionId = failedSession
+                self.showTransientBanner("酷狗音频节点异常，正在自动切换备用线路...")
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.playbackSessionId == failedSession,
+                          self.currentTrack?.canonicalKey == track.canonicalKey else { return }
+                    let fallbackStream = await NativeKugouService.shared.resolveStream(track: track, quality: .mp3_128)
+                    guard self.playbackSessionId == failedSession,
+                          self.currentTrack?.canonicalKey == track.canonicalKey else { return }
+                    if let s = fallbackStream, !s.isTrial {
+                        self.qualityBadge = s.qualityLabel
+                        self.playbackErrorText = nil
+                        self.audio.loadStream(
+                            url: s.url,
+                            fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
+                            autoPlay: true,
+                            httpHeaders: s.headers,
+                            overrideMIMEType: NativeMusicHub.mimeType(for: s.ext)
+                        )
+                        return
+                    }
+                    // 酷狗 128k 亦不可用时，跨源尝试 QQ / 网易云完整音源
+                    let cross = await NativeMusicHub.shared.resolveTrackStream(
+                        track: TrackItem(
+                            id: "itunes:\(track.rawId)",
+                            rawId: track.rawId,
+                            backend: "itunes",
+                            title: track.title,
+                            artist: track.artist,
+                            album: track.album,
+                            durationSec: track.durationSec,
+                            artworkUrl: track.artworkUrl
+                        ),
+                        neteaseQuality: self.bridgeSettings.neteaseQuality,
+                        qqQuality: self.bridgeSettings.qqQuality,
+                        kugouQuality: .mp3_128,
+                        allowFallback: true
+                    )
+                    guard self.playbackSessionId == failedSession,
+                          self.currentTrack?.canonicalKey == track.canonicalKey else { return }
+                    if let cross {
+                        self.qualityBadge = cross.qualityLabel
+                        self.playbackErrorText = nil
+                        if let r = cross.fallbackReason, !r.isEmpty {
+                            self.showTransientBanner(r)
+                        }
+                        self.audio.loadStream(
+                            url: cross.url,
+                            fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
+                            autoPlay: true,
+                            httpHeaders: cross.headers,
+                            overrideMIMEType: cross.mimeType
+                        )
+                        return
+                    }
+                    self.isPlaying = false
+                    self.playbackErrorText = reason
+                    self.showTransientBanner("音频播放失败：\(reason)")
+                    self.sendClockSnapshotToStage(discontinuity: false, explicitAdvancing: false)
+                }
+                return
+            }
+
             self.isPlaying = false
             self.playbackErrorText = reason
             self.reconcileProgressAnchor(

@@ -582,14 +582,14 @@ struct NowPlayingSheetView: View {
             .animation(.spring(duration: 0.46, bounce: 0.05), value: player.showLyrics)
             .animation(.spring(duration: 0.56, bounce: 0.06), value: hasSettledEntrance)
 
-            // 右上角悬浮圆形快捷按钮（歌词模式：手动长音特效 + 译文开关）
-            if player.showLyrics {
+            // 右上角悬浮圆形快捷按钮（歌词模式：顶部「…」全功能菜单 + 下方译文开关）
+            if player.showLyrics, let track = player.currentTrack {
                 VStack(spacing: 12) {
-                    Button {
-                        showManualGlowSheet = true
+                    Menu {
+                        trackOptionsMenuContent(track: track)
                     } label: {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 17, weight: .medium))
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 42, height: 42)
                             .contentShape(Circle())
@@ -597,7 +597,7 @@ struct NowPlayingSheetView: View {
                     .buttonStyle(.plain)
                     .glassEffect(.clear.interactive(), in: .circle)
                     .hoverEffect(.highlight)
-                    .accessibilityLabel("手动长音特效")
+                    .accessibilityLabel("更多选项")
 
                     Button {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
@@ -743,10 +743,67 @@ struct NowPlayingSheetView: View {
 
     // MARK: - 顶部右侧 ☆ 收藏 & … 菜单（干净无圈图标，菜单内置「手动长音特效」）
 
-    private func headerAccessoryButtons(track: TrackItem) -> some View {
-        let fav = library.isFavorite(track)
+    @ViewBuilder
+    private func trackOptionsMenuContent(track: TrackItem) -> some View {
         let scriptAction = player.chineseScriptToggleAction(for: track)
         let activeSourcePref = player.lyricSourcePref(for: track)
+
+        Section {
+            Button {
+                showManualGlowSheet = true
+            } label: {
+                Label("手动长音特效...", systemImage: "sparkles")
+            }
+
+            if let scriptAction {
+                Button {
+                    player.setChineseScriptMode(scriptAction.targetMode, for: track)
+                    revealControlsAndResetTimer()
+                } label: {
+                    Label(scriptAction.title, systemImage: "character.textbox")
+                }
+            }
+        }
+
+        Section {
+            Picker(
+                selection: Binding(
+                    get: { activeSourcePref },
+                    set: { player.setLyricSourcePref($0, for: track) }
+                )
+            ) {
+                ForEach(LyricSourcePref.allCases) { pref in
+                    Text(pref.label).tag(pref)
+                }
+            } label: {
+                Label("本曲词源（\(activeSourcePref.shortLabel)）", systemImage: "text.quote")
+            }
+            .pickerStyle(.menu)
+
+            Button {
+                player.fetchLyricsForTrack(track, force: true)
+            } label: {
+                Label("重新强制匹配歌词", systemImage: "arrow.clockwise")
+            }
+
+            Button {
+                player.toggleTranslation()
+            } label: {
+                Label(player.showTranslation ? "隐藏歌词翻译" : "显示歌词翻译", systemImage: "translate")
+            }
+        }
+
+        Section {
+            Button {
+                dismissWithFluidAnimation()
+            } label: {
+                Label("收起到主界面", systemImage: "chevron.down")
+            }
+        }
+    }
+
+    private func headerAccessoryButtons(track: TrackItem) -> some View {
+        let fav = library.isFavorite(track)
         return HStack(spacing: 4) {
             AppleMusicCleanIconButton(
                 systemImage: fav ? "star.fill" : "star",
@@ -760,58 +817,7 @@ struct NowPlayingSheetView: View {
             .accessibilityLabel(fav ? "取消收藏" : "收藏歌曲")
 
             Menu {
-                Section {
-                    Button {
-                        showManualGlowSheet = true
-                    } label: {
-                        Label("手动长音特效...", systemImage: "sparkles")
-                    }
-
-                    if let scriptAction {
-                        Button {
-                            player.setChineseScriptMode(scriptAction.targetMode, for: track)
-                            revealControlsAndResetTimer()
-                        } label: {
-                            Label(scriptAction.title, systemImage: "character.textbox")
-                        }
-                    }
-                }
-
-                Section {
-                    Picker(
-                        selection: Binding(
-                            get: { activeSourcePref },
-                            set: { player.setLyricSourcePref($0, for: track) }
-                        )
-                    ) {
-                        ForEach(LyricSourcePref.allCases) { pref in
-                            Text(pref.label).tag(pref)
-                        }
-                    } label: {
-                        Label("本曲词源（\(activeSourcePref.shortLabel)）", systemImage: "text.quote")
-                    }
-                    .pickerStyle(.menu)
-
-                    Button {
-                        player.fetchLyricsForTrack(track, force: true)
-                    } label: {
-                        Label("重新强制匹配歌词", systemImage: "arrow.clockwise")
-                    }
-
-                    Button {
-                        player.toggleTranslation()
-                    } label: {
-                        Label(player.showTranslation ? "隐藏歌词翻译" : "显示歌词翻译", systemImage: "translate")
-                    }
-                }
-
-                Section {
-                    Button {
-                        dismissWithFluidAnimation()
-                    } label: {
-                        Label("收起到主界面", systemImage: "chevron.down")
-                    }
-                }
+                trackOptionsMenuContent(track: track)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 19, weight: .semibold))

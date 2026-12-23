@@ -11,6 +11,8 @@ struct MiniPlayerBarView: View {
     let isSystemDarkMode: Bool
     var isInlineCompactOverride: Bool? = nil
     var isRegularWide: Bool = false
+    /// 供 ImageRenderer 离线截图使用：禁用原生 Menu（SwiftUI ImageRenderer 渲染 Menu 会绘制黄色禁止占位图标）
+    var isSnapshotRender: Bool = false
     var onOpenQueue: (() -> Void)? = nil
 
     private var isInlineCompact: Bool {
@@ -157,7 +159,7 @@ struct MiniPlayerBarView: View {
 
             // 右侧快捷入口：更多菜单（…）/ 直达歌词 / 待播队列
             HStack(spacing: 6) {
-                if let track = player.currentTrack {
+                if !isSnapshotRender, let track = player.currentTrack {
                     let scriptAction = player.chineseScriptToggleAction(for: track)
                     let activeSourcePref = player.lyricSourcePref(for: track)
                     Menu {
@@ -208,7 +210,7 @@ struct MiniPlayerBarView: View {
                 } else {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 19, weight: .bold))
-                        .foregroundStyle(subtleInk)
+                        .foregroundStyle(hasTrack ? primaryInk.opacity(0.86) : subtleInk)
                         .frame(width: 40, height: 40)
                 }
 

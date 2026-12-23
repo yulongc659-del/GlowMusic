@@ -500,7 +500,8 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
         let content = MiniPlayerBarView(
             isSystemDarkMode: isDarkMode,
             isInlineCompactOverride: isInlineCompact,
-            isRegularWide: isRegularWide
+            isRegularWide: isRegularWide,
+            isSnapshotRender: true
         )
         .environment(player)
         .frame(width: targetSize.width, height: targetSize.height)

@@ -644,7 +644,7 @@ actor NativeKugouService {
             candidates.append(("128", stdHash, "mp3", "标准 128k", 128))
         }
 
-        // 1. 优先尝试完整音频（登录酷狗概念版 VIP 或免费曲目可直接解出无损 / 320k）
+        // 1. 优先尝试完整音频（逐档探测可播 CDN + 校验真实音频魔数，自动跳过加密/损坏/403 节点）
         for c in candidates {
             if let stream = await requestV5Url(
                 hash: c.hash,
@@ -673,6 +673,44 @@ actor NativeKugouService {
         )
     }
 
+    private static let playableAudioExtensions: Set<String> = ["mp3", "flac", "m4a", "aac", "wav"]
+
+    /// 极速 16 字节 Range 预检：过滤酷狗偶发返回的 403/HTML 报错页、.kgm/.vpr 加密包或 .ogg 不可播容器，并修正真实容器扩展名
+    private func probePlayableAudioURL(_ url: URL, headers: [String: String], fallbackExt: String) async -> (ok: Bool, detectedExt: String) {
+        var req = URLRequest(url: url, timeoutInterval: 4.5)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-15", forHTTPHeaderField: "Range")
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              data.count >= 4 else {
+            return (false, fallbackExt)
+        }
+        let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain") || ct.contains("xml") {
+            return (false, fallbackExt)
+        }
+
+        let b = [UInt8](data.prefix(12))
+        // 拒绝酷狗加密格式 KGM (7C D5 32 EB) / VPR (05 28 BC 96)、Ogg (OggS) 以及文本/HTML 报错页
+        if b.count >= 4 {
+            if b[0] == 0x7C && b[1] == 0xD5 && b[2] == 0x32 && b[3] == 0xEB { return (false, fallbackExt) }
+            if b[0] == 0x05 && b[1] == 0x28 && b[2] == 0xBC && b[3] == 0x96 { return (false, fallbackExt) }
+            if b[0] == 0x4F && b[1] == 0x67 && b[2] == 0x67 && b[3] == 0x53 { return (false, fallbackExt) } // OggS
+            if b[0] == 0x3C || b[0] == 0x7B { return (false, fallbackExt) } // '<' HTML / '{' JSON
+            // 识别真实无损 / MP3 / M4A / WAV 容器魔数，修复酷狗 extName 与实际内容不符导致 AVPlayer 报错
+            if b[0] == 0x66 && b[1] == 0x4C && b[2] == 0x61 && b[3] == 0x43 { return (true, "flac") } // fLaC
+            if b[0] == 0x49 && b[1] == 0x44 && b[2] == 0x33 { return (true, "mp3") } // ID3
+            if b[0] == 0xFF && (b[1] & 0xE0) == 0xE0 { return (true, "mp3") } // MPEG sync
+            if b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return (true, "m4a") } // ftyp
+            if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 { return (true, "wav") } // RIFF
+        }
+        return (true, fallbackExt)
+    }
+
     private func requestV5Url(
         hash: String,
         qualityParam: String,
@@ -694,13 +732,13 @@ actor NativeKugouService {
             "mid": mid,
             "uuid": "-",
             "appid": "\(Self.liteAppid)",
-            "clientver": "11430",
+            "clientver": "\(Self.liteClientver)",
             "clienttime": "\(ts)",
             "album_id": "\(albumId)",
             "area_code": "1",
             "hash": hash,
             "ssa_flag": "is_fromtrack",
-            "version": "11430",
+            "version": "\(Self.liteClientver)",
             "page_id": "967177915",
             "quality": qualityParam,
             "album_audio_id": "\(albumAudioId)",
@@ -731,21 +769,48 @@ actor NativeKugouService {
             return nil
         }
 
-        let urls = (json["url"] as? [String]) ?? (json["backupUrl"] as? [String]) ?? []
-        guard let firstRaw = urls.first(where: { !$0.isEmpty }),
-              let streamURL = URL(string: firstRaw) else {
+        // 合并 url 与 backupUrl（修复 url 为空数组 [] 时 `??` 漏掉 backupUrl 的问题）
+        let primaryUrls = (json["url"] as? [String]) ?? []
+        let backupUrls = (json["backupUrl"] as? [String]) ?? []
+        var seen = Set<String>()
+        let candidateUrls = (primaryUrls + backupUrls)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !candidateUrls.isEmpty else { return nil }
+
+        let reportedExt = ((json["extName"] as? String)?.lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? defaultExt
+        if !Self.playableAudioExtensions.contains(reportedExt) {
+            // 酷狗偶发返回 .ogg / .kgm / .vpr / .ape 等 iOS AVPlayer 不支持格式，跳过让上层降档
             return nil
         }
 
-        let extName = ((json["extName"] as? String)?.lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? defaultExt
+        let headers = ["User-Agent": Self.defaultUA]
+        var verifiedURL: URL?
+        var verifiedExt = reportedExt
+
+        for raw in candidateUrls {
+            let lower = raw.lowercased()
+            if lower.contains(".kgm") || lower.contains(".vpr") || lower.contains(".ogg") || lower.contains(".ape") {
+                continue
+            }
+            guard let u = URL(string: raw) else { continue }
+            let probe = await probePlayableAudioURL(u, headers: headers, fallbackExt: reportedExt)
+            if probe.ok {
+                verifiedURL = u
+                verifiedExt = probe.detectedExt
+                break
+            }
+        }
+        guard let streamURL = verifiedURL else { return nil }
+
         let isTrialResult = freePart || (json["hash_offset"] != nil && ((json["priv_status"] as? Int) == 0))
         return NativeNeteaseService.DirectStream(
             url: streamURL,
-            ext: extName,
+            ext: verifiedExt,
             qualityLabel: isTrialResult ? "概念版 试听" : "酷狗 \(label)",
             bitrateKbps: kbps,
             isTrial: isTrialResult,
-            headers: ["User-Agent": Self.defaultUA]
+            headers: headers
         )
     }
 
