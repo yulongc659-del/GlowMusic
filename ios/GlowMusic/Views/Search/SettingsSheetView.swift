@@ -267,6 +267,13 @@ struct SettingsSheetView: View {
                             }
                         }
                     }
+
+                    if player.accounts.netease.loggedIn {
+                        Toggle("点喜欢自动同步到网易云音乐", isOn: Binding(
+                            get: { player.favoriteCoordinator.isSyncEnabled(for: .netease) },
+                            set: { player.favoriteCoordinator.setSyncEnabled($0, for: .netease) }
+                        ))
+                    }
                 }
 
                 Section("QQ 音乐账号") {
@@ -313,6 +320,13 @@ struct SettingsSheetView: View {
                             }
                         }
                     }
+
+                    if player.accounts.qq.loggedIn {
+                        Toggle("点喜欢自动同步到 QQ 音乐", isOn: Binding(
+                            get: { player.favoriteCoordinator.isSyncEnabled(for: .qq) },
+                            set: { player.favoriteCoordinator.setSyncEnabled($0, for: .qq) }
+                        ))
+                    }
                 }
 
                 Section {
@@ -355,10 +369,17 @@ struct SettingsSheetView: View {
                             }
                         }
                     }
+
+                    if player.accounts.kugou.loggedIn {
+                        Toggle("点喜欢自动同步到酷狗概念版", isOn: Binding(
+                            get: { player.favoriteCoordinator.isSyncEnabled(for: .kugou) },
+                            set: { player.favoriteCoordinator.setSyncEnabled($0, for: .kugou) }
+                        ))
+                    }
                 } header: {
                     Text("酷狗概念版账号")
                 } footer: {
-                    Text("扫码登录酷狗概念版后，搜索与跨平台兜底将自动支持酷狗无损 / 高品直连音源。")
+                    Text("扫码登录酷狗概念版后，搜索与跨平台兜底将自动支持酷狗无损 / 高品直连音源，并可在资料库中直接播放「我喜欢」与同步红心。")
                 }
 
                 // 4. 资料库与手动长音特效 JSON 迁移

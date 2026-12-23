@@ -564,6 +564,303 @@ actor NativeNeteaseService {
         return CatalogSearchBucket(songs: songs, playlists: playlists, albums: albums, artists: artists)
     }
 
+    // MARK: - Artist Profile, Album Profile & Account Library / Favorite Sync
+
+    func fetchArtistProfile(id: String, nameHint: String = "") async throws -> ArtistProfile {
+        let cookie = savedCookie()
+        var resolvedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedId.isEmpty || !resolvedId.allSatisfy(\.isNumber) {
+            let q = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !q.isEmpty {
+                let bucket = await searchCatalog(query: q)
+                if let hit = bucket.artists?.first(where: { $0.title.caseInsensitiveCompare(q) == .orderedSame }) ?? bucket.artists?.first {
+                    resolvedId = hit.id
+                }
+            }
+        }
+        guard !resolvedId.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该网易云艺人信息"])
+        }
+        let encId = resolvedId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? resolvedId
+
+        async let baseTask = try? fetchJSON("https://music.163.com/api/v1/artist/\(encId)", cookie: cookie)
+        async let albumsTask = try? fetchJSON("https://music.163.com/api/artist/albums/\(encId)?limit=50&offset=0", cookie: cookie)
+        async let descTask = try? fetchJSON("https://music.163.com/api/artist/desc?id=\(encId)", cookie: cookie)
+
+        let baseJson = await baseTask
+        let albumsJson = await albumsTask
+        let descJson = await descTask
+
+        let artistObj = (baseJson?["artist"] as? [String: Any]) ?? [:]
+        let name = ((artistObj["name"] as? String)?.isEmpty == false ? (artistObj["name"] as? String)! : (nameHint.isEmpty ? "网易云艺人" : nameHint))
+        let rawPic = (artistObj["picUrl"] as? String) ?? (artistObj["img1v1Url"] as? String) ?? ""
+        let heroArt = Self.upgradeCover(rawPic, dim: 900)
+        let topSongs = ((baseJson?["hotSongs"] as? [[String: Any]]) ?? []).compactMap { Self.parseSong($0) }
+
+        var bioParts: [String] = []
+        if let brief = (descJson?["briefDesc"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !brief.isEmpty {
+            bioParts.append(brief)
+        } else if let brief = (artistObj["briefDesc"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !brief.isEmpty {
+            bioParts.append(brief)
+        }
+        if let intros = descJson?["introduction"] as? [[String: Any]] {
+            for item in intros.prefix(4) {
+                let ti = ((item["ti"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let txt = ((item["txt"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !txt.isEmpty {
+                    bioParts.append(ti.isEmpty ? txt : "\(ti)\n\(txt)")
+                }
+            }
+        }
+        let fullBio = bioParts.joined(separator: "\n\n")
+
+        let hotAlbumsRaw = (albumsJson?["hotAlbums"] as? [[String: Any]]) ?? []
+        let allAlbumCards: [CatalogCard] = hotAlbumsRaw.compactMap { item -> CatalogCard? in
+            guard let aidVal = item["id"] else { return nil }
+            let aid = "\(aidVal)"
+            let title = ((item["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return nil }
+            let pubTime = (item["publishTime"] as? Double) ?? Double((item["publishTime"] as? Int64) ?? 0)
+            let formatted = AppleCatalogService.formatChineseDate(millis: pubTime)
+            let pic = Self.upgradeCover((item["picUrl"] as? String) ?? (item["blurPicUrl"] as? String) ?? "", dim: 600)
+            let size = (item["size"] as? Int) ?? 0
+            let subType = ((item["type"] as? String) ?? (item["subType"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return CatalogCard(
+                id: aid,
+                kind: "ne-album",
+                backend: "netease",
+                title: title,
+                subtitle: name,
+                description: subType.isEmpty ? nil : subType,
+                badge: subType.isEmpty ? "专辑" : subType,
+                artworkUrl: pic,
+                trackCount: size > 0 ? size : nil,
+                appleMusicUrl: nil,
+                releaseDate: formatted.date,
+                releaseYear: formatted.year,
+                artistId: resolvedId
+            )
+        }
+
+        let classified = AppleCatalogService.classifyArtistReleases(allAlbumCards)
+        let finalHero = heroArt.isEmpty ? (classified.latestRelease?.artworkUrl ?? topSongs.first?.artworkUrl ?? "") : heroArt
+
+        return ArtistProfile(
+            id: resolvedId,
+            backend: "netease",
+            name: name,
+            artworkUrl: finalHero,
+            originPlace: nil,
+            birthDate: nil,
+            genre: nil,
+            biography: fullBio.isEmpty ? nil : fullBio,
+            latestRelease: classified.latestRelease,
+            topSongs: topSongs,
+            essentialAlbums: classified.essentialAlbums,
+            albums: classified.albums,
+            singlesAndEPs: classified.singlesAndEPs
+        )
+    }
+
+    func fetchAlbumProfile(id: String, titleHint: String = "", artistHint: String = "") async throws -> AlbumProfile {
+        let cookie = savedCookie()
+        var resolvedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedId.isEmpty || !resolvedId.allSatisfy(\.isNumber) {
+            let q = "\(titleHint) \(artistHint)".trimmingCharacters(in: .whitespacesAndNewlines)
+            if !q.isEmpty {
+                let bucket = await searchCatalog(query: q)
+                if let hit = bucket.albums?.first(where: { $0.title.localizedCaseInsensitiveContains(titleHint) }) ?? bucket.albums?.first {
+                    resolvedId = hit.id
+                }
+            }
+        }
+        guard !resolvedId.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该网易云专辑信息"])
+        }
+        let encId = resolvedId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? resolvedId
+        let json = try await fetchJSON("https://music.163.com/api/v1/album/\(encId)", cookie: cookie)
+        let alb = (json["album"] as? [String: Any]) ?? [:]
+        let art = Self.upgradeCover((alb["picUrl"] as? String) ?? "", dim: 800)
+        let tracks = ((json["songs"] as? [[String: Any]]) ?? []).compactMap { Self.parseSong($0, fallbackArt: art) }
+        let artistObj = alb["artist"] as? [String: Any]
+        let artistName = ((artistObj?["name"] as? String)?.isEmpty == false ? (artistObj?["name"] as? String)! : (artistHint.isEmpty ? "网易云艺人" : artistHint))
+        let artistId = artistObj?["id"].map { "\($0)" }
+        let pubTime = (alb["publishTime"] as? Double) ?? Double((alb["publishTime"] as? Int64) ?? 0)
+        let formatted = AppleCatalogService.formatChineseDate(millis: pubTime)
+        let subType = ((alb["subType"] as? String) ?? (alb["type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let company = ((alb["company"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let desc = ((alb["description"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let isHiRes = tracks.contains { $0.traits?.contains("hi-res") == true }
+        let isLossless = isHiRes || tracks.contains { $0.traits?.contains("lossless") == true }
+
+        return AlbumProfile(
+            id: resolvedId,
+            backend: "netease",
+            title: (alb["name"] as? String) ?? (titleHint.isEmpty ? "网易云专辑" : titleHint),
+            artist: artistName,
+            artistId: artistId,
+            artworkUrl: art,
+            genre: subType.isEmpty ? nil : subType,
+            releaseYear: formatted.year,
+            releaseDate: formatted.date,
+            recordLabel: company.isEmpty ? nil : company,
+            copyright: company.isEmpty ? nil : "℗ \(formatted.year ?? "") \(company)",
+            editorialNotes: desc.isEmpty ? nil : desc,
+            isLossless: isLossless,
+            isHiRes: isHiRes,
+            trackCount: max((alb["size"] as? Int) ?? 0, tracks.count),
+            tracks: tracks
+        )
+    }
+
+    /// 读取网易云「我喜欢的音乐」歌曲 ID 列表（登录失效时抛错而非静默返回空数组）
+    func fetchUserLikedSongIds(uid: Int) async throws -> [String] {
+        let cookie = savedCookie()
+        guard Self.hasMusicU(cookie), uid > 0 else {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录网易云音乐账号"])
+        }
+        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        let json = try await fetchJSON(
+            "https://music.163.com/api/song/like/get?uid=\(uid)&timestamp=\(ts)",
+            method: "POST",
+            form: [("uid", "\(uid)")],
+            cookie: cookie,
+            timeout: 10
+        )
+        let code = (json["code"] as? Int) ?? 200
+        if code == 301 || code == 401 {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "网易云登录态已过期，请重新登录"])
+        }
+        guard let rawIds = json["ids"] as? [Any] else {
+            throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "网易云喜欢列表返回缺少 ids 字段"])
+        }
+        return rawIds.map { "\($0)" }.filter { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
+    }
+
+    /// 读取网易云「我喜欢的音乐」完整曲目（严格按原序重排）
+    func fetchUserLikedTracks(uid: Int, maxCount: Int = 300) async throws -> (orderedIds: [String], tracks: [TrackItem]) {
+        let cookie = savedCookie()
+        let ids = try await fetchUserLikedSongIds(uid: uid)
+        guard !ids.isEmpty else { return ([], []) }
+        let targetIds = Array(ids.prefix(maxCount))
+        let hydrated = await fetchSongsDetailBatch(ids: targetIds, cookie: cookie)
+        var byId: [String: TrackItem] = [:]
+        for t in hydrated { byId[t.rawId] = t }
+        let orderedTracks = targetIds.compactMap { byId[$0] }
+        return (ids, orderedTracks)
+    }
+
+    /// 读取网易云用户自建与收藏歌单（拆分出系统「我喜欢的音乐」specialType == 5）
+    func fetchUserPlaylists(uid: Int) async throws -> (likedPlaylistId: String?, created: [CatalogCard], collected: [CatalogCard]) {
+        let cookie = savedCookie()
+        guard Self.hasMusicU(cookie), uid > 0 else {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录网易云音乐账号"])
+        }
+        let json = try await fetchJSON(
+            "https://music.163.com/api/user/playlist?uid=\(uid)&limit=100&offset=0",
+            cookie: cookie,
+            timeout: 10
+        )
+        let code = (json["code"] as? Int) ?? 200
+        if code == 301 || code == 401 {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "网易云登录态已过期"])
+        }
+        let list = (json["playlist"] as? [[String: Any]]) ?? []
+        var likedPlId: String?
+        var created: [CatalogCard] = []
+        var collected: [CatalogCard] = []
+
+        for item in list {
+            guard let idVal = item["id"] else { continue }
+            let pid = "\(idVal)"
+            let specialType = (item["specialType"] as? Int) ?? 0
+            let creator = item["creator"] as? [String: Any]
+            let creatorUid = (creator?["userId"] as? Int) ?? 0
+            let creatorNick = (creator?["nickname"] as? String) ?? "网易云歌单"
+            let trackCount = (item["trackCount"] as? Int) ?? 0
+            let name = ((item["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if specialType == 5 && creatorUid == uid {
+                likedPlId = pid
+                continue
+            }
+            guard !name.isEmpty else { continue }
+            let card = CatalogCard(
+                id: pid,
+                kind: "ne-playlist",
+                backend: "netease",
+                title: name,
+                subtitle: creatorUid == uid ? "\(trackCount) 首 · 自建歌单" : "by \(creatorNick) · \(trackCount) 首",
+                description: item["description"] as? String,
+                badge: creatorUid == uid ? "自建" : "收藏",
+                artworkUrl: Self.upgradeCover((item["coverImgUrl"] as? String) ?? "", dim: 480),
+                trackCount: trackCount,
+                appleMusicUrl: nil
+            )
+            if creatorUid == uid {
+                created.append(card)
+            } else {
+                collected.append(card)
+            }
+        }
+        return (likedPlId, created, collected)
+    }
+
+    /// 向网易云同步单曲红心（like = true 添加，false 取消），成功后返回已确认状态
+    func setSongFavorite(songId: String, like: Bool, uid: Int) async throws -> Bool {
+        let cookie = savedCookie()
+        guard Self.hasMusicU(cookie), uid > 0 else {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录网易云账号"])
+        }
+        let sid = songId.replacingOccurrences(of: #"^(?:ne-song:|ne:|netease:)"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty, sid.allSatisfy(\.isNumber) else {
+            throw NSError(domain: "GlowMusic", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的网易云歌曲 ID"])
+        }
+        let csrf = Self.extractCsrfToken(from: cookie)
+        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        var urlStr = "https://music.163.com/api/radio/like?alg=itembased&trackId=\(sid)&like=\(like ? "true" : "false")&time=25&timestamp=\(ts)"
+        if !csrf.isEmpty {
+            urlStr += "&csrf_token=\(csrf)"
+        }
+        let json = try await fetchJSON(
+            urlStr,
+            method: "POST",
+            form: [
+                ("trackId", sid),
+                ("like", like ? "true" : "false"),
+                ("alg", "itembased"),
+                ("time", "25"),
+            ],
+            cookie: cookie,
+            timeout: 10
+        )
+        let code = (json["code"] as? Int) ?? 0
+        if code == 301 || code == 401 {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "网易云登录态失效，请重新登录"])
+        }
+        if code != 200 {
+            let msg = (json["message"] as? String) ?? (json["msg"] as? String) ?? "网易云同步喜欢失败 (code \(code))"
+            throw NSError(domain: "GlowMusic", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        // 回查喜欢列表确认远端生效
+        if let ids = try? await fetchUserLikedSongIds(uid: uid) {
+            let present = ids.contains(sid)
+            return present == like
+        }
+        return true
+    }
+
+    private static func extractCsrfToken(from cookie: String) -> String {
+        for seg in cookie.split(separator: ";") {
+            let trimmed = seg.trimmingCharacters(in: .whitespaces)
+            if trimmed.lowercased().hasPrefix("__csrf="),
+               let eq = trimmed.firstIndex(of: "=") {
+                return String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return ""
+    }
+
     // MARK: - Audio Stream Resolver
 
     struct DirectStream {
@@ -704,8 +1001,25 @@ actor NativeNeteaseService {
         let artist = artistsArr.compactMap { ($0["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " / ")
+        let primaryArtistId: String? = artistsArr.first.flatMap { a in
+            guard let idVal = a["id"] else { return nil }
+            let s = "\(idVal)"
+            return (s != "0" && !s.isEmpty) ? s : nil
+        }
         let al = (v["al"] as? [String: Any]) ?? (v["album"] as? [String: Any]) ?? [:]
         let album = ((al["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let albumId: String? = al["id"].flatMap { val in
+            let s = "\(val)"
+            return (s != "0" && !s.isEmpty) ? s : nil
+        }
+        let discNumber: Int? = {
+            if let cdInt = v["cd"] as? Int, cdInt > 0 { return cdInt }
+            if let cdStr = v["cd"] as? String, let parsed = Int(cdStr.trimmingCharacters(in: .whitespacesAndNewlines)), parsed > 0 {
+                return parsed
+            }
+            return nil
+        }()
+        let trackNumber: Int? = (v["no"] as? Int).flatMap { $0 > 0 ? $0 : nil }
         let art = [
             upgradeCover((al["picUrl"] as? String) ?? "", dim: 480),
             upgradeCover((al["blurPicUrl"] as? String) ?? "", dim: 480),
@@ -730,7 +1044,12 @@ actor NativeNeteaseService {
             album: album,
             durationSec: durSec,
             artworkUrl: art,
-            traits: traits
+            traits: traits,
+            artistId: primaryArtistId,
+            albumId: albumId,
+            discNumber: discNumber,
+            trackNumber: trackNumber,
+            origin: TrackOrigin(provider: "netease", namespace: "song_id", songID: rawId, storefront: nil)
         )
     }
 

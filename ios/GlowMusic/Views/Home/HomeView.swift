@@ -2,9 +2,12 @@ import SwiftUI
 
 /// 主页：大标题 + 最近播放 + 多平台精选推荐（网易云 / QQ 音乐 / 酷狗）
 struct HomeView: View {
+    var isSelectedTab: Bool = true
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    @State private var navPath = NavigationPath()
 
     private var isRegularWidth: Bool {
         horizontalSizeClass == .regular
@@ -22,7 +25,7 @@ struct HomeView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 26) {
                     if !library.recent.isEmpty {
@@ -36,12 +39,27 @@ struct HomeView: View {
             }
             .navigationTitle("主页")
             .navigationDestination(for: CatalogCard.self) { card in
-                CatalogDetailView(card: card)
+                CatalogCardDestinationView(card: card)
+            }
+            .navigationDestination(for: CatalogRouteTarget.self) { target in
+                CatalogRouteDestinationView(target: target)
+            }
+            .onChange(of: player.pendingRouteTarget) { _, target in
+                consumePendingRouteIfActive(target)
+            }
+            .onAppear {
+                consumePendingRouteIfActive(player.pendingRouteTarget)
             }
             .refreshable {
                 await player.bootstrap()
             }
         }
+    }
+
+    private func consumePendingRouteIfActive(_ target: CatalogRouteTarget?) {
+        guard isSelectedTab, let target else { return }
+        player.pendingRouteTarget = nil
+        navPath.append(target)
     }
 
     // MARK: - 最近播放
@@ -233,7 +251,7 @@ struct HomeView: View {
             }
             .buttonStyle(.plain)
 
-            let fav = library.isFavorite(track)
+            let fav = player.isTrackFavorite(track)
             ListRowCircleIconButton(
                 systemImage: fav ? "star.fill" : "star",
                 size: 34,
@@ -242,7 +260,7 @@ struct HomeView: View {
                 isActive: fav,
                 activeTint: Color.accentColor.opacity(0.16)
             ) {
-                library.toggleFavorite(track)
+                _ = player.toggleTrackFavorite(track)
             }
         }
         .padding(.vertical, 4)

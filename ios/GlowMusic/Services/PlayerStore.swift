@@ -9,8 +9,13 @@ import UIKit
 @MainActor
 final class PlayerStore {
     let library: LibraryStore
+    let mirrorStore: LibraryMirrorStore
+    let favoriteCoordinator: FavoriteCoordinator
     let audio = AudioEngine()
     let stage = LyricStageController()
+
+    /// 跨 Tab / 播放页「前往艺人 / 前往专辑」待执行的路由目标
+    var pendingRouteTarget: CatalogRouteTarget? = nil
 
     // MARK: - Playback State
     var currentTrack: TrackItem?
@@ -109,6 +114,8 @@ final class PlayerStore {
     /// 歌单/榜单详情内存缓存（按 backend|kind|id 键缓存，防止从全屏播放页返回或重进歌单时重新加载丢滚动位置）
     @ObservationIgnored private var catalogDetailCache: [String: CatalogDetail] = [:]
     @ObservationIgnored private var catalogDetailCacheOrder: [String] = []
+    @ObservationIgnored private var artistProfileCache: [String: ArtistProfile] = [:]
+    @ObservationIgnored private var albumProfileCache: [String: AlbumProfile] = [:]
     /// 启动恢复最近一次听的歌时为 true：仅展示封面/标题与歌词不自动出声，点播放时无缝走完整起播解析
     private(set) var isCurrentTrackPendingLoad: Bool = false
 
@@ -165,8 +172,21 @@ final class PlayerStore {
         BridgeAPIClient(baseURLString: bridgeBaseURL, transport: bridgeTransport)
     }
 
-    init(library: LibraryStore, defaults: UserDefaults = .standard, bridgeTransport: BridgeAPIClient.Transport? = nil) {
+    init(
+        library: LibraryStore,
+        mirrorStore: LibraryMirrorStore? = nil,
+        favoriteCoordinator: FavoriteCoordinator? = nil,
+        defaults: UserDefaults = .standard,
+        bridgeTransport: BridgeAPIClient.Transport? = nil
+    ) {
         self.library = library
+        let resolvedMirror = mirrorStore ?? LibraryMirrorStore()
+        self.mirrorStore = resolvedMirror
+        self.favoriteCoordinator = favoriteCoordinator ?? FavoriteCoordinator(
+            library: library,
+            mirrorStore: resolvedMirror,
+            defaults: defaults
+        )
         self.defaults = defaults
         self.bridgeTransport = bridgeTransport
         self.bridgeBaseURL = defaults.string(forKey: "glowmusic.bridgeURL.v1") ?? BridgeAPIClient.defaultBaseURL
@@ -283,10 +303,153 @@ final class PlayerStore {
                     qq: nativeQq.loggedIn ? nativeQq : a.qq,
                     kugou: nativeKg
                 )
+                syncAccountScopesAndRefreshMirrors(triggerRefresh: true)
                 return
             }
         }
         accounts = AccountsState(netease: nativeNe, qq: nativeQq, kugou: nativeKg)
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: true)
+    }
+
+    // MARK: - Account Scopes, Mirror Refresh & Unified Favorite Sync
+
+    /// 将当前三平台登录状态同步到 LibraryMirrorStore，登录/换号后自动拉取「我喜欢」与个人歌单镜像
+    func syncAccountScopesAndRefreshMirrors(triggerRefresh: Bool) {
+        let neKey: String? = (accounts.netease.loggedIn && accounts.netease.uid > 0) ? "\(accounts.netease.uid)" : nil
+        let qqKey: String? = (accounts.qq.loggedIn && !accounts.qq.uin.isEmpty) ? accounts.qq.uin : nil
+        let kgKey: String? = (accounts.kugou.loggedIn && !accounts.kugou.userid.isEmpty) ? accounts.kugou.userid : nil
+
+        let prevNe = mirrorStore.activeScope(for: .netease)?.accountKey
+        let prevQq = mirrorStore.activeScope(for: .qq)?.accountKey
+        let prevKg = mirrorStore.activeScope(for: .kugou)?.accountKey
+
+        if prevNe != neKey { favoriteCoordinator.cancelPendingTasks(for: .netease) }
+        if prevQq != qqKey { favoriteCoordinator.cancelPendingTasks(for: .qq) }
+        if prevKg != kgKey { favoriteCoordinator.cancelPendingTasks(for: .kugou) }
+
+        _ = mirrorStore.updateAccount(platform: .netease, accountKey: neKey)
+        _ = mirrorStore.updateAccount(platform: .qq, accountKey: qqKey)
+        _ = mirrorStore.updateAccount(platform: .kugou, accountKey: kgKey)
+
+        if triggerRefresh {
+            Task { @MainActor in
+                await mirrorStore.refreshAllLoggedIn(force: false)
+            }
+        }
+    }
+
+    /// 统一判断单曲是否已收藏（含本地收藏与已登录原平台红心镜像）
+    func isTrackFavorite(_ track: TrackItem) -> Bool {
+        favoriteCoordinator.isTrackLiked(track)
+    }
+
+    /// 统一用户显式星标点击入口：即时更新本地收藏并按原曲来源平台后台同步红心
+    @discardableResult
+    func toggleTrackFavorite(_ track: TrackItem, showBanner: Bool = true) -> String {
+        let msg = favoriteCoordinator.toggleFavorite(for: track)
+        if showBanner {
+            showTransientBanner(msg)
+        }
+        return msg
+    }
+
+    /// 仅从本地收藏移除（用于清空本地等管理操作，绝不触发远端取消）
+    func removeLocalFavoriteOnly(_ track: TrackItem) {
+        library.removeFavorite(track)
+    }
+
+    // MARK: - Artist & Album Navigation / Profile Caching
+
+    func navigateToArtist(from track: TrackItem) {
+        let primaryArtist = track.artist
+            .components(separatedBy: CharacterSet(charactersIn: "/、,&"))
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? track.artist
+        let backend = (track.backend == "smtc" || track.backend == "apple_music" || track.backend == "local")
+            ? "itunes"
+            : track.backend
+        let target = CatalogRouteTarget.artist(
+            backend: backend,
+            id: track.artistId ?? "",
+            name: primaryArtist.isEmpty ? track.artist : primaryArtist,
+            artworkUrl: track.artworkUrl
+        )
+        if isPlayerExpanded {
+            isPlayerExpanded = false
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(260))
+                self.pendingRouteTarget = target
+            }
+        } else {
+            pendingRouteTarget = target
+        }
+    }
+
+    func navigateToAlbum(from track: TrackItem) {
+        let albumTitle = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !albumTitle.isEmpty || !(track.albumId ?? "").isEmpty else { return }
+        let backend = (track.backend == "smtc" || track.backend == "apple_music" || track.backend == "local")
+            ? "itunes"
+            : track.backend
+        let target = CatalogRouteTarget.album(
+            backend: backend,
+            id: track.albumId ?? track.kugouAlbumId ?? "",
+            title: albumTitle.isEmpty ? track.title : albumTitle,
+            artist: track.artist,
+            artworkUrl: track.artworkUrl
+        )
+        if isPlayerExpanded {
+            isPlayerExpanded = false
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(260))
+                self.pendingRouteTarget = target
+            }
+        } else {
+            pendingRouteTarget = target
+        }
+    }
+
+    func cachedArtistProfile(backend: String, id: String, name: String) -> ArtistProfile? {
+        let key = "\(backend)|\(bridgeSettings.storefront.rawValue)|\(id.isEmpty ? name.lowercased() : id)"
+        return artistProfileCache[key]
+    }
+
+    func fetchArtistProfile(backend: String, id: String, nameHint: String, forceRefresh: Bool = false) async throws -> ArtistProfile {
+        let sf = bridgeSettings.storefront
+        let key = "\(backend)|\(sf.rawValue)|\(id.isEmpty ? nameHint.lowercased() : id)"
+        if !forceRefresh, let cached = artistProfileCache[key] {
+            return cached
+        }
+        let fetched = try await NativeMusicHub.shared.fetchArtistProfile(
+            backend: backend,
+            id: id,
+            nameHint: nameHint,
+            storefront: sf
+        )
+        artistProfileCache[key] = fetched
+        return fetched
+    }
+
+    func cachedAlbumProfile(backend: String, id: String, title: String) -> AlbumProfile? {
+        let key = "\(backend)|\(bridgeSettings.storefront.rawValue)|\(id.isEmpty ? title.lowercased() : id)"
+        return albumProfileCache[key]
+    }
+
+    func fetchAlbumProfile(backend: String, id: String, titleHint: String, artistHint: String, forceRefresh: Bool = false) async throws -> AlbumProfile {
+        let sf = bridgeSettings.storefront
+        let key = "\(backend)|\(sf.rawValue)|\(id.isEmpty ? titleHint.lowercased() : id)"
+        if !forceRefresh, let cached = albumProfileCache[key] {
+            return cached
+        }
+        let fetched = try await NativeMusicHub.shared.fetchAlbumProfile(
+            backend: backend,
+            id: id,
+            titleHint: titleHint,
+            artistHint: artistHint,
+            storefront: sf
+        )
+        albumProfileCache[key] = fetched
+        return fetched
     }
 
     func loadCatalogAndCharts() async {
@@ -396,18 +559,18 @@ final class PlayerStore {
     // MARK: - Unified Catalog Search, Detail & Native Account APIs (Bridge Optional)
 
     func searchCatalog(backend: SearchSourceFilter, query: String, storefront: StorefrontCode) async throws -> CatalogSearchResult {
-        if backend == .kugou {
-            return await NativeMusicHub.shared.searchCatalog(backend: .kugou, query: query, storefront: storefront)
+        if backend == .kugou || backend == .itunes {
+            return await NativeMusicHub.shared.searchCatalog(backend: backend, query: query, storefront: storefront)
         }
         if bridgeOnline {
             async let bridgeTask = try? api.searchCatalog(backend: backend, query: query, storefront: storefront)
             async let kgTask: CatalogSearchBucket? = (backend == .all) ? NativeKugouService.shared.searchCatalog(query: query) : nil
+            async let appleTask: CatalogSearchBucket? = (backend == .all) ? AppleCatalogService.shared.searchCatalog(query: query, storefront: storefront) : nil
             if var res = await bridgeTask,
                (!res.songs.isEmpty || !res.playlists.isEmpty || !res.albums.isEmpty || !res.artists.isEmpty) {
+                var buckets = res.byPlatform ?? CatalogSearchPlatformBuckets(netease: nil, qq: nil, kugou: nil, itunes: nil)
                 if backend == .all, let kg = await kgTask {
-                    var buckets = res.byPlatform ?? CatalogSearchPlatformBuckets(netease: nil, qq: nil, kugou: nil, itunes: nil)
                     buckets.kugou = kg
-                    res.byPlatform = buckets
                     if let kgSongs = kg.songs, !kgSongs.isEmpty {
                         res.songs.append(contentsOf: kgSongs)
                     }
@@ -415,6 +578,22 @@ final class PlayerStore {
                         res.playlists.append(contentsOf: kgPlaylists)
                     }
                 }
+                if backend == .all, let ap = await appleTask {
+                    let existingIt = buckets.itunes
+                    let needAppleMerge = (existingIt?.artists?.isEmpty ?? true) && (existingIt?.albums?.isEmpty ?? true)
+                    if needAppleMerge {
+                        buckets.itunes = ap
+                        var seenAlb = Set(res.albums.map(\.compositeKey))
+                        for a in ap.albums ?? [] where seenAlb.insert(a.compositeKey).inserted {
+                            res.albums.append(a)
+                        }
+                        var seenArt = Set(res.artists.map(\.compositeKey))
+                        for a in ap.artists ?? [] where seenArt.insert(a.compositeKey).inserted {
+                            res.artists.append(a)
+                        }
+                    }
+                }
+                res.byPlatform = buckets
                 return res
             }
         }
@@ -422,7 +601,7 @@ final class PlayerStore {
     }
 
     func catalogDetailCacheKey(backend: String, kind: String, id: String) -> String {
-        "\(backend)|\(kind)|\(id)"
+        "\(backend)|\(bridgeSettings.storefront.rawValue)|\(kind)|\(id)"
     }
 
     func cachedCatalogDetail(for card: CatalogCard) -> CatalogDetail? {
@@ -446,14 +625,22 @@ final class PlayerStore {
             return cached
         }
         let fetched: CatalogDetail
-        if backend == "kugou" || kind.hasPrefix("kg-") {
-            fetched = try await NativeMusicHub.shared.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title)
+        if backend == "itunes" || backend == "apple_music" || kind.hasPrefix("itunes-") || kind.hasPrefix("apple-") {
+            fetched = try await NativeMusicHub.shared.fetchCatalogDetail(
+                backend: backend, kind: kind, id: id, title: title, storefront: bridgeSettings.storefront
+            )
+        } else if backend == "kugou" || kind.hasPrefix("kg-") {
+            fetched = try await NativeMusicHub.shared.fetchCatalogDetail(
+                backend: backend, kind: kind, id: id, title: title, storefront: bridgeSettings.storefront
+            )
         } else if bridgeOnline,
                   let detail = try? await api.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title),
                   !detail.tracks.isEmpty {
             fetched = detail
         } else {
-            fetched = try await NativeMusicHub.shared.fetchCatalogDetail(backend: backend, kind: kind, id: id, title: title)
+            fetched = try await NativeMusicHub.shared.fetchCatalogDetail(
+                backend: backend, kind: kind, id: id, title: title, storefront: bridgeSettings.storefront
+            )
         }
         storeCatalogDetailCache(fetched, key: cacheKey)
         return fetched
@@ -485,15 +672,18 @@ final class PlayerStore {
         }
         let info = await NativeNeteaseService.shared.verifyAccount(rawCookie: norm)
         accounts.netease = info
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: info.loggedIn)
         return info
     }
 
     func logoutNetease() async {
+        favoriteCoordinator.cancelPendingTasks(for: .netease)
         await NativeNeteaseService.shared.clearCookie()
         if syncCredentialsToBridge && bridgeOnline {
             try? await api.logoutNetease()
         }
         accounts.netease = .empty
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: false)
     }
 
     func startQqQR(mode: String) async throws -> QRStartResponse {
@@ -521,15 +711,18 @@ final class PlayerStore {
         }
         let info = await NativeQqService.shared.verifyAccount(rawCookie: saved)
         accounts.qq = info
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: info.loggedIn)
         return info
     }
 
     func logoutQq() async {
+        favoriteCoordinator.cancelPendingTasks(for: .qq)
         await NativeQqService.shared.clearCookie()
         if syncCredentialsToBridge && bridgeOnline {
             try? await api.logoutQq()
         }
         accounts.qq = .empty
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: false)
     }
 
     func startKugouQR() async throws -> QRStartResponse {
@@ -540,6 +733,7 @@ final class PlayerStore {
         let res = try await NativeKugouService.shared.pollQRLogin(key: key)
         if res.loggedIn == true {
             accounts.kugou = await NativeKugouService.shared.verifyAccount()
+            syncAccountScopesAndRefreshMirrors(triggerRefresh: accounts.kugou.loggedIn)
         }
         return res
     }
@@ -552,16 +746,20 @@ final class PlayerStore {
                 message: "未识别到 token 与 userid，请使用上方「酷狗概念版」扫码或粘贴 token=...; userid=..."
             )
             accounts.kugou = empty
+            syncAccountScopesAndRefreshMirrors(triggerRefresh: false)
             return empty
         }
         let info = await NativeKugouService.shared.verifyAccount()
         accounts.kugou = info
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: info.loggedIn)
         return info
     }
 
     func logoutKugou() async {
+        favoriteCoordinator.cancelPendingTasks(for: .kugou)
         await NativeKugouService.shared.clearSession()
         accounts.kugou = .empty
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: false)
     }
 
     // MARK: - Track Playback Entrypoints

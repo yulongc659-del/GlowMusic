@@ -430,6 +430,23 @@ actor NativeKugouService {
         let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else { throw URLError(.badURL) }
 
+        if kind == "kg-user-playlist" {
+            let gid = cleanId.hasPrefix("gid:") ? String(cleanId.dropFirst(4)) : ""
+            let lid = cleanId.hasPrefix("lid:") ? (Int(cleanId.dropFirst(4)) ?? 0) : 0
+            let tracks = try await fetchUserPlaylistTracks(globalCollectionId: gid, listId: lid, maxTracks: 300)
+            let art = tracks.first(where: { !$0.artworkUrl.isEmpty })?.artworkUrl ?? ""
+            return CatalogDetail(
+                id: cleanId,
+                kind: "kg-user-playlist",
+                backend: "kugou",
+                title: titleHint.isEmpty ? "酷狗个人歌单" : titleHint,
+                subtitle: "酷狗概念版 · \(tracks.count) 首歌曲",
+                description: "",
+                artworkUrl: art,
+                tracks: tracks
+            )
+        }
+
         if kind == "kg-toplist" || kind == "kugou-toplist" {
             let tracks = await fetchRankSongs(rankId: cleanId, limit: 60)
             let art = tracks.first(where: { !$0.artworkUrl.isEmpty })?.artworkUrl ?? ""
@@ -615,6 +632,504 @@ actor NativeKugouService {
             return []
         }
         return Self.parseSearchPlaylistsPayload(json)
+    }
+
+    // MARK: - Artist Profile, Album Profile & Account Library / Favorite Sync
+
+    func fetchArtistProfile(id: String, nameHint: String = "") async throws -> ArtistProfile {
+        var resolvedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 若没有酷狗歌手 ID，先通过搜歌拿到首个匹配歌曲里的歌手 ID
+        if resolvedId.isEmpty || resolvedId == "0" {
+            if !cleanName.isEmpty {
+                let songs = await searchSongs(query: cleanName, limit: 12)
+                if let hit = songs.first(where: { $0.artist.localizedCaseInsensitiveContains(cleanName) && !($0.artistId ?? "").isEmpty }) ?? songs.first(where: { !($0.artistId ?? "").isEmpty }) {
+                    resolvedId = hit.artistId ?? ""
+                }
+            }
+        }
+
+        var topSongs: [TrackItem] = []
+        var albums: [CatalogCard] = []
+        var heroArt = ""
+        var bio: String?
+        var resolvedName = cleanName.isEmpty ? "酷狗艺人" : cleanName
+
+        if !resolvedId.isEmpty && resolvedId != "0" {
+            async let infoTask = requestMobileCdnGateway(path: "/api/v3/singer/info", extraParams: ["singerid": resolvedId])
+            async let songsTask = requestMobileCdnGateway(path: "/api/v3/singer/song", extraParams: ["singerid": resolvedId, "page": "1", "pagesize": "50", "sorttype": "2", "plat": "0", "version": "9108"])
+            async let albumsTask = requestMobileCdnGateway(path: "/api/v3/singer/album", extraParams: ["singerid": resolvedId, "page": "1", "pagesize": "40", "plat": "0", "version": "9108"])
+
+            let (infoJson, songsJson, albumsJson) = await (infoTask, songsTask, albumsTask)
+            if let infoData = infoJson?["data"] as? [String: Any] {
+                if let n = infoData["singername"] as? String, !n.isEmpty { resolvedName = Self.stripHtmlTags(n) }
+                let pic = Self.upgradeHttps((infoData["imgurl"] as? String) ?? "")
+                if !pic.isEmpty { heroArt = pic }
+                let intro = Self.stripHtmlTags((infoData["intro"] as? String) ?? "")
+                if !intro.isEmpty { bio = intro }
+            }
+            let rawSongs = ((songsJson?["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+            topSongs = rawSongs.compactMap { Self.parseSong($0, fallbackArt: heroArt) }
+
+            let rawAlbums = ((albumsJson?["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+            albums = rawAlbums.compactMap { item -> CatalogCard? in
+                guard let aidVal = item["albumid"] else { return nil }
+                let aid = "\(aidVal)"
+                guard !aid.isEmpty, aid != "0" else { return nil }
+                let title = Self.stripHtmlTags((item["albumname"] as? String) ?? "")
+                guard !title.isEmpty else { return nil }
+                let pub = ((item["publishtime"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let year = pub.count >= 4 ? String(pub.prefix(4)) : nil
+                let dateStr = AppleCatalogService.formatChineseDate(pub)
+                let pic = Self.upgradeHttps((item["imgurl"] as? String) ?? "")
+                return CatalogCard(
+                    id: aid, kind: "kg-album", backend: "kugou",
+                    title: title, subtitle: resolvedName,
+                    description: Self.stripHtmlTags((item["intro"] as? String) ?? ""),
+                    badge: "专辑", artworkUrl: pic,
+                    trackCount: item["songcount"] as? Int,
+                    appleMusicUrl: nil,
+                    releaseDate: dateStr,
+                    releaseYear: year,
+                    artistId: resolvedId
+                )
+            }
+        }
+
+        if topSongs.isEmpty && !cleanName.isEmpty {
+            topSongs = await searchSongs(query: cleanName, limit: 30)
+        }
+        let classified = AppleCatalogService.classifyArtistReleases(albums)
+        if heroArt.isEmpty {
+            heroArt = classified.latestRelease?.artworkUrl ?? topSongs.first?.artworkUrl ?? ""
+        }
+
+        return ArtistProfile(
+            id: resolvedId.isEmpty ? cleanName : resolvedId,
+            backend: "kugou",
+            name: resolvedName,
+            artworkUrl: heroArt,
+            originPlace: nil,
+            birthDate: nil,
+            genre: nil,
+            biography: bio,
+            latestRelease: classified.latestRelease,
+            topSongs: topSongs,
+            essentialAlbums: classified.essentialAlbums,
+            albums: classified.albums,
+            singlesAndEPs: classified.singlesAndEPs
+        )
+    }
+
+    func fetchAlbumProfile(id: String, titleHint: String = "", artistHint: String = "") async throws -> AlbumProfile {
+        var resolvedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedId.isEmpty || resolvedId == "0" {
+            let q = "\(titleHint) \(artistHint)".trimmingCharacters(in: .whitespacesAndNewlines)
+            if !q.isEmpty {
+                let songs = await searchSongs(query: q, limit: 10)
+                if let hit = songs.first(where: { !($0.kugouAlbumId ?? "").isEmpty && $0.kugouAlbumId != "0" }) {
+                    resolvedId = hit.kugouAlbumId ?? ""
+                }
+            }
+        }
+        guard !resolvedId.isEmpty && resolvedId != "0" else {
+            throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该酷狗专辑信息"])
+        }
+
+        async let infoTask = requestMobileCdnGateway(path: "/api/v3/album/info", extraParams: ["albumid": resolvedId])
+        async let songsTask = requestMobileCdnGateway(path: "/api/v3/album/song", extraParams: ["albumid": resolvedId, "page": "1", "pagesize": "100", "plat": "0", "version": "9108"])
+        let (infoJson, songsJson) = await (infoTask, songsTask)
+
+        let infoData = (infoJson?["data"] as? [String: Any]) ?? [:]
+        let art = Self.upgradeHttps((infoData["imgurl"] as? String) ?? "")
+        let rawSongs = ((songsJson?["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+        let tracks = rawSongs.compactMap { Self.parseSong($0, fallbackArt: art) }
+        let title = Self.stripHtmlTags((infoData["albumname"] as? String) ?? "")
+        let artist = Self.stripHtmlTags((infoData["singername"] as? String) ?? "")
+        let artistId = infoData["singerid"].map { "\($0)" }
+        let pub = ((infoData["publishtime"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let year = pub.count >= 4 ? String(pub.prefix(4)) : nil
+        let dateStr = AppleCatalogService.formatChineseDate(pub)
+        let intro = Self.stripHtmlTags((infoData["intro"] as? String) ?? "")
+        let company = Self.stripHtmlTags((infoData["company"] as? String) ?? "")
+        let isLossless = tracks.contains { $0.traits?.contains("lossless") == true }
+
+        return AlbumProfile(
+            id: resolvedId,
+            backend: "kugou",
+            title: title.isEmpty ? (titleHint.isEmpty ? "酷狗专辑" : titleHint) : title,
+            artist: artist.isEmpty ? (artistHint.isEmpty ? "酷狗艺人" : artistHint) : artist,
+            artistId: artistId,
+            artworkUrl: art.isEmpty ? (tracks.first?.artworkUrl ?? "") : art,
+            genre: nil,
+            releaseYear: year,
+            releaseDate: dateStr,
+            recordLabel: company.isEmpty ? nil : company,
+            copyright: company.isEmpty ? nil : "℗ \(year ?? "") \(company)",
+            editorialNotes: intro.isEmpty ? nil : intro,
+            isLossless: isLossless,
+            isHiRes: false,
+            trackCount: max(tracks.count, (infoData["songcount"] as? Int) ?? 0),
+            tracks: tracks
+        )
+    }
+
+    struct KugouUserLibraryPayload: Sendable {
+        var likedListId: Int
+        var likedGlobalCollectionId: String
+        var likedTracks: [TrackItem]
+        var createdPlaylists: [CatalogCard]
+        var collectedPlaylists: [CatalogCard]
+    }
+
+    /// 读取酷狗概念版账号「我喜欢」与自建/收藏歌单
+    func fetchUserLibraryOverview() async throws -> KugouUserLibraryPayload {
+        guard let sess = loadSession() else {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录酷狗概念版账号"])
+        }
+        let ts = Int64(Date().timeIntervalSince1970)
+        let mid = deviceMid()
+        let dfid = deviceDfid()
+        let bodyDict: [String: Any] = [
+            "userid": Int64(sess.userid) ?? 0,
+            "token": sess.token,
+            "total_ver": 979,
+            "type": 2,
+            "page": 1,
+            "pagesize": 100,
+        ]
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyDict)
+        let bodyStr = String(data: bodyData, encoding: .utf8) ?? "{}"
+
+        var params: [String: String] = [
+            "dfid": dfid,
+            "mid": mid,
+            "uuid": "-",
+            "appid": "\(Self.liteAppid)",
+            "clientver": "\(Self.liteClientver)",
+            "clienttime": "\(ts)",
+            "userid": sess.userid,
+            "token": sess.token,
+        ]
+        params["signature"] = Self.signatureAndroid(params, body: bodyStr)
+
+        guard let url = Self.buildURL("https://gateway.kugou.com/v7/get_all_list", params: params) else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
+        req.setValue("cloudlist.service.kugou.com", forHTTPHeaderField: "x-router")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = bodyData
+
+        let (data, resp) = try await session.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "读取酷狗概念版歌单列表失败"])
+        }
+        let status = (json["status"] as? Int) ?? 0
+        let errCode = (json["error_code"] as? Int) ?? 0
+        if status == 0 && (errCode == 20018 || errCode == 20001 || errCode == 401) {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版登录态已过期，请重新扫码"])
+        }
+        let rawList = ((json["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+
+        var likedListId = 2
+        var likedGlobalId = ""
+        var created: [CatalogCard] = []
+        var collected: [CatalogCard] = []
+
+        for item in rawList {
+            let name = Self.stripHtmlTags((item["name"] as? String) ?? "")
+            let listid = (item["listid"] as? Int) ?? Int("\(item["listid"] ?? "0")") ?? 0
+            let source = (item["source"] as? Int) ?? 1
+            let type = (item["type"] as? Int) ?? 0
+            let globalId = ((item["list_create_gid"] as? String) ?? (item["global_collection_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let count = (item["count"] as? Int) ?? 0
+            let pic = Self.upgradeHttps((item["pic"] as? String) ?? "")
+
+            // 系统「我喜欢」判定：名称为“我喜欢”或（type == 0 && listid == 2 && 自建）
+            if name == "我喜欢" || (source == 1 && type == 0 && listid == 2) {
+                likedListId = listid > 0 ? listid : 2
+                if !globalId.isEmpty { likedGlobalId = globalId }
+                continue
+            }
+            // 过滤默认空列表 / 本地同步占位
+            guard !name.isEmpty, name != "默认收藏" || count > 0 else { continue }
+            let cardId = !globalId.isEmpty ? "gid:\(globalId)" : "lid:\(listid)"
+            let card = CatalogCard(
+                id: cardId,
+                kind: "kg-user-playlist",
+                backend: "kugou",
+                title: name,
+                subtitle: source == 2 ? "\(count) 首 · 收藏歌单" : "\(count) 首 · 自建歌单",
+                description: item["intro"] as? String,
+                badge: source == 2 ? "收藏" : "自建",
+                artworkUrl: pic,
+                trackCount: count,
+                appleMusicUrl: nil
+            )
+            if source == 2 {
+                collected.append(card)
+            } else {
+                created.append(card)
+            }
+        }
+
+        var likedTracks: [TrackItem] = []
+        if !likedGlobalId.isEmpty || likedListId > 0 {
+            likedTracks = try await fetchUserPlaylistTracks(
+                globalCollectionId: likedGlobalId,
+                listId: likedListId,
+                maxTracks: 300
+            )
+        }
+
+        return KugouUserLibraryPayload(
+            likedListId: likedListId,
+            likedGlobalCollectionId: likedGlobalId,
+            likedTracks: likedTracks,
+            createdPlaylists: created,
+            collectedPlaylists: collected
+        )
+    }
+
+    /// 分页读取酷狗用户歌单曲目（支持 global_collection_id 与 listid 双通道，保留 fileid 与原序）
+    func fetchUserPlaylistTracks(
+        globalCollectionId: String,
+        listId: Int,
+        maxTracks: Int = 300
+    ) async throws -> [TrackItem] {
+        guard let sess = loadSession() else {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录酷狗概念版账号"])
+        }
+        var all: [TrackItem] = []
+        var page = 1
+        let pageSize = 100
+
+        while all.count < maxTracks {
+            let ts = Int64(Date().timeIntervalSince1970)
+            let mid = deviceMid()
+            let dfid = deviceDfid()
+            var params: [String: String] = [
+                "dfid": dfid,
+                "mid": mid,
+                "uuid": "-",
+                "appid": "\(Self.liteAppid)",
+                "clientver": "\(Self.liteClientver)",
+                "clienttime": "\(ts)",
+                "userid": sess.userid,
+                "token": sess.token,
+                "page": "\(page)",
+                "pagesize": "\(pageSize)",
+                "area_code": "1",
+                "module": "CloudMusic",
+                "need_sort": "1",
+                "show_privilege": "1",
+            ]
+            let endpoint: String
+            let router: String
+            if !globalCollectionId.isEmpty {
+                params["global_collection_id"] = globalCollectionId
+                endpoint = "https://gateway.kugou.com/pubsongs/v2/get_other_list_file_nofilt"
+                router = "pubsongs.kugou.com"
+            } else {
+                params["listid"] = "\(listId)"
+                params["type"] = "0"
+                endpoint = "https://gateway.kugou.com/v4/get_list_all_file"
+                router = "cloudlist.service.kugou.com"
+            }
+            params["signature"] = Self.signatureAndroid(params)
+            guard let url = Self.buildURL(endpoint, params: params) else { break }
+            var req = URLRequest(url: url, timeoutInterval: 10)
+            Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
+            req.setValue(router, forHTTPHeaderField: "x-router")
+
+            guard let (data, resp) = try? await session.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                if page == 1 {
+                    throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "读取酷狗歌单曲目失败"])
+                }
+                break
+            }
+            let rawSongs = ((json["data"] as? [String: Any])?["songs"] as? [[String: Any]])
+                ?? ((json["data"] as? [String: Any])?["info"] as? [[String: Any]])
+                ?? []
+            if rawSongs.isEmpty { break }
+            let parsed = rawSongs.compactMap { Self.parseUserPlaylistSong($0) }
+            all.append(contentsOf: parsed)
+            if rawSongs.count < pageSize { break }
+            page += 1
+        }
+        return all
+    }
+
+    /// 同步单曲红心到酷狗概念版「我喜欢」歌单（添加 / 删除）
+    func setSongFavorite(track: TrackItem, like: Bool, likedListId: Int = 2, likedFileIdHint: String? = nil) async throws -> Bool {
+        guard let sess = loadSession() else {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录酷狗概念版账号"])
+        }
+        let hash = track.resolvedOrigin.songID.lowercased()
+        guard !hash.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少酷狗歌曲 Hash"])
+        }
+        let ts = Int64(Date().timeIntervalSince1970)
+        let mid = deviceMid()
+        let dfid = deviceDfid()
+        var params: [String: String] = [
+            "dfid": dfid,
+            "mid": mid,
+            "uuid": "-",
+            "appid": "\(Self.liteAppid)",
+            "clientver": "\(Self.liteClientver)",
+            "clienttime": "\(ts)",
+            "userid": sess.userid,
+            "token": sess.token,
+        ]
+
+        let endpoint: String
+        let bodyDict: [String: Any]
+        if like {
+            let filename = "\(track.artist) - \(track.title)"
+            let albumId = Int64(track.kugouAlbumId ?? track.albumId ?? "0") ?? 0
+            let mixSongId = Int64(track.kugouAlbumAudioId ?? "0") ?? 0
+            endpoint = "https://gateway.kugou.com/v4/add_song"
+            bodyDict = [
+                "userid": Int64(sess.userid) ?? 0,
+                "token": sess.token,
+                "listid": likedListId,
+                "list_ver": 0,
+                "type": 0,
+                "resource": [
+                    [
+                        "number": 1,
+                        "name": filename,
+                        "hash": hash,
+                        "size": 0,
+                        "timelen": Int(track.durationSec * 1000),
+                        "bitrate": 128,
+                        "album_id": albumId,
+                        "mixsongid": mixSongId,
+                    ],
+                ],
+            ]
+        } else {
+            let fileIdStr = likedFileIdHint ?? track.kugouFileId ?? ""
+            guard let fileId = Int64(fileIdStr), fileId > 0 else {
+                throw NSError(domain: "GlowMusic", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少酷狗喜欢条目 fileid，请先刷新酷狗喜欢列表后再取消"])
+            }
+            endpoint = "https://gateway.kugou.com/v4/delete_song"
+            bodyDict = [
+                "userid": Int64(sess.userid) ?? 0,
+                "token": sess.token,
+                "listid": likedListId,
+                "list_ver": 0,
+                "type": 0,
+                "resource": [
+                    ["fileid": fileId],
+                ],
+            ]
+        }
+
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyDict)
+        let bodyStr = String(data: bodyData, encoding: .utf8) ?? "{}"
+        params["signature"] = Self.signatureAndroid(params, body: bodyStr)
+
+        guard let url = Self.buildURL(endpoint, params: params) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
+        req.setValue("cloudlist.service.kugou.com", forHTTPHeaderField: "x-router")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = bodyData
+
+        let (data, resp) = try await session.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版收藏写入未响应"])
+        }
+        let status = (json["status"] as? Int) ?? 0
+        let errCode = (json["error_code"] as? Int) ?? 0
+        if status == 1 && errCode == 0 {
+            return true
+        }
+        if errCode == 20018 || errCode == 20001 || errCode == 401 {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版登录态失效，请重新扫码"])
+        }
+        let msg = (json["error"] as? String) ?? "酷狗概念版同步喜欢失败 (code \(errCode))"
+        throw NSError(domain: "GlowMusic", code: errCode, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+
+    private static func parseUserPlaylistSong(_ v: [String: Any]) -> TrackItem? {
+        // pubsongs/v2 返回的字段名可能为 hash / name / cover / timelen / mixsongid / fileid / relate_goods
+        let hash = ((v["hash"] as? String) ?? (v["FileHash"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !hash.isEmpty else { return nil }
+
+        let rawName = stripHtmlTags((v["name"] as? String) ?? (v["filename"] as? String) ?? "")
+        var title = stripHtmlTags((v["songname"] as? String) ?? (v["SongName"] as? String) ?? "")
+        var artist = ""
+        if let singers = v["singerinfo"] as? [[String: Any]] {
+            artist = singers.compactMap { stripHtmlTags(($0["name"] as? String) ?? "") }.filter { !$0.isEmpty }.joined(separator: " / ")
+        }
+        if (title.isEmpty || artist.isEmpty), let sep = rawName.range(of: " - ") {
+            let left = String(rawName[..<sep.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(rawName[sep.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if artist.isEmpty { artist = left.replacingOccurrences(of: "、", with: " / ") }
+            if title.isEmpty { title = right }
+        }
+        if title.isEmpty { title = rawName }
+        guard !title.isEmpty else { return nil }
+
+        let albumInfo = v["albuminfo"] as? [String: Any]
+        let album = stripHtmlTags((albumInfo?["name"] as? String) ?? (v["album_name"] as? String) ?? (v["remark"] as? String) ?? "")
+        let albumId = (albumInfo?["id"] ?? v["album_id"]).map { "\($0)" }
+        let singerId = ((v["singerinfo"] as? [[String: Any]])?.first?["id"]).map { "\($0)" }
+        let timelen = (v["timelen"] as? Double) ?? Double((v["timelen"] as? Int) ?? 0)
+        let durSec = timelen > 1000 ? round(timelen / 1000.0) : Double((v["duration"] as? Int) ?? 0)
+        let cover = upgradeHttps((v["cover"] as? String) ?? ((v["trans_param"] as? [String: Any])?["union_cover"] as? String) ?? "")
+        let mixSongId = (v["mixsongid"] ?? v["album_audio_id"] ?? v["audio_id"]).map { "\($0)" }
+        let fileId = v["fileid"].map { "\($0)" }
+
+        var hqHash = ""
+        var sqHash = ""
+        if let goods = v["relate_goods"] as? [[String: Any]] {
+            for g in goods {
+                let lvl = (g["level"] as? Int) ?? 0
+                let gh = ((g["hash"] as? String) ?? "").lowercased()
+                if lvl == 4 && !gh.isEmpty { hqHash = gh }
+                if lvl == 5 && !gh.isEmpty { sqHash = gh }
+            }
+        }
+        if hqHash.isEmpty { hqHash = ((v["320hash"] as? String) ?? "").lowercased() }
+        if sqHash.isEmpty { sqHash = ((v["sqhash"] as? String) ?? "").lowercased() }
+
+        var traits: [String] = []
+        if !sqHash.isEmpty { traits.append("lossless") }
+
+        return TrackItem(
+            id: "kugou:\(hash)",
+            rawId: hash,
+            backend: "kugou",
+            title: title,
+            artist: artist.isEmpty ? "未知艺人" : artist,
+            album: album,
+            durationSec: durSec,
+            artworkUrl: cover,
+            traits: traits,
+            artistId: singerId,
+            albumId: albumId,
+            origin: TrackOrigin(provider: "kugou", namespace: "hash", songID: hash, storefront: nil),
+            kugouFileId: fileId,
+            kugouHqHash: hqHash.isEmpty ? nil : hqHash,
+            kugouSqHash: sqHash.isEmpty ? nil : sqHash,
+            kugouAlbumId: albumId,
+            kugouAlbumAudioId: mixSongId
+        )
     }
 
     // MARK: - Audio Stream Resolver (v5/url)
@@ -973,6 +1488,23 @@ actor NativeKugouService {
             .lowercased()
         let albumId = (v["AlbumID"] ?? v["album_id"]).map { "\($0)" }
         let mixSongId = (v["MixSongID"] ?? v["album_audio_id"] ?? v["Audioid"] ?? v["audio_id"]).map { "\($0)" }
+        let singerId: String? = {
+            if let authors = v["authors"] as? [[String: Any]], let firstId = authors.first?["author_id"] {
+                let s = "\(firstId)"
+                if !s.isEmpty && s != "0" { return s }
+            }
+            if let sid = v["SingerId"] ?? v["singerid"] {
+                if let arr = sid as? [Any], let first = arr.first {
+                    let s = "\(first)"
+                    if !s.isEmpty && s != "0" { return s }
+                } else {
+                    let s = "\(sid)"
+                    if !s.isEmpty && s != "0" { return s }
+                }
+            }
+            return nil
+        }()
+        let fileId = v["fileid"].map { "\($0)" }
 
         var traits: [String] = []
         if !sqHash.isEmpty { traits.append("lossless") }
@@ -989,6 +1521,10 @@ actor NativeKugouService {
             durationSec: durSec,
             artworkUrl: img,
             traits: traits,
+            artistId: singerId,
+            albumId: (albumId == "0" ? nil : albumId),
+            origin: TrackOrigin(provider: "kugou", namespace: "hash", songID: hash, storefront: nil),
+            kugouFileId: fileId,
             kugouHqHash: hqHash.isEmpty ? nil : hqHash,
             kugouSqHash: sqHash.isEmpty ? nil : sqHash,
             kugouAlbumId: albumId,

@@ -907,6 +907,468 @@ actor NativeQqService {
         )
     }
 
+    // MARK: - Artist Profile, Album Profile & Account Library / Favorite Sync
+
+    func fetchArtistProfile(mid: String, nameHint: String = "") async throws -> ArtistProfile {
+        let cookie = savedCookie()
+        var resolvedMid = mid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedMid.isEmpty {
+            let q = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !q.isEmpty {
+                let bucket = await searchCatalog(query: q)
+                if let hit = bucket.artists?.first(where: { $0.title.caseInsensitiveCompare(q) == .orderedSame }) ?? bucket.artists?.first {
+                    resolvedMid = hit.id
+                }
+            }
+        }
+        guard !resolvedMid.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该 QQ 音乐艺人信息"])
+        }
+
+        let json = try await qqMusicu([
+            "songs": [
+                "module": "musichall.song_list_server",
+                "method": "GetSingerSongList",
+                "param": ["singerMid": resolvedMid, "begin": 0, "num": 50, "order": 1],
+            ],
+            "albums": [
+                "module": "music.musichallAlbum.AlbumListServer",
+                "method": "GetAlbumList",
+                "param": ["singerMid": resolvedMid, "begin": 0, "num": 50, "order": 0],
+            ],
+            "detail": [
+                "module": "music.musichallSinger.SingerInfoInter",
+                "method": "GetSingerDetail",
+                "param": ["singer_mids": [resolvedMid], "pic": 1, "group_singer": 1, "wiki_singer": 1, "ex_singer": 1],
+            ],
+        ], cookie: cookie)
+
+        let songList = (((json["songs"] as? [String: Any])?["data"] as? [String: Any])?["songList"] as? [[String: Any]]) ?? []
+        let topSongs = songList.compactMap { Self.parseSong(($0["songInfo"] as? [String: Any]) ?? $0) }
+
+        let singerInfoList = (((json["detail"] as? [String: Any])?["data"] as? [String: Any])?["singer_list"] as? [[String: Any]]) ?? []
+        let singerInfo = singerInfoList.first ?? [:]
+        let basicInfo = (singerInfo["basic_info"] as? [String: Any]) ?? [:]
+        let exInfo = (singerInfo["ex_info"] as? [String: Any]) ?? [:]
+        let picInfo = (singerInfo["pic"] as? [String: Any]) ?? [:]
+
+        let resolvedName = NativeLyricsCrypto.decodeEntities(
+            (basicInfo["name"] as? String)
+                ?? (nameHint.isEmpty ? (topSongs.first?.artist ?? "QQ 音乐艺人") : nameHint)
+        )
+        let heroPic = Self.upgradeHttps((picInfo["pic"] as? String) ?? "")
+        let finalHero = heroPic.isEmpty ? "https://y.gtimg.cn/music/photo_new/T001R800x800M000\(resolvedMid).jpg" : heroPic
+        let desc = NativeLyricsCrypto.decodeEntities((exInfo["desc"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let birthPlace = NativeLyricsCrypto.decodeEntities((exInfo["birth_place"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let birthday = NativeLyricsCrypto.decodeEntities((exInfo["birthday"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let genre = NativeLyricsCrypto.decodeEntities((exInfo["genre"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let rawAlbums = (((json["albums"] as? [String: Any])?["data"] as? [String: Any])?["albumList"] as? [[String: Any]]) ?? []
+        let allAlbumCards: [CatalogCard] = rawAlbums.compactMap { item -> CatalogCard? in
+            let amid = ((item["albumMid"] as? String) ?? (item["album_mid"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !amid.isEmpty else { return nil }
+            let name = NativeLyricsCrypto.decodeEntities((item["albumName"] as? String) ?? (item["album_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            let pub = ((item["publishDate"] as? String) ?? (item["pub_time"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let year = pub.count >= 4 ? String(pub.prefix(4)) : nil
+            let dateStr = AppleCatalogService.formatChineseDate(pub)
+            let songCount = (item["totalNum"] as? Int) ?? (item["song_count"] as? Int)
+            let albumType = NativeLyricsCrypto.decodeEntities((item["albumType"] as? String) ?? "")
+            return CatalogCard(
+                id: amid,
+                kind: "qq-album",
+                backend: "qq",
+                title: name,
+                subtitle: resolvedName,
+                description: albumType.isEmpty ? nil : albumType,
+                badge: albumType.isEmpty ? "专辑" : albumType,
+                artworkUrl: Self.albumCover(amid),
+                trackCount: songCount,
+                appleMusicUrl: nil,
+                releaseDate: dateStr,
+                releaseYear: year,
+                artistId: resolvedMid
+            )
+        }
+        let classified = AppleCatalogService.classifyArtistReleases(allAlbumCards)
+
+        return ArtistProfile(
+            id: resolvedMid,
+            backend: "qq",
+            name: resolvedName,
+            artworkUrl: finalHero,
+            originPlace: birthPlace.isEmpty ? nil : birthPlace,
+            birthDate: birthday.isEmpty ? nil : birthday,
+            genre: genre.isEmpty ? nil : genre,
+            biography: desc.isEmpty ? nil : desc,
+            latestRelease: classified.latestRelease,
+            topSongs: topSongs,
+            essentialAlbums: classified.essentialAlbums,
+            albums: classified.albums,
+            singlesAndEPs: classified.singlesAndEPs
+        )
+    }
+
+    func fetchAlbumProfile(mid: String, titleHint: String = "", artistHint: String = "") async throws -> AlbumProfile {
+        let cookie = savedCookie()
+        var resolvedMid = mid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedMid.isEmpty {
+            let q = "\(titleHint) \(artistHint)".trimmingCharacters(in: .whitespacesAndNewlines)
+            if !q.isEmpty {
+                let bucket = await searchCatalog(query: q)
+                if let hit = bucket.albums?.first(where: { $0.title.localizedCaseInsensitiveContains(titleHint) }) ?? bucket.albums?.first {
+                    resolvedMid = hit.id
+                }
+            }
+        }
+        guard !resolvedMid.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该 QQ 音乐专辑信息"])
+        }
+
+        let json = try await qqMusicu([
+            "info": ["module": "music.musichallAlbum.AlbumInfoServer", "method": "GetAlbumDetail", "param": ["albumMid": resolvedMid]],
+            "songs": ["module": "music.musichallAlbum.AlbumSongList", "method": "GetAlbumSongList", "param": ["albumMid": resolvedMid, "begin": 0, "num": 100]],
+        ], cookie: cookie)
+
+        let infoData = ((json["info"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+        let basic = (infoData["basicInfo"] as? [String: Any]) ?? [:]
+        let company = (infoData["company"] as? [String: Any]) ?? [:]
+        let singerList = ((infoData["singer"] as? [String: Any])?["singerList"] as? [[String: Any]]) ?? []
+        let singers = singerList.compactMap { $0["name"] as? String }.joined(separator: " / ")
+        let primaryArtistId = singerList.first?["mid"] as? String
+        let art = "https://y.gtimg.cn/music/photo_new/T002R800x800M000\(resolvedMid).jpg"
+        let list = (((json["songs"] as? [String: Any])?["data"] as? [String: Any])?["songList"] as? [[String: Any]]) ?? []
+        let tracks = list.compactMap { Self.parseSong(($0["songInfo"] as? [String: Any]) ?? $0, fallbackArt: art) }
+
+        let pubDateRaw = ((basic["publishDate"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let releaseYear = pubDateRaw.count >= 4 ? String(pubDateRaw.prefix(4)) : nil
+        let releaseDate = AppleCatalogService.formatChineseDate(pubDateRaw)
+        let genre = NativeLyricsCrypto.decodeEntities((basic["genre"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = NativeLyricsCrypto.decodeEntities((company["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let desc = NativeLyricsCrypto.decodeEntities((basic["desc"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let isHiRes = tracks.contains { $0.traits?.contains("hi-res") == true }
+        let isLossless = isHiRes || tracks.contains { $0.traits?.contains("lossless") == true }
+
+        return AlbumProfile(
+            id: resolvedMid,
+            backend: "qq",
+            title: NativeLyricsCrypto.decodeEntities((basic["albumName"] as? String) ?? (titleHint.isEmpty ? "QQ 音乐专辑" : titleHint)),
+            artist: NativeLyricsCrypto.decodeEntities(singers.isEmpty ? (artistHint.isEmpty ? "QQ 音乐艺人" : artistHint) : singers),
+            artistId: primaryArtistId,
+            artworkUrl: art,
+            genre: genre.isEmpty ? nil : genre,
+            releaseYear: releaseYear,
+            releaseDate: releaseDate,
+            recordLabel: label.isEmpty ? nil : label,
+            copyright: label.isEmpty ? nil : "℗ \(releaseYear ?? "") \(label)",
+            editorialNotes: desc.isEmpty ? nil : desc,
+            isLossless: isLossless,
+            isHiRes: isHiRes,
+            trackCount: max(tracks.count, (basic["totalNum"] as? Int) ?? 0),
+            tracks: tracks
+        )
+    }
+
+    struct QQUserLibraryPayload: Sendable {
+        var likedDirId: Int
+        var likedDisstid: String
+        var likedTracks: [TrackItem]
+        var createdPlaylists: [CatalogCard]
+        var collectedPlaylists: [CatalogCard]
+    }
+
+    /// 读取 QQ 音乐用户「我喜欢」歌单及自建/收藏歌单
+    func fetchUserLibraryOverview() async throws -> QQUserLibraryPayload {
+        let cookie = savedCookie()
+        let normCookie = Self.normalizedCookieHeader(cookie)
+        let fields = Self.parseCookieFields(normCookie)
+        guard !fields.uin.isEmpty, !fields.keyst.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录 QQ 音乐账号"])
+        }
+
+        let gtk = Self.calcGtk(fields.keyst)
+        var likedDisstid = ""
+        var likedDirId = 201
+        var created: [CatalogCard] = []
+        var collected: [CatalogCard] = []
+
+        // 1) 通过 profile_homepage 获取系统「我喜欢」的 tid（dirid == 201）及自建歌单
+        if let hpURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/rsc/fcgi-bin/fcg_get_profile_homepage.fcg", query: [
+            ("g_tk", "\(gtk)"), ("uin", fields.uin), ("format", "json"),
+            ("inCharset", "utf-8"), ("outCharset", "utf-8"), ("notice", "0"),
+            ("platform", "yqq.json"), ("needNewCode", "0"), ("cid", "205360838"),
+            ("ct", "20"), ("userid", fields.uin), ("reqfrom", "1"), ("reqtype", "0"),
+        ]) {
+            var req = URLRequest(url: hpURL, timeoutInterval: 10)
+            req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+            req.setValue(Self.referer, forHTTPHeaderField: "Referer")
+            req.setValue(normCookie, forHTTPHeaderField: "Cookie")
+            if let (data, resp) = try? await session.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let root = Self.decodeQQJSONObject(from: data),
+               let d = root["data"] as? [String: Any] {
+                // 系统「我喜欢」常位于 mymusic 数组中 type == 1 / title 含我喜欢，或 mydiss.list 中 dirid == 201
+                if let mymusic = d["mymusic"] as? [[String: Any]] {
+                    for entry in mymusic {
+                        let idStr = entry["id"].map { "\($0)" } ?? ""
+                        let title = NativeLyricsCrypto.decodeEntities((entry["title"] as? String) ?? "")
+                        if !idStr.isEmpty && idStr != "0" && (title.contains("喜欢") || (entry["type"] as? Int) == 1) {
+                            likedDisstid = idStr
+                            break
+                        }
+                    }
+                }
+                if let mydiss = (d["mydiss"] as? [String: Any])?["list"] as? [[String: Any]] {
+                    for item in mydiss {
+                        let tid = item["dissid"].map { "\($0)" } ?? ""
+                        let dirid = (item["dirid"] as? Int) ?? 0
+                        let title = NativeLyricsCrypto.decodeEntities((item["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let pic = Self.upgradeHttps((item["picurl"] as? String) ?? "")
+                        let sub = NativeLyricsCrypto.decodeEntities((item["subtitle"] as? String) ?? "")
+                        if dirid == 201 {
+                            if !tid.isEmpty && tid != "0" { likedDisstid = tid }
+                            likedDirId = 201
+                            continue
+                        }
+                        guard !tid.isEmpty, tid != "0", !title.isEmpty else { continue }
+                        created.append(CatalogCard(
+                            id: tid, kind: "qq-playlist", backend: "qq",
+                            title: title, subtitle: sub.isEmpty ? "自建歌单" : sub,
+                            description: nil, badge: "自建", artworkUrl: pic,
+                            trackCount: nil, appleMusicUrl: nil
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 2) 兜底：通过 musicu ReadUserPlaylist / fcg_get_created_songlist 补齐自建歌单与系统「我喜欢」
+        if likedDisstid.isEmpty {
+            if let createdURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/rsc/fcgi-bin/fcg_user_created_diss", query: [
+                ("hostuin", fields.uin), ("sin", "0"), ("size", "60"),
+                ("g_tk", "\(gtk)"), ("format", "json"), ("inCharset", "utf8"),
+                ("outCharset", "utf-8"), ("platform", "yqq.json"), ("needNewCode", "0"),
+            ]) {
+                var req = URLRequest(url: createdURL, timeoutInterval: 10)
+                req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+                req.setValue(Self.referer, forHTTPHeaderField: "Referer")
+                req.setValue(normCookie, forHTTPHeaderField: "Cookie")
+                if let (data, resp) = try? await session.data(for: req),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let root = Self.decodeQQJSONObject(from: data),
+                   let list = (root["data"] as? [String: Any])?["disslist"] as? [[String: Any]] {
+                    for item in list {
+                        let tid = item["tid"].map { "\($0)" } ?? ""
+                        let dirid = (item["dirid"] as? Int) ?? 0
+                        let name = NativeLyricsCrypto.decodeEntities((item["diss_name"] as? String) ?? "")
+                        let count = (item["song_cnt"] as? Int) ?? 0
+                        let pic = Self.upgradeHttps((item["diss_cover"] as? String) ?? "")
+                        if dirid == 201 || name == "我喜欢" {
+                            if !tid.isEmpty && tid != "0" { likedDisstid = tid }
+                            likedDirId = dirid > 0 ? dirid : 201
+                            continue
+                        }
+                        guard !tid.isEmpty, tid != "0", !name.isEmpty else { continue }
+                        if !created.contains(where: { $0.id == tid }) {
+                            created.append(CatalogCard(
+                                id: tid, kind: "qq-playlist", backend: "qq",
+                                title: name, subtitle: "\(count) 首 · 自建歌单",
+                                description: nil, badge: "自建", artworkUrl: pic,
+                                trackCount: count, appleMusicUrl: nil
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3) 读取收藏歌单
+        if let colURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/fav/fcgi-bin/fcg_get_profile_order_asset.fcg", query: [
+            ("g_tk", "\(gtk)"), ("uin", fields.uin), ("format", "json"),
+            ("inCharset", "utf8"), ("outCharset", "utf-8"), ("platform", "yqq.json"),
+            ("needNewCode", "0"), ("cid", "205360956"), ("userid", fields.uin),
+            ("reqtype", "3"), ("sin", "0"), ("ein", "50"),
+        ]) {
+            var req = URLRequest(url: colURL, timeoutInterval: 10)
+            req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+            req.setValue(Self.referer, forHTTPHeaderField: "Referer")
+            req.setValue(normCookie, forHTTPHeaderField: "Cookie")
+            if let (data, resp) = try? await session.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let root = Self.decodeQQJSONObject(from: data),
+               let list = (root["data"] as? [String: Any])?["cdlist"] as? [[String: Any]] {
+                for item in list {
+                    let tid = item["dissid"].map { "\($0)" } ?? ""
+                    let name = NativeLyricsCrypto.decodeEntities((item["dissname"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !tid.isEmpty, tid != "0", !name.isEmpty else { continue }
+                    let count = (item["songnum"] as? Int) ?? 0
+                    let nick = NativeLyricsCrypto.decodeEntities((item["nickname"] as? String) ?? "")
+                    let pic = Self.upgradeHttps((item["logo"] as? String) ?? "")
+                    collected.append(CatalogCard(
+                        id: tid, kind: "qq-playlist", backend: "qq",
+                        title: name,
+                        subtitle: nick.isEmpty ? "\(count) 首 · 收藏歌单" : "by \(nick) · \(count) 首",
+                        description: nil, badge: "收藏", artworkUrl: pic,
+                        trackCount: count, appleMusicUrl: nil
+                    ))
+                }
+            }
+        }
+
+        // 4) 拉取「我喜欢」曲目列表（分页读取，保留原序与重复项）
+        var likedTracks: [TrackItem] = []
+        if !likedDisstid.isEmpty, let tidInt = Int64(likedDisstid), tidInt > 0 {
+            likedTracks = try await fetchPlaylistTracksPaginated(disstid: tidInt, cookie: normCookie, maxTracks: 300)
+        }
+
+        return QQUserLibraryPayload(
+            likedDirId: likedDirId,
+            likedDisstid: likedDisstid,
+            likedTracks: likedTracks,
+            createdPlaylists: created,
+            collectedPlaylists: collected
+        )
+    }
+
+    private func fetchPlaylistTracksPaginated(disstid: Int64, cookie: String, maxTracks: Int) async throws -> [TrackItem] {
+        var all: [TrackItem] = []
+        var begin = 0
+        let pageSize = 100
+        while begin < maxTracks {
+            let json = try await qqMusicu([
+                "pl": [
+                    "module": "music.srfDissInfo.aiDissInfo",
+                    "method": "uniform_get_Dissinfo",
+                    "param": [
+                        "disstid": disstid,
+                        "userinfo": 1,
+                        "tag": 1,
+                        "song_begin": begin,
+                        "song_num": pageSize,
+                    ],
+                ],
+            ], cookie: cookie)
+            let pl = (json["pl"] as? [String: Any]) ?? [:]
+            if let code = pl["code"] as? Int, code != 0 {
+                if begin == 0 {
+                    throw NSError(domain: "GlowMusic", code: code, userInfo: [NSLocalizedDescriptionKey: "读取 QQ 音乐喜欢列表失败 (code \(code))"])
+                }
+                break
+            }
+            let plData = (pl["data"] as? [String: Any]) ?? [:]
+            let rawSongs = (plData["songlist"] as? [[String: Any]]) ?? []
+            if rawSongs.isEmpty { break }
+            let parsed = rawSongs.compactMap { Self.parseSong($0) }
+            all.append(contentsOf: parsed)
+            let total = (plData["total_song_num"] as? Int) ?? all.count
+            begin += rawSongs.count
+            if begin >= total || rawSongs.count < pageSize { break }
+        }
+        return all
+    }
+
+    /// 同步单曲红心到 QQ 音乐系统「我喜欢」(dirId = 201)
+    func setSongFavorite(track: TrackItem, like: Bool, likedDirId: Int = 201) async throws -> Bool {
+        let cookie = savedCookie()
+        let normCookie = Self.normalizedCookieHeader(cookie)
+        let fields = Self.parseCookieFields(normCookie)
+        guard !fields.uin.isEmpty, !fields.keyst.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录 QQ 音乐账号"])
+        }
+        let songMid = track.resolvedOrigin.songID
+        guard !songMid.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 QQ 音乐歌曲 MID"])
+        }
+
+        // 确保有数字 songId（QQ 歌单写接口需要整型 songId，若缺失则用 songMid 反查一次）
+        var numericId = Int64(track.qqSongId ?? "") ?? 0
+        if numericId <= 0 {
+            if let detail = try? await qqMusicu([
+                "songinfo": [
+                    "module": "music.pf_song_detail_svr",
+                    "method": "get_song_detail_yqq",
+                    "param": ["song_mid": songMid, "song_type": 0],
+                ],
+            ], cookie: normCookie, timeout: 6),
+               let trackInfo = (((detail["songinfo"] as? [String: Any])?["data"] as? [String: Any])?["track_info"] as? [String: Any]),
+               let idVal = trackInfo["id"] as? Int64 {
+                numericId = idVal
+            } else if let detail = try? await qqMusicu([
+                "songinfo": [
+                    "module": "music.pf_song_detail_svr",
+                    "method": "get_song_detail_yqq",
+                    "param": ["song_mid": songMid, "song_type": 0],
+                ],
+            ], cookie: normCookie, timeout: 6),
+                      let trackInfo = (((detail["songinfo"] as? [String: Any])?["data"] as? [String: Any])?["track_info"] as? [String: Any]),
+                      let idVal = trackInfo["id"] as? Int {
+                numericId = Int64(idVal)
+            }
+        }
+        guard numericId > 0 else {
+            throw NSError(domain: "GlowMusic", code: 400, userInfo: [NSLocalizedDescriptionKey: "未能解析 QQ 音乐歌曲数字 ID"])
+        }
+
+        // 首选 musicu PlaylistDetailWrite（AddSonglist / DelSonglist）
+        let method = like ? "AddSonglist" : "DelSonglist"
+        let writeBody: [String: Any] = [
+            "req": [
+                "module": "music.musicasset.PlaylistDetailWrite",
+                "method": method,
+                "param": [
+                    "dirId": likedDirId,
+                    "v_songInfo": [
+                        ["songType": 0, "songId": numericId],
+                    ],
+                ],
+            ],
+        ]
+        if let res = try? await qqMusicu(writeBody, cookie: normCookie, timeout: 10),
+           let reqObj = res["req"] as? [String: Any],
+           let code = reqObj["code"] as? Int {
+            if code == 0 {
+                return true
+            }
+            if code == 1000 || code == 2001 || code == 401 {
+                throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐登录态已过期，请重新扫码登录"])
+            }
+        }
+
+        // 兜底经典 Web 接口（适用于部分登录凭证）
+        let gtk = Self.calcGtk(fields.keyst)
+        let path = like
+            ? "/splcloud/fcgi-bin/fcg_music_add2songdir.fcg"
+            : "/qzone/fcg-bin/fcg_music_delbatchsong.fcg"
+        guard let url = Self.buildSearchURL(host: "c.y.qq.com", path: path, query: [("g_tk", "\(gtk)")]) else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        req.setValue(Self.defaultUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(Self.referer, forHTTPHeaderField: "Referer")
+        req.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+        req.setValue(normCookie, forHTTPHeaderField: "Cookie")
+        req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        let bodyStr: String
+        if like {
+            bodyStr = "loginUin=\(fields.uin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&platform=yqq.post&needNewCode=0&uin=\(fields.uin)&midlist=\(songMid)&typelist=13&dirid=\(likedDirId)&addtype=&formsender=4&source=153&r2=0&r3=1&utf8=1&g_tk=\(gtk)"
+        } else {
+            bodyStr = "loginUin=\(fields.uin)&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&platform=yqq.post&needNewCode=0&uin=\(fields.uin)&dirid=\(likedDirId)&ids=\(numericId)&source=103&types=3&formsender=4&flag=2&utf8=1&from=3&g_tk=\(gtk)"
+        }
+        req.httpBody = Data(bodyStr.utf8)
+        let (data, resp) = try await session.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = Self.decodeQQJSONObject(from: data) else {
+            throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐收藏写入未响应"])
+        }
+        let code = (obj["code"] as? Int) ?? -1
+        if code == 0 {
+            return true
+        }
+        let msg = (obj["msg"] as? String) ?? "QQ 音乐拒绝写入 (code \(code))"
+        throw NSError(domain: "GlowMusic", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+
     // MARK: - Audio Stream Resolver
 
     func resolveStream(rawSongMid: String, mediaMidOpt: String?, quality: QQQuality) async -> NativeNeteaseService.DirectStream? {
@@ -1061,6 +1523,10 @@ actor NativeQqService {
             let n = NativeLyricsCrypto.decodeEntities((s["name"] as? String) ?? (s["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return n.isEmpty ? nil : n
         }.joined(separator: " / ")
+        let primaryArtistMid: String? = singers.first.flatMap { s in
+            let m = ((s["mid"] as? String) ?? (s["pmid"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return m.isEmpty ? nil : m
+        }
 
         let albumObj = v["album"] as? [String: Any]
         let album = NativeLyricsCrypto.decodeEntities(
@@ -1068,12 +1534,15 @@ actor NativeQqService {
         ).trimmingCharacters(in: .whitespacesAndNewlines)
         let albumMid = (albumObj?["mid"] as? String) ?? (albumObj?["pmid"] as? String) ?? (v["albummid"] as? String) ?? (v["albumpmid"] as? String) ?? ""
         let art = albumCover(albumMid).isEmpty ? upgradeHttps(fallbackArt) : albumCover(albumMid)
+        let cleanAlbumMid = (albumMid.isEmpty || albumMid == placeholderAlbumMid) ? nil : albumMid
 
         let fileObj = v["file"] as? [String: Any]
         let mediaMidRaw = (fileObj?["media_mid"] as? String) ?? (v["strMediaMid"] as? String) ?? mid
         let mediaMid = mediaMidRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? mid : mediaMidRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         let numId = (v["id"] ?? v["songid"]).map { "\($0)" }
         let durSec = round((v["interval"] as? Double) ?? Double((v["interval"] as? Int) ?? 0))
+        let discNum = (v["index_cd"] as? Int).map { $0 + 1 }
+        let trackNum = (v["index_album"] as? Int).flatMap { $0 > 0 ? $0 : nil }
 
         var traits: [String] = []
         if ((fileObj?["size_hires"] as? Int) ?? 0) > 0 { traits.append("hi-res") }
@@ -1091,7 +1560,12 @@ actor NativeQqService {
             album: album,
             durationSec: durSec,
             artworkUrl: art,
-            traits: traits
+            traits: traits,
+            artistId: primaryArtistMid,
+            albumId: cleanAlbumMid,
+            discNumber: discNum,
+            trackNumber: trackNum,
+            origin: TrackOrigin(provider: "qq", namespace: "song_mid", songID: mid, storefront: nil)
         )
     }
 

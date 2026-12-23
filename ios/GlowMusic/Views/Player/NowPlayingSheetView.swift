@@ -236,20 +236,11 @@ struct NowPlayingSheetView: View {
                                         .animation(.spring(duration: 0.42, bounce: 0.14), value: player.isPlaying)
                                         .animation(.spring(duration: 0.58, bounce: 0.07), value: hasSettledEntrance)
 
-                                        // 单一常驻歌名 + 歌手 + ★ / … 抬头行（文字使用纯 GPU scale 缩放，杜绝重影与折行抖动）
+                                        // 单一常驻歌名 + 歌手 + ★ / … 抬头行（轻点歌名/艺人弹出原版「前往艺人 / 前往专辑」液态玻璃菜单）
                                         HStack(alignment: .center, spacing: 8) {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(player.displayTitle(for: track))
-                                                    .font(.system(size: 20, weight: .bold))
-                                                    .foregroundStyle(.white)
-                                                    .lineLimit(1)
-                                                Text(player.displayArtist(for: track))
-                                                    .font(.system(size: 17))
-                                                    .foregroundStyle(.white.opacity(0.70))
-                                                    .lineLimit(1)
-                                            }
-                                            .scaleEffect(player.showLyrics ? 0.86 : 1.0, anchor: .leading)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            trackTitleArtistMenu(track: track, artistFontSize: 17)
+                                                .scaleEffect(player.showLyrics ? 0.86 : 1.0, anchor: .leading)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
 
                                             headerAccessoryButtons(track: track)
                                         }
@@ -472,17 +463,8 @@ struct NowPlayingSheetView: View {
                     .animation(.spring(duration: 0.42, bounce: 0.14), value: player.isPlaying)
 
                     HStack(alignment: .center, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(player.displayTitle(for: track))
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            Text(player.displayArtist(for: track))
-                                .font(.system(size: 16.5))
-                                .foregroundStyle(.white.opacity(0.70))
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        trackTitleArtistMenu(track: track, artistFontSize: 16.5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                         headerAccessoryButtons(track: track)
                     }
@@ -779,6 +761,22 @@ struct NowPlayingSheetView: View {
 
         Section {
             Button {
+                player.navigateToArtist(from: track)
+            } label: {
+                Label("前往艺人 · \(player.displayArtist(for: track))", systemImage: "music.mic")
+            }
+
+            if !track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button {
+                    player.navigateToAlbum(from: track)
+                } label: {
+                    Label("前往专辑 · \(track.album)", systemImage: "square.stack")
+                }
+            }
+        }
+
+        Section {
+            Button {
                 dismissWithFluidAnimation()
             } label: {
                 Label("收起到主界面", systemImage: "chevron.down")
@@ -786,8 +784,54 @@ struct NowPlayingSheetView: View {
         }
     }
 
+    /// 原版同款：点击歌名 / 艺人弹出液态玻璃菜单「前往艺人 / 前往专辑」（对应图 1）
+    private func trackTitleArtistMenu(track: TrackItem, artistFontSize: CGFloat) -> some View {
+        let titleText = player.displayTitle(for: track)
+        let artistText = player.displayArtist(for: track)
+        let albumText = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return Menu {
+            Button {
+                player.navigateToArtist(from: track)
+            } label: {
+                Label {
+                    Text("前往艺人")
+                    Text(artistText)
+                } icon: {
+                    Image(systemName: "music.mic")
+                }
+            }
+
+            if !albumText.isEmpty {
+                Button {
+                    player.navigateToAlbum(from: track)
+                } label: {
+                    Label {
+                        Text("前往专辑")
+                        Text(albumText)
+                    } icon: {
+                        Image(systemName: "square.stack")
+                    }
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(titleText)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(artistText)
+                    .font(.system(size: artistFontSize))
+                    .foregroundStyle(.white.opacity(0.70))
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func headerAccessoryButtons(track: TrackItem) -> some View {
-        let fav = library.isFavorite(track)
+        let fav = player.isTrackFavorite(track)
         return HStack(spacing: 4) {
             AppleMusicCleanIconButton(
                 systemImage: fav ? "star.fill" : "star",
@@ -795,7 +839,7 @@ struct NowPlayingSheetView: View {
                 foreground: fav ? .white : .white.opacity(0.86),
                 hitSize: 38
             ) {
-                library.toggleFavorite(track)
+                _ = player.toggleTrackFavorite(track)
                 revealControlsAndResetTimer()
             }
             .accessibilityLabel(fav ? "取消收藏" : "收藏歌曲")

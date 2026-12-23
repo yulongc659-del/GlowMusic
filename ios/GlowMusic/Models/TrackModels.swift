@@ -318,13 +318,46 @@ enum LyricFormat: String, Codable {
     case lrc
 }
 
+/// 固定来源曲目身份：无论播放时如何跨平台容灾换源、换词或补全资料，远端收藏写入永远绑定此原始身份
+struct TrackOrigin: Codable, Hashable, Sendable {
+    var provider: String       // "netease" | "qq" | "kugou" | "itunes" | "apple_music" | "smtc" | "local"
+    var namespace: String      // "song_id" | "song_mid" | "hash" | "catalog_id" | "local"
+    var songID: String         // 平台原始 ID（一律字符串持久化）
+    var storefront: String?    // 商店地区（仅 Apple/iTunes 有效）
+
+    var strictKey: String {
+        let sf = (storefront ?? "").lowercased()
+        return "\(provider.lowercased()):\(namespace.lowercased()):\(sf):\(songID)"
+    }
+
+    /// 是否具备可安全提交到远端平台的严格歌曲 ID（排除本地、演示、smtc 组合键与 itunes 前缀）
+    var isStrictRemoteWritable: Bool {
+        let sid = songID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty else { return false }
+        let lowerSid = sid.lowercased()
+        if lowerSid.hasPrefix("itunes:") || lowerSid.hasPrefix("smtc:") || lowerSid.hasPrefix("demo:") || lowerSid.hasPrefix("local:") {
+            return false
+        }
+        switch provider.lowercased() {
+        case "netease":
+            return namespace == "song_id" && sid.allSatisfy(\.isNumber)
+        case "qq":
+            return (namespace == "song_mid" || namespace == "song_id") && !sid.contains("|") && !sid.contains(":")
+        case "kugou":
+            return namespace == "hash" && sid.count >= 16 && !sid.contains("|") && !sid.contains(":")
+        default:
+            return false
+        }
+    }
+}
+
 /// 统一曲目模型，兼容搜索、榜单、Apple Music 联动、本地演示与资料库备份
 struct TrackItem: Codable, Identifiable, Hashable {
     var id: String
     var rawId: String
     var mediaMid: String?
     var qqSongId: String?
-    var backend: String // "netease" | "qq" | "itunes" | "smtc" | "local" | "apple_music"
+    var backend: String // "netease" | "qq" | "kugou" | "itunes" | "smtc" | "local" | "apple_music"
     var title: String
     var artist: String
     var album: String
@@ -338,6 +371,19 @@ struct TrackItem: Codable, Identifiable, Hashable {
     var addedAt: Double?
     var playedAt: Double?
 
+    /// 艺人 / 专辑关联与多碟曲序（全可选，完全向后兼容旧版备份 JSON）
+    var artistId: String?
+    var albumId: String?
+    var discNumber: Int?
+    var trackNumber: Int?
+    var isrc: String?
+    /// 固定来源引用（不随播放换源、换词或资料补全而改变）
+    var origin: TrackOrigin?
+    /// 酷狗歌单条目 fileid（删除歌单内条目时使用）
+    var kugouFileId: String?
+    /// 曲目在原平台是否可播（nil 默认为 true，false 表示歌单中的灰歌/下架占位）
+    var isPlayable: Bool?
+
     /// 酷狗概念版高品/无损文件哈希与专辑/混音标识
     var kugouHqHash: String?
     var kugouSqHash: String?
@@ -350,6 +396,32 @@ struct TrackItem: Codable, Identifiable, Hashable {
     var inlineTranslationLrc: String?
     /// 供 Codex 手动特效匹配使用的原始 Windows 曲目键
     var manualGlowTrackKey: String?
+
+    /// 解析当前曲目固定的原始来源身份
+    var resolvedOrigin: TrackOrigin {
+        if let origin, !origin.songID.isEmpty {
+            return origin
+        }
+        let b = backend.lowercased()
+        let cleanedRaw = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch b {
+        case "netease":
+            let sid = cleanedRaw.replacingOccurrences(of: #"^(?:ne-song:|ne:|netease:)"#, with: "", options: [.regularExpression, .caseInsensitive])
+            return TrackOrigin(provider: "netease", namespace: "song_id", songID: sid, storefront: nil)
+        case "qq":
+            let mid = cleanedRaw.replacingOccurrences(of: #"^(?:qq-song:|qq:)"#, with: "", options: [.regularExpression, .caseInsensitive])
+            return TrackOrigin(provider: "qq", namespace: "song_mid", songID: mid, storefront: nil)
+        case "kugou":
+            let hash = cleanedRaw.replacingOccurrences(of: #"^kugou:"#, with: "", options: [.regularExpression, .caseInsensitive]).lowercased()
+            return TrackOrigin(provider: "kugou", namespace: "hash", songID: hash, storefront: nil)
+        case "itunes", "apple_music":
+            let cid = cleanedRaw.replacingOccurrences(of: #"^(?:itunes:|apple:|am:)"#, with: "", options: [.regularExpression, .caseInsensitive])
+            let ns = (cid.allSatisfy(\.isNumber) && !cid.isEmpty) ? "catalog_id" : "local"
+            return TrackOrigin(provider: b, namespace: ns, songID: cid, storefront: nil)
+        default:
+            return TrackOrigin(provider: b, namespace: "local", songID: canonicalKey, storefront: nil)
+        }
+    }
 
     var canonicalKey: String {
         if let k = key, !k.isEmpty { return k }
@@ -392,6 +464,14 @@ struct TrackItem: Codable, Identifiable, Hashable {
         key: String? = nil,
         addedAt: Double? = nil,
         playedAt: Double? = nil,
+        artistId: String? = nil,
+        albumId: String? = nil,
+        discNumber: Int? = nil,
+        trackNumber: Int? = nil,
+        isrc: String? = nil,
+        origin: TrackOrigin? = nil,
+        kugouFileId: String? = nil,
+        isPlayable: Bool? = nil,
         kugouHqHash: String? = nil,
         kugouSqHash: String? = nil,
         kugouAlbumId: String? = nil,
@@ -418,6 +498,14 @@ struct TrackItem: Codable, Identifiable, Hashable {
         self.key = key
         self.addedAt = addedAt
         self.playedAt = playedAt
+        self.artistId = artistId
+        self.albumId = albumId
+        self.discNumber = discNumber
+        self.trackNumber = trackNumber
+        self.isrc = isrc
+        self.origin = origin
+        self.kugouFileId = kugouFileId
+        self.isPlayable = isPlayable
         self.kugouHqHash = kugouHqHash
         self.kugouSqHash = kugouSqHash
         self.kugouAlbumId = kugouAlbumId
@@ -432,6 +520,7 @@ struct TrackItem: Codable, Identifiable, Hashable {
         case id, rawId, mediaMid, qqSongId, backend, title, artist, album
         case durationSec, artworkUrl, previewUrl, appleMusicUrl, trackViewUrl
         case traits, key, addedAt, playedAt
+        case artistId, albumId, discNumber, trackNumber, isrc, origin, kugouFileId, isPlayable
         case kugouHqHash, kugouSqHash, kugouAlbumId, kugouAlbumAudioId
         case inlineLyricFormat, inlineLyricContent, inlineTranslationLrc, manualGlowTrackKey
     }
@@ -455,6 +544,14 @@ struct TrackItem: Codable, Identifiable, Hashable {
         key = try c.decodeIfPresent(String.self, forKey: .key)
         addedAt = try c.decodeIfPresent(Double.self, forKey: .addedAt)
         playedAt = try c.decodeIfPresent(Double.self, forKey: .playedAt)
+        artistId = try c.decodeIfPresent(String.self, forKey: .artistId)
+        albumId = try c.decodeIfPresent(String.self, forKey: .albumId)
+        discNumber = try c.decodeIfPresent(Int.self, forKey: .discNumber)
+        trackNumber = try c.decodeIfPresent(Int.self, forKey: .trackNumber)
+        isrc = try c.decodeIfPresent(String.self, forKey: .isrc)
+        origin = try c.decodeIfPresent(TrackOrigin.self, forKey: .origin)
+        kugouFileId = try c.decodeIfPresent(String.self, forKey: .kugouFileId)
+        isPlayable = try c.decodeIfPresent(Bool.self, forKey: .isPlayable)
         kugouHqHash = try c.decodeIfPresent(String.self, forKey: .kugouHqHash)
         kugouSqHash = try c.decodeIfPresent(String.self, forKey: .kugouSqHash)
         kugouAlbumId = try c.decodeIfPresent(String.self, forKey: .kugouAlbumId)
@@ -477,8 +574,95 @@ struct CatalogCard: Codable, Identifiable, Hashable {
     var artworkUrl: String
     var trackCount: Int?
     var appleMusicUrl: String?
+    var releaseDate: String?
+    var releaseYear: String?
+    var artistId: String?
 
     var compositeKey: String { "\(backend):\(kind):\(id)" }
+}
+
+/// 沉浸式艺人主页完整资料模型（对应艺人主页与艺人简介弹窗）
+struct ArtistProfile: Codable, Identifiable, Hashable {
+    var id: String
+    var backend: String
+    var name: String
+    var artworkUrl: String
+    var originPlace: String?
+    var birthDate: String?
+    var genre: String?
+    var biography: String?
+    var latestRelease: CatalogCard?
+    var topSongs: [TrackItem]
+    var essentialAlbums: [CatalogCard]
+    var albums: [CatalogCard]
+    var singlesAndEPs: [CatalogCard]
+
+    var hasBioInfo: Bool {
+        let hasText = !(biography ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasMeta = !(originPlace ?? "").isEmpty || !(birthDate ?? "").isEmpty || !(genre ?? "").isEmpty
+        return hasText || hasMeta
+    }
+
+    func toCatalogDetail() -> CatalogDetail {
+        CatalogDetail(
+            id: id,
+            kind: "\(backend)-artist",
+            backend: backend,
+            title: name,
+            subtitle: topSongs.isEmpty ? "艺人" : "\(topSongs.count) 首热门歌曲",
+            description: biography ?? "",
+            artworkUrl: artworkUrl,
+            tracks: topSongs
+        )
+    }
+}
+
+/// 沉浸式专辑详情页完整资料模型（保留多碟与原始曲序）
+struct AlbumProfile: Codable, Identifiable, Hashable {
+    var id: String
+    var backend: String
+    var title: String
+    var artist: String
+    var artistId: String?
+    var artworkUrl: String
+    var genre: String?
+    var releaseYear: String?
+    var releaseDate: String?
+    var recordLabel: String?
+    var copyright: String?
+    var editorialNotes: String?
+    var isLossless: Bool
+    var isHiRes: Bool
+    var trackCount: Int
+    var tracks: [TrackItem]
+
+    func toCatalogDetail() -> CatalogDetail {
+        CatalogDetail(
+            id: id,
+            kind: "\(backend)-album",
+            backend: backend,
+            title: title,
+            subtitle: artist,
+            description: editorialNotes ?? "",
+            artworkUrl: artworkUrl,
+            tracks: tracks
+        )
+    }
+}
+
+/// 跨 Tab / 播放页「前往艺人 / 前往专辑」统一跳转路由
+enum CatalogRouteTarget: Hashable, Identifiable {
+    case artist(backend: String, id: String, name: String, artworkUrl: String)
+    case album(backend: String, id: String, title: String, artist: String, artworkUrl: String)
+    case catalog(CatalogCard)
+
+    var id: String {
+        switch self {
+        case .artist(let b, let id, let name, _): return "artist|\(b)|\(id)|\(name)"
+        case .album(let b, let id, let title, _, _): return "album|\(b)|\(id)|\(title)"
+        case .catalog(let card): return "catalog|\(card.compositeKey)"
+        }
+    }
 }
 
 struct CatalogShelf: Codable, Identifiable {

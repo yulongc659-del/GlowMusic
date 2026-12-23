@@ -26,7 +26,7 @@ struct RootTabView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             Tab(AppTab.home.title, systemImage: AppTab.home.systemImage, value: AppTab.home) {
-                HomeView()
+                HomeView(isSelectedTab: selectedTab == .home)
                     .modifier(iPadFloatingMiniPlayerModifier(
                         isEnabled: isRegularWidth && selectedTab == .home,
                         isDarkMode: colorScheme == .dark,
@@ -46,7 +46,7 @@ struct RootTabView: View {
             }
 
             Tab(AppTab.library.title, systemImage: AppTab.library.systemImage, value: AppTab.library) {
-                LibraryView(selectedTab: $selectedTab)
+                LibraryView(selectedTab: $selectedTab, isSelectedTab: selectedTab == .library)
                     .modifier(iPadFloatingMiniPlayerModifier(
                         isEnabled: isRegularWidth && selectedTab == .library,
                         isDarkMode: colorScheme == .dark,
@@ -56,7 +56,7 @@ struct RootTabView: View {
             }
 
             Tab(AppTab.search.title, systemImage: AppTab.search.systemImage, value: AppTab.search, role: .search) {
-                SearchView()
+                SearchView(isSelectedTab: selectedTab == .search)
                     .modifier(iPadFloatingMiniPlayerModifier(
                         isEnabled: isRegularWidth && selectedTab == .search,
                         isDarkMode: colorScheme == .dark,
@@ -75,6 +75,12 @@ struct RootTabView: View {
         .sheet(isPresented: $showMiniQueueSheet) {
             QueueSheetView()
                 .preferredColorScheme(.dark)
+        }
+        .onChange(of: player.pendingRouteTarget) { _, target in
+            // 若当前停留在没有独立目录栈的「调参」Tab，切回主页承接艺人/专辑跳转
+            if target != nil && selectedTab == .tuning {
+                selectedTab = .home
+            }
         }
         .onChange(of: player.isPlayerExpanded) { _, expanded in
             zoomPresenter.syncPresentation(

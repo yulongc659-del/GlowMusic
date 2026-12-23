@@ -42,48 +42,7 @@ actor NativeMusicHub {
     // MARK: - Apple Music (iTunes) Search & High-Res Artwork Lookup
 
     func searchItunes(query: String, storefront: StorefrontCode) async -> CatalogSearchBucket {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: []) }
-        var comp = URLComponents(string: "https://itunes.apple.com/search")!
-        comp.queryItems = [
-            URLQueryItem(name: "term", value: q),
-            URLQueryItem(name: "media", value: "music"),
-            URLQueryItem(name: "entity", value: "song"),
-            URLQueryItem(name: "limit", value: "20"),
-            URLQueryItem(name: "country", value: storefront.rawValue.lowercased()),
-        ]
-        guard let url = comp.url,
-              let (data, resp) = try? await session.data(from: url),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let results = root["results"] as? [[String: Any]] else {
-            return CatalogSearchBucket(songs: [], playlists: [], albums: [], artists: [])
-        }
-
-        let songs: [TrackItem] = results.compactMap { item -> TrackItem? in
-            guard let tid = item["trackId"], let title = item["trackName"] as? String, !title.isEmpty else {
-                return nil
-            }
-            let artRaw = (item["artworkUrl100"] as? String) ?? (item["artworkUrl60"] as? String) ?? ""
-            let art = artRaw.replacingOccurrences(of: "100x100bb", with: "600x600bb")
-                .replacingOccurrences(of: "60x60bb", with: "600x600bb")
-            let ms = (item["trackTimeMillis"] as? Double) ?? Double((item["trackTimeMillis"] as? Int) ?? 0)
-            return TrackItem(
-                id: "itunes:\(tid)",
-                rawId: "\(tid)",
-                backend: "itunes",
-                title: title,
-                artist: (item["artistName"] as? String) ?? "未知艺人",
-                album: (item["collectionName"] as? String) ?? "",
-                durationSec: round(ms / 1000.0),
-                artworkUrl: art,
-                previewUrl: item["previewUrl"] as? String,
-                appleMusicUrl: item["trackViewUrl"] as? String,
-                trackViewUrl: item["trackViewUrl"] as? String,
-                traits: ["apple-music"]
-            )
-        }
-        return CatalogSearchBucket(songs: songs, playlists: [], albums: [], artists: [])
+        await AppleCatalogService.shared.searchCatalog(query: query, storefront: storefront)
     }
 
     /// 精准检索 Apple Music (iTunes) 曲目条目，返回匹配度最高的 TrackItem（含 storeID 与 600×600 高清封面）
@@ -192,7 +151,8 @@ actor NativeMusicHub {
             let it = await searchItunes(query: q, storefront: storefront)
             return CatalogSearchResult(
                 backend: "itunes",
-                songs: it.songs ?? [], playlists: [], albums: [], artists: [],
+                songs: it.songs ?? [], playlists: [],
+                albums: it.albums ?? [], artists: it.artists ?? [],
                 byPlatform: CatalogSearchPlatformBuckets(netease: nil, qq: nil, kugou: nil, itunes: it)
             )
         case .all:
@@ -232,14 +192,31 @@ actor NativeMusicHub {
                 backend: "all",
                 songs: mergedSongs,
                 playlists: mergedPlaylists,
-                albums: (ne.albums ?? []) + (qq.albums ?? []),
-                artists: (ne.artists ?? []) + (qq.artists ?? []),
+                albums: Self.deduplicateCards((ne.albums ?? []) + (qq.albums ?? []) + (it.albums ?? [])),
+                artists: Self.deduplicateCards((ne.artists ?? []) + (qq.artists ?? []) + (it.artists ?? [])),
                 byPlatform: CatalogSearchPlatformBuckets(netease: ne, qq: qq, kugou: kg, itunes: it)
             )
         }
     }
 
-    func fetchCatalogDetail(backend: String, kind: String, id: String, title: String = "") async throws -> CatalogDetail {
+    private static func deduplicateCards(_ cards: [CatalogCard]) -> [CatalogCard] {
+        var seen = Set<String>()
+        return cards.filter { seen.insert($0.compositeKey).inserted }
+    }
+
+    func fetchCatalogDetail(
+        backend: String,
+        kind: String,
+        id: String,
+        title: String = "",
+        storefront: StorefrontCode = .us
+    ) async throws -> CatalogDetail {
+        if backend == "itunes" || backend == "apple_music" || kind.hasPrefix("itunes-") || kind.hasPrefix("apple-") {
+            if kind.contains("artist") {
+                return try await AppleCatalogService.shared.fetchArtistProfile(id: id, nameHint: title, storefront: storefront).toCatalogDetail()
+            }
+            return try await AppleCatalogService.shared.fetchAlbumProfile(id: id, titleHint: title, storefront: storefront).toCatalogDetail()
+        }
         if backend == "kugou" || kind.hasPrefix("kg-") {
             return try await NativeKugouService.shared.fetchDetail(kind: kind, id: id, titleHint: title)
         }
@@ -247,6 +224,76 @@ actor NativeMusicHub {
             return try await NativeQqService.shared.fetchDetail(kind: kind, id: id, titleHint: title)
         }
         return try await NativeNeteaseService.shared.fetchDetail(kind: kind, id: id, titleHint: title)
+    }
+
+    /// 统一获取沉浸式艺人主页档案（优先原平台，并按需补充流派/发行日期，绝不篡改原始曲目身份）
+    func fetchArtistProfile(
+        backend: String,
+        id: String,
+        nameHint: String,
+        storefront: StorefrontCode
+    ) async throws -> ArtistProfile {
+        let normBackend = backend.lowercased()
+        let primary: ArtistProfile
+        switch normBackend {
+        case "qq":
+            primary = try await NativeQqService.shared.fetchArtistProfile(mid: id, nameHint: nameHint)
+        case "kugou":
+            primary = try await NativeKugouService.shared.fetchArtistProfile(id: id, nameHint: nameHint)
+        case "itunes", "apple_music", "smtc":
+            primary = try await AppleCatalogService.shared.fetchArtistProfile(id: id, nameHint: nameHint, storefront: storefront)
+        default:
+            primary = try await NativeNeteaseService.shared.fetchArtistProfile(id: id, nameHint: nameHint)
+        }
+
+        // 若主平台艺人缺少流派或头像，用 Apple 公开目录轻量补齐显示字段（不改动任何曲目来源 ID）
+        if (primary.genre == nil || primary.artworkUrl.isEmpty), normBackend != "itunes" {
+            var enriched = primary
+            if let appleProfile = try? await AppleCatalogService.shared.fetchArtistProfile(id: "", nameHint: primary.name, storefront: storefront) {
+                if enriched.genre == nil { enriched.genre = appleProfile.genre }
+                if enriched.artworkUrl.isEmpty { enriched.artworkUrl = appleProfile.artworkUrl }
+            }
+            return enriched
+        }
+        return primary
+    }
+
+    /// 统一获取沉浸式专辑详情档案（保留多碟与原始曲序，按需补充流派/发行日期）
+    func fetchAlbumProfile(
+        backend: String,
+        id: String,
+        titleHint: String,
+        artistHint: String,
+        storefront: StorefrontCode
+    ) async throws -> AlbumProfile {
+        let normBackend = backend.lowercased()
+        var profile: AlbumProfile
+        switch normBackend {
+        case "qq":
+            profile = try await NativeQqService.shared.fetchAlbumProfile(mid: id, titleHint: titleHint, artistHint: artistHint)
+        case "kugou":
+            profile = try await NativeKugouService.shared.fetchAlbumProfile(id: id, titleHint: titleHint, artistHint: artistHint)
+        case "itunes", "apple_music", "smtc":
+            profile = try await AppleCatalogService.shared.fetchAlbumProfile(id: id, titleHint: titleHint, artistHint: artistHint, storefront: storefront)
+        default:
+            profile = try await NativeNeteaseService.shared.fetchAlbumProfile(id: id, titleHint: titleHint, artistHint: artistHint)
+        }
+
+        if (profile.genre == nil || profile.releaseDate == nil), normBackend != "itunes", !profile.title.isEmpty {
+            if let hint = await AppleCatalogService.shared.lookupMetadataHint(artist: profile.artist, album: profile.title, storefront: storefront) {
+                if profile.genre == nil { profile.genre = hint.genre }
+                if profile.releaseDate == nil {
+                    profile.releaseDate = hint.releaseDate.flatMap { AppleCatalogService.formatChineseDate($0) }
+                }
+                if profile.releaseYear == nil, let d = hint.releaseDate, d.count >= 4 {
+                    profile.releaseYear = String(d.prefix(4))
+                }
+                if profile.artworkUrl.isEmpty, let a = hint.artworkUrl {
+                    profile.artworkUrl = a
+                }
+            }
+        }
+        return profile
     }
 
     // MARK: - Direct Audio Stream Resolution with Cross-Platform Fallback

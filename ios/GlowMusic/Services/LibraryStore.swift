@@ -111,10 +111,14 @@ final class LibraryStore {
     private func ensureFavoriteKeysCache() {
         guard favoriteKeysDirty else { return }
         var keys = Set<String>()
-        keys.reserveCapacity(favorites.count * 2)
+        keys.reserveCapacity(favorites.count * 3)
         for item in favorites {
             keys.insert(item.canonicalKey)
-            keys.insert("\(item.title.lowercased())::\(item.artist.lowercased())")
+            keys.insert(item.resolvedOrigin.strictKey)
+            // 仅对缺乏可靠远端标识的本地/旧条目保留歌名+艺人兼容键，避免同名录音室版与 Live 版错误合并
+            if !item.resolvedOrigin.isStrictRemoteWritable {
+                keys.insert("\(item.title.lowercased())::\(item.artist.lowercased())")
+            }
         }
         favoriteKeysCache = keys
         favoriteKeysDirty = false
@@ -133,30 +137,57 @@ final class LibraryStore {
 
     func isFavorite(_ track: TrackItem) -> Bool {
         ensureFavoriteKeysCache()
-        return favoriteKeysCache.contains(track.canonicalKey)
-            || favoriteKeysCache.contains("\(track.title.lowercased())::\(track.artist.lowercased())")
+        if favoriteKeysCache.contains(track.resolvedOrigin.strictKey) { return true }
+        if favoriteKeysCache.contains(track.canonicalKey) { return true }
+        if !track.resolvedOrigin.isStrictRemoteWritable {
+            return favoriteKeysCache.contains("\(track.title.lowercased())::\(track.artist.lowercased())")
+        }
+        return false
     }
 
-    func toggleFavorite(_ track: TrackItem) {
-        if let idx = favorites.firstIndex(where: { matches($0, track) }) {
-            favorites.remove(at: idx)
-        } else {
+    /// 供 FavoriteCoordinator 调用的幂等本地收藏落盘入口（严格匹配，不会误删同名不同版本）
+    @discardableResult
+    func setLocalFavorite(_ desired: Bool, track: TrackItem) -> Bool {
+        let existingIdx = favorites.firstIndex(where: { strictMatches($0, track) })
+        if desired {
+            if let idx = existingIdx {
+                // 补齐缺失字段但保留原始 addedAt
+                var updated = favorites[idx]
+                if updated.artworkUrl.isEmpty && !track.artworkUrl.isEmpty { updated.artworkUrl = track.artworkUrl }
+                if updated.artistId == nil { updated.artistId = track.artistId }
+                if updated.albumId == nil { updated.albumId = track.albumId }
+                if updated.origin == nil { updated.origin = track.resolvedOrigin }
+                favorites[idx] = updated
+                return false
+            }
             var item = track
             item.key = track.canonicalKey
+            item.origin = track.resolvedOrigin
             item.addedAt = Date().timeIntervalSince1970 * 1000
-            // 收藏瞬间若当前曲目尚未写入封面 URL，优先从最近播放中同名条目继承已有封面
             if item.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let recentMatch = recent.first(where: { matches($0, item) && !$0.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
                 item.artworkUrl = recentMatch.artworkUrl
             }
             favorites.insert(item, at: 0)
+            favoriteKeysDirty = true
+            saveToDisk()
+            return true
+        } else {
+            guard let idx = existingIdx else { return false }
+            favorites.remove(at: idx)
+            favoriteKeysDirty = true
+            saveToDisk()
+            return true
         }
-        favoriteKeysDirty = true
-        saveToDisk()
+    }
+
+    func toggleFavorite(_ track: TrackItem) {
+        let desired = !isFavorite(track)
+        setLocalFavorite(desired, track: track)
     }
 
     func removeFavorite(_ track: TrackItem) {
-        favorites.removeAll { matches($0, track) }
+        favorites.removeAll { strictMatches($0, track) }
         favoriteKeysDirty = true
         saveToDisk()
     }
@@ -246,6 +277,21 @@ final class LibraryStore {
         recent.sort { ($0.playedAt ?? 0) > ($1.playedAt ?? 0) }
         saveToDisk()
         return (addedFav, addedRec)
+    }
+
+    /// 严格收藏匹配：双方均具备明确平台来源时仅按 strictKey 判定，防止同名录音室版与 Live 版误合并
+    func strictMatches(_ a: TrackItem, _ b: TrackItem) -> Bool {
+        let oa = a.resolvedOrigin
+        let ob = b.resolvedOrigin
+        if oa.isStrictRemoteWritable && ob.isStrictRemoteWritable {
+            return oa.strictKey == ob.strictKey
+        }
+        if !a.canonicalKey.isEmpty && a.canonicalKey == b.canonicalKey { return true }
+        if !a.id.isEmpty && a.id == b.id { return true }
+        if !oa.isStrictRemoteWritable && !ob.isStrictRemoteWritable {
+            return a.normalizedMatchKey == b.normalizedMatchKey
+        }
+        return false
     }
 
     private func matches(_ a: TrackItem, _ b: TrackItem) -> Bool {

@@ -7,9 +7,12 @@ import UIKit
 /// - 未输入关键词时：支持按平台筛选（全部 / 网易云 / QQ 音乐 / 酷狗）浏览精选歌单与官方排行榜
 /// - 输入关键词时：全平台聚合搜索（最佳结果卡 + 匹配歌单横栏 + 单列曲目 + 平台筛选胶囊）
 struct SearchView: View {
+    var isSelectedTab: Bool = false
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    @State private var navPath = NavigationPath()
 
     private var isRegularWidth: Bool {
         horizontalSizeClass == .regular
@@ -113,7 +116,7 @@ struct SearchView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -135,7 +138,16 @@ struct SearchView: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("搜索")
             .navigationDestination(for: CatalogCard.self) { card in
-                CatalogDetailView(card: card)
+                CatalogCardDestinationView(card: card)
+            }
+            .navigationDestination(for: CatalogRouteTarget.self) { target in
+                CatalogRouteDestinationView(target: target)
+            }
+            .onChange(of: player.pendingRouteTarget) { _, target in
+                consumePendingRouteIfActive(target)
+            }
+            .onAppear {
+                consumePendingRouteIfActive(player.pendingRouteTarget)
             }
             .searchable(text: $query, prompt: "歌曲、艺人、歌单")
             .textInputAutocapitalization(.never)
@@ -196,6 +208,12 @@ struct SearchView: View {
 
     private func dismissKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func consumePendingRouteIfActive(_ target: CatalogRouteTarget?) {
+        guard isSelectedTab, let target else { return }
+        player.pendingRouteTarget = nil
+        navPath.append(target)
     }
 
     // MARK: - 浏览区平台筛选 + 精选歌单（含酷狗歌单）
@@ -490,9 +508,19 @@ struct SearchView: View {
                 .padding(.top, 24)
             } else {
                 let songs = filteredSongs
+                let artists = filteredArtists
+                let albums = filteredAlbums
                 let playlists = filteredPlaylists
                 if let topSong = songs.first {
                     topResultCard(song: topSong, queue: songs)
+                }
+
+                if !artists.isEmpty {
+                    searchArtistsSection(artists)
+                }
+
+                if !albums.isEmpty {
+                    searchAlbumsSection(albums)
                 }
 
                 if !playlists.isEmpty {
@@ -515,8 +543,8 @@ struct SearchView: View {
                         }
                         .padding(.horizontal, horizontalPad)
                     }
-                } else if playlists.isEmpty {
-                    Text("没有找到匹配的歌曲或歌单")
+                } else if playlists.isEmpty && artists.isEmpty && albums.isEmpty {
+                    Text("没有找到匹配的歌曲、艺人、专辑或歌单")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
@@ -537,6 +565,28 @@ struct SearchView: View {
         }
     }
 
+    private var filteredArtists: [CatalogCard] {
+        guard let res = searchResult else { return [] }
+        switch sourceFilter {
+        case .all: return res.artists
+        case .netease: return res.byPlatform?.netease?.artists ?? res.artists.filter { $0.backend == "netease" }
+        case .qq: return res.byPlatform?.qq?.artists ?? res.artists.filter { $0.backend == "qq" }
+        case .kugou: return res.byPlatform?.kugou?.artists ?? res.artists.filter { $0.backend == "kugou" }
+        case .itunes: return res.byPlatform?.itunes?.artists ?? res.artists.filter { $0.backend == "itunes" }
+        }
+    }
+
+    private var filteredAlbums: [CatalogCard] {
+        guard let res = searchResult else { return [] }
+        switch sourceFilter {
+        case .all: return res.albums
+        case .netease: return res.byPlatform?.netease?.albums ?? res.albums.filter { $0.backend == "netease" }
+        case .qq: return res.byPlatform?.qq?.albums ?? res.albums.filter { $0.backend == "qq" }
+        case .kugou: return res.byPlatform?.kugou?.albums ?? res.albums.filter { $0.backend == "kugou" }
+        case .itunes: return res.byPlatform?.itunes?.albums ?? res.albums.filter { $0.backend == "itunes" }
+        }
+    }
+
     private var filteredPlaylists: [CatalogCard] {
         guard let res = searchResult else { return [] }
         switch sourceFilter {
@@ -545,6 +595,81 @@ struct SearchView: View {
         case .qq: return res.byPlatform?.qq?.playlists ?? res.playlists.filter { $0.backend == "qq" }
         case .kugou: return res.byPlatform?.kugou?.playlists ?? res.playlists.filter { $0.backend == "kugou" }
         case .itunes: return []
+        }
+    }
+
+    private func searchArtistsSection(_ artists: [CatalogCard]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("艺人")
+                .font(.headline)
+                .padding(.horizontal, horizontalPad)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(Array(artists.prefix(10))) { card in
+                        NavigationLink(value: card) {
+                            VStack(spacing: 6) {
+                                ArtworkImageView(
+                                    urlString: card.artworkUrl,
+                                    cornerRadius: 42,
+                                    bridgeBaseURL: player.bridgeBaseURL
+                                )
+                                .frame(width: 84, height: 84)
+                                .clipShape(Circle())
+
+                                Text(card.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(card.backend == "netease" ? "网易云" : (card.backend == "qq" ? "QQ 音乐" : "Apple Music"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 90)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, horizontalPad)
+            }
+        }
+    }
+
+    private func searchAlbumsSection(_ albums: [CatalogCard]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("专辑")
+                .font(.headline)
+                .padding(.horizontal, horizontalPad)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 12) {
+                    ForEach(Array(albums.prefix(12))) { card in
+                        NavigationLink(value: card) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ArtworkImageView(
+                                    urlString: card.artworkUrl,
+                                    cornerRadius: 12,
+                                    bridgeBaseURL: player.bridgeBaseURL
+                                )
+                                .frame(width: 124, height: 124)
+
+                                Text(card.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(card.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 124, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, horizontalPad)
+            }
         }
     }
 
@@ -630,7 +755,7 @@ struct SearchView: View {
     }
 
     private func searchTrackRow(track: TrackItem, allSongs: [TrackItem]) -> some View {
-        let fav = library.isFavorite(track)
+        let fav = player.isTrackFavorite(track)
         return HStack(spacing: 12) {
             Button {
                 dismissKeyboard()
@@ -668,6 +793,25 @@ struct SearchView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                Button {
+                    _ = player.toggleTrackFavorite(track)
+                } label: {
+                    Label(fav ? "取消喜欢" : "喜爱歌曲", systemImage: fav ? "star.slash" : "star.fill")
+                }
+                Button {
+                    player.navigateToArtist(from: track)
+                } label: {
+                    Label("前往艺人", systemImage: "music.mic")
+                }
+                if !track.album.isEmpty {
+                    Button {
+                        player.navigateToAlbum(from: track)
+                    } label: {
+                        Label("前往专辑", systemImage: "square.stack")
+                    }
+                }
+            }
 
             ListRowCircleIconButton(
                 systemImage: fav ? "star.fill" : "star",
@@ -677,7 +821,7 @@ struct SearchView: View {
                 isActive: fav,
                 activeTint: Color.accentColor.opacity(0.16)
             ) {
-                library.toggleFavorite(track)
+                _ = player.toggleTrackFavorite(track)
             }
         }
         .padding(.vertical, 5)

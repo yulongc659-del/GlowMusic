@@ -184,7 +184,7 @@ struct CatalogDetailView: View {
 
     private func trackRow(track: TrackItem, index: Int, allTracks: [TrackItem]) -> some View {
         let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey
-        let fav = library.isFavorite(track)
+        let fav = player.isTrackFavorite(track)
 
         return HStack(spacing: 12) {
             Button {
@@ -214,6 +214,25 @@ struct CatalogDetailView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                Button {
+                    _ = player.toggleTrackFavorite(track)
+                } label: {
+                    Label(fav ? "取消喜欢" : "喜爱歌曲", systemImage: fav ? "star.slash" : "star.fill")
+                }
+                Button {
+                    player.navigateToArtist(from: track)
+                } label: {
+                    Label("前往艺人", systemImage: "music.mic")
+                }
+                if !track.album.isEmpty {
+                    Button {
+                        player.navigateToAlbum(from: track)
+                    } label: {
+                        Label("前往专辑", systemImage: "square.stack")
+                    }
+                }
+            }
 
             ListRowCircleIconButton(
                 systemImage: fav ? "star.fill" : "star",
@@ -223,7 +242,7 @@ struct CatalogDetailView: View {
                 isActive: fav,
                 activeTint: Color.accentColor.opacity(0.16)
             ) {
-                library.toggleFavorite(track)
+                _ = player.toggleTrackFavorite(track)
             }
         }
         .padding(.vertical, 6)
@@ -266,5 +285,59 @@ struct CatalogDetailView: View {
             }
         }
         isLoading = false
+    }
+}
+
+/// 统一路由分发器：将 `CatalogCard` 自动分发至沉浸式艺人主页、沉浸式专辑详情页或通用歌单/榜单详情页
+struct CatalogCardDestinationView: View {
+    let card: CatalogCard
+
+    var body: some View {
+        let lowerKind = card.kind.lowercased()
+        if lowerKind.contains("artist") {
+            ArtistDetailView(
+                backend: card.backend,
+                artistId: card.id,
+                artistName: card.title,
+                initialArtworkUrl: card.artworkUrl
+            )
+        } else if lowerKind.contains("album") {
+            AlbumDetailView(
+                backend: card.backend,
+                albumId: card.id,
+                albumTitle: card.title,
+                artistName: card.subtitle,
+                initialArtworkUrl: card.artworkUrl
+            )
+        } else {
+            CatalogDetailView(card: card)
+        }
+    }
+}
+
+/// 统一跨页路由分发器（供播放页「前往艺人 / 前往专辑」及详情页互跳使用）
+struct CatalogRouteDestinationView: View {
+    let target: CatalogRouteTarget
+
+    var body: some View {
+        switch target {
+        case .artist(let backend, let id, let name, let artworkUrl):
+            ArtistDetailView(
+                backend: backend,
+                artistId: id,
+                artistName: name,
+                initialArtworkUrl: artworkUrl
+            )
+        case .album(let backend, let id, let title, let artist, let artworkUrl):
+            AlbumDetailView(
+                backend: backend,
+                albumId: id,
+                albumTitle: title,
+                artistName: artist,
+                initialArtworkUrl: artworkUrl
+            )
+        case .catalog(let card):
+            CatalogCardDestinationView(card: card)
+        }
     }
 }
