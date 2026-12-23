@@ -245,38 +245,35 @@ struct AlbumDetailView: View {
         .foregroundStyle(.white.opacity(0.62))
     }
 
-    /// 图 6 同款三联按钮：随机圆钮 / 纯白宽胶囊播放 / + 圆钮
+    /// 严格对齐原版图 4：左右简洁哑光半透明圆钮（非液态玻璃边框）+ 居中精炼纯白「▶ 播放」胶囊
     private func actionButtonsRow(tracks: [TrackItem]) -> some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 16) {
             Button {
                 let shuffled = tracks.shuffled()
                 player.isShuffled = true
                 player.playTrack(shuffled[0], inQueue: shuffled, openFullPlayer: true)
             } label: {
                 Image(systemName: "shuffle")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(Circle().fill(Color.white.opacity(0.16)))
+                    .frame(width: 46, height: 46)
+                    .background(Circle().fill(Color.white.opacity(0.14)))
             }
-            .buttonStyle(.plain)
-            .glassEffect(.clear.interactive(), in: .circle)
+            .buttonStyle(AppleMusicPressScaleStyle())
             .accessibilityLabel("随机播放专辑")
 
             Button {
                 player.playTrack(tracks[0], inQueue: tracks, openFullPlayer: true)
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 15, weight: .bold))
                     Text("播放")
                         .font(.headline.weight(.bold))
                 }
                 .foregroundStyle(.black)
-                .frame(maxWidth: .infinity)
-                .frame(height: 48)
+                .frame(width: 174, height: 46)
                 .background(Capsule().fill(Color.white))
-                .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
             }
             .buttonStyle(AppleMusicPressScaleStyle())
             .accessibilityLabel("顺序播放专辑")
@@ -291,28 +288,31 @@ struct AlbumDetailView: View {
                 player.showTransientBanner("已将《\(displayTitle)》\(tracks.count) 首加入待播列表")
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(Circle().fill(Color.white.opacity(0.16)))
+                    .frame(width: 46, height: 46)
+                    .background(Circle().fill(Color.white.opacity(0.14)))
             }
-            .buttonStyle(.plain)
-            .glassEffect(.clear.interactive(), in: .circle)
+            .buttonStyle(AppleMusicPressScaleStyle())
             .accessibilityLabel("加入待播列表")
         }
+        .frame(maxWidth: isRegularWidth ? nil : .infinity, alignment: isRegularWidth ? .leading : .center)
     }
 
-    // MARK: - 曲目列表（严格对齐原版图 3：顶/底细横线、紧凑曲号与播放圆点、去掉列表星标、保留右侧 … 菜单）
+    // MARK: - 曲目列表（严格对齐原版图 4：左侧圆点+数字与歌名留足 16pt 呼吸间距，细横线精准对齐歌名左缘）
 
     private func trackListSection(allTracks: [TrackItem]) -> some View {
-        let dividerLeading = horizontalPad + 34
+        // 左侧紧凑布局：6pt 外边距 + 5pt 圆点 + 7pt 间距 + 20pt 右对齐曲号 + 16pt 歌名间距 = 54pt（横线与歌名左缘精确对齐）
+        let rowLeadingPad: CGFloat = isRegularWidth ? 20 : 8
+        let titleStartOffset: CGFloat = rowLeadingPad + 48
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(discSections, id: \.disc) { section in
                 if discSections.count > 1 {
                     Text("光盘 \(section.disc)")
                         .font(.subheadline.bold())
                         .foregroundStyle(.white.opacity(0.62))
-                        .padding(.horizontal, horizontalPad)
+                        .padding(.leading, titleStartOffset)
+                        .padding(.trailing, horizontalPad)
                         .padding(.top, 14)
                         .padding(.bottom, 6)
                 }
@@ -320,7 +320,7 @@ struct AlbumDetailView: View {
                 // 原版第一首歌上方有一条对齐歌名起始线的细分隔线
                 Divider()
                     .overlay(Color.white.opacity(0.14))
-                    .padding(.leading, dividerLeading)
+                    .padding(.leading, titleStartOffset)
                     .padding(.trailing, horizontalPad)
 
                 ForEach(Array(section.tracks.enumerated()), id: \.offset) { idx, track in
@@ -335,17 +335,17 @@ struct AlbumDetailView: View {
                             player.playTrack(track, inQueue: allTracks, openFullPlayer: true)
                         } label: {
                             HStack(spacing: 0) {
-                                // 左侧紧凑对齐：5pt 播放圆点 + 曲号（严格对齐原版图 3 比例）
-                                HStack(spacing: 4) {
-                                    Circle()
-                                        .fill(isCurrent ? Color.white.opacity(0.85) : Color.clear)
-                                        .frame(width: 5, height: 5)
-                                    Text("\(displayNum)")
-                                        .font(.subheadline.monospacedDigit())
-                                        .foregroundStyle(isCurrent ? .white : .white.opacity(0.55))
-                                        .frame(width: 22, alignment: .trailing)
-                                }
-                                .frame(width: 34, alignment: .leading)
+                                // 圆点(5) + 间距(7) + 右对齐曲号(20) + 歌名前呼吸留白(16) = 48pt
+                                Circle()
+                                    .fill(isCurrent ? Color.white.opacity(0.85) : Color.clear)
+                                    .frame(width: 5, height: 5)
+                                    .padding(.trailing, 7)
+
+                                Text("\(displayNum)")
+                                    .font(.subheadline.monospacedDigit())
+                                    .foregroundStyle(isCurrent ? .white : .white.opacity(0.55))
+                                    .frame(width: 20, alignment: .trailing)
+                                    .padding(.trailing, 16)
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(track.title)
@@ -384,12 +384,13 @@ struct AlbumDetailView: View {
                                 .contentShape(Rectangle())
                         }
                     }
-                    .padding(.horizontal, horizontalPad)
+                    .padding(.leading, rowLeadingPad)
+                    .padding(.trailing, horizontalPad)
                     .padding(.vertical, 12)
 
                     Divider()
                         .overlay(Color.white.opacity(0.14))
-                        .padding(.leading, dividerLeading)
+                        .padding(.leading, titleStartOffset)
                         .padding(.trailing, horizontalPad)
                 }
             }

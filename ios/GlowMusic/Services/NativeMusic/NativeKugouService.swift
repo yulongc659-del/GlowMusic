@@ -1171,14 +1171,17 @@ actor NativeKugouService {
         return gotValidResponse ? all : nil
     }
 
-    /// 同步单曲红心到酷狗概念版「我喜欢」歌单（使用 cloudlist.service/v6/add_song 与 /v4/delete_songs + 真实 list_ver）
+    /// 同步单曲红心到酷狗概念版「我喜欢」歌单（1:1 对齐 KuGouMusicApi 实测协议：
+    /// - 加歌：POST /cloudlist.service/v6/add_song（不设 x-router，query 附 last_time / last_area=gztx，body 附 slow_upload=1 / scene / data）
+    /// - 删歌：POST /v4/delete_songs（x-router: cloudlist.service.kugou.com，body 附 data: [{fileid}]）
+    /// 返回 (succeeded, createdFileId)
     func setSongFavorite(
         track: TrackItem,
         like: Bool,
         likedListId: Int = 2,
         likedListVer: Int = 0,
         likedFileIdHint: String? = nil
-    ) async throws -> Bool {
+    ) async throws -> (ok: Bool, fileId: String?) {
         guard let sess = loadSession() else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录酷狗概念版账号"])
         }
@@ -1193,12 +1196,97 @@ actor NativeKugouService {
         let albumId = Int64(track.kugouAlbumId ?? track.albumId ?? "0") ?? 0
         let mixSongId = Int64(track.kugouAlbumAudioId ?? "0") ?? 0
 
-        func sendCloudlistPost(endpoint: String, bodyDict: [String: Any]) async -> (ok: Bool, status: Int, errCode: Int, errorText: String?) {
+        if like {
             let ts = Int64(Date().timeIntervalSince1970)
-            guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyDict),
-                  let bodyStr = String(data: bodyData, encoding: .utf8) else {
-                return (false, 0, -1, "请求序列化失败")
+            let songItem: [String: Any] = [
+                "number": 1,
+                "name": filename,
+                "hash": hash,
+                "size": 0,
+                "sort": 0,
+                "timelen": 0,
+                "bitrate": 0,
+                "album_id": albumId,
+                "mixsongid": mixSongId,
+            ]
+            let dataMap: [String: Any] = [
+                "userid": uidInt,
+                "token": sess.token,
+                "listid": likedListId,
+                "list_ver": 0,
+                "type": 0,
+                "slow_upload": 1,
+                "scene": "false;null",
+                "data": [songItem],
+            ]
+            let bodyData = try JSONSerialization.data(withJSONObject: dataMap)
+            let bodyStr = String(data: bodyData, encoding: .utf8) ?? "{}"
+
+            var params: [String: String] = [
+                "dfid": dfid,
+                "mid": mid,
+                "uuid": "-",
+                "appid": "\(Self.liteAppid)",
+                "clientver": "11430",
+                "clienttime": "\(ts)",
+                "last_time": "\(ts)",
+                "last_area": "gztx",
+                "userid": sess.userid,
+                "token": sess.token,
+            ]
+            params["signature"] = Self.signatureAndroid(params, body: bodyStr)
+
+            // 严格对齐：路径带 /cloudlist.service/ 时绝不重复附加 x-router
+            guard let url = Self.buildURL("https://gateway.kugou.com/cloudlist.service/v6/add_song", params: params) else {
+                throw URLError(.badURL)
             }
+            var req = URLRequest(url: url, timeoutInterval: 10)
+            req.httpMethod = "POST"
+            Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = bodyData
+
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版网关无响应"])
+            }
+            let st = (json["status"] as? Int) ?? 0
+            let ec = (json["error_code"] as? Int) ?? 0
+            if st == 1 && ec == 0 {
+                // 提取酷狗返回的新条目 fileid 供后续直接取消喜欢
+                var createdFileId: String?
+                if let dObj = json["data"] as? [String: Any],
+                   let infoArr = (dObj["info"] as? [[String: Any]]) ?? (dObj["data"] as? [[String: Any]]),
+                   let fid = infoArr.first?["fileid"] {
+                    createdFileId = "\(fid)"
+                } else if let arr = json["data"] as? [[String: Any]], let fid = arr.first?["fileid"] {
+                    createdFileId = "\(fid)"
+                }
+                return (true, createdFileId)
+            }
+            if ec == 20018 || ec == 20001 || ec == 401 {
+                throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版登录态失效，请重新扫码"])
+            }
+            let msg = (json["error"] as? String) ?? (json["errmsg"] as? String) ?? "酷狗概念版同步喜欢失败 (status \(st), code \(ec))"
+            throw NSError(domain: "GlowMusic", code: ec, userInfo: [NSLocalizedDescriptionKey: msg])
+        } else {
+            let fileIdStr = likedFileIdHint ?? track.kugouFileId ?? ""
+            guard let fileId = Int64(fileIdStr), fileId > 0 else {
+                throw NSError(domain: "GlowMusic", code: 400, userInfo: [NSLocalizedDescriptionKey: "酷狗喜欢列表中未找到该曲目 fileid"])
+            }
+            let ts = Int64(Date().timeIntervalSince1970)
+            let dataMap: [String: Any] = [
+                "listid": likedListId,
+                "userid": uidInt,
+                "data": [["fileid": fileId]],
+                "type": 0,
+                "token": sess.token,
+                "list_ver": 0,
+            ]
+            let bodyData = try JSONSerialization.data(withJSONObject: dataMap)
+            let bodyStr = String(data: bodyData, encoding: .utf8) ?? "{}"
+
             var params: [String: String] = [
                 "dfid": dfid,
                 "mid": mid,
@@ -1210,8 +1298,9 @@ actor NativeKugouService {
                 "token": sess.token,
             ]
             params["signature"] = Self.signatureAndroid(params, body: bodyStr)
-            guard let url = Self.buildURL(endpoint, params: params) else {
-                return (false, 0, -1, "URL 无效")
+
+            guard let url = Self.buildURL("https://gateway.kugou.com/v4/delete_songs", params: params) else {
+                throw URLError(.badURL)
             }
             var req = URLRequest(url: url, timeoutInterval: 10)
             req.httpMethod = "POST"
@@ -1220,138 +1309,21 @@ actor NativeKugouService {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = bodyData
 
-            guard let (data, resp) = try? await session.data(for: req),
-                  (resp as? HTTPURLResponse)?.statusCode == 200,
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return (false, 0, 502, "网关无响应")
+                throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版网关无响应"])
             }
             let st = (json["status"] as? Int) ?? 0
             let ec = (json["error_code"] as? Int) ?? 0
-            let errText = (json["error"] as? String) ?? (json["errmsg"] as? String)
-            return (st == 1 && ec == 0, st, ec, errText)
-        }
-
-        if like {
-            let resourceItem: [String: Any] = [
-                "number": 1,
-                "id": 0,
-                "type": "audio",
-                "name": filename,
-                "hash": hash,
-                "size": 0,
-                "timelen": Int(track.durationSec * 1000),
-                "bitrate": 128,
-                "album_id": albumId,
-                "mixsongid": mixSongId,
-            ]
-            let candidates: [(String, [String: Any])] = [
-                (
-                    "https://gateway.kugou.com/cloudlist.service/v6/add_song",
-                    [
-                        "userid": uidInt,
-                        "token": sess.token,
-                        "listid": likedListId,
-                        "list_ver": likedListVer,
-                        "type": 0,
-                        "resource": [resourceItem],
-                    ]
-                ),
-                (
-                    "https://gateway.kugou.com/v6/add_song",
-                    [
-                        "userid": uidInt,
-                        "token": sess.token,
-                        "listid": likedListId,
-                        "list_ver": likedListVer,
-                        "type": 0,
-                        "resource": [resourceItem],
-                    ]
-                ),
-                (
-                    "https://gateway.kugou.com/cloudlist.service/v4/add_song",
-                    [
-                        "userid": uidInt,
-                        "token": sess.token,
-                        "listid": likedListId,
-                        "list_ver": likedListVer,
-                        "type": 0,
-                        "data": [resourceItem],
-                    ]
-                ),
-                (
-                    "https://gateway.kugou.com/v4/add_song",
-                    [
-                        "userid": uidInt,
-                        "token": sess.token,
-                        "listid": likedListId,
-                        "list_ver": likedListVer,
-                        "type": 0,
-                        "data": [resourceItem],
-                    ]
-                ),
-            ]
-            var lastRes = (ok: false, status: 0, errCode: -1, errorText: Optional<String>.none)
-            for (ep, body) in candidates {
-                let res = await sendCloudlistPost(endpoint: ep, bodyDict: body)
-                if res.ok { return true }
-                lastRes = res
-                if res.errCode == 20018 || res.errCode == 20001 || res.errCode == 401 {
-                    throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版登录态失效，请重新扫码"])
-                }
+            if st == 1 && ec == 0 {
+                return (true, nil)
             }
-            let msg = lastRes.errorText ?? "酷狗概念版同步喜欢失败 (status \(lastRes.status), code \(lastRes.errCode))"
-            throw NSError(domain: "GlowMusic", code: lastRes.errCode, userInfo: [NSLocalizedDescriptionKey: msg])
-        } else {
-            let fileIdStr = likedFileIdHint ?? track.kugouFileId ?? ""
-            guard let fileId = Int64(fileIdStr), fileId > 0 else {
-                throw NSError(domain: "GlowMusic", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少酷狗条目 fileid，请先刷新酷狗喜欢列表后再取消"])
+            if ec == 20018 || ec == 20001 || ec == 401 {
+                throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版登录态失效，请重新扫码"])
             }
-            let delCandidates: [(String, [String: Any])] = [
-                (
-                    "https://gateway.kugou.com/cloudlist.service/v4/delete_songs",
-                    [
-                        "userid": uidInt,
-                        "token": sess.token,
-                        "listid": likedListId,
-                        "list_ver": likedListVer,
-                        "type": 0,
-                        "resource": [["fileid": fileId]],
-                    ]
-                ),
-                (
-                    "https://gateway.kugou.com/v4/delete_songs",
-                    [
-                        "userid": uidInt,
-                        "token": sess.token,
-                        "listid": likedListId,
-                        "list_ver": likedListVer,
-                        "type": 0,
-                        "resource": [["fileid": fileId]],
-                    ]
-                ),
-                (
-                    "https://gateway.kugou.com/cloudlist.service/v4/delete_song",
-                    [
-                        "userid": uidInt,
-                        "token": sess.token,
-                        "listid": likedListId,
-                        "list_ver": likedListVer,
-                        "type": 0,
-                        "data": [["fileid": fileId]],
-                    ]
-                ),
-            ]
-            var lastRes = (ok: false, status: 0, errCode: -1, errorText: Optional<String>.none)
-            for (ep, body) in delCandidates {
-                let res = await sendCloudlistPost(endpoint: ep, bodyDict: body)
-                if res.ok { return true }
-                lastRes = res
-                if res.errCode == 20018 || res.errCode == 20001 || res.errCode == 401 {
-                    throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版登录态失效，请重新扫码"])
-                }
-            }
-            let msg = lastRes.errorText ?? "酷狗概念版取消喜欢失败 (status \(lastRes.status), code \(lastRes.errCode))"
-            throw NSError(domain: "GlowMusic", code: lastRes.errCode, userInfo: [NSLocalizedDescriptionKey: msg])
+            let msg = (json["error"] as? String) ?? (json["errmsg"] as? String) ?? "酷狗概念版取消喜欢失败 (status \(st), code \(ec))"
+            throw NSError(domain: "GlowMusic", code: ec, userInfo: [NSLocalizedDescriptionKey: msg])
         }
     }
 

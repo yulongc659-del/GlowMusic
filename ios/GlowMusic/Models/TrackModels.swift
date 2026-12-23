@@ -650,16 +650,18 @@ struct AlbumProfile: Codable, Identifiable, Hashable {
     }
 }
 
-/// 跨 Tab / 播放页「前往艺人 / 前往专辑」统一跳转路由
+/// 跨 Tab / 播放页「前往艺人 / 前往专辑」及艺人全集网格统一值驱动路由
 enum CatalogRouteTarget: Hashable, Identifiable {
     case artist(backend: String, id: String, name: String, artworkUrl: String)
     case album(backend: String, id: String, title: String, artist: String, artworkUrl: String)
+    case artistAlbumGrid(title: String, artistName: String, albums: [CatalogCard])
     case catalog(CatalogCard)
 
     var id: String {
         switch self {
         case .artist(let b, let id, let name, _): return "artist|\(b)|\(id)|\(name)"
         case .album(let b, let id, let title, _, _): return "album|\(b)|\(id)|\(title)"
+        case .artistAlbumGrid(let title, let artistName, let albums): return "grid|\(artistName)|\(title)|\(albums.count)"
         case .catalog(let card): return "catalog|\(card.compositeKey)"
         }
     }

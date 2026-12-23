@@ -261,6 +261,19 @@ final class LibraryMirrorStore {
         return snap.coverage == .complete ? .unliked : .unknown
     }
 
+    /// 缓存酷狗新添加曲目的 fileid，确保紧接着取消喜欢时立即可用
+    func cacheKugouFileId(_ fileId: String, forHash hash: String, in scope: AccountScope) {
+        guard !fileId.isEmpty, activeScopes[.kugou] == scope else { return }
+        var snap = snapshots[.kugou] ?? PlatformLibrarySnapshot.empty(
+            provider: scope.provider,
+            accountKey: scope.accountKey,
+            generation: scope.generation
+        )
+        snap.kugouFileIdByHash[hash.lowercased()] = fileId
+        snapshots[.kugou] = snap
+        persistSnapshot(snap, platform: .kugou)
+    }
+
     /// 供 FavoriteCoordinator 写后本地即时镜像对齐（绝不再次触发远端写入）
     func applyConfirmedFavorite(_ liked: Bool, track: TrackItem, origin: TrackOrigin, in scope: AccountScope) {
         guard let platform = SyncPlatform(rawValue: scope.provider),
@@ -899,13 +912,18 @@ private struct LiveKugouFavoriteProvider: FavoriteSyncProvider {
                 }
             }
         }
-        let ok = try await NativeKugouService.shared.setSongFavorite(
+        let res = try await NativeKugouService.shared.setSongFavorite(
             track: track,
             like: desired,
             likedListId: resolvedListId > 0 ? resolvedListId : 2,
             likedListVer: resolvedListVer,
             likedFileIdHint: resolvedFileId
         )
-        return ok ? .confirmed : .accepted
+        if res.ok, let newFid = res.fileId, !newFid.isEmpty {
+            await MainActor.run {
+                mirrorStore.cacheKugouFileId(newFid, forHash: origin.songID, in: scope)
+            }
+        }
+        return res.ok ? .confirmed : .accepted
     }
 }

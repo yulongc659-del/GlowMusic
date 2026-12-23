@@ -425,7 +425,7 @@ final class PlayerStore {
                 _ = try? await self.fetchArtistProfile(backend: backend, id: id, nameHint: name, forceRefresh: false)
             case .album(let backend, let id, let title, let artist, _):
                 _ = try? await self.fetchAlbumProfile(backend: backend, id: id, titleHint: title, artistHint: artist, forceRefresh: false)
-            case .catalog:
+            case .catalog, .artistAlbumGrid:
                 break
             }
         }

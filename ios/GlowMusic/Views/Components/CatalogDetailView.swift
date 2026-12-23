@@ -336,6 +336,12 @@ struct CatalogRouteDestinationView: View {
                 artistName: artist,
                 initialArtworkUrl: artworkUrl
             )
+        case .artistAlbumGrid(let title, let artistName, let albums):
+            ArtistAlbumGridView(
+                sectionTitle: title,
+                artistName: artistName,
+                albums: albums
+            )
         case .catalog(let card):
             CatalogCardDestinationView(card: card)
         }

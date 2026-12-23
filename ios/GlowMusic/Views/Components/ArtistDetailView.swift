@@ -467,18 +467,16 @@ struct ArtistDetailView: View {
         }
     }
 
-    // MARK: - 专辑 / 单曲与 EP 横向卡片栏（标题 > 可点击进入双列全集网格页，对照录屏 00:13–00:20）
+    // MARK: - 专辑 / 单曲与 EP 横向卡片栏（纯值驱动路由，彻底避免与 NavigationStack(path:) 冲突导致点开专辑跳回）
 
     private func horizontalAlbumShelf(title: String, items: [CatalogCard]) -> some View {
         let cardSide: CGFloat = isRegularWidth ? 182 : 158
         return VStack(alignment: .leading, spacing: 14) {
-            NavigationLink {
-                ArtistAlbumGridView(
-                    sectionTitle: title,
-                    artistName: displayName,
-                    albums: items
-                )
-            } label: {
+            NavigationLink(value: CatalogRouteTarget.artistAlbumGrid(
+                title: title,
+                artistName: displayName,
+                albums: items
+            )) {
                 HStack(spacing: 4) {
                     Text(title)
                         .font(.title2.bold())
@@ -774,9 +772,9 @@ private struct ArtistAllSongsView: View {
     }
 }
 
-// MARK: - 艺人「专辑 / 单曲与 EP」双列全集网格页（点击 > 进入，跟随系统主题，对照原版录屏）
+// MARK: - 艺人「专辑 / 单曲与 EP」双列全集网格页（点击 > 进入，跟随系统主题，纯值驱动防栈错乱）
 
-private struct ArtistAlbumGridView: View {
+struct ArtistAlbumGridView: View {
     let sectionTitle: String
     let artistName: String
     let albums: [CatalogCard]
