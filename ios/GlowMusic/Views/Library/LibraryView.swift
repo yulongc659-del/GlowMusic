@@ -59,7 +59,50 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack(path: $navPath) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 18) {
+                    // 原版齐平顶部栏：「资料库」大标题与右上角双按钮胶囊水平居中齐平，零多余顶部空行
+                    HStack(alignment: .center) {
+                        Text("资料库")
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.primary)
+
+                        Spacer()
+
+                        HStack(spacing: 18) {
+                            Button {
+                                showImportPicker = true
+                            } label: {
+                                Image(systemName: "square.and.arrow.down")
+                                    .font(.system(size: 17, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("导入收藏备份")
+
+                            Button {
+                                if let data = try? library.exportBackupData() {
+                                    exportDocument = LibraryJSONDocument(data: data)
+                                    showExportSheet = true
+                                }
+                            } label: {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.system(size: 17, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("导出收藏备份")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                    }
+                    .padding(.horizontal, horizontalPad)
+                    .padding(.top, 6)
+
                     if let toastMessage {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.circle.fill")
@@ -74,7 +117,7 @@ struct LibraryView: View {
                         .padding(.horizontal, horizontalPad)
                     }
 
-                    // 顶部极简 4 项入口：喜爱歌曲 / 最近播放 / 平台我喜欢（收起）/ 平台歌单（收起）
+                    // 顶部极简 4 项入口（对齐原版清爽无框通栏列表：喜爱歌曲 / 最近播放 / 平台收藏 / 平台歌单）
                     VStack(spacing: 0) {
                         NavigationLink {
                             LibraryTrackListView(
@@ -94,7 +137,7 @@ struct LibraryView: View {
                         }
                         .buttonStyle(.plain)
 
-                        Divider().padding(.leading, 56)
+                        Divider().padding(.leading, horizontalPad + 42)
 
                         NavigationLink {
                             LibraryTrackListView(
@@ -114,7 +157,7 @@ struct LibraryView: View {
                         }
                         .buttonStyle(.plain)
 
-                        Divider().padding(.leading, 56)
+                        Divider().padding(.leading, horizontalPad + 42)
 
                         NavigationLink(value: LibraryHubRoute.platformLikedHub) {
                             libraryQuickRow(
@@ -128,7 +171,7 @@ struct LibraryView: View {
                         }
                         .buttonStyle(.plain)
 
-                        Divider().padding(.leading, 56)
+                        Divider().padding(.leading, horizontalPad + 42)
 
                         NavigationLink(value: LibraryHubRoute.platformPlaylistsHub) {
                             libraryQuickRow(
@@ -141,14 +184,11 @@ struct LibraryView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                    }
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color(.secondarySystemGroupedBackground))
-                    )
-                    .padding(.horizontal, horizontalPad)
 
-                    // 下方直接呈现原版清爽「最近添加」封面网格
+                        Divider().padding(.leading, horizontalPad + 42)
+                    }
+
+                    // 下方紧接原版清爽「最近添加」封面网格
                     VStack(alignment: .leading, spacing: 14) {
                         Text("最近添加")
                             .font(.title3.bold())
@@ -207,10 +247,9 @@ struct LibraryView: View {
                         }
                     }
                 }
-                .padding(.top, 8)
                 .padding(.bottom, 130)
             }
-            .navigationTitle("资料库")
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: LibraryHubRoute.self) { route in
                 switch route {
                 case .platformLikedHub:
@@ -237,28 +276,6 @@ struct LibraryView: View {
             }
             .refreshable {
                 await player.mirrorStore.refreshAllLoggedIn(force: true)
-            }
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        showImportPicker = true
-                    } label: {
-                        Image(systemName: "square.and.arrow.down")
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-                    .accessibilityLabel("导入收藏备份")
-
-                    Button {
-                        if let data = try? library.exportBackupData() {
-                            exportDocument = LibraryJSONDocument(data: data)
-                            showExportSheet = true
-                        }
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-                    .accessibilityLabel("导出收藏备份")
-                }
             }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheetView()
@@ -346,8 +363,8 @@ struct LibraryView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
+        .padding(.horizontal, horizontalPad)
+        .padding(.vertical, 12)
         .contentShape(Rectangle())
     }
 

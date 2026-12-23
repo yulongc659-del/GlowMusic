@@ -27,17 +27,23 @@ struct HomeView: View {
     var body: some View {
         NavigationStack(path: $navPath) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 26) {
+                VStack(alignment: .leading, spacing: 22) {
+                    // 顶部紧凑大标题（与资料库、原版保持同一垂直起线，消除上方多余空白）
+                    Text("主页")
+                        .font(.system(size: 34, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, horizontalPad)
+                        .padding(.top, 6)
+
                     if !library.recent.isEmpty {
                         recentPlaysSection
                     }
 
                     curatedCatalogSection
                 }
-                .padding(.top, 8)
                 .padding(.bottom, 130)
             }
-            .navigationTitle("主页")
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogCardDestinationView(card: card)
             }

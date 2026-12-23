@@ -20,6 +20,15 @@ struct TuningView: View {
 
         NavigationStack {
             List {
+                // 顶部紧凑大标题（与主页、资料库保持同一高度起线，消除上方多余留白）
+                Section {
+                    Text("调参")
+                        .font(.system(size: 34, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 2, bottom: 2, trailing: 2))
+                        .listRowBackground(Color.clear)
+                }
+
                 // 快捷操作与诊断状态
                 Section {
                     HStack(spacing: 10) {
@@ -348,7 +357,7 @@ struct TuningView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .safeAreaPadding(.bottom, 110)
-            .navigationTitle("调参")
+            .toolbar(.hidden, for: .navigationBar)
             .fileImporter(
                 isPresented: $showManualImportPicker,
                 allowedContentTypes: [.json]

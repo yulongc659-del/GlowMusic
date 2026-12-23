@@ -182,7 +182,7 @@ struct ArtistDetailView: View {
                     .padding(.horizontal, 24)
 
                 HStack(spacing: 24) {
-                    // 简介按钮 i
+                    // 简介按钮 i（简洁哑光普通圆钮，对齐原版）
                     Button {
                         showBioSheet = true
                     } label: {
@@ -190,10 +190,9 @@ struct ArtistDetailView: View {
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 46, height: 46)
-                            .background(Circle().fill(Color.white.opacity(0.16)))
+                            .background(Circle().fill(Color.white.opacity(0.14)))
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(.clear.interactive(), in: .circle)
+                    .buttonStyle(AppleMusicPressScaleStyle())
                     .opacity((activeProfile?.hasBioInfo ?? false) ? 1.0 : 0.45)
                     .disabled(!(activeProfile?.hasBioInfo ?? false))
                     .accessibilityLabel("查看艺人简介")
@@ -216,7 +215,7 @@ struct ArtistDetailView: View {
                     .disabled(activeProfile?.topSongs.isEmpty ?? true)
                     .accessibilityLabel("播放艺人热门歌曲")
 
-                    // 收藏艺人星标按钮
+                    // 收藏艺人星标按钮（简洁哑光普通圆钮，对齐原版）
                     Button {
                         isArtistStarred.toggle()
                         UserDefaults.standard.set(isArtistStarred, forKey: favoriteArtistStorageKey)
@@ -226,10 +225,9 @@ struct ArtistDetailView: View {
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(isArtistStarred ? Color.yellow : .white)
                             .frame(width: 46, height: 46)
-                            .background(Circle().fill(Color.white.opacity(0.16)))
+                            .background(Circle().fill(Color.white.opacity(0.14)))
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(.clear.interactive(), in: .circle)
+                    .buttonStyle(AppleMusicPressScaleStyle())
                     .accessibilityLabel(isArtistStarred ? "取消收藏艺人" : "收藏艺人")
                 }
             }
