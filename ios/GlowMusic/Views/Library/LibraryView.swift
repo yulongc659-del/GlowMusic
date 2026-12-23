@@ -120,8 +120,8 @@ struct LibraryView: View {
                             libraryQuickRow(
                                 icon: "heart.text.square.fill",
                                 iconColor: .accentColor,
-                                title: "平台我喜欢",
-                                subtitle: loggedInPlatformCount > 0 ? "网易云 · QQ 音乐 · 酷狗" : "点击登录同步各平台喜欢列表",
+                                title: "平台收藏",
+                                subtitle: loggedInPlatformCount > 0 ? "网易云 · QQ 音乐 · 酷狗" : "点击登录同步各平台收藏列表",
                                 trailingText: loggedInPlatformCount > 0 ? "\(loggedInPlatformCount)/3" : nil,
                                 isLoading: !player.mirrorStore.loadingPlatforms.isEmpty
                             )
@@ -158,35 +158,6 @@ struct LibraryView: View {
                             emptyLibraryCard
                         } else {
                             LazyVGrid(columns: columns, spacing: 20) {
-                                NavigationLink {
-                                    LibraryTrackListView(
-                                        title: "喜爱歌曲",
-                                        tracks: library.favorites,
-                                        emptyText: "暂无收藏曲目"
-                                    )
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        ZStack {
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .fill(Color(.secondarySystemGroupedBackground))
-                                                .aspectRatio(1, contentMode: .fit)
-                                            Image(systemName: "star.fill")
-                                                .font(.system(size: 64))
-                                                .foregroundStyle(Color.accentColor)
-                                        }
-                                        Text("喜爱歌曲")
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Text("\(library.favorites.count) 首 · Glow Music")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                .hoverEffect(.lift)
-
                                 ForEach(library.favorites) { track in
                                     Button {
                                         player.playTrack(track, inQueue: library.favorites, openFullPlayer: true)
@@ -394,7 +365,7 @@ struct LibraryView: View {
             Text("本地收藏还是空的")
                 .font(.headline)
 
-            Text("你可以从上方「平台我喜欢 / 平台歌单」直接听各平台歌单，或在播放页点星标收藏并同步到原平台。")
+            Text("你可以从上方「平台收藏 / 平台歌单」直接听各平台歌单，或在播放页点星标收藏并同步到原平台。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -454,7 +425,7 @@ struct PlatformLikedHubView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("平台我喜欢")
+        .navigationTitle("平台收藏")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -467,7 +438,7 @@ struct PlatformLikedHubView: View {
                         Image(systemName: "arrow.clockwise")
                     }
                 }
-                .accessibilityLabel("刷新三平台喜欢列表")
+                .accessibilityLabel("刷新三平台收藏列表")
             }
         }
         .refreshable {

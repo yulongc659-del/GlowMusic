@@ -302,10 +302,11 @@ struct AlbumDetailView: View {
         }
     }
 
-    // MARK: - 曲目列表（编号 + 多碟分组 + 播放指示点 + 星标同步）
+    // MARK: - 曲目列表（严格对齐原版图 3：顶/底细横线、紧凑曲号与播放圆点、去掉列表星标、保留右侧 … 菜单）
 
     private func trackListSection(allTracks: [TrackItem]) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let dividerLeading = horizontalPad + 34
+        return VStack(alignment: .leading, spacing: 0) {
             ForEach(discSections, id: \.disc) { section in
                 if discSections.count > 1 {
                     Text("光盘 \(section.disc)")
@@ -316,27 +317,35 @@ struct AlbumDetailView: View {
                         .padding(.bottom, 6)
                 }
 
+                // 原版第一首歌上方有一条对齐歌名起始线的细分隔线
+                Divider()
+                    .overlay(Color.white.opacity(0.14))
+                    .padding(.leading, dividerLeading)
+                    .padding(.trailing, horizontalPad)
+
                 ForEach(Array(section.tracks.enumerated()), id: \.offset) { idx, track in
                     let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey
                     let liked = player.isTrackFavorite(track)
                     let displayNum = track.trackNumber ?? (idx + 1)
                     let unplayable = (track.isPlayable == false)
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Button {
                             guard !unplayable else { return }
                             player.playTrack(track, inQueue: allTracks, openFullPlayer: true)
                         } label: {
-                            HStack(spacing: 10) {
+                            HStack(spacing: 0) {
+                                // 左侧紧凑对齐：5pt 播放圆点 + 曲号（严格对齐原版图 3 比例）
                                 HStack(spacing: 4) {
                                     Circle()
-                                        .fill(isCurrent ? Color.white : Color.clear)
+                                        .fill(isCurrent ? Color.white.opacity(0.85) : Color.clear)
                                         .frame(width: 5, height: 5)
                                     Text("\(displayNum)")
                                         .font(.subheadline.monospacedDigit())
                                         .foregroundStyle(isCurrent ? .white : .white.opacity(0.55))
-                                        .frame(width: 24, alignment: .trailing)
+                                        .frame(width: 22, alignment: .trailing)
                                 }
+                                .frame(width: 34, alignment: .leading)
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(track.title)
@@ -356,16 +365,6 @@ struct AlbumDetailView: View {
                         }
                         .buttonStyle(.plain)
 
-                        Button {
-                            _ = player.toggleTrackFavorite(track)
-                        } label: {
-                            Image(systemName: liked ? "star.fill" : "star")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(liked ? Color.accentColor : .white.opacity(0.50))
-                                .frame(width: 32, height: 32)
-                        }
-                        .buttonStyle(.plain)
-
                         Menu {
                             Button {
                                 _ = player.toggleTrackFavorite(track)
@@ -380,53 +379,41 @@ struct AlbumDetailView: View {
                         } label: {
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.68))
-                                .frame(width: 30, height: 32)
+                                .foregroundStyle(.white.opacity(0.75))
+                                .frame(width: 32, height: 32)
                                 .contentShape(Rectangle())
                         }
                     }
                     .padding(.horizontal, horizontalPad)
-                    .padding(.vertical, 11)
+                    .padding(.vertical, 12)
 
-                    if idx < section.tracks.count - 1 {
-                        Divider()
-                            .overlay(Color.white.opacity(0.11))
-                            .padding(.leading, horizontalPad + 42)
-                            .padding(.trailing, horizontalPad)
-                    }
+                    Divider()
+                        .overlay(Color.white.opacity(0.14))
+                        .padding(.leading, dividerLeading)
+                        .padding(.trailing, horizontalPad)
                 }
             }
         }
     }
 
-    /// 原版同款：置于播放键和歌曲列表之间的 2 行简介预览 + 右下角「更多」按钮
+    /// 原版同款：置于播放键和歌曲列表之间的 2 行简介预览 + 无底色无缝融合「更多」按钮（彻底消除纯色贴片）
     private func editorialNotesPreview(_ notes: String) -> some View {
         Button {
             showNotesSheet = true
         } label: {
-            ZStack(alignment: .bottomTrailing) {
+            HStack(alignment: .bottom, spacing: 8) {
                 Text(notes)
                     .font(.subheadline)
-                    .lineSpacing(3)
-                    .foregroundStyle(.white.opacity(0.76))
+                    .lineSpacing(3.5)
+                    .foregroundStyle(.white.opacity(0.78))
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                HStack(spacing: 0) {
-                    LinearGradient(
-                        colors: [themeColor.opacity(0.0), themeColor.opacity(0.95)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: 28)
-
-                    Text("更多")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.leading, 4)
-                        .background(themeColor.opacity(0.95))
-                }
+                Text("更多")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .fixedSize()
             }
             .padding(.horizontal, horizontalPad)
             .padding(.top, 2)

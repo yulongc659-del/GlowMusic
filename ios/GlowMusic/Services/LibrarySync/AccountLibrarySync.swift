@@ -124,6 +124,7 @@ struct PlatformLibrarySnapshot: Codable, Sendable {
     var snapshotVersion: UInt64
     var likedContainerId: String?     // 网易云 likedPlaylistId / QQ disstid / 酷狗 globalCollectionId
     var likedDirId: Int?              // QQ dirId (201) / 酷狗 listid (2)
+    var likedListVer: Int?            // 酷狗歌单版本号 list_ver
     var likedTracks: [TrackItem]
     var createdPlaylists: [CatalogCard]
     var collectedPlaylists: [CatalogCard]
@@ -311,6 +312,10 @@ final class LibraryMirrorStore {
             persistSnapshot(fresh, platform: platform)
         } catch {
             guard activeScopes[platform] == scope else { return }
+            // 页面快速跳转导致的任务取消（CancellationError / NSURLErrorCancelled）属正常生命周期，绝不显示为橙色“已取消”错误
+            if error is CancellationError { return }
+            if let urlErr = error as? URLError, urlErr.code == .cancelled { return }
+            if (error as NSError).code == NSURLErrorCancelled { return }
             // L01: 失败时保留旧完整快照，仅记录错误文案
             lastErrors[platform] = error.localizedDescription
         }
@@ -796,6 +801,7 @@ private struct LiveKugouLibraryProvider: AccountLibraryProvider {
             snapshotVersion: 1,
             likedContainerId: payload.likedGlobalCollectionId.isEmpty ? nil : payload.likedGlobalCollectionId,
             likedDirId: payload.likedListId,
+            likedListVer: payload.likedListVer,
             likedTracks: payload.likedTracks,
             createdPlaylists: payload.createdPlaylists,
             collectedPlaylists: payload.collectedPlaylists,
@@ -874,16 +880,20 @@ private struct LiveKugouFavoriteProvider: FavoriteSyncProvider {
     }
 
     func setFavorite(_ desired: Bool, track: TrackItem, origin: TrackOrigin, in scope: AccountScope) async throws -> FavoriteWriteReceipt {
-        let (cachedListId, cachedFileId) = await MainActor.run { () -> (Int?, String?) in
+        let (cachedListId, cachedListVer, cachedFileId) = await MainActor.run { () -> (Int?, Int?, String?) in
             let snap = mirrorStore.snapshot(for: .kugou)
             let fid = snap?.kugouFileIdByHash[origin.songID.lowercased()]
-            return (snap?.likedDirId, fid)
+            return (snap?.likedDirId, snap?.likedListVer, fid)
         }
         var resolvedListId = cachedListId ?? 0
+        var resolvedListVer = cachedListVer ?? 0
         var resolvedFileId = cachedFileId ?? track.kugouFileId
         if resolvedListId <= 0 || (!desired && (resolvedFileId == nil || resolvedFileId?.isEmpty == true)) {
             if let payload = try? await NativeKugouService.shared.fetchUserLibraryOverview() {
-                if resolvedListId <= 0 { resolvedListId = payload.likedListId }
+                if resolvedListId <= 0 {
+                    resolvedListId = payload.likedListId
+                    resolvedListVer = payload.likedListVer
+                }
                 if !desired && (resolvedFileId == nil || resolvedFileId?.isEmpty == true) {
                     resolvedFileId = payload.likedTracks.first(where: { $0.resolvedOrigin.songID.lowercased() == origin.songID.lowercased() })?.kugouFileId
                 }
@@ -893,6 +903,7 @@ private struct LiveKugouFavoriteProvider: FavoriteSyncProvider {
             track: track,
             like: desired,
             likedListId: resolvedListId > 0 ? resolvedListId : 2,
+            likedListVer: resolvedListVer,
             likedFileIdHint: resolvedFileId
         )
         return ok ? .confirmed : .accepted
