@@ -1517,7 +1517,7 @@ final class MetalLyricRenderer {
             let fontWeight = 700
             let lineHeight: Double
             if widescreen {
-                lineHeight = fontSize * (isBacking ? 1.18 : (52.0 / 48.0))
+                lineHeight = fontSize * (isBacking ? 1.32 : 1.46)
             } else {
                 lineHeight = fontSize * (isBacking ? 1.24 : (mobileTypography ? 1.25 : 1.18))
             }
@@ -1753,13 +1753,17 @@ final class MetalLyricRenderer {
 
             var lineTotalHeight = max(lineHeight, Double(rows.count) * lineHeight)
 
-            // 翻译副标题逐字排版（对齐 Apple Music `.title3` Bold 20pt / 和声 14pt Bold，`translationSpacing = 7pt`）
+            // 翻译副标题逐字排版：以正文末行 descender 底部为基准独立留白，避免行高差异挤压译文间距
             let lineTransFontSize = isBacking ? backingTransFontSize : leadTransFontSize
-            let lineTransLineHeight = ceil(lineTransFontSize * 1.28)
+            let lineTransLineHeight = ceil(lineTransFontSize * 1.32)
             var transChars: [LaidOutTransChar] = []
             if showTranslation, let trans = line.translation, !trans.isEmpty {
                 let wrappedTrans = wrapPlainText(trans, maxWidth: maxWidthForLine, fontSize: lineTransFontSize, fontWeight: transFontWeight)
-                let transStartY = lineTotalHeight + 3.0 + lineTransFontSize * 0.86
+                let lastRowVisualBottom = Double(max(0, rows.count - 1)) * lineHeight + fontSize * 1.10
+                let translationTopGap: Double = widescreen
+                    ? round(fontSize * (isBacking ? 0.30 : 0.31))
+                    : round(fontSize * (isBacking ? 0.28 : 0.32))
+                let transStartY = lastRowVisualBottom + translationTopGap + lineTransFontSize * 0.86
                 for (tIdx, txt) in wrappedTrans.enumerated() {
                     let (rowW, transOffsets) = measurer.measureGraphemeOffsets(txt, fontSize: lineTransFontSize, fontWeight: transFontWeight)
                     let rowX = isRightAligned ? (backingX - rowW) : leadX
@@ -1773,7 +1777,8 @@ final class MetalLyricRenderer {
                         transChars.append(LaidOutTransChar(char: chStr, x: rowX + px, y: rowY))
                     }
                 }
-                lineTotalHeight += 7.0 + Double(wrappedTrans.count) * lineTransLineHeight
+                let transBottomY = transStartY + Double(max(0, wrappedTrans.count - 1)) * lineTransLineHeight + lineTransFontSize * 0.24
+                lineTotalHeight = max(lineTotalHeight, transBottomY + 4.0)
             }
 
             let sweep = MetalLyricSweep.build(
@@ -1815,7 +1820,10 @@ final class MetalLyricRenderer {
             ))
             docYs.append(cursorY)
 
-            let gapAfter: Double = isBacking ? (widescreen ? 30 : 22) : (widescreen ? 40 : (mobileTypography ? 28 : 34))
+            let hasTranslation = !transChars.isEmpty
+            let gapAfter: Double = isBacking
+                ? (widescreen ? 30 : 22)
+                : (widescreen ? (hasTranslation ? 48 : 38) : (mobileTypography ? 28 : 34))
             cursorY += lineTotalHeight + gapAfter
         }
 
@@ -2617,7 +2625,7 @@ final class MetalLyricRenderer {
             let padX = paddingX
             let leadX = contentLeftPx + padX
             let backingX = contentLeftPx + contentWidthPx - padX
-            let transOpacity = stageLayout.widescreen ? 0.64 : 0.58
+            let transOpacity = stageLayout.widescreen ? 0.50 : 0.52
 
             let playbackLayout = getPlaybackLayout(nowSec: nowSec)
             if let interlude = playbackLayout.interlude {
