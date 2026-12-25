@@ -68,6 +68,12 @@ struct RootTabView: View {
                 selectedTab = .home
             }
         }
+        .onChange(of: selectedTab) { _, _ in
+            HapticsManager.shared.tabChanged()
+        }
+        .onChange(of: selectedSidebarItem) { _, _ in
+            HapticsManager.shared.tabChanged()
+        }
         .onChange(of: player.isPlayerExpanded) { _, expanded in
             zoomPresenter.syncPresentation(
                 isExpanded: expanded,

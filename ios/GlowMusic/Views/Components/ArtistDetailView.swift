@@ -213,7 +213,7 @@ struct ArtistDetailView: View {
                     Button {
                         isArtistStarred.toggle()
                         UserDefaults.standard.set(isArtistStarred, forKey: favoriteArtistStorageKey)
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        HapticsManager.shared.favoriteToggled(isActive: isArtistStarred)
                     } label: {
                         Image(systemName: isArtistStarred ? "star.fill" : "star")
                             .font(.system(size: 18, weight: .semibold))

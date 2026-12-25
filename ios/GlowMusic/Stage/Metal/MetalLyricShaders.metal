@@ -13,9 +13,9 @@ struct FluidUniforms {
     float bgContrast;         // 深度对比度 [0.50..1.50]
     float hasArtwork;         // 1.0=采样真实专辑封面纹理，0.0=回退渐变
     float lyricsMode;         // 0.0=封面模式，1.0=歌词模式（平滑过渡）
-    float audioBass;          // 32-118Hz 纯低频底鼓/贝斯瞬态能量 [0..1]
-    float audioMid;           // 180-2800Hz 中频人声参考能量 [0..1]
-    float audioHi;            // 3500-18000Hz 高频空气感能量 [0..1]
+    float audioBass;          // 20-300Hz 低频（底鼓/贝斯/钢琴低音）能量 [0..1]
+    float audioMid;           // 300-3500Hz 中频（人声/吉他/主旋律）能量 [0..1]
+    float audioHi;            // 3500-24000Hz 高频（镲片/空气感/明亮度）能量 [0..1]
 };
 
 struct GlyphUniforms {
@@ -109,11 +109,10 @@ fragment float4 fluidFragment(
     float mid = clamp(u.audioMid, 0.0, 1.0);
     float hi = clamp(u.audioHi, 0.0, 1.0);
 
-    // 真实色块鼓点律动（对齐底层旋转色块管线）：
-    // 用低中频混合能量的平方驱动中心向外几何缩放 scale = 1 + 0.33 * p^2，
-    // 越靠近边缘/四角色块推移越明显，中心歌词区保持稳重；mid 受 bass 门控确保无鼓点段落纹丝不动
-    float bassGate = smoothstep(0.02, 0.16, bass);
-    float blobEnergy = mix(bass, mid * bassGate, 0.10);
+    // 全频谱三段色块律动（对齐 MediaCoreUI rotation_vertex / rotation_fragment）：
+    // 用 90% 低频 + 10% 中频混合能量的平方驱动中心向外几何缩放 scale = 1 + 0.33 * m^2，
+    // 解除 bassGate，让抒情钢琴、贝斯线与人声段落同样带动色块自然呼吸
+    float blobEnergy = mix(bass, mid, 0.10);
     float blobScale = 1.0 + 0.33 * (blobEnergy * blobEnergy);
     float2 ps = p / blobScale;
 
@@ -125,7 +124,9 @@ fragment float4 fluidFragment(
         float3 cTop = mix(u.fallbackColors[0].xyz, u.fallbackColors[1].xyz, wSide);
         float3 cBot = mix(u.fallbackColors[2].xyz, u.fallbackColors[3].xyz, 1.0 - wSide);
         float3 fbCol = mix(cBot, cTop, wTop);
-        fbCol = (fbCol - 0.5) * (1.0 + 0.09 * bass) + 0.5;
+        fbCol = (fbCol - 0.5) * (1.0 + 0.076 * bass) + 0.5;
+        float fbLuma = dot(fbCol, float3(0.2126, 0.7152, 0.0722));
+        fbCol = mix(float3(fbLuma), fbCol, 1.0 + 0.166 * hi);
         return float4(clamp(fbCol, 0.0, 1.0), 1.0);
     }
 
@@ -159,8 +160,8 @@ fragment float4 fluidFragment(
     float3 s3 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv3, tMix);
     col = mix(col, s3, w3);
 
-    // 模糊前色块自身对比度与高频饱和度微呼吸（重鼓时亮色块更有层次、暗区更沉，绝不发白闪屏）
-    col = (col - 0.5) * (1.0 + 0.09 * bass) + 0.5;
+    // 模糊前色块自身对比度（低频 +7.6%）与高频饱和度（高频 +16.6%，Rec.709 亮度保持）微呼吸
+    col = (col - 0.5) * (1.0 + 0.076 * bass) + 0.5;
     float preLuma = dot(col, float3(0.2126, 0.7152, 0.0722));
     col = mix(float3(preLuma), col, 1.0 + 0.166 * hi);
 

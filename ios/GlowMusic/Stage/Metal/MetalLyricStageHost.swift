@@ -88,7 +88,6 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     private var renderer: MetalLyricRenderer?
     private let clock = MetalPlaybackClock()
     let scroll = MetalCascadeSpringScrollEngine()
-    private let tapFeedbackGenerator = UISelectionFeedbackGenerator()
 
     // 强引用常驻单实例 MTKView，收起播放页后零销毁重建，确保流体配色与字体图集 100% 持久保活
     private var mtkView: MTKView?
@@ -1116,7 +1115,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
         let hitIndex = r.hitTestLine(y: Double(pt.y), x: Double(pt.x), springStates: scroll.states)
         guard hitIndex >= 0, hitIndex < lines.count else { return }
-        tapFeedbackGenerator.prepare()
+        HapticsManager.shared.prepareLyricTap()
         scroll.setPressedLine(hitIndex, nowPerfSec: now, immediateRelease: false)
         wakeInteractive(duration: 1.0)
     }
@@ -1217,7 +1216,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
         // 原版点按跳转完整序列（0x981f84..0x9828fc）：
         // 触觉反馈 -> 解除 3s 滑词锁 -> 逐字扫光复位 -> 乐观即时起滚 + 1.0s 防回跳 -> 通知播放器 seek
-        tapFeedbackGenerator.selectionChanged()
+        HapticsManager.shared.lyricLineTapped()
         isScrollingDownMode = false
         stopInertia()
         let line = lines[hitIndex]

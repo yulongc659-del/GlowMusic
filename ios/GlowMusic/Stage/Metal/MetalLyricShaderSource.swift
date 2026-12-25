@@ -120,8 +120,7 @@ fragment float4 fluidFragment(
     float mid = clamp(u.audioMid, 0.0, 1.0);
     float hi = clamp(u.audioHi, 0.0, 1.0);
 
-    float bassGate = smoothstep(0.02, 0.16, bass);
-    float blobEnergy = mix(bass, mid * bassGate, 0.10);
+    float blobEnergy = mix(bass, mid, 0.10);
     float blobScale = 1.0 + 0.33 * (blobEnergy * blobEnergy);
     float2 ps = p / blobScale;
 
@@ -132,7 +131,9 @@ fragment float4 fluidFragment(
         float3 cTop = mix(u.fallbackColors[0].xyz, u.fallbackColors[1].xyz, wSide);
         float3 cBot = mix(u.fallbackColors[2].xyz, u.fallbackColors[3].xyz, 1.0 - wSide);
         float3 fbCol = mix(cBot, cTop, wTop);
-        fbCol = (fbCol - 0.5) * (1.0 + 0.09 * bass) + 0.5;
+        fbCol = (fbCol - 0.5) * (1.0 + 0.076 * bass) + 0.5;
+        float fbLuma = dot(fbCol, float3(0.2126, 0.7152, 0.0722));
+        fbCol = mix(float3(fbLuma), fbCol, 1.0 + 0.166 * hi);
         return float4(clamp(fbCol, 0.0, 1.0), 1.0);
     }
 
@@ -162,7 +163,7 @@ fragment float4 fluidFragment(
     float3 s3 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv3, tMix);
     col = mix(col, s3, w3);
 
-    col = (col - 0.5) * (1.0 + 0.09 * bass) + 0.5;
+    col = (col - 0.5) * (1.0 + 0.076 * bass) + 0.5;
     float preLuma = dot(col, float3(0.2126, 0.7152, 0.0722));
     col = mix(float3(preLuma), col, 1.0 + 0.166 * hi);
 

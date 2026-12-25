@@ -53,6 +53,7 @@ struct MiniPlayerBarView: View {
                     foreground: player.isShuffled ? Color.accentColor : (hasTrack ? secondaryInk : subtleInk),
                     hitSize: 38
                 ) {
+                    HapticsManager.shared.transportTap(isPrimary: false)
                     player.toggleShuffle()
                 }
                 .disabled(!hasTrack)
@@ -65,6 +66,7 @@ struct MiniPlayerBarView: View {
                     foreground: hasTrack ? primaryInk : subtleInk,
                     hitSize: 42
                 ) {
+                    HapticsManager.shared.transportTap(isPrimary: false)
                     player.previousTrack()
                 }
                 .disabled(!hasTrack)
@@ -77,6 +79,7 @@ struct MiniPlayerBarView: View {
                     foreground: hasTrack ? primaryInk : subtleInk,
                     hitSize: 46
                 ) {
+                    HapticsManager.shared.transportTap(isPrimary: true)
                     player.togglePlayPause()
                 }
                 .disabled(!hasTrack)
@@ -89,6 +92,7 @@ struct MiniPlayerBarView: View {
                     foreground: hasTrack ? primaryInk : subtleInk,
                     hitSize: 42
                 ) {
+                    HapticsManager.shared.transportTap(isPrimary: false)
                     player.nextTrack()
                 }
                 .disabled(!hasTrack)
@@ -101,6 +105,7 @@ struct MiniPlayerBarView: View {
                     foreground: player.repeatMode != .off ? Color.accentColor : (hasTrack ? secondaryInk : subtleInk),
                     hitSize: 38
                 ) {
+                    HapticsManager.shared.transportTap(isPrimary: false)
                     player.cycleRepeatMode()
                 }
                 .disabled(!hasTrack)
@@ -220,6 +225,7 @@ struct MiniPlayerBarView: View {
                     foreground: hasTrack ? primaryInk.opacity(0.88) : subtleInk,
                     hitSize: 42
                 ) {
+                    HapticsManager.shared.toggleSwitch()
                     player.showLyrics = true
                     player.isPlayerExpanded = true
                 }
@@ -233,6 +239,7 @@ struct MiniPlayerBarView: View {
                     foreground: hasTrack ? primaryInk.opacity(0.88) : subtleInk,
                     hitSize: 42
                 ) {
+                    HapticsManager.shared.toggleSwitch()
                     if let onOpenQueue {
                         onOpenQueue()
                     } else {
@@ -295,6 +302,7 @@ struct MiniPlayerBarView: View {
                         foreground: primaryInk,
                         hitSize: isInlineCompact ? 32 : 36
                     ) {
+                        HapticsManager.shared.transportTap(isPrimary: true)
                         player.togglePlayPause()
                     }
                     .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
@@ -305,6 +313,7 @@ struct MiniPlayerBarView: View {
                         foreground: primaryInk,
                         hitSize: isInlineCompact ? 32 : 36
                     ) {
+                        HapticsManager.shared.transportTap(isPrimary: false)
                         player.nextTrack()
                     }
                     .accessibilityLabel("下一首")

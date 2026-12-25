@@ -3,12 +3,16 @@ import Foundation
 import MediaToolbox
 import os
 
-/// 音频低频鼓组实时分析与系统联动节拍双轨引擎：
+/// 全频谱三段背景律动实时分析引擎（对齐底层 MediaCoreUI.SpectrumAnalysis + default.metallib 管线）：
 /// - 直连流 / 本地音频（网易云 / QQ / 酷狗 / 本地，走 AVPlayer）：
-///   1) 通过官方公开 `MTAudioProcessingTap` + 双精度 3 级零振铃 78Hz 低通（36dB/oct）精准隔离 32–78Hz 真实底鼓瞬态；
-///   2) 叠加 130–2800Hz 人声谐波主导抑制、低音同起抑制与持续低音衰减，彻底拦截 E2/G2/A2 低男声清唱与持续贝斯长音误触发；
-///   3) 利用 `MTAudioProcessingTapGetSourceAudio` 返回的 `CMTimeRange` 媒体时间戳写入 160 帧环形时间缓冲（1.6s），
-///      渲染时按当前真实可听 `rawAudioSec` 精确对齐读取，彻底消除 AVPlayer / CoreAudio / AirPods 预缓冲导致的视觉抢拍。
+///   1) 通过官方公开 `MTAudioProcessingTap` + 双精度 4 阶 Butterworth 三分频滤波器精确拆分：
+///      - Bass（20–300 Hz）：底鼓、贝斯线、大提琴、钢琴左手与温润低频基音；
+///      - Mid（300–3500 Hz）：人声、吉他、钢琴旋律、军鼓与和声；
+///      - Hi（3500–24000 Hz）：镲片、高频空气感与副歌明亮度；
+///   2) 每 10ms 帧先过 4 帧加权滑窗 FIR `[0.1, 0.2, 0.3, 0.4]`，再附带 `CMTimeRange` 媒体时间戳写入 160 帧环形时间缓冲（1.6s），
+///      渲染线程按当前真实可听 `rawAudioSec` 精确对齐查表，彻底消除 AVPlayer / CoreAudio / AirPods 预缓冲导致的视觉抢拍；
+///   3) 渲染端执行分频段非对称峰值保持衰减（Bass `/50`、Mid `/100`、Hi `/1000` @ 60Hz 归一化）+ `0.5` EMA + Perlin 五次 smootherstep
+///      `x³(6x² - 15x + 10)`，让三段频谱各自驱动色块呼吸缩放、温和对比度张弛与高频饱和度提亮。
 /// - Apple Music DRM 系统音源 / 无实时 PCM 场景：不启用模拟鼓点，保持纯净封面流体背景，杜绝无鼓点抒情曲目误闪。
 final class AudioBeatAnalyzer: @unchecked Sendable {
     static let shared = AudioBeatAnalyzer()
@@ -75,9 +79,19 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
     private let stateLock = OSAllocatedUnfairLock(initialState: LiveState())
     /// 独立轻量可见性原子锁：音频线程实时回调仅读一个布尔值，与主状态锁零争用；播放页收起/锁屏时跳过全部 DSP
     private let visualConsumerLock = OSAllocatedUnfairLock(initialState: true)
-    private var smoothedBass: Float = 0
-    private var smoothedMid: Float = 0
-    private var smoothedHi: Float = 0
+    // 渲染线程独占三频段非对称峰值保持与平滑状态（60Hz 基准归一化：Bass /50、Mid /100、Hi /1000 + 0.5 EMA）
+    private var peakBass: Float = 0
+    private var peakMid: Float = 0
+    private var peakHi: Float = 0
+    private var rawBass: Float = 0
+    private var rawMid: Float = 0
+    private var rawHi: Float = 0
+
+    /// Perlin 五次 smootherstep 输出曲线 `x³(6x² - 15x + 10)`：压净极低底噪并在有效能量区形成丝滑有机呼吸
+    static func quinticSmootherstep(_ value: Float) -> Float {
+        let x = max(0, min(1, value))
+        return x * x * x * (x * (6.0 * x - 15.0) + 10.0)
+    }
 
     init(initialVisualConsumerActive: Bool = true) {
         visualConsumerLock.withLock { $0 = initialVisualConsumerActive }
@@ -593,11 +607,15 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
                     guard f.mediaTimeSec.isFinite else { continue }
                     let diff = f.mediaTimeSec - queryTime
                     if diff >= -0.032 && diff <= 0.018 {
-                        if !hasWindowHit || f.bass >= windowBass {
+                        if !hasWindowHit {
                             windowBass = f.bass
                             windowMid = f.mid
                             windowHi = f.hi
                             hasWindowHit = true
+                        } else {
+                            if f.bass > windowBass { windowBass = f.bass }
+                            if f.mid > windowMid { windowMid = f.mid }
+                            if f.hi > windowHi { windowHi = f.hi }
                         }
                     }
                     let absDiff = abs(diff)
@@ -612,18 +630,18 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
                 }
                 if nearestDist <= 0.10 {
                     let decay = Float(exp(-7.5 * nearestDist))
-                    return (nearestFrame.bass * decay, nearestFrame.mid, nearestFrame.hi, true)
+                    return (nearestFrame.bass * decay, nearestFrame.mid * decay, nearestFrame.hi * decay, true)
                 }
                 // 超出环形缓冲尾部说明刚发生大幅跳转或流尚未恢复，按新鲜度平滑衰减
                 if age < 0.25 {
-                    let decayed = st.bass * Float(exp(-8.0 * max(0.0, age)))
-                    return (decayed, st.mid, st.hi, true)
+                    let decay = Float(exp(-8.0 * max(0.0, age)))
+                    return (st.bass * decay, st.mid * decay, st.hi * decay, true)
                 }
                 return (0, 0, 0, true)
             }
 
-            let decayedBass = st.bass * Float(exp(-6.5 * max(0.0, age)))
-            return (decayedBass, st.mid, st.hi, true)
+            let decay = Float(exp(-6.5 * max(0.0, age)))
+            return (st.bass * decay, st.mid * decay, st.hi * decay, true)
         }
 
         let targetBass: Float
@@ -650,23 +668,42 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         }
 
         let safeDt = Float(max(0.001, min(0.05, dtSec)))
-        // 克制丝绸底鼓包络：上升 17.5/s 柔和踩点，回落 4.9/s 温润余韵，长时间观看舒适不抢戏
-        let bassRate: Float = targetBass > smoothedBass ? 17.5 : 4.9
-        let midRate: Float = targetMid > smoothedMid ? 14.0 : 5.0
-        let hiRate: Float = targetHi > smoothedHi ? 13.0 : 5.0
+        let frames60 = max(0.06, min(3.0, safeDt * 60.0))
 
-        smoothedBass += (targetBass - smoothedBass) * (1.0 - exp(-bassRate * safeDt))
-        smoothedMid += (targetMid - smoothedMid) * (1.0 - exp(-midRate * safeDt))
-        smoothedHi += (targetHi - smoothedHi) * (1.0 - exp(-hiRate * safeDt))
+        if isPlaying && isLiveNow {
+            // 分频段非对称峰值保持衰减（对齐 MediaCoreUI.SpectrumAnalysis 0x240b00，帧率无关归一化至 60fps）：
+            // Bass: /50 (~2%/frame 快弹性回落) | Mid: /100 (~1%/frame 柔缓人声和声呼吸) | Hi: /1000 (~0.1%/frame 慢速高频氛围漂浮)
+            peakBass = max(peakBass * powf(49.0 / 50.0, frames60), targetBass)
+            peakMid = max(peakMid * powf(99.0 / 100.0, frames60), targetMid)
+            peakHi = max(peakHi * powf(999.0 / 1000.0, frames60), targetHi)
 
-        if smoothedBass < 0.001 && targetBass == 0 { smoothedBass = 0 }
-        if smoothedMid < 0.001 && targetMid == 0 { smoothedMid = 0 }
-        if smoothedHi < 0.001 && targetHi == 0 { smoothedHi = 0 }
+            // 50%/frame @ 60Hz 快响应 EMA，跟上起拍又不产生阶跃锯齿
+            let followAlpha = 1.0 - powf(0.5, frames60)
+            rawBass += (peakBass - rawBass) * followAlpha
+            rawMid += (peakMid - rawMid) * followAlpha
+            rawHi += (peakHi - rawHi) * followAlpha
+        } else {
+            // 暂停 / 停止 / 无实时流时快速温和回落至静止
+            let settle = expf(-6.0 * safeDt)
+            peakBass *= settle
+            peakMid *= settle
+            peakHi *= settle
+            rawBass *= settle
+            rawMid *= settle
+            rawHi *= settle
+        }
+
+        if peakBass < 0.0005 && targetBass == 0 { peakBass = 0 }
+        if peakMid < 0.0005 && targetMid == 0 { peakMid = 0 }
+        if peakHi < 0.0005 && targetHi == 0 { peakHi = 0 }
+        if rawBass < 0.0005 && peakBass == 0 { rawBass = 0 }
+        if rawMid < 0.0005 && peakMid == 0 { rawMid = 0 }
+        if rawHi < 0.0005 && peakHi == 0 { rawHi = 0 }
 
         return Bands(
-            bass: max(0, min(1, smoothedBass)),
-            mid: max(0, min(1, smoothedMid)),
-            hi: max(0, min(1, smoothedHi)),
+            bass: Self.quinticSmootherstep(rawBass),
+            mid: Self.quinticSmootherstep(rawMid),
+            hi: Self.quinticSmootherstep(rawHi),
             isLive: isLiveNow
         )
     }
@@ -776,7 +813,7 @@ private struct BiquadSection {
 }
 
 final class AudioSpectrumBeatExtractor {
-    /// 支持 44.1 / 48 / 96 / 192 kHz 全采样率：32–78Hz 6 阶零振铃底鼓核心 + 130–2800Hz 人声谐波抑噪
+    /// 支持 44.1 / 48 / 96 / 192 kHz 全采样率：三段全频谱（20–300 Hz / 300–3500 Hz / 3500–24000 Hz）+ 4 帧加权滑窗 FIR
     var sampleRate: Double {
         didSet {
             let clamped = (sampleRate.isFinite && sampleRate >= 8000.0) ? sampleRate : 44100.0
@@ -788,28 +825,34 @@ final class AudioSpectrumBeatExtractor {
 
     private var configuredSampleRate: Double = 0
 
-    // 低频底鼓支路：2 阶 32Hz 高通（去直流/次声）+ 3 级串联 78Hz 零振铃低通（36dB/oct）
-    // 55–65Hz 真底鼓充分保留；E2(82Hz) -10.4dB、G2(98Hz) -16.3dB、A2(110Hz) -20.9dB、C3(131Hz) -28.6dB
-    private var kickHP = BiquadSection()
-    private var kickLP1 = BiquadSection()
-    private var kickLP2 = BiquadSection()
-    private var kickLP3 = BiquadSection()
+    // Band 0 — Bass (20 – 300 Hz)：2 阶 20Hz 高通去直流 + 4 阶 300Hz 零振铃低通（-24dB/oct）
+    private var bassHP = BiquadSection()
+    private var bassLP1 = BiquadSection()
+    private var bassLP2 = BiquadSection()
 
-    // 人声谐波/共振峰参考支路（130–2800Hz，完整捕捉 E2/G2/A2 低男声 2/3/4 次谐波与主唱人声）
-    private var vocalHP = BiquadSection()
-    private var vocalLP = BiquadSection()
-    private var hiHP = BiquadSection()
+    // Band 1 — Mid (300 – 3500 Hz)：4 阶 300Hz 高通 + 4 阶 3500Hz 低通
+    private var midHP1 = BiquadSection()
+    private var midHP2 = BiquadSection()
+    private var midLP1 = BiquadSection()
+    private var midLP2 = BiquadSection()
+
+    // Band 2 — Hi (3500 – 24000 Hz)：4 阶 3500Hz 高通 + 高采样率（>52kHz）24kHz 低通限带
+    private var hiHP1 = BiquadSection()
+    private var hiHP2 = BiquadSection()
+    private var hiLP = BiquadSection()
+    private var useHiLowPass: Bool = false
 
     // 固定 10ms 能量帧累积器（与采样率解耦）
     private var frameHopSamples: Int = 441
     private var accSamples: Int = 0
-    private var accKickSq: Double = 0
-    private var accVocalSq: Double = 0
+    private var accBassSq: Double = 0
+    private var accMidSq: Double = 0
     private var accHiSq: Double = 0
 
-    private var fastKickEnv: Float = 0
-    private var slowKickFloor: Float = 0.04
-    private var fastVocalEnv: Float = 0
+    // 零分配 4 帧加权滑窗 FIR（对齐 MediaCoreUI.SpectrumAnalysis `ramp = [0.1, 0.2, 0.3, 0.4]`）
+    private var recentBass: (Float, Float, Float, Float) = (0, 0, 0, 0)
+    private var recentMid: (Float, Float, Float, Float) = (0, 0, 0, 0)
+    private var recentHi: (Float, Float, Float, Float) = (0, 0, 0, 0)
     private var latestBands: AudioBeatAnalyzer.Bands = .zero
 
     init(sampleRate: Double = 44100.0) {
@@ -822,14 +865,19 @@ final class AudioSpectrumBeatExtractor {
         frameHopSamples = max(128, Int(round(sr * 0.010))) // 固定 10ms 分析窗
 
         let butterQ2 = 0.7071067811865476
-        kickHP = BiquadSection.highPass(sampleRate: sr, cutoffHz: 32.0, q: butterQ2)
-        kickLP1 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 78.0, q: butterQ2)
-        kickLP2 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 78.0, q: butterQ2)
-        kickLP3 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 78.0, q: butterQ2)
+        bassHP = BiquadSection.highPass(sampleRate: sr, cutoffHz: 20.0, q: butterQ2)
+        bassLP1 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 300.0, q: butterQ2)
+        bassLP2 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 300.0, q: butterQ2)
 
-        vocalHP = BiquadSection.highPass(sampleRate: sr, cutoffHz: 130.0, q: butterQ2)
-        vocalLP = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 2800.0, q: butterQ2)
-        hiHP = BiquadSection.highPass(sampleRate: sr, cutoffHz: 3500.0, q: butterQ2)
+        midHP1 = BiquadSection.highPass(sampleRate: sr, cutoffHz: 300.0, q: butterQ2)
+        midHP2 = BiquadSection.highPass(sampleRate: sr, cutoffHz: 300.0, q: butterQ2)
+        midLP1 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 3500.0, q: butterQ2)
+        midLP2 = BiquadSection.lowPass(sampleRate: sr, cutoffHz: 3500.0, q: butterQ2)
+
+        hiHP1 = BiquadSection.highPass(sampleRate: sr, cutoffHz: 3500.0, q: butterQ2)
+        hiHP2 = BiquadSection.highPass(sampleRate: sr, cutoffHz: 3500.0, q: butterQ2)
+        useHiLowPass = sr > 52000.0
+        hiLP = useHiLowPass ? BiquadSection.lowPass(sampleRate: sr, cutoffHz: 24000.0, q: butterQ2) : BiquadSection()
         resetStateOnly()
     }
 
@@ -838,24 +886,27 @@ final class AudioSpectrumBeatExtractor {
     }
 
     private func resetStateOnly() {
-        kickHP.reset()
-        kickLP1.reset()
-        kickLP2.reset()
-        kickLP3.reset()
-        vocalHP.reset()
-        vocalLP.reset()
-        hiHP.reset()
+        bassHP.reset()
+        bassLP1.reset()
+        bassLP2.reset()
+        midHP1.reset()
+        midHP2.reset()
+        midLP1.reset()
+        midLP2.reset()
+        hiHP1.reset()
+        hiHP2.reset()
+        hiLP.reset()
         accSamples = 0
-        accKickSq = 0
-        accVocalSq = 0
+        accBassSq = 0
+        accMidSq = 0
         accHiSq = 0
-        fastKickEnv = 0
-        slowKickFloor = 0.04
-        fastVocalEnv = 0
+        recentBass = (0, 0, 0, 0)
+        recentMid = (0, 0, 0, 0)
+        recentHi = (0, 0, 0, 0)
         latestBands = .zero
     }
 
-    /// 零分配处理连续单声道采样流；每完成一个 10ms 帧即通过 `onFrame` 回传精准媒体时间戳与频段能量
+    /// 零分配处理连续单声道采样流；每完成一个 10ms 帧即通过 `onFrame` 回传精准媒体时间戳与三频段能量
     @discardableResult
     func processMonoSamples(
         _ samples: UnsafePointer<Float>,
@@ -875,25 +926,28 @@ final class AudioSpectrumBeatExtractor {
         for i in 0..<count {
             let x = Double(samples[i])
 
-            let k0 = kickHP.process(x)
-            let k1 = kickLP1.process(k0)
-            let k2 = kickLP2.process(k1)
-            let kOut = kickLP3.process(k2)
-            accKickSq += kOut * kOut
+            let b0 = bassHP.process(x)
+            let b1 = bassLP1.process(b0)
+            let bOut = bassLP2.process(b1)
+            accBassSq += bOut * bOut
 
-            let v0 = vocalHP.process(x)
-            let vOut = vocalLP.process(v0)
-            accVocalSq += vOut * vOut
+            let m0 = midHP1.process(x)
+            let m1 = midHP2.process(m0)
+            let m2 = midLP1.process(m1)
+            let mOut = midLP2.process(m2)
+            accMidSq += mOut * mOut
 
-            let hOut = hiHP.process(x)
+            let h0 = hiHP1.process(x)
+            let h1 = hiHP2.process(h0)
+            let hOut = useHiLowPass ? hiLP.process(h1) : h1
             accHiSq += hOut * hOut
 
             accSamples += 1
             if accSamples >= hop {
                 let frameBands = finishEnergyFrame(sampleCount: accSamples)
                 accSamples = 0
-                accKickSq = 0
-                accVocalSq = 0
+                accBassSq = 0
+                accMidSq = 0
                 accHiSq = 0
                 latestBands = frameBands
 
@@ -907,8 +961,8 @@ final class AudioSpectrumBeatExtractor {
                     producedFrame = true
                 } else {
                     best.bass = max(best.bass * chunkDecay, frameBands.bass)
-                    best.mid = frameBands.mid
-                    best.hi = frameBands.hi
+                    best.mid = max(best.mid * chunkDecay, frameBands.mid)
+                    best.hi = max(best.hi * chunkDecay, frameBands.hi)
                 }
             }
         }
@@ -919,7 +973,7 @@ final class AudioSpectrumBeatExtractor {
         return latestBands
     }
 
-    /// 供自动化测试直接注入 Float 数组验证低频底鼓识别、低音男声（E2/G2/A2）抑制与持续贝斯衰减
+    /// 供自动化测试直接注入 Float 数组验证三频段分频响应与 4 帧加权滑窗平滑
     func processMonoArray(_ samples: [Float]) -> AudioBeatAnalyzer.Bands {
         samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return .zero }
@@ -927,71 +981,40 @@ final class AudioSpectrumBeatExtractor {
         }
     }
 
+    @inline(__always)
+    private static func normalizeBandRMS(_ rms: Double, refRms: Double, floorRms: Double = 0.0016) -> Float {
+        guard rms > floorRms else { return 0 }
+        let active = (rms - floorRms) / max(1e-6, refRms - floorRms)
+        return Float(max(0.0, min(1.0, pow(active, 0.72))))
+    }
+
+    @inline(__always)
+    private static func pushRamp4(_ history: inout (Float, Float, Float, Float), newValue: Float) -> Float {
+        history = (history.1, history.2, history.3, newValue)
+        return history.0 * 0.1 + history.1 * 0.2 + history.2 * 0.3 + history.3 * 0.4
+    }
+
     private func finishEnergyFrame(sampleCount: Int) -> AudioBeatAnalyzer.Bands {
         let invN = 1.0 / Double(max(1, sampleCount))
-        let kickRms = sqrt(max(1e-14, accKickSq * invN))
-        let vocalRms = sqrt(max(1e-14, accVocalSq * invN))
+        let bassRms = sqrt(max(1e-14, accBassSq * invN))
+        let midRms = sqrt(max(1e-14, accMidSq * invN))
         let hiRms = sqrt(max(1e-14, accHiSq * invN))
 
-        let kickDb = Float(20.0 * log10(max(1e-7, kickRms)))
-        let vocalDb = Float(20.0 * log10(max(1e-7, vocalRms)))
-        let hiDb = Float(20.0 * log10(max(1e-7, hiRms)))
+        // 感知幅值映射（保留粉红噪声自然斜率补偿，高频 3.5–24kHz 参考电平偏低以展现镲片/空气感层次，
+        // 同时给商业母带响度留出充足动态余量，避免副歌段长时间顶死 1.0 失去呼吸感）
+        let rawBass = Self.normalizeBandRMS(bassRms, refRms: 0.34)
+        let rawMid = Self.normalizeBandRMS(midRms, refRms: 0.30)
+        let rawHi = Self.normalizeBandRMS(hiRms, refRms: 0.16)
 
-        // 78Hz 低通对 55–65Hz 真底鼓存在约 3~5dB 过渡衰减，这里加回 +3dB 标定补偿，保证真底鼓满动态
-        let kickNorm = max(0.0, min(1.0, (kickDb + 45.0) / 32.0))
-        let rawMid = max(0.0, min(1.0, (vocalDb + 46.0) / 36.0))
-        let rawHi = max(0.0, min(1.0, (hiDb + 52.0) / 40.0))
-
-        // 1) 谐波/人声主导抑制门限：
-        //    E2(82Hz)/G2(98Hz)/A2(110Hz) 低男声因 78Hz 36dB/oct 陡降且 2/3/4 次谐波全落入 130–2800Hz，
-        //    relDb 通常低于 -8.5dB ~ -20dB；真实 55–65Hz 底鼓冲击时 relDb 显著跃升至 -4dB 以上。
-        let relDb = kickDb - vocalDb
-        let gateT = max(0.0, min(1.0, (relDb - (-12.5)) / 10.0))
-        let gateSmooth = gateT * gateT * (3.0 - 2.0 * gateT)
-        let vocalGate: Float = 0.01 + 0.99 * gateSmooth
-
-        // 2) 固定 10ms 步长的快/慢低频包络与人声同步起音跟踪
-        let dtSec: Float = 0.010
-        let prevFastKick = fastKickEnv
-        let prevFastVocal = fastVocalEnv
-
-        let fastAlpha = 1.0 - expf(-dtSec / (kickNorm > fastKickEnv ? 0.018 : 0.062))
-        fastKickEnv += (kickNorm - fastKickEnv) * fastAlpha
-
-        // 上升时间常数收紧至 115ms：任何持续长音（低男声长音、持续贝斯独奏）在 ~200–350ms 内迅速融入基底归零，
-        // 同时 40–90ms 的真实底鼓敲击仍保持大幅瞬态差值
-        let slowAlpha = 1.0 - expf(-dtSec / (kickNorm > slowKickFloor ? 0.115 : 0.24))
-        slowKickFloor += (kickNorm - slowKickFloor) * slowAlpha
-
-        let vocalAlpha = 1.0 - expf(-dtSec / (rawMid > fastVocalEnv ? 0.020 : 0.070))
-        fastVocalEnv += (rawMid - fastVocalEnv) * vocalAlpha
-
-        let kickRise = max(0.0, fastKickEnv - prevFastKick)
-        let vocalRise = max(0.0, fastVocalEnv - prevFastVocal)
-
-        // 3) 谐波同起抑制：若中频人声谐波与低频同步跃起且低频并不占优（relDb < -4.5dB），判定为低男声起唱而非底鼓
-        let coOnsetDamping: Float
-        if relDb < -4.5 && vocalRise > kickRise * 0.45 && vocalRise > 0.015 {
-            coOnsetDamping = 0.22
-        } else {
-            coOnsetDamping = 1.0
-        }
-
-        // 4) 纯瞬态驱动：基底乘数 >= 1.03 + 0.012 死区，并对 10ms 窗在 70–100Hz 产生的微弱 RMS 拍频涟漪加 0.018 斜率死区，
-        //    确保任何持续低音/长音稳态下彻底归零，只有真正敲击瞬态才点亮四角
-        let excess = max(0.0, fastKickEnv - slowKickFloor * 1.03 - 0.012)
-        let cleanRise = max(0.0, kickRise - 0.018)
-        let transientGate = min(1.0, (excess * 4.8) + (cleanRise * 8.5))
-        let excessPunch = powf(min(1.0, excess * 3.35), 0.85)
-        let attackPunch = powf(min(1.0, cleanRise * 4.90), 0.82)
-
-        let rawPulse = (fastKickEnv * 0.10 * transientGate) + excessPunch * 0.62 + attackPunch * 0.50
-        let bass = max(0.0, min(0.95, vocalGate * coOnsetDamping * rawPulse))
+        // 4 帧加权移动平均（[0.1, 0.2, 0.3, 0.4]）消除单帧齿刺
+        let weightedBass = Self.pushRamp4(&recentBass, newValue: rawBass)
+        let weightedMid = Self.pushRamp4(&recentMid, newValue: rawMid)
+        let weightedHi = Self.pushRamp4(&recentHi, newValue: rawHi)
 
         return AudioBeatAnalyzer.Bands(
-            bass: bass,
-            mid: rawMid,
-            hi: rawHi,
+            bass: weightedBass,
+            mid: weightedMid,
+            hi: weightedHi,
             isLive: true
         )
     }

@@ -11,6 +11,7 @@ final class PlayerStore {
     let library: LibraryStore
     let mirrorStore: LibraryMirrorStore
     let favoriteCoordinator: FavoriteCoordinator
+    let systemVolume: SystemVolumeController
     let audio = AudioEngine()
     let stage = LyricStageController()
 
@@ -34,7 +35,10 @@ final class PlayerStore {
     var durationSec: Double = 0
     /// 播控进度条单调平滑锚点（仅在状态变化、跳转或真实大漂移时更新，杜绝轮询跳帧与秒数忽快忽慢）
     var progressAnchor: PlaybackProgressAnchor = .zero
-    var volume: Float = 0.85
+    /// 与 iOS 系统真实输出音量实时双向同步（[0..1]）
+    var volume: Float = 1.0
+    /// 当前音频输出路由名称（如 AirPods Pro / iPhone / iPad），随系统路由实时刷新
+    var audioRouteName: String = SystemVolumeController.readCurrentAudioRouteName()
     var isShuffled: Bool = false
     var repeatMode: RepeatMode = .off
     var qualityBadge: String = "无损"
@@ -197,12 +201,14 @@ final class PlayerStore {
         library: LibraryStore,
         mirrorStore: LibraryMirrorStore? = nil,
         favoriteCoordinator: FavoriteCoordinator? = nil,
+        systemVolume: SystemVolumeController = .shared,
         defaults: UserDefaults = .standard,
         bridgeTransport: BridgeAPIClient.Transport? = nil,
         musicHub: NativeMusicHub = .shared
     ) {
         self.library = library
         self.musicHub = musicHub
+        self.systemVolume = systemVolume
         let resolvedMirror = mirrorStore ?? LibraryMirrorStore()
         self.mirrorStore = resolvedMirror
         self.favoriteCoordinator = favoriteCoordinator ?? FavoriteCoordinator(
@@ -213,12 +219,18 @@ final class PlayerStore {
         self.defaults = defaults
         self.bridgeTransport = bridgeTransport
         self.bridgeBaseURL = defaults.string(forKey: "glowmusic.bridgeURL.v1") ?? BridgeAPIClient.defaultBaseURL
+        self.volume = systemVolume.volume
+        self.audioRouteName = systemVolume.routeName
         loadPersistedPreferences()
         wireAudioCallbacks()
         wireStageCallbacks()
+        wireSystemVolumeCallbacks()
         AudioBeatAnalyzer.shared.setVisualConsumerActive(shouldStageVisualBeActive)
         self.favoriteCoordinator.onSyncResultNotice = { [weak self] notice in
             self?.showTransientBanner(notice)
+            if notice.contains("失败") || notice.contains("异常") {
+                HapticsManager.shared.actionError()
+            }
         }
 
         // 启动时自动停留在最近一次播放的歌曲（暂停状态，不自动出声，点播放即无缝起播）
@@ -402,6 +414,7 @@ final class PlayerStore {
     func toggleLocalLibrary(_ track: TrackItem) -> Bool {
         let adding = !library.containsTrack(track)
         library.setMembership(adding, track: track)
+        HapticsManager.shared.favoriteToggled(isActive: adding)
         showTransientBanner(adding ? "已添加到本地资料库" : "已从本地资料库移除")
         return adding
     }
@@ -415,6 +428,7 @@ final class PlayerStore {
     @discardableResult
     func toggleTrackFavorite(_ track: TrackItem, showBanner: Bool = true) -> String {
         let msg = favoriteCoordinator.toggleFavorite(for: track)
+        HapticsManager.shared.favoriteToggled(isActive: isTrackFavorite(track))
         if showBanner {
             showTransientBanner(msg)
         }
@@ -1722,9 +1736,60 @@ final class PlayerStore {
         playTrack(queue[queueIndex], inQueue: queue, at: queueIndex, openFullPlayer: false)
     }
 
+    func beginVolumeDrag() {
+        systemVolume.beginUserDrag()
+    }
+
     func updateVolume(_ val: Float) {
-        volume = max(0, min(1, val))
-        audio.setVolume(volume)
+        let clamped = max(0, min(1, val))
+        volume = clamped
+        systemVolume.setUserVolume(clamped)
+    }
+
+    func endVolumeDrag(_ val: Float) {
+        let clamped = max(0, min(1, val))
+        volume = clamped
+        systemVolume.endUserDrag(finalValue: clamped)
+    }
+
+    @discardableResult
+    func stepVolume(delta: Float) -> Float {
+        let updated = systemVolume.stepUserVolume(delta: delta)
+        volume = updated
+        return updated
+    }
+
+    func refreshSystemVolume() {
+        systemVolume.refreshFromSystem()
+        volume = systemVolume.volume
+        audioRouteName = systemVolume.routeName
+    }
+
+    /// 支持待播清单拖拽重排，同时保持当前播放曲目的 `queueIndex` 精准对齐
+    func moveQueueItems(fromOffsets source: IndexSet, toOffset destination: Int) {
+        guard !queue.isEmpty, !source.isEmpty else { return }
+        let playingKey = (queueIndex >= 0 && queueIndex < queue.count) ? queue[queueIndex].canonicalKey : currentTrack?.canonicalKey
+        queue.move(fromOffsets: source, toOffset: destination)
+        if let playingKey,
+           let newIdx = queue.firstIndex(where: { $0.canonicalKey == playingKey }) {
+            queueIndex = newIdx
+        }
+        HapticsManager.shared.queueReordered()
+    }
+
+    private func wireSystemVolumeCallbacks() {
+        systemVolume.onVolumeChanged = { [weak self] sysVol in
+            guard let self else { return }
+            if abs(self.volume - sysVol) >= 0.001 {
+                self.volume = sysVol
+            }
+        }
+        systemVolume.onRouteChanged = { [weak self] route in
+            guard let self else { return }
+            if self.audioRouteName != route {
+                self.audioRouteName = route
+            }
+        }
     }
 
     func toggleShuffle() {
@@ -1755,6 +1820,7 @@ final class PlayerStore {
             trackChineseScriptModes[key] = mode
         }
         persistTrackChineseScriptModes()
+        HapticsManager.shared.toggleSwitch()
 
         if currentTrack?.canonicalKey == key {
             pushTrackToStage(
@@ -1895,6 +1961,7 @@ final class PlayerStore {
         refreshIdleTimerState()
         AudioBeatAnalyzer.shared.setVisualConsumerActive(foreground && !lastStageVisualPaused)
         if foreground {
+            refreshSystemVolume()
             probeExternalAppleMusicIfNeeded()
         } else {
             refreshSystemPollingProfile()
@@ -1970,6 +2037,7 @@ final class PlayerStore {
             trackLyricSourcePrefs[key] = pref
         }
         persistTrackLyricSourcePrefs()
+        HapticsManager.shared.toggleSwitch()
         if currentTrack?.canonicalKey == key {
             fetchLyricsForTrack(track, force: true)
         }
@@ -2059,6 +2127,7 @@ final class PlayerStore {
         showTranslation.toggle()
         defaults.set(showTranslation, forKey: translationKey)
         stage.updateOptions(["showTranslation": showTranslation])
+        HapticsManager.shared.toggleSwitch()
     }
 
     func setBridgeBaseURL(_ newUrl: String) {

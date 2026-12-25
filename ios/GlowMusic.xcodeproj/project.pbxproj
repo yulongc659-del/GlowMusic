@@ -14,6 +14,8 @@
 		217611DE7ECE302A1A012335 /* ArtworkPaletteExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 934E91B929DE5F9A955CB18D /* ArtworkPaletteExtractor.swift */; };
 		8D871AA54ECCC1C1121908E3 /* AudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C516DE05A03B6A00A7FC4C91 /* AudioEngine.swift */; };
 		A1B2C3D45E6F708192A3B401 /* AudioBeatAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B400 /* AudioBeatAnalyzer.swift */; };
+		A1B2C3D45E6F708192A3B421 /* HapticsManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B420 /* HapticsManager.swift */; };
+		A1B2C3D45E6F708192A3B431 /* SystemVolumeController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B430 /* SystemVolumeController.swift */; };
 		A1B2C3D45E6F708192A3B411 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B410 /* KeychainStore.swift */; };
 		DA98DEAB15874B82F603688A /* BridgeAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25FB7A055F4617F6FFB0C433 /* BridgeAPIClient.swift */; };
 		DC42605A6BE84EE9E676596E /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56B2D8F865D063D3621DDA18 /* LibraryStore.swift */; };
@@ -57,6 +59,8 @@
 		E72AAEE91575AD7304D55465 /* ArtworkPaletteExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 934E91B929DE5F9A955CB18D /* ArtworkPaletteExtractor.swift */; };
 		61B59DAE65516CC721CE4798 /* AudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C516DE05A03B6A00A7FC4C91 /* AudioEngine.swift */; };
 		A1B2C3D45E6F708192A3B402 /* AudioBeatAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B400 /* AudioBeatAnalyzer.swift */; };
+		A1B2C3D45E6F708192A3B422 /* HapticsManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B420 /* HapticsManager.swift */; };
+		A1B2C3D45E6F708192A3B432 /* SystemVolumeController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B430 /* SystemVolumeController.swift */; };
 		A1B2C3D45E6F708192A3B412 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B410 /* KeychainStore.swift */; };
 		9D62143607E846E959A119F8 /* BridgeAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25FB7A055F4617F6FFB0C433 /* BridgeAPIClient.swift */; };
 		0D6F1B8F6A6E59021D3B6490 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56B2D8F865D063D3621DDA18 /* LibraryStore.swift */; };
@@ -101,6 +105,8 @@
 		934E91B929DE5F9A955CB18D /* ArtworkPaletteExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/ArtworkPaletteExtractor.swift"; sourceTree = "<group>"; };
 		C516DE05A03B6A00A7FC4C91 /* AudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/AudioEngine.swift"; sourceTree = "<group>"; };
 		A1B2C3D45E6F708192A3B400 /* AudioBeatAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/AudioBeatAnalyzer.swift"; sourceTree = "<group>"; };
+		A1B2C3D45E6F708192A3B420 /* HapticsManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/HapticsManager.swift"; sourceTree = "<group>"; };
+		A1B2C3D45E6F708192A3B430 /* SystemVolumeController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/SystemVolumeController.swift"; sourceTree = "<group>"; };
 		A1B2C3D45E6F708192A3B410 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/KeychainStore.swift"; sourceTree = "<group>"; };
 		25FB7A055F4617F6FFB0C433 /* BridgeAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/BridgeAPIClient.swift"; sourceTree = "<group>"; };
 		56B2D8F865D063D3621DDA18 /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/LibraryStore.swift"; sourceTree = "<group>"; };
@@ -236,6 +242,8 @@
 				934E91B929DE5F9A955CB18D /* ArtworkPaletteExtractor.swift */,
 				C516DE05A03B6A00A7FC4C91 /* AudioEngine.swift */,
 				A1B2C3D45E6F708192A3B400 /* AudioBeatAnalyzer.swift */,
+				A1B2C3D45E6F708192A3B420 /* HapticsManager.swift */,
+				A1B2C3D45E6F708192A3B430 /* SystemVolumeController.swift */,
 				A1B2C3D45E6F708192A3B410 /* KeychainStore.swift */,
 				25FB7A055F4617F6FFB0C433 /* BridgeAPIClient.swift */,
 				56B2D8F865D063D3621DDA18 /* LibraryStore.swift */,
@@ -464,6 +472,8 @@
 				217611DE7ECE302A1A012335 /* ArtworkPaletteExtractor.swift in Sources */,
 				8D871AA54ECCC1C1121908E3 /* AudioEngine.swift in Sources */,
 				A1B2C3D45E6F708192A3B401 /* AudioBeatAnalyzer.swift in Sources */,
+				A1B2C3D45E6F708192A3B421 /* HapticsManager.swift in Sources */,
+				A1B2C3D45E6F708192A3B431 /* SystemVolumeController.swift in Sources */,
 				A1B2C3D45E6F708192A3B411 /* KeychainStore.swift in Sources */,
 				DA98DEAB15874B82F603688A /* BridgeAPIClient.swift in Sources */,
 				DC42605A6BE84EE9E676596E /* LibraryStore.swift in Sources */,
@@ -517,6 +527,8 @@
 				E72AAEE91575AD7304D55465 /* ArtworkPaletteExtractor.swift in Sources */,
 				61B59DAE65516CC721CE4798 /* AudioEngine.swift in Sources */,
 				A1B2C3D45E6F708192A3B402 /* AudioBeatAnalyzer.swift in Sources */,
+				A1B2C3D45E6F708192A3B422 /* HapticsManager.swift in Sources */,
+				A1B2C3D45E6F708192A3B432 /* SystemVolumeController.swift in Sources */,
 				A1B2C3D45E6F708192A3B412 /* KeychainStore.swift in Sources */,
 				9D62143607E846E959A119F8 /* BridgeAPIClient.swift in Sources */,
 				0D6F1B8F6A6E59021D3B6490 /* LibraryStore.swift in Sources */,

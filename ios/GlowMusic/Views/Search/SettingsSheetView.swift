@@ -97,10 +97,24 @@ struct SettingsSheetView: View {
                             player.setKeepScreenAwakeOnLyrics(newVal)
                         }
                     ))
+
+                    Picker("触感反馈", selection: Binding(
+                        get: { HapticsManager.shared.mode },
+                        set: { newMode in
+                            HapticsManager.shared.mode = newMode
+                            if newMode != .off {
+                                HapticsManager.shared.toggleSwitch()
+                            }
+                        }
+                    )) {
+                        ForEach(HapticFeedbackMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
                 } header: {
-                    Text("性能与温控")
+                    Text("体验与性能")
                 } footer: {
-                    Text("\(player.stageRendererBackend.summary)\n\(player.stageRenderProfile.summary)\n看歌词常亮仅修改系统防息屏标志（零额外发热）；暂停、切回封面或收起后自动恢复息屏。")
+                    Text("\(player.stageRendererBackend.summary)\n\(player.stageRenderProfile.summary)\n\(HapticsManager.shared.mode.summary)\n看歌词常亮仅修改系统防息屏标志（零额外发热）；暂停、切回封面或收起后自动恢复息屏。")
                 }
 
                 // 2. 音源、地区与歌词策略

@@ -1175,49 +1175,49 @@ final class AuditRegressionTests: XCTestCase {
             return out
         }
 
-        // 同时验证 44.1kHz / 48kHz 标准无损与 96kHz Hi-Res FLAC 采样率
+        // 同时验证 44.1kHz / 48kHz 标准无损与 96kHz Hi-Res FLAC 采样率下的真三频段分频（20–300Hz / 300–3500Hz / 3500–24000Hz）
         for sr in [44100.0, 48000.0, 96000.0] {
-            let extractor = AudioSpectrumBeatExtractor(sampleRate: sr)
-            let silence = [Float](repeating: 0, count: Int(sr * 0.06))
-            _ = extractor.processMonoArray(silence)
-
-            // 1. 纯人声（男/女声基频与共振峰 220 / 480 / 1100 Hz，-10 dBFS）：低频鼓组通道必须被强抑制
-            let vocalOnly = makeSineBuffer(
+            // 1. 纯中频人声/旋律（650Hz + 1400Hz）：命中 Mid 频段，Bass 与 Hi 保持低串扰
+            let midExtractor = AudioSpectrumBeatExtractor(sampleRate: sr)
+            let midVocal = makeSineBuffer(
                 sampleRate: sr,
-                durationSec: 0.085,
-                components: [(220.0, 0.22), (480.0, 0.20), (1100.0, 0.14)],
+                durationSec: 0.12,
+                components: [(650.0, 0.20), (1400.0, 0.16)],
                 rampMs: 3.0
             )
-            let vocalBands = extractor.processMonoArray(vocalOnly)
-            XCTAssertGreaterThan(vocalBands.mid, 0.50, "人声样本应在中频能量中清晰可见 (sr=\(sr))")
-            XCTAssertLessThan(vocalBands.bass, 0.05, "纯人声不应触发低频鼓组背景律动 (sr=\(sr))")
+            let midBands = midExtractor.processMonoArray(midVocal)
+            XCTAssertGreaterThan(midBands.mid, 0.50, "中频人声应在 300–3500Hz 清晰呈现 (sr=\(sr))")
+            XCTAssertLessThan(midBands.bass, 0.08, "纯中频段不应显著串入 20–300Hz 低频 (sr=\(sr))")
+            XCTAssertLessThan(midBands.hi, 0.12, "纯中频段不应显著串入高频 (sr=\(sr))")
 
-            // 2. 偏低男声（165Hz + 330Hz，独立起唱 3ms 自然斜坡，消除非真实 1 采样直流阶跃毛刺）同样不应触发低频底鼓
-            let lowMaleExtractor = AudioSpectrumBeatExtractor(sampleRate: sr)
-            let lowMaleVocal = makeSineBuffer(
+            // 2. 低频段（65Hz 底鼓 + 120Hz 贝斯/低音钢琴）：在 20–300Hz 清晰响应
+            let bassExtractor = AudioSpectrumBeatExtractor(sampleRate: sr)
+            let lowBass = makeSineBuffer(
                 sampleRate: sr,
-                durationSec: 0.085,
-                components: [(165.0, 0.24), (330.0, 0.20)],
+                durationSec: 0.12,
+                components: [(65.0, 0.28), (120.0, 0.16)],
                 rampMs: 3.0
             )
-            let lowMaleBands = lowMaleExtractor.processMonoArray(lowMaleVocal)
-            XCTAssertGreaterThan(lowMaleBands.mid, 0.45, "低沉男声应命中人声中频带 (sr=\(sr))")
-            XCTAssertLessThan(lowMaleBands.bass, 0.04, "低沉男声不应误触发底鼓脉冲 (sr=\(sr))")
+            let bassBands = bassExtractor.processMonoArray(lowBass)
+            XCTAssertGreaterThan(bassBands.bass, 0.55, "20–300Hz 低频底鼓与贝斯线应清晰触发 (sr=\(sr))")
+            XCTAssertLessThan(bassBands.hi, 0.05, "低频信号不应串入高频带 (sr=\(sr))")
 
-            // 3. 在持续人声基础上突然叠加 65Hz 底鼓冲击（真实流行/摇滚混音）：必须清晰利落触发低频鼓点
-            let kickWithVocal = makeSineBuffer(
+            // 3. 高频镲片/空气感（6500Hz + 11000Hz）：命中 Hi 频段驱动饱和度呼吸
+            let hiExtractor = AudioSpectrumBeatExtractor(sampleRate: sr)
+            let cymbal = makeSineBuffer(
                 sampleRate: sr,
-                durationSec: 0.055,
-                components: [(65.0, 0.34), (240.0, 0.16), (620.0, 0.14)]
+                durationSec: 0.12,
+                components: [(6500.0, 0.12), (11000.0, 0.10)],
+                rampMs: 3.0
             )
-            let kickBands = extractor.processMonoArray(kickWithVocal)
-            XCTAssertGreaterThan(kickBands.bass, 0.55, "65Hz 底鼓瞬态应在人声混音中清晰触发 (sr=\(sr))")
+            let hiBands = hiExtractor.processMonoArray(cymbal)
+            XCTAssertGreaterThan(hiBands.hi, 0.55, "3500–24000Hz 高频镲片应在 Hi 通道清晰呈现 (sr=\(sr))")
+            XCTAssertLessThan(hiBands.bass, 0.05, "高频信号不应串入低频带 (sr=\(sr))")
 
-            // 4. 底鼓消失回落至纯人声后，低频脉冲迅速回落
-            let afterKickVocal1 = extractor.processMonoArray(vocalOnly)
-            let afterKickVocal2 = extractor.processMonoArray(vocalOnly)
-            XCTAssertLessThan(afterKickVocal2.bass, 0.05, "底鼓消退回纯人声后应立即回落 (sr=\(sr))")
-            XCTAssertLessThanOrEqual(afterKickVocal2.bass, afterKickVocal1.bass + 0.01)
+            // 4. 切回静默后三频段快速归零
+            let silence = [Float](repeating: 0, count: Int(sr * 0.12))
+            let tailBands = bassExtractor.processMonoArray(silence)
+            XCTAssertLessThan(tailBands.bass, 0.08, "静默后 4 帧滑窗应快速衰减回落 (sr=\(sr))")
         }
     }
 
@@ -1385,65 +1385,45 @@ final class AuditRegressionTests: XCTestCase {
     }
 
     func testLowMaleVoiceE2G2A2AndSustainedBassSuppression() {
-        func makeSignal(
-            sampleRate: Double,
-            durationSec: Double,
-            components: [(freq: Double, amp: Float)],
-            rampMs: Double = 6.0,
-            startTimeSec: Double = 0.0
-        ) -> [Float] {
-            let count = max(1, Int(round(sampleRate * durationSec)))
-            let rampSamples = max(0, Int(round(sampleRate * rampMs * 0.001)))
-            var out = [Float](repeating: 0, count: count)
-            for i in 0..<count {
-                let t = startTimeSec + Double(i) / sampleRate
-                var s: Float = 0
-                for c in components {
-                    s += c.amp * Float(sin(2.0 * Double.pi * c.freq * t))
-                }
-                if rampSamples > 0 && i < rampSamples {
-                    s *= Float(i) / Float(rampSamples)
-                }
-                out[i] = s
-            }
-            return out
+        // 验证 MediaCoreUI 同款分频段非对称峰值衰减（Bass /50 快于 Mid /100 快于 Hi /1000）与 Perlin 五次 smootherstep 曲线
+        XCTAssertEqual(AudioBeatAnalyzer.quinticSmootherstep(0.0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(AudioBeatAnalyzer.quinticSmootherstep(0.5), 0.5, accuracy: 1e-6)
+        XCTAssertEqual(AudioBeatAnalyzer.quinticSmootherstep(1.0), 1.0, accuracy: 1e-6)
+        XCTAssertLessThan(AudioBeatAnalyzer.quinticSmootherstep(0.15), 0.03, "极低底噪区应被五次曲线柔和压净")
+
+        let analyzer = AudioBeatAnalyzer()
+        let gen = analyzer.debugActiveGeneration()
+        let perfNow = 800.0
+        // 0.00..0.05s 三频段同时打到 0.90 峰值，0.06..1.20s 回落为 0
+        for step in 0..<120 {
+            let mt = Double(step) * 0.01
+            let v: Float = step <= 5 ? 0.90 : 0.0
+            analyzer.pushTimedLiveFrame(
+                generation: gen,
+                mediaTimeSec: mt,
+                bass: v,
+                mid: v,
+                hi: v,
+                nowSec: perfNow
+            )
         }
 
-        let sr = 48000.0
-
-        // 1. 低音男声清唱 A2 (110Hz) / G2 (98Hz) / E2 (82Hz) 含 2/3 次人声谐波：起唱与持续段均应被强抑制
-        let voiceCases: [(name: String, f0: Double, maxOnset: Float)] = [
-            ("A2 (110Hz)", 110.0, 0.05),
-            ("G2 (98Hz)", 98.0, 0.08),
-            ("E2 (82Hz)", 82.0, 0.16),
-        ]
-        for vc in voiceCases {
-            let ext = AudioSpectrumBeatExtractor(sampleRate: sr)
-            let comps: [(freq: Double, amp: Float)] = [(vc.f0, 0.24), (vc.f0 * 2.0, 0.22), (vc.f0 * 3.0, 0.15)]
-            let onsetBuf = makeSignal(sampleRate: sr, durationSec: 0.10, components: comps, rampMs: 8.0, startTimeSec: 0.0)
-            let onsetBands = ext.processMonoArray(onsetBuf)
-            XCTAssertLessThan(onsetBands.bass, vc.maxOnset, "\(vc.name) 低男声起唱不应误触发强鼓点")
-
-            // 持续唱 300ms 后（相位连续，真实持续发声）应进一步回落至近零
-            let heldBuf = makeSignal(sampleRate: sr, durationSec: 0.30, components: comps, rampMs: 0, startTimeSec: 0.10)
-            _ = ext.processMonoArray(heldBuf)
-            let tailBands = ext.processMonoArray(makeSignal(sampleRate: sr, durationSec: 0.08, components: comps, rampMs: 0, startTimeSec: 0.40))
-            XCTAssertLessThan(tailBands.bass, 0.04, "\(vc.name) 低男声长音维持段应完全静默")
+        // 先驱动至峰值，再推进 30 帧（0.50s @ 60Hz）观察三频段衰减速率层级
+        var latest = AudioBeatAnalyzer.Bands.zero
+        for frame in 0..<36 {
+            let t = Double(frame) * (1.0 / 60.0)
+            latest = analyzer.sampleFrame(
+                dtSec: 1.0 / 60.0,
+                timeSec: t,
+                playbackTimeSec: t,
+                isPlaying: true,
+                nowPerfSec: perfNow + 0.1
+            )
         }
-
-        // 2. 持续纯贝斯长音（82Hz 无鼓独奏持续 450ms，相位连续）：进入稳定段后应自然衰减归零，不常亮
-        let bassSoloExt = AudioSpectrumBeatExtractor(sampleRate: sr)
-        _ = bassSoloExt.processMonoArray(makeSignal(sampleRate: sr, durationSec: 0.40, components: [(82.0, 0.26)], rampMs: 10.0, startTimeSec: 0.0))
-        let sustainedBassTail = bassSoloExt.processMonoArray(makeSignal(sampleRate: sr, durationSec: 0.08, components: [(82.0, 0.26)], rampMs: 0, startTimeSec: 0.40))
-        XCTAssertLessThan(sustainedBassTail.bass, 0.08, "持续贝斯独奏长音应自然回落，不得持续常亮")
-
-        // 3. 真实 60Hz 底鼓叠加在持续人声上：依然必须清晰利落触发
-        let kickExt = AudioSpectrumBeatExtractor(sampleRate: sr)
-        let vocalBed = makeSignal(sampleRate: sr, durationSec: 0.15, components: [(240.0, 0.16), (620.0, 0.14)], rampMs: 4.0, startTimeSec: 0.0)
-        _ = kickExt.processMonoArray(vocalBed)
-        let kickHit = makeSignal(sampleRate: sr, durationSec: 0.06, components: [(60.0, 0.36), (240.0, 0.16), (620.0, 0.14)], rampMs: 0, startTimeSec: 0.15)
-        let kickBands = kickExt.processMonoArray(kickHit)
-        XCTAssertGreaterThan(kickBands.bass, 0.55, "60Hz 真实底鼓瞬态叠加人声时仍须清晰触发")
+        XCTAssertTrue(latest.isLive)
+        XCTAssertLessThan(latest.bass, latest.mid, "Bass (/50) 衰减应快于 Mid (/100)")
+        XCTAssertLessThan(latest.mid, latest.hi, "Mid (/100) 衰减应快于 Hi (/1000)")
+        XCTAssertGreaterThan(latest.hi, 0.85, "Hi (/1000) 应在 0.5s 后仍保持缓慢漂浮余韵")
     }
 
     func testSungLyricsStayLiftedAfterLineEndsAndResetOnSeekBack() throws {
@@ -1914,6 +1894,101 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertTrue(phoneSizes.contains(23.0))
         XCTAssertTrue(phoneSizes.contains(20.0))
         XCTAssertTrue(phoneSizes.contains(14.0))
+    }
+
+    @MainActor
+    func testSystemVolumeControllerBidirectionalSyncAndEchoSuppression() {
+        var clockSec: CFTimeInterval = 100.0
+        var writtenToSystem: [Float] = []
+        let controller = SystemVolumeController(
+            initialVolume: 0.35,
+            initialRouteName: "AirPods Pro",
+            observeSystemSession: false,
+            nowProvider: { clockSec },
+            systemWriter: { writtenToSystem.append($0) }
+        )
+
+        var observedByPlayer: [Float] = []
+        controller.onVolumeChanged = { observedByPlayer.append($0) }
+
+        // 1. 硬件按键调大系统音量：实时同步至滑块显示值
+        controller.handleExternalSystemVolume(0.62)
+        XCTAssertEqual(controller.volume, 0.62, accuracy: 1e-4)
+        XCTAssertEqual(observedByPlayer.last ?? -1, 0.62, accuracy: 1e-4)
+
+        // 2. 用户拖动滑块期间，滞后的系统 KVO 回弹不得覆盖手指位置
+        controller.beginUserDrag()
+        controller.setUserVolume(0.80)
+        XCTAssertEqual(controller.volume, 0.80, accuracy: 1e-4)
+        XCTAssertEqual(writtenToSystem.last ?? -1, 0.80, accuracy: 1e-4)
+
+        controller.handleExternalSystemVolume(0.64)
+        XCTAssertEqual(controller.volume, 0.80, accuracy: 1e-4, "拖动中滞后 KVO 回弹不得抢回旧音量")
+
+        // 3. 松手提交精确终值，且 0.30s 稳定窗内依然过滤滞后回弹，超窗后恢复跟随硬件音量键
+        controller.endUserDrag(finalValue: 1.0)
+        XCTAssertEqual(controller.volume, 1.0, accuracy: 1e-4)
+        XCTAssertEqual(writtenToSystem.last ?? -1, 1.0, accuracy: 1e-4)
+
+        clockSec += 0.12
+        controller.handleExternalSystemVolume(0.82)
+        XCTAssertEqual(controller.volume, 1.0, accuracy: 1e-4, "松手稳定窗内应屏蔽自身写入的旧回弹")
+
+        clockSec += 0.35
+        controller.handleExternalSystemVolume(0.45)
+        XCTAssertEqual(controller.volume, 0.45, accuracy: 1e-4, "超过稳定窗后硬件按键应立即接管更新")
+
+        // 4. 点按喇叭步进按钮与边界钳位
+        let stepped = controller.stepUserVolume(delta: -0.60)
+        XCTAssertEqual(stepped, 0.0, accuracy: 1e-4)
+        XCTAssertEqual(writtenToSystem.last ?? -1, 0.0, accuracy: 1e-4)
+    }
+
+    @MainActor
+    func testHapticsManagerModeFilteringPersistenceAndForegroundGuard() {
+        let suiteName = "glowmusic.haptics.test.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("无法创建隔离 UserDefaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var isForeground = true
+        var emitted: [HapticsManager.Event] = []
+        let haptics = HapticsManager(
+            defaults: defaults,
+            isForegroundProvider: { isForeground },
+            eventSink: { emitted.append($0) }
+        )
+
+        // 1. 默认档位为适中：核心交互触发，播控/Tab 保持克制不震
+        XCTAssertEqual(haptics.mode, .standard)
+        XCTAssertTrue(haptics.trigger(.lyricTap))
+        XCTAssertTrue(haptics.trigger(.sliderBoundary))
+        XCTAssertFalse(haptics.trigger(.transportPrimary))
+        XCTAssertFalse(haptics.trigger(.tabSwitch))
+        XCTAssertEqual(emitted, [.lyricTap, .sliderBoundary])
+
+        // 2. 切至丰富档并持久化：播控与 Tab 也开始触发
+        haptics.mode = .rich
+        XCTAssertTrue(haptics.trigger(.transportPrimary))
+        XCTAssertTrue(haptics.trigger(.tabSwitch))
+        XCTAssertEqual(emitted, [.lyricTap, .sliderBoundary, .transportPrimary, .tabSwitch])
+
+        let restored = HapticsManager(defaults: defaults, isForegroundProvider: { true }, eventSink: { _ in })
+        XCTAssertEqual(restored.mode, .rich, "触感档位应自动持久化")
+
+        // 3. 退后台 / 锁屏状态一律静默，绝不在口袋误震
+        isForeground = false
+        XCTAssertFalse(haptics.trigger(.lyricTap))
+        XCTAssertFalse(haptics.trigger(.transportPrimary))
+
+        // 4. 关闭档全局静音
+        isForeground = true
+        haptics.mode = .off
+        XCTAssertFalse(haptics.trigger(.lyricTap))
+        XCTAssertFalse(haptics.trigger(.favoriteAdded))
+        XCTAssertFalse(haptics.trigger(.actionError))
     }
 
 }

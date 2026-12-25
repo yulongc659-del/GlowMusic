@@ -328,7 +328,9 @@ final class MetalLyricRenderer {
     private var lastFluidSaturation: Double = .nan
     private var lastFluidContrast: Double = .nan
     private var lastFluidBass: Float = 0
-    /// 低频鼓点色块活跃标记（供 StageHost 在封面模式下动态解锁 60fps 丝滑跟拍，人声/平静段落自动回落 30fps）
+    private var lastFluidMid: Float = 0
+    private var lastFluidHi: Float = 0
+    /// 三频段色块律动活跃标记（供 StageHost 在封面模式下动态解锁 60fps 丝滑呼吸，静默/待机段落自动回落 30fps）
     private(set) var isBeatBackdropActive: Bool = false
 
     // 真实专辑封面共享纹理与切歌 crossfade 状态（CPU 写入 .shared 零后台 GPU 提交）
@@ -2823,10 +2825,14 @@ final class MetalLyricRenderer {
         let backdropUniforms = makeFluidUniforms(config: config, beatBands: beatBands)
 
         // =====================================================================
-        // PASS 0: 真实封面 4 层旋转（仅在真实低频鼓点活跃时升至 60Hz，人声齿音/平静/待机保持 30Hz）+ 4 级 Dual-Kawase 重度模糊缓存
+        // PASS 0: 真实封面 4 层旋转（三频段任一活跃时升至 60Hz，静默/待机回落 30Hz）+ 4 级 Dual-Kawase 重度模糊缓存
         // =====================================================================
         let beatMoved = beatBands.isLive
-            && (abs(beatBands.bass - lastFluidBass) > 0.006 || beatBands.bass > 0.015)
+            && (abs(beatBands.bass - lastFluidBass) > 0.005
+                || abs(beatBands.mid - lastFluidMid) > 0.008
+                || abs(beatBands.hi - lastFluidHi) > 0.008
+                || beatBands.bass > 0.015
+                || beatBands.mid > 0.06)
         isBeatBackdropActive = beatMoved
         if fluidTarget == nil || fluidBlurPyr.count < 4 { resizeFluidTarget() }
         if let fTarget = fluidTarget {
@@ -2847,6 +2853,8 @@ final class MetalLyricRenderer {
                 lastFluidSaturation = config.bgSaturation
                 lastFluidContrast = config.bgDepthContrast
                 lastFluidBass = beatBands.bass
+                lastFluidMid = beatBands.mid
+                lastFluidHi = beatBands.hi
             }
         }
 

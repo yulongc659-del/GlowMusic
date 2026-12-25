@@ -19,7 +19,6 @@ struct NowPlayingSheetView: View {
     @State private var showTrackJumpPopover: Bool = false
     @State private var bottomControlsHeight: CGFloat = 290
     @State private var lyricOverlayHeight: CGFloat = 60
-    @State private var currentRouteName: String = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
     @State private var currentSafeTop: CGFloat = 59
     @State private var currentSafeBottom: CGFloat = 34
     @State private var currentStageSize: CGSize = .zero
@@ -113,6 +112,13 @@ struct NowPlayingSheetView: View {
                         let topBarHitHeight = compactArtY + compactArtSide + 8
 
                         ZStack {
+                            // 隐蔽常驻原生 MPVolumeView 桥接器：保持窗口附着且零可见像素，双向驱动真实系统硬件音量并接管实体键反馈
+                            SystemVolumeBridgeView(controller: player.systemVolume)
+                                .frame(width: 1, height: 1)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+
                             // WebGL2 兼容模式兜底封面背景；原生 Metal 模式下封面与歌词完全共用同一层真实封面流体背景（零跳变、省双倍 GPU）
                             if player.stageRendererBackend != .metal {
                                 FluidAlbumBackgroundView(
@@ -225,6 +231,7 @@ struct NowPlayingSheetView: View {
                                         )
                                         .contentShape(Rectangle())
                                         .onTapGesture {
+                                            HapticsManager.shared.toggleSwitch()
                                             withAnimation(.spring(duration: 0.44, bounce: 0.04)) {
                                                 player.showLyrics.toggle()
                                             }
@@ -354,7 +361,7 @@ struct NowPlayingSheetView: View {
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(180))
                         guard player.isPlayerExpanded else { return }
-                        updateAudioRouteName()
+                        player.refreshSystemVolume()
                         syncStageLayoutInsets()
                     }
                 }
@@ -441,7 +448,7 @@ struct NowPlayingSheetView: View {
 
     private var topGrabberBar: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.55)
+            HapticsManager.shared.sheetDismiss()
             dismissWithFluidAnimation()
         } label: {
             Capsule()
@@ -534,6 +541,7 @@ struct NowPlayingSheetView: View {
                     .scaleEffect(artScale * (hasSettledEntrance ? 1.0 : 0.92), anchor: .center)
                     .contentShape(Rectangle())
                     .onTapGesture {
+                        HapticsManager.shared.toggleSwitch()
                         withAnimation(.spring(duration: 0.46, bounce: 0.05)) {
                             player.showLyrics.toggle()
                         }
@@ -566,6 +574,7 @@ struct NowPlayingSheetView: View {
                         hitSize: 40,
                         isSolidPillActive: player.isShuffled
                     ) {
+                        HapticsManager.shared.transportTap(isPrimary: false)
                         player.toggleShuffle()
                     }
                     .accessibilityLabel(player.isShuffled ? "关闭随机播放" : "开启随机播放")
@@ -578,6 +587,7 @@ struct NowPlayingSheetView: View {
                         foreground: .white,
                         hitSize: 50
                     ) {
+                        HapticsManager.shared.transportTap(isPrimary: false)
                         player.previousTrack()
                     }
                     .accessibilityLabel("上一首")
@@ -590,6 +600,7 @@ struct NowPlayingSheetView: View {
                         foreground: .white,
                         hitSize: 60
                     ) {
+                        HapticsManager.shared.transportTap(isPrimary: true)
                         player.togglePlayPause()
                     }
                     .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
@@ -602,6 +613,7 @@ struct NowPlayingSheetView: View {
                         foreground: .white,
                         hitSize: 50
                     ) {
+                        HapticsManager.shared.transportTap(isPrimary: false)
                         player.nextTrack()
                     }
                     .accessibilityLabel("下一首")
@@ -615,6 +627,7 @@ struct NowPlayingSheetView: View {
                         hitSize: 40,
                         isSolidPillActive: player.repeatMode != .off
                     ) {
+                        HapticsManager.shared.transportTap(isPrimary: false)
                         player.cycleRepeatMode()
                     }
                     .accessibilityLabel("切换循环模式")
@@ -627,7 +640,7 @@ struct NowPlayingSheetView: View {
                 // 左下角 AirPlay 音频输出路由行
                 HStack(spacing: 8) {
                     AirPlayCleanButton(hitSize: 34)
-                    Text(currentRouteName)
+                    Text(player.audioRouteName)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.white.opacity(0.68))
                         .lineLimit(1)
@@ -698,6 +711,7 @@ struct NowPlayingSheetView: View {
                     hitSize: 44,
                     isSolidPillActive: player.showLyrics
                 ) {
+                    HapticsManager.shared.toggleSwitch()
                     withAnimation(.spring(duration: 0.46, bounce: 0.05)) {
                         player.showLyrics.toggle()
                     }
@@ -712,6 +726,7 @@ struct NowPlayingSheetView: View {
                     hitSize: 44,
                     badgeImage: player.isShuffled ? "shuffle" : nil
                 ) {
+                    HapticsManager.shared.toggleSwitch()
                     showQueueSheet = true
                 }
                 .hoverEffect(.highlight)
@@ -901,7 +916,7 @@ struct NowPlayingSheetView: View {
         let artistText = player.displayArtist(for: track)
 
         return Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+            HapticsManager.shared.toggleSwitch()
             withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                 showTrackJumpPopover.toggle()
             }
@@ -1056,6 +1071,7 @@ struct NowPlayingSheetView: View {
                     foreground: .white,
                     hitSize: 54
                 ) {
+                    HapticsManager.shared.transportTap(isPrimary: false)
                     player.previousTrack()
                     revealControlsAndResetTimer()
                 }
@@ -1067,6 +1083,7 @@ struct NowPlayingSheetView: View {
                     foreground: .white,
                     hitSize: 64
                 ) {
+                    HapticsManager.shared.transportTap(isPrimary: true)
                     player.togglePlayPause()
                     revealControlsAndResetTimer()
                 }
@@ -1078,6 +1095,7 @@ struct NowPlayingSheetView: View {
                     foreground: .white,
                     hitSize: 54
                 ) {
+                    HapticsManager.shared.transportTap(isPrimary: false)
                     player.nextTrack()
                     revealControlsAndResetTimer()
                 }
@@ -1107,6 +1125,7 @@ struct NowPlayingSheetView: View {
                         hitSize: 44,
                         isSolidPillActive: player.showLyrics
                     ) {
+                        HapticsManager.shared.toggleSwitch()
                         withAnimation(.spring(duration: 0.44, bounce: 0.04)) {
                             player.showLyrics.toggle()
                         }
@@ -1126,13 +1145,14 @@ struct NowPlayingSheetView: View {
                         hitSize: 44,
                         badgeImage: player.isShuffled ? "shuffle" : nil
                     ) {
+                        HapticsManager.shared.toggleSwitch()
                         showQueueSheet = true
                     }
                     .accessibilityLabel("待播队列")
                 }
                 .padding(.horizontal, 18)
 
-                Text(currentRouteName)
+                Text(player.audioRouteName)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.white.opacity(0.56))
                     .lineLimit(1)
@@ -1146,42 +1166,10 @@ struct NowPlayingSheetView: View {
     }
 
     private var volumeControlBar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "speaker.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.60))
-
-            GeometryReader { volGeo in
-                let w = max(1, volGeo.size.width)
-                let ratio = CGFloat(min(1, max(0, player.volume)))
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.white.opacity(0.24))
-                        .frame(height: 5.5)
-                    Capsule()
-                        .fill(Color.white.opacity(0.86))
-                        .frame(width: w * ratio, height: 5.5)
-                }
-                .frame(maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { val in
-                            cancelAutoHideTask()
-                            let r = Float(min(1, max(0, val.location.x / w)))
-                            player.updateVolume(r)
-                        }
-                        .onEnded { _ in
-                            refreshAutoHideState()
-                        }
-                )
-            }
-            .frame(height: 18)
-
-            Image(systemName: "speaker.wave.3.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.60))
-        }
+        NowPlayingVolumeSlider(
+            onInteractionBegan: { cancelAutoHideTask() },
+            onInteractionEnded: { refreshAutoHideState() }
+        )
     }
 
     // MARK: - 自动隐藏 / 全屏底部热区唤出 / 松手速度显隐（1:1 复刻 Apple Music iOS 26.1）
@@ -1363,13 +1351,146 @@ struct NowPlayingSheetView: View {
             bottomTapAreaHeight: Double(controlsCurrentlyHidden ? (bottomControlsHeight + controlsPad) : protectedBottomHeight)
         )
     }
+}
 
-    private func updateAudioRouteName() {
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        if let first = outputs.first, !first.portName.isEmpty {
-            currentRouteName = first.portName
-        } else {
-            currentRouteName = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+/// 实时双向同步系统硬件音量的原生手感滑块：
+/// - 显示值严格对齐 `AVAudioSession.outputVolume`，硬件音量键 / 控制中心 / AirPods 调节时平滑跟随；
+/// - 横向拖动时展开加粗轨道、触达 0% / 100% 端点触发系统同款 `.light` 轻震；
+/// - 轻点左右喇叭图标可按步进微调系统音量。
+private struct NowPlayingVolumeSlider: View {
+    @Environment(PlayerStore.self) private var player
+
+    let onInteractionBegan: () -> Void
+    let onInteractionEnded: () -> Void
+
+    @State private var isDragging: Bool = false
+    @State private var dragVolume: Float = 0.5
+    @State private var hasRejectedCurrentDrag: Bool = false
+    @State private var hasHitBoundaryHaptic: Bool = false
+
+    var body: some View {
+        let shownVolume = isDragging ? dragVolume : player.volume
+        let ratio = CGFloat(min(1, max(0, shownVolume)))
+        let barHeight: CGFloat = isDragging ? 11.0 : 6.0
+
+        HStack(spacing: 10) {
+            Button {
+                let updated = player.stepVolume(delta: -0.08)
+                if updated <= 0.001 {
+                    HapticsManager.shared.sliderBoundary()
+                } else {
+                    HapticsManager.shared.sliderEngage()
+                }
+                onInteractionEnded()
+            } label: {
+                Image(systemName: "speaker.fill")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(isDragging && shownVolume <= 0.01 ? 0.96 : 0.62))
+                    .frame(width: 22, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("减小音量")
+
+            GeometryReader { volGeo in
+                let w = max(1, volGeo.size.width)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(isDragging ? 0.28 : 0.24))
+                        .frame(height: barHeight)
+                    Capsule()
+                        .fill(Color.white.opacity(isDragging ? 0.98 : 0.84))
+                        .frame(width: max(0, w * ratio), height: barHeight)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .animation(isDragging ? nil : .spring(response: 0.22, dampingFraction: 0.86), value: ratio)
+                .gesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                        .onChanged { val in
+                            if hasRejectedCurrentDrag { return }
+                            if !isDragging {
+                                let absX = abs(val.translation.width)
+                                let absY = abs(val.translation.height)
+                                // 明显纵向滑动让位给系统下拉收起播放页，绝不误改音量
+                                if absY > 10 && absY > absX * 1.35 {
+                                    hasRejectedCurrentDrag = true
+                                    return
+                                }
+                                // 横向移动超过 4pt 进入跟手滑块展开态；极短轻点留到 onEnded 一次提交
+                                guard absX >= 4 else { return }
+                                isDragging = true
+                                hasHitBoundaryHaptic = false
+                                onInteractionBegan()
+                                player.beginVolumeDrag()
+                                HapticsManager.shared.sliderEngage()
+                            }
+                            let r = Float(min(1, max(0, val.location.x / w)))
+                            dragVolume = r
+                            if r <= 0.004 || r >= 0.996 {
+                                if !hasHitBoundaryHaptic {
+                                    hasHitBoundaryHaptic = true
+                                    HapticsManager.shared.sliderBoundary()
+                                }
+                            } else if r > 0.025 && r < 0.975 {
+                                hasHitBoundaryHaptic = false
+                            }
+                            player.updateVolume(r)
+                        }
+                        .onEnded { val in
+                            if hasRejectedCurrentDrag {
+                                hasRejectedCurrentDrag = false
+                                return
+                            }
+                            let finalVal = Float(min(1, max(0, val.location.x / w)))
+                            if isDragging {
+                                dragVolume = finalVal
+                                isDragging = false
+                                hasHitBoundaryHaptic = false
+                                player.endVolumeDrag(finalVal)
+                            } else if hypot(val.translation.width, val.translation.height) < 10 {
+                                // 单点音量条直接平滑定位并触发轻震
+                                dragVolume = finalVal
+                                player.beginVolumeDrag()
+                                player.endVolumeDrag(finalVal)
+                                if finalVal <= 0.004 || finalVal >= 0.996 {
+                                    HapticsManager.shared.sliderBoundary()
+                                } else {
+                                    HapticsManager.shared.sliderEngage()
+                                }
+                            }
+                            onInteractionEnded()
+                        }
+                )
+            }
+            .frame(height: 24)
+            .animation(.spring(response: 0.24, dampingFraction: 0.80), value: isDragging)
+
+            Button {
+                let updated = player.stepVolume(delta: 0.08)
+                if updated >= 0.999 {
+                    HapticsManager.shared.sliderBoundary()
+                } else {
+                    HapticsManager.shared.sliderEngage()
+                }
+                onInteractionEnded()
+            } label: {
+                Image(systemName: "speaker.wave.3.fill")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(isDragging && shownVolume >= 0.99 ? 0.96 : 0.62))
+                    .frame(width: 22, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("增大音量")
+        }
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+                player.endVolumeDrag(dragVolume)
+            }
+            hasRejectedCurrentDrag = false
+            hasHitBoundaryHaptic = false
         }
     }
 }
@@ -1441,7 +1562,7 @@ private struct NowPlayingProgressScrubber: View {
                                     hasHitBoundaryHaptic = false
                                     onInteractionBegan()
                                     player.beginProgressScrubbing(initialSeconds: startSec)
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.65)
+                                    HapticsManager.shared.sliderEngage()
                                 }
 
                                 let deltaX = val.translation.width - scrubStartTranslationX
@@ -1454,14 +1575,14 @@ private struct NowPlayingProgressScrubber: View {
                                     scrubStartTranslationX = val.translation.width
                                     if !hasHitBoundaryHaptic {
                                         hasHitBoundaryHaptic = true
-                                        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
+                                        HapticsManager.shared.sliderBoundary()
                                     }
                                 } else if rawTarget >= dur {
                                     scrubStartSec = dur
                                     scrubStartTranslationX = val.translation.width
                                     if !hasHitBoundaryHaptic {
                                         hasHitBoundaryHaptic = true
-                                        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
+                                        HapticsManager.shared.sliderBoundary()
                                     }
                                 } else {
                                     hasHitBoundaryHaptic = false

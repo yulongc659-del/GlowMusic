@@ -171,7 +171,7 @@ final class AudioEngine {
     private(set) var playbackStatus: AudioPlaybackStatus = .idle
     private(set) var currentTimeSec: Double = 0
     private(set) var durationSec: Double = 0
-    private(set) var volume: Float = 0.85
+    private(set) var volume: Float = 1.0
 
     private var player: AVPlayer?
     private var currentAVItem: AVPlayerItem?
@@ -490,7 +490,8 @@ final class AudioEngine {
         let item = AVPlayerItem(asset: asset)
         AudioBeatAnalyzer.shared.attachTap(to: item)
         let avPlayer = AVPlayer(playerItem: item)
-        avPlayer.volume = volume
+        // 保持 AVPlayer 满电平 1.0，交由系统硬件音量统一控制（与 Apple Music / 实体音量键完全对齐，避免双重衰减）
+        avPlayer.volume = 1.0
         avPlayer.automaticallyWaitsToMinimizeStalling = true
         self.player = avPlayer
         self.currentAVItem = item
@@ -781,7 +782,8 @@ final class AudioEngine {
     func setVolume(_ value: Float) {
         let clamped = max(0, min(1, value))
         volume = clamped
-        player?.volume = clamped
+        // 统一走系统音量输出，AVPlayer 始终保持 1.0 单位增益
+        player?.volume = 1.0
     }
 
     // MARK: - System Apple Music Sync (Real iPhone · 全自动切换)

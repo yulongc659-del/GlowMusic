@@ -14,9 +14,11 @@ struct QueueSheetView: View {
                 GlassEffectContainer(spacing: 10) {
                     HStack(spacing: 10) {
                         GlassFilterChip(title: "待播清单 (\(player.queue.count))", isSelected: selectedSection == 0) {
+                            HapticsManager.shared.toggleSwitch()
                             selectedSection = 0
                         }
                         GlassFilterChip(title: "最近播放 (\(library.recent.count))", isSelected: selectedSection == 1) {
+                            HapticsManager.shared.toggleSwitch()
                             selectedSection = 1
                         }
                         Spacer()
@@ -28,6 +30,7 @@ struct QueueSheetView: View {
                             isActive: player.isShuffled,
                             activeTint: .accentColor
                         ) {
+                            HapticsManager.shared.transportTap(isPrimary: false)
                             player.toggleShuffle()
                         }
                         GlassCircleIconButton(
@@ -38,6 +41,7 @@ struct QueueSheetView: View {
                             isActive: player.repeatMode != .off,
                             activeTint: .accentColor
                         ) {
+                            HapticsManager.shared.transportTap(isPrimary: false)
                             player.cycleRepeatMode()
                         }
                     }
@@ -55,6 +59,7 @@ struct QueueSheetView: View {
                         ForEach(Array(list.enumerated()), id: \.offset) { index, track in
                             let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey && (selectedSection != 0 || player.queueIndex == index)
                             Button {
+                                HapticsManager.shared.trackSelected()
                                 player.playTrack(track, inQueue: list, at: index, openFullPlayer: false)
                                 dismiss()
                             } label: {
@@ -84,6 +89,9 @@ struct QueueSheetView: View {
                             }
                             .buttonStyle(.plain)
                         }
+                        .onMove(perform: selectedSection == 0 ? { source, dest in
+                            player.moveQueueItems(fromOffsets: source, toOffset: dest)
+                        } : nil)
                     }
                     .listStyle(.plain)
                 }
