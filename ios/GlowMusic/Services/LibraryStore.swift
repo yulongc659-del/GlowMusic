@@ -91,6 +91,8 @@ private final class LibraryDiskWriter: @unchecked Sendable {
 @Observable
 @MainActor
 final class LibraryStore {
+    // 保留 v1 JSON 的 favorites 字段作资料库列表。星标独立保存，允许只喜欢而不在库中。
+    private var starredKeys: Set<String> = []
     private(set) var favorites: [TrackItem] = [] {
         didSet {
             favoriteKeysDirty = true
@@ -136,30 +138,37 @@ final class LibraryStore {
     }
 
     func isFavorite(_ track: TrackItem) -> Bool {
+        starredKeys.contains(track.resolvedOrigin.strictKey)
+    }
+
+    func containsTrack(_ track: TrackItem) -> Bool {
+        // 即使缓存已就绪也建立 Observation 依赖，让每个可见行响应入库变化。
+        _ = favorites.count
         ensureFavoriteKeysCache()
         if favoriteKeysCache.contains(track.resolvedOrigin.strictKey) { return true }
-        if favoriteKeysCache.contains(track.canonicalKey) { return true }
+        if !track.resolvedOrigin.isStrictRemoteWritable && favoriteKeysCache.contains(track.canonicalKey) { return true }
         if !track.resolvedOrigin.isStrictRemoteWritable {
             return favoriteKeysCache.contains("\(track.title.lowercased())::\(track.artist.lowercased())")
         }
         return false
     }
 
-    /// 供 FavoriteCoordinator 调用的幂等本地收藏落盘入口（严格匹配，不会误删同名不同版本）
+    /// 新点亮的星标同时入库，取消星标不影响资料库。
     @discardableResult
     func setLocalFavorite(_ desired: Bool, track: TrackItem) -> Bool {
+        let key = track.resolvedOrigin.strictKey
+        let changed = desired ? starredKeys.insert(key).inserted : starredKeys.remove(key) != nil
+        if desired && !containsTrack(track), setMembership(true, track: track) { return true }
+        if changed { saveToDisk() }
+        return changed
+    }
+
+    /// 只处理本地曲库，不更改星标或同步队列。
+    @discardableResult
+    func setMembership(_ desired: Bool, track: TrackItem) -> Bool {
         let existingIdx = favorites.firstIndex(where: { strictMatches($0, track) })
         if desired {
-            if let idx = existingIdx {
-                // 补齐缺失字段但保留原始 addedAt
-                var updated = favorites[idx]
-                if updated.artworkUrl.isEmpty && !track.artworkUrl.isEmpty { updated.artworkUrl = track.artworkUrl }
-                if updated.artistId == nil { updated.artistId = track.artistId }
-                if updated.albumId == nil { updated.albumId = track.albumId }
-                if updated.origin == nil { updated.origin = track.resolvedOrigin }
-                favorites[idx] = updated
-                return false
-            }
+            guard existingIdx == nil else { return false }
             var item = track
             item.key = track.canonicalKey
             item.origin = track.resolvedOrigin
@@ -187,6 +196,7 @@ final class LibraryStore {
     }
 
     func removeFavorite(_ track: TrackItem) {
+        starredKeys.remove(track.resolvedOrigin.strictKey)
         favorites.removeAll { strictMatches($0, track) }
         favoriteKeysDirty = true
         saveToDisk()
@@ -233,6 +243,7 @@ final class LibraryStore {
     }
 
     func clearAll() {
+        starredKeys.removeAll()
         favorites = []
         recent = []
         saveToDisk()
@@ -244,7 +255,7 @@ final class LibraryStore {
     }
 
     func exportBackupData() throws -> Data {
-        let bundle = LibraryBackupBundle(favorites: favorites, recent: recent)
+        let bundle = LibraryBackupBundle(favorites: favorites, recent: recent, starredKeys: starredKeys)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(bundle)
@@ -253,26 +264,25 @@ final class LibraryStore {
     func importBackupData(_ data: Data, replace: Bool = false) throws -> (addedFavorites: Int, addedRecent: Int) {
         let bundle = try JSONDecoder().decode(LibraryBackupBundle.self, from: data)
         if replace {
+            starredKeys = bundle.restoredStars
             favorites = bundle.favorites
             recent = bundle.recent
             saveToDisk()
             return (favorites.count, recent.count)
         }
 
-        var addedFav = 0
-        for item in bundle.favorites {
-            if !favorites.contains(where: { matches($0, item) }) {
-                favorites.append(item)
-                addedFav += 1
-            }
+        starredKeys.formUnion(bundle.restoredStars)
+        let oldCounts = (favorites.count, recent.count)
+        var keys = Set(favorites.map { $0.resolvedOrigin.strictKey })
+        for item in bundle.favorites where keys.insert(item.resolvedOrigin.strictKey).inserted {
+            favorites.append(item)
         }
-        var addedRec = 0
-        for item in bundle.recent {
-            if !recent.contains(where: { matches($0, item) }) {
-                recent.append(item)
-                addedRec += 1
-            }
+        var recentKeys = Set(recent.map { $0.resolvedOrigin.strictKey })
+        for item in bundle.recent where recentKeys.insert(item.resolvedOrigin.strictKey).inserted {
+            recent.append(item)
         }
+        let addedFav = favorites.count - oldCounts.0
+        let addedRec = recent.count - oldCounts.1
         favorites.sort { ($0.addedAt ?? 0) > ($1.addedAt ?? 0) }
         recent.sort { ($0.playedAt ?? 0) > ($1.playedAt ?? 0) }
         saveToDisk()
@@ -312,6 +322,7 @@ final class LibraryStore {
         do {
             let data = try Data(contentsOf: fileURL)
             let bundle = try JSONDecoder().decode(LibraryBackupBundle.self, from: data)
+            starredKeys = bundle.restoredStars
             favorites = bundle.favorites
             recent = bundle.recent
             lastPersistenceError = nil
@@ -326,6 +337,7 @@ final class LibraryStore {
             }
             if let backupData = try? Data(contentsOf: backupFileURL),
                let restored = try? JSONDecoder().decode(LibraryBackupBundle.self, from: backupData) {
+                starredKeys = restored.restoredStars
                 favorites = restored.favorites
                 recent = restored.recent
                 lastPersistenceError = "资料库主文件损坏已隔离备份，已自动从最近副本恢复"
@@ -365,7 +377,7 @@ final class LibraryStore {
     private func saveToDisk() {
         writeVersion &+= 1
         let version = writeVersion
-        let snapshot = LibraryBackupBundle(favorites: favorites, recent: recent)
+        let snapshot = LibraryBackupBundle(favorites: favorites, recent: recent, starredKeys: starredKeys)
         let targetURL = fileURL
         let backupURL = backupFileURL
         LibraryDiskWriter.shared.enqueueWrite(

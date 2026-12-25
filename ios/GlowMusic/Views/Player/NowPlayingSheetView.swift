@@ -40,7 +40,7 @@ struct NowPlayingSheetView: View {
     private static let appleControlsSpringB = Animation.interpolatingSpring(mass: 1.0, stiffness: 986.0, damping: 62.0)
 
     private var isSplitLandscape: Bool {
-        currentStageSize.width >= 760 && currentStageSize.width > currentStageSize.height * 0.92
+        PlayerLayout.tabletSplit(currentStageSize) || PlayerLayout.shortLandscape(currentStageSize)
     }
 
     private var isRegularPortrait: Bool {
@@ -75,7 +75,7 @@ struct NowPlayingSheetView: View {
                     GeometryReader { fullGeo in
                         let screenW = max(1, fullGeo.size.width)
                         let screenH = max(1, fullGeo.size.height)
-                        let splitLandscape = screenW >= 760 && screenW > screenH * 0.92
+                        let splitLandscape = PlayerLayout.tabletSplit(fullGeo.size)
                         let regularPortrait = !splitLandscape && screenW >= 620
                         let portraitColW = regularPortrait ? min(560, screenW - 96) : max(120, screenW - 56)
                         let portraitSidePad = regularPortrait ? max(28, (screenW - portraitColW) * 0.5) : 28.0
@@ -131,7 +131,9 @@ struct NowPlayingSheetView: View {
                                 .allowsHitTesting(player.showLyrics)
                                 .animation(.easeInOut(duration: 0.28), value: player.showLyrics)
 
-                            if splitLandscape {
+                            if PlayerLayout.shortLandscape(fullGeo.size) {
+                                shortLandscapeChrome(size: fullGeo.size, safeBottom: safeBottom)
+                            } else if splitLandscape {
                                 // iPad 横屏 / 宽窗口左右分栏播放页（单画布全景色块流光背景 + 左栏常驻封面与完整播控 + 右栏全高 48pt 宽屏歌词）
                                 ipadSplitLandscapeChrome(
                                     screenW: screenW,
@@ -454,6 +456,37 @@ struct NowPlayingSheetView: View {
 
     // MARK: - iPad 横屏 / 宽窗口左右分栏播放页（单画布全景色块流光背景 + 左栏常驻播控 + 右栏全高宽屏歌词）
 
+    private func shortLandscapeChrome(size: CGSize, safeBottom: CGFloat) -> some View {
+        let start = PlayerLayout.lyricStart(size)
+        let width = PlayerLayout.controlsWidth(size.width)
+        let pad = min(62, size.width * 0.07)
+        let art = max(1, min(size.height - 74, size.width - start - pad))
+        return ZStack(alignment: .topLeading) {
+            topGrabberBar
+                .position(x: size.width / 2, y: 16)
+            VStack(spacing: 8) {
+                if let track = player.currentTrack {
+                    HStack(spacing: 4) {
+                        trackTitleArtistMenu(track: track, artistFontSize: 14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        headerAccessoryButtons(track: track)
+                    }
+                }
+                bottomControlsPanel
+            }
+            .frame(width: width)
+            .position(x: pad + width / 2, y: (size.height + 28 - safeBottom) / 2)
+            if !player.showLyrics, let track = player.currentTrack {
+                ArtworkImageView(urlString: track.artworkUrl, preloadedImage: player.currentArtworkImage,
+                                 cornerRadius: 12, bridgeBaseURL: player.bridgeBaseURL, maxPixelSize: 640)
+                    .frame(width: art, height: art)
+                    .position(x: (start + size.width - pad) / 2, y: size.height / 2)
+                    .onTapGesture { player.showLyrics = true }
+            }
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
     @ViewBuilder
     private func ipadSplitLandscapeChrome(
         screenW: CGFloat,
@@ -465,8 +498,8 @@ struct NowPlayingSheetView: View {
         let colW = min(430.0, max(330.0, screenW * 0.365))
         let coverOnlyColW = min(460.0, max(360.0, screenW * 0.40))
         let activeColW = player.showLyrics ? colW : coverOnlyColW
-        let verticalBudget = max(460.0, screenH - safeTop - safeBottom - 68.0)
-        let artSide = min(activeColW, max(230.0, verticalBudget - 266.0))
+        let verticalBudget = screenH - safeTop - safeBottom - 54.0
+        let artSide = min(activeColW, max(1.0, verticalBudget - 300.0))
         let artScale: CGFloat = player.isPlaying ? 1.0 : 0.90
         let leftColCenterX = player.showLyrics ? (leftMargin + colW * 0.5) : (screenW * 0.5)
         let colCenterY = safeTop + 26.0 + (screenH - safeTop - safeBottom - 36.0) * 0.5
@@ -760,6 +793,7 @@ struct NowPlayingSheetView: View {
         let activeSourcePref = player.lyricSourcePref(for: track)
 
         Section {
+            LocalLibraryAction(track: track)
             Button {
                 showManualGlowSheet = true
             } label: {
@@ -832,13 +866,15 @@ struct NowPlayingSheetView: View {
     /// 立刻把目标艺人页加入预取队列并平滑收起播放页，收起瞬间无缝推入艺人页
     private func jumpToArtistAndDismiss(_ track: TrackItem, fromSystemMenu: Bool = false) {
         showTrackJumpPopover = false
-        player.navigateToArtist(from: track)
         if fromSystemMenu {
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(90))
+                guard !Task.isCancelled, player.isPlayerExpanded else { return }
+                player.navigateToArtist(from: track)
                 dismissWithFluidAnimation()
             }
         } else {
+            player.navigateToArtist(from: track)
             dismissWithFluidAnimation()
         }
     }
@@ -846,13 +882,15 @@ struct NowPlayingSheetView: View {
     /// 立刻把目标专辑页加入预取队列并平滑收起播放页，收起瞬间无缝推入专辑页
     private func jumpToAlbumAndDismiss(_ track: TrackItem, fromSystemMenu: Bool = false) {
         showTrackJumpPopover = false
-        player.navigateToAlbum(from: track)
         if fromSystemMenu {
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(90))
+                guard !Task.isCancelled, player.isPlayerExpanded else { return }
+                player.navigateToAlbum(from: track)
                 dismissWithFluidAnimation()
             }
         } else {
+            player.navigateToAlbum(from: track)
             dismissWithFluidAnimation()
         }
     }
@@ -974,7 +1012,7 @@ struct NowPlayingSheetView: View {
                 _ = player.toggleTrackFavorite(track)
                 revealControlsAndResetTimer()
             }
-            .accessibilityLabel(fav ? "取消收藏" : "收藏歌曲")
+            .accessibilityLabel(fav ? "取消喜欢" : "喜欢")
 
             Menu {
                 trackOptionsMenuContent(track: track)
@@ -992,6 +1030,7 @@ struct NowPlayingSheetView: View {
     // MARK: - 底部播控区（严格对齐原版比例与 4 层视差瀑布显隐动画：1.0× / 0.6× / 0.4× / 0.2×）
 
     private var bottomControlsPanel: some View {
+        let compact = PlayerLayout.shortLandscape(currentStageSize)
         let hidden = controlsCurrentlyHidden
         let travelY = controlsCollapseTravelY
         let alphaSpring = hidden ? Self.appleControlsSpringB : Self.appleControlsSpringA
@@ -1010,7 +1049,7 @@ struct NowPlayingSheetView: View {
             .animation(alphaSpring, value: hidden)
 
             // Tier 2 (0.6× ΔY): 上一首 / 播放暂停 / 下一首（原版干净白色大图标，上下留足呼吸间距）
-            HStack(spacing: 52) {
+            HStack(spacing: compact ? 32 : 52) {
                 AppleMusicCleanIconButton(
                     systemImage: "backward.fill",
                     iconFont: .system(size: 29, weight: .semibold),
@@ -1044,7 +1083,7 @@ struct NowPlayingSheetView: View {
                 }
                 .accessibilityLabel("下一首")
             }
-            .padding(.top, 22)
+            .padding(.top, compact ? 4 : 22)
             .offset(y: hidden ? travelY * 0.6 : 0)
             .animation(Self.appleControlsSpringA, value: hidden)
             .opacity(hidden ? 0.0 : 1.0)
@@ -1052,7 +1091,7 @@ struct NowPlayingSheetView: View {
 
             // Tier 3 (0.4× ΔY): 音量条
             volumeControlBar
-                .padding(.top, 30)
+                .padding(.top, compact ? 4 : 30)
                 .offset(y: hidden ? travelY * 0.4 : 0)
                 .animation(Self.appleControlsSpringA, value: hidden)
                 .opacity(hidden ? 0.0 : 1.0)
@@ -1098,7 +1137,7 @@ struct NowPlayingSheetView: View {
                     .foregroundStyle(.white.opacity(0.56))
                     .lineLimit(1)
             }
-            .padding(.top, 16)
+            .padding(.top, compact ? 4 : 16)
             .offset(y: hidden ? travelY * 0.2 : 0)
             .animation(Self.appleControlsSpringA, value: hidden)
             .opacity(hidden ? 0.0 : 1.0)
@@ -1279,12 +1318,10 @@ struct NowPlayingSheetView: View {
 
     private func syncStageLayoutInsets() {
         if isSplitLandscape {
-            let screenW = max(760.0, currentStageSize.width)
-            let leftMargin = min(68.0, max(36.0, screenW * 0.052))
-            let colW = min(430.0, max(330.0, screenW * 0.365))
-            let columnGap = min(64.0, max(36.0, screenW * 0.042))
-            let rightMargin = min(104.0, max(78.0, screenW * 0.075))
-            let leftInset = leftMargin + colW + columnGap
+            let screenW = currentStageSize.width
+            let compact = PlayerLayout.shortLandscape(currentStageSize)
+            let rightMargin = compact ? min(62, screenW * 0.07) : min(104, max(78, screenW * 0.075))
+            let leftInset = PlayerLayout.lyricStart(currentStageSize)
             let topInset = max(36.0, currentSafeTop + 22.0)
             let bottomInset = max(62.0, currentSafeBottom + 48.0)
             player.updateStageInsets(
@@ -1292,7 +1329,7 @@ struct NowPlayingSheetView: View {
                 bottom: bottomInset,
                 left: leftInset,
                 right: rightMargin,
-                widescreen: true
+                widescreen: !compact
             )
             player.stage.updateFullscreenControlsState(
                 isHidden: false,

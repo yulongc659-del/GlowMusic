@@ -1918,7 +1918,7 @@ final class AuditRegressionTests: XCTestCase {
 
 }
 
-private final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {
+final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [String: Data] = [:]
     var failWrites = false

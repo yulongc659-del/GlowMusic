@@ -3,12 +3,13 @@ import UniformTypeIdentifiers
 
 /// 资料库内部二级页面路由
 private enum LibraryHubRoute: Hashable {
+    case local, recent
     case platformLikedHub
     case platformPlaylistsHub
 }
 
 /// 资料库 Tab：
-/// - 顶部保持原版极简列表：喜爱歌曲 / 最近播放 / 平台我喜欢 / 平台歌单（不再在首页冗长展开）
+/// - 顶部保持原版极简列表：本地收藏 / 最近播放 / 平台我喜欢 / 平台歌单（不再在首页冗长展开）
 /// - 点进「平台我喜欢」分开展示 网易云 / QQ 音乐 / 酷狗 三个独立喜欢列表
 /// - 点进「平台歌单」按三平台分组展示各自的自建与收藏歌单
 /// - 下方直接展示清爽的「最近添加」封面网格
@@ -62,9 +63,11 @@ struct LibraryView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     // 原版齐平顶部栏：「资料库」大标题与右上角双按钮胶囊水平居中齐平，零多余顶部空行
                     HStack(alignment: .center) {
-                        Text("资料库")
-                            .font(.system(size: 34, weight: .bold))
-                            .foregroundStyle(.primary)
+                        if !isRegularWidth {
+                            Text("资料库")
+                                .font(.system(size: 34, weight: .bold))
+                                .foregroundStyle(.primary)
+                        }
 
                         Spacer()
 
@@ -117,19 +120,13 @@ struct LibraryView: View {
                         .padding(.horizontal, horizontalPad)
                     }
 
-                    // 顶部极简 4 项入口（对齐原版清爽无框通栏列表：喜爱歌曲 / 最近播放 / 平台收藏 / 平台歌单）
+                    // 顶部极简 4 项入口（对齐原版清爽无框通栏列表：本地收藏 / 最近播放 / 平台收藏 / 平台歌单）
                     VStack(spacing: 0) {
-                        NavigationLink {
-                            LibraryTrackListView(
-                                title: "喜爱歌曲",
-                                tracks: library.favorites,
-                                emptyText: "还没有收藏歌曲，去搜索或在播放页点亮星标即可加入。"
-                            )
-                        } label: {
+                        NavigationLink(value: LibraryHubRoute.local) {
                             libraryQuickRow(
-                                icon: "star.fill",
+                                icon: "rectangle.stack.fill",
                                 iconColor: .accentColor,
-                                title: "喜爱歌曲",
+                                title: "本地收藏",
                                 subtitle: nil,
                                 trailingText: library.favorites.count > 0 ? "\(library.favorites.count)" : nil,
                                 isLoading: false
@@ -139,13 +136,7 @@ struct LibraryView: View {
 
                         Divider().padding(.leading, horizontalPad + 42)
 
-                        NavigationLink {
-                            LibraryTrackListView(
-                                title: "最近播放",
-                                tracks: library.recent,
-                                emptyText: "播放过的歌曲会记录在这里。"
-                            )
-                        } label: {
+                        NavigationLink(value: LibraryHubRoute.recent) {
                             libraryQuickRow(
                                 icon: "clock.arrow.circlepath",
                                 iconColor: .accentColor,
@@ -233,12 +224,9 @@ struct LibraryView: View {
                                                 player.navigateToAlbum(from: track)
                                             }
                                         }
-                                        Button("取消喜欢（同步原平台）", systemImage: "star.slash", role: .destructive) {
-                                            let msg = player.favoriteCoordinator.setFavorite(false, for: track)
-                                            showToast(msg)
-                                        }
-                                        Button("仅从本机移除", systemImage: "trash", role: .destructive) {
-                                            player.removeLocalFavoriteOnly(track)
+                                        LocalLibraryAction(track: track)
+                                        Button(player.isTrackFavorite(track) ? "取消喜欢" : "喜欢", systemImage: "star") {
+                                            _ = player.toggleTrackFavorite(track)
                                         }
                                     }
                                 }
@@ -249,15 +237,21 @@ struct LibraryView: View {
                 }
                 .padding(.bottom, 130)
             }
-            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle(isRegularWidth ? "资料库" : "")
+            .toolbar(isRegularWidth ? .visible : .hidden, for: .navigationBar)
             .navigationDestination(for: LibraryHubRoute.self) { route in
                 switch route {
+                case .local:
+                    LibraryTrackListView(title: "本地收藏", showsRecent: false, emptyText: "点＋或在歌曲菜单中选择「添加到资料库」。")
+                case .recent:
+                    LibraryTrackListView(title: "最近播放", showsRecent: true, emptyText: "播放过的歌曲会记录在这里。")
                 case .platformLikedHub:
                     PlatformLikedHubView(showSettingsSheet: $showSettingsSheet)
                 case .platformPlaylistsHub:
                     PlatformPlaylistsHubView(showSettingsSheet: $showSettingsSheet)
                 }
             }
+            .navigationDestinationForArtistSongs()
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogCardDestinationView(card: card)
             }
@@ -267,12 +261,16 @@ struct LibraryView: View {
             .navigationDestination(for: SyncPlatform.self) { platform in
                 PlatformLikedTracksView(platform: platform)
             }
-            .onChange(of: player.pendingRouteTarget) { _, target in
-                consumePendingRouteIfActive(target)
-            }
             .onAppear {
-                consumePendingRouteIfActive(player.pendingRouteTarget)
-                Task { await player.mirrorStore.refreshAllLoggedIn(force: false) }
+                // 仅当存在已登录但尚未载入快照的平台时才静默拉取，避免从二级页右滑返回时反复重刷
+                let missing = SyncPlatform.allCases.filter { isLoggedIn($0) && player.mirrorStore.snapshot(for: $0) == nil }
+                if !missing.isEmpty {
+                    Task {
+                        for p in missing {
+                            await player.mirrorStore.refresh(platform: p, force: false)
+                        }
+                    }
+                }
             }
             .refreshable {
                 await player.mirrorStore.refreshAllLoggedIn(force: true)
@@ -306,10 +304,16 @@ struct LibraryView: View {
                 }
             }
         }
+        .onChange(of: player.pendingRouteTarget, initial: true) { _, target in
+            consumePendingRouteIfActive(target)
+        }
+        .onChange(of: isSelectedTab) { _, selected in
+            if selected { consumePendingRouteIfActive(player.pendingRouteTarget) }
+        }
     }
 
     private func consumePendingRouteIfActive(_ target: CatalogRouteTarget?) {
-        guard isSelectedTab, let target else { return }
+        guard isSelectedTab, let target, player.pendingRouteTarget == target else { return }
         player.pendingRouteTarget = nil
         navPath.append(target)
     }
@@ -382,7 +386,7 @@ struct LibraryView: View {
             Text("本地收藏还是空的")
                 .font(.headline)
 
-            Text("你可以从上方「平台收藏 / 平台歌单」直接听各平台歌单，或在播放页点星标收藏并同步到原平台。")
+            Text("在平台收藏点 ＋，或在歌曲菜单选择「添加到资料库」。移出资料库会保留星标和平台红心。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -432,29 +436,38 @@ struct PlatformLikedHubView: View {
     @Binding var showSettingsSheet: Bool
 
     var body: some View {
+        let isRefreshing = !player.mirrorStore.loadingPlatforms.isEmpty
         List {
+            Section {
+                Text("平台收藏")
+                    .font(.system(size: 34, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
+                    .listRowBackground(Color.clear)
+            }
+            .listSectionSpacing(6)
+
             Section {
                 ForEach(SyncPlatform.allCases) { platform in
                     platformRow(platform)
                 }
             } footer: {
-                Text("三个平台的喜欢列表相互独立，互不混排；在任意歌曲上点亮或取消星标时，会自动同步回对应的原平台账号。")
+                Text("＋ 只添加到本地资料库。开启对应平台同步后，星标会同步到该平台的喜欢列表。")
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("平台收藏")
-        .navigationBarTitleDisplayMode(.large)
+        .contentMargins(.top, 0, for: .scrollContent)
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     Task { await player.mirrorStore.refreshAllLoggedIn(force: true) }
                 } label: {
-                    if !player.mirrorStore.loadingPlatforms.isEmpty {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
+                    Image(systemName: "arrow.clockwise")
+                        .opacity(isRefreshing ? 0.35 : 1.0)
                 }
+                .disabled(isRefreshing)
                 .accessibilityLabel("刷新三平台收藏列表")
             }
         }
@@ -462,7 +475,10 @@ struct PlatformLikedHubView: View {
             await player.mirrorStore.refreshAllLoggedIn(force: true)
         }
         .task {
-            await player.mirrorStore.refreshAllLoggedIn(force: false)
+            let missing = SyncPlatform.allCases.filter { isLoggedIn($0) && player.mirrorStore.snapshot(for: $0) == nil }
+            for p in missing {
+                await player.mirrorStore.refresh(platform: p, force: false)
+            }
         }
     }
 
@@ -571,6 +587,7 @@ struct PlatformPlaylistsHubView: View {
     }
 
     var body: some View {
+        let isRefreshing = !player.mirrorStore.loadingPlatforms.isEmpty
         Group {
             if !hasAnyLoggedIn {
                 ContentUnavailableView {
@@ -584,6 +601,15 @@ struct PlatformPlaylistsHubView: View {
                 }
             } else {
                 List {
+                    Section {
+                        Text("平台歌单")
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
+                            .listRowBackground(Color.clear)
+                    }
+                    .listSectionSpacing(6)
+
                     ForEach(SyncPlatform.allCases) { platform in
                         if isLoggedIn(platform) {
                             let snap = player.mirrorStore.snapshot(for: platform)
@@ -632,22 +658,21 @@ struct PlatformPlaylistsHubView: View {
                     }
                 }
                 .listStyle(.insetGrouped)
+                .contentMargins(.top, 0, for: .scrollContent)
                 .safeAreaPadding(.bottom, 110)
             }
         }
-        .navigationTitle("平台歌单")
-        .navigationBarTitleDisplayMode(.large)
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     Task { await player.mirrorStore.refreshAllLoggedIn(force: true) }
                 } label: {
-                    if !player.mirrorStore.loadingPlatforms.isEmpty {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
+                    Image(systemName: "arrow.clockwise")
+                        .opacity(isRefreshing ? 0.35 : 1.0)
                 }
+                .disabled(isRefreshing)
                 .accessibilityLabel("刷新平台歌单")
             }
         }
@@ -655,7 +680,10 @@ struct PlatformPlaylistsHubView: View {
             await player.mirrorStore.refreshAllLoggedIn(force: true)
         }
         .task {
-            await player.mirrorStore.refreshAllLoggedIn(force: false)
+            let missing = SyncPlatform.allCases.filter { isLoggedIn($0) && player.mirrorStore.snapshot(for: $0) == nil }
+            for p in missing {
+                await player.mirrorStore.refresh(platform: p, force: false)
+            }
         }
     }
 
@@ -691,6 +719,7 @@ struct PlatformLikedTracksView: View {
     }
 
     var body: some View {
+        let tracks = self.tracks
         Group {
             if isLoading && tracks.isEmpty {
                 ProgressView("正在同步\(platform.displayName)「我喜欢」…")
@@ -706,6 +735,15 @@ struct PlatformLikedTracksView: View {
                 }
             } else {
                 List {
+                    Section {
+                        Text(platform.likedListTitle)
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
+                            .listRowBackground(Color.clear)
+                    }
+                    .listSectionSpacing(6)
+
                     Section {
                         GlassEffectContainer(spacing: 12) {
                             HStack(spacing: 12) {
@@ -735,7 +773,11 @@ struct PlatformLikedTracksView: View {
                         .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     } header: {
                         HStack {
-                            Text("\(tracks.count) 首歌曲 · 与\(platform.displayName)同步")
+                            let sync = player.favoriteCoordinator.isSyncEnabled(for: platform)
+                            Text("\(tracks.count) 首歌曲 · \(sync ? "星标同步已开启" : "星标仅保存在本机")")
+                            if snapshot?.coverage == .capped || snapshot?.coverage == .partial {
+                                Text("仅显示部分曲目").foregroundStyle(.secondary)
+                            }
                             if let err = errorMsg {
                                 Spacer()
                                 Text(err)
@@ -747,13 +789,14 @@ struct PlatformLikedTracksView: View {
 
                     Section {
                         // 使用偏移量索引作为 ForEach ID，完整保留原平台歌单顺序与重复条目
-                        ForEach(Array(tracks.enumerated()), id: \.offset) { _, track in
+                        ForEach(tracks.indices, id: \.self) { index in
+                            let track = tracks[index]
                             let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey
                             let liked = player.isTrackFavorite(track)
 
                             HStack(spacing: 12) {
                                 Button {
-                                    player.playTrack(track, inQueue: tracks, openFullPlayer: true)
+                                    player.playTrack(track, inQueue: tracks, at: index, openFullPlayer: true)
                                 } label: {
                                     HStack(spacing: 12) {
                                         ArtworkImageView(
@@ -778,10 +821,11 @@ struct PlatformLikedTracksView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .contextMenu {
+                                    LocalLibraryAction(track: track)
                                     Button {
                                         _ = player.toggleTrackFavorite(track)
                                     } label: {
-                                        Label(liked ? "取消喜欢" : "喜爱歌曲", systemImage: liked ? "star.slash" : "star.fill")
+                                        Label(liked ? "取消喜欢" : "喜欢", systemImage: liked ? "star.slash" : "star.fill")
                                     }
                                     Button {
                                         player.navigateToArtist(from: track)
@@ -797,6 +841,7 @@ struct PlatformLikedTracksView: View {
                                     }
                                 }
 
+                                LocalLibraryAction(track: track, compact: true)
                                 ListRowCircleIconButton(
                                     systemImage: liked ? "star.fill" : "star",
                                     size: 34,
@@ -807,27 +852,27 @@ struct PlatformLikedTracksView: View {
                                 ) {
                                     _ = player.toggleTrackFavorite(track)
                                 }
+                                .accessibilityLabel(liked ? "取消喜欢" : "喜欢")
                             }
                         }
                     }
                 }
                 .listStyle(.insetGrouped)
+                .contentMargins(.top, 0, for: .scrollContent)
                 .safeAreaPadding(.bottom, 110)
             }
         }
-        .navigationTitle(platform.likedListTitle)
-        .navigationBarTitleDisplayMode(.large)
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     Task { await player.mirrorStore.refresh(platform: platform, force: true) }
                 } label: {
-                    if isLoading {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
+                    Image(systemName: "arrow.clockwise")
+                        .opacity(isLoading ? 0.35 : 1.0)
                 }
+                .disabled(isLoading)
                 .accessibilityLabel("刷新\(platform.displayName)喜欢列表")
             }
         }
@@ -835,25 +880,37 @@ struct PlatformLikedTracksView: View {
             await player.mirrorStore.refresh(platform: platform, force: true)
         }
         .task {
-            await player.mirrorStore.refresh(platform: platform, force: false)
+            if snapshot == nil {
+                await player.mirrorStore.refresh(platform: platform, force: false)
+            }
         }
     }
 }
 
 struct LibraryTrackListView: View {
     let title: String
-    let tracks: [TrackItem]
+    let showsRecent: Bool
     let emptyText: String
 
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
 
     var body: some View {
+        let tracks = showsRecent ? library.recent : library.favorites
         Group {
             if tracks.isEmpty {
                 ContentUnavailableView(title, systemImage: "music.note", description: Text(emptyText))
             } else {
                 List {
+                    Section {
+                        Text(title)
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
+                            .listRowBackground(Color.clear)
+                    }
+                    .listSectionSpacing(6)
+
                     Section {
                         GlassEffectContainer(spacing: 12) {
                             HStack(spacing: 12) {
@@ -884,10 +941,11 @@ struct LibraryTrackListView: View {
                     }
 
                     Section {
-                        ForEach(tracks) { track in
+                        ForEach(tracks.indices, id: \.self) { index in
+                            let track = tracks[index]
                             HStack(spacing: 12) {
                                 Button {
-                                    player.playTrack(track, inQueue: tracks, openFullPlayer: true)
+                                    player.playTrack(track, inQueue: tracks, at: index, openFullPlayer: true)
                                 } label: {
                                     HStack(spacing: 12) {
                                         ArtworkImageView(
@@ -912,6 +970,7 @@ struct LibraryTrackListView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .contextMenu {
+                                    LocalLibraryAction(track: track)
                                     Button {
                                         player.navigateToArtist(from: track)
                                     } label: {
@@ -926,6 +985,9 @@ struct LibraryTrackListView: View {
                                     }
                                 }
 
+                                if showsRecent {
+                                    LocalLibraryAction(track: track, compact: true)
+                                }
                                 let fav = player.isTrackFavorite(track)
                                 ListRowCircleIconButton(
                                     systemImage: fav ? "star.fill" : "star",
@@ -942,11 +1004,498 @@ struct LibraryTrackListView: View {
                     }
                 }
                 .listStyle(.insetGrouped)
+                .contentMargins(.top, 0, for: .scrollContent)
                 .safeAreaPadding(.bottom, 110)
             }
         }
-        .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.large)
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - iPad 侧边栏专属一级视图（最近添加 / 最近播放 / 喜爱歌曲 / 平台歌单分平台页）
+
+/// iPad 侧边栏「资料库 -> 最近添加」：大标题与全站齐平，右侧提供备份导入/导出，下方展示宽屏封面墙
+struct IPadRecentlyAddedView: View {
+    var isSelectedTab: Bool
+    var onOpenSearch: () -> Void
+
+    @Environment(PlayerStore.self) private var player
+    @Environment(LibraryStore.self) private var library
+
+    @State private var navPath = NavigationPath()
+    @State private var showImportPicker = false
+    @State private var showExportSheet = false
+    @State private var exportDocument: LibraryJSONDocument?
+    @State private var toastMessage: String?
+
+    private let columns = [GridItem(.adaptive(minimum: 164, maximum: 220), spacing: 20)]
+
+    var body: some View {
+        NavigationStack(path: $navPath) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    HStack(alignment: .center) {
+                        Text("最近添加")
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.primary)
+
+                        Spacer()
+
+                        HStack(spacing: 18) {
+                            Button {
+                                showImportPicker = true
+                            } label: {
+                                Image(systemName: "square.and.arrow.down")
+                                    .font(.system(size: 17, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("导入收藏备份")
+
+                            Button {
+                                if let data = try? library.exportBackupData() {
+                                    exportDocument = LibraryJSONDocument(data: data)
+                                    showExportSheet = true
+                                }
+                            } label: {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.system(size: 17, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("导出收藏备份")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.top, 4)
+
+                    if let toastMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text(toastMessage)
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .glassEffect(.regular, in: .capsule)
+                        .padding(.horizontal, 28)
+                    }
+
+                    if library.favorites.isEmpty {
+                        VStack(spacing: 14) {
+                            Image(systemName: "music.note.house.fill")
+                                .font(.system(size: 42))
+                                .foregroundStyle(Color.accentColor.opacity(0.85))
+                            Text("最近添加还是空的")
+                                .font(.headline)
+                            Text("在平台收藏点 ＋，或在歌曲菜单选择「添加到资料库」。")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            GlassCapsuleActionButton(
+                                title: "去搜索添加",
+                                systemImage: "magnifyingglass",
+                                tint: .accentColor,
+                                prominent: true
+                            ) {
+                                onOpenSearch()
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 56)
+                    } else {
+                        LazyVGrid(columns: columns, spacing: 22) {
+                            ForEach(library.favorites) { track in
+                                Button {
+                                    player.playTrack(track, inQueue: library.favorites, openFullPlayer: true)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        ArtworkImageView(
+                                            urlString: track.artworkUrl,
+                                            cornerRadius: 12,
+                                            bridgeBaseURL: player.bridgeBaseURL
+                                        )
+                                        .aspectRatio(1, contentMode: .fit)
+                                        Text(track.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(track.artist)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .hoverEffect(.lift)
+                                .contextMenu {
+                                    Button("立即播放", systemImage: "play.fill") {
+                                        player.playTrack(track, inQueue: library.favorites, openFullPlayer: true)
+                                    }
+                                    Button("前往艺人", systemImage: "music.mic") {
+                                        player.navigateToArtist(from: track)
+                                    }
+                                    if !track.album.isEmpty {
+                                        Button("前往专辑", systemImage: "square.stack") {
+                                            player.navigateToAlbum(from: track)
+                                        }
+                                    }
+                                    LocalLibraryAction(track: track)
+                                    Button(player.isTrackFavorite(track) ? "取消喜欢" : "喜欢", systemImage: "star") {
+                                        _ = player.toggleTrackFavorite(track)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                    }
+                }
+                .padding(.bottom, 130)
+            }
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestinationForArtistSongs()
+            .navigationDestination(for: CatalogCard.self) { card in
+                CatalogCardDestinationView(card: card)
+            }
+            .navigationDestination(for: CatalogRouteTarget.self) { target in
+                CatalogRouteDestinationView(target: target)
+            }
+            .fileImporter(isPresented: $showImportPicker, allowedContentTypes: [.json]) { result in
+                switch result {
+                case .success(let url):
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url),
+                       let stats = try? library.importBackupData(data, replace: false) {
+                        showToast("已导入 \(stats.addedFavorites) 首收藏、\(stats.addedRecent) 条最近播放")
+                    } else {
+                        showToast("导入失败：请选择有效的 am-lyric-library-backup JSON 文件")
+                    }
+                case .failure:
+                    break
+                }
+            }
+            .fileExporter(
+                isPresented: $showExportSheet,
+                document: exportDocument,
+                contentType: .json,
+                defaultFilename: "am-lyric-library-backup"
+            ) { result in
+                if case .success = result {
+                    showToast("收藏备份已导出")
+                }
+            }
+        }
+        .onChange(of: player.pendingRouteTarget, initial: true) { _, target in
+            consumePendingRouteIfActive(target)
+        }
+        .onChange(of: isSelectedTab) { _, selected in
+            if selected { consumePendingRouteIfActive(player.pendingRouteTarget) }
+        }
+    }
+
+    private func consumePendingRouteIfActive(_ target: CatalogRouteTarget?) {
+        guard isSelectedTab, let target, player.pendingRouteTarget == target else { return }
+        player.pendingRouteTarget = nil
+        navPath.append(target)
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation { toastMessage = text }
+        Task {
+            try? await Task.sleep(for: .seconds(3))
+            if toastMessage == text { toastMessage = nil }
+        }
+    }
+}
+
+/// iPad 侧边栏「资料库 -> 最近播放 / 喜爱歌曲」独立根页（自带 NavigationStack 与全站齐平 34pt 大标题）
+struct IPadLibraryTrackListRootView: View {
+    let title: String
+    let showsRecent: Bool
+    let emptyText: String
+    var isSelectedTab: Bool
+
+    @Environment(PlayerStore.self) private var player
+    @State private var navPath = NavigationPath()
+
+    var body: some View {
+        NavigationStack(path: $navPath) {
+            LibraryTrackListView(title: title, showsRecent: showsRecent, emptyText: emptyText)
+                .navigationDestinationForArtistSongs()
+                .navigationDestination(for: CatalogCard.self) { card in
+                    CatalogCardDestinationView(card: card)
+                }
+                .navigationDestination(for: CatalogRouteTarget.self) { target in
+                    CatalogRouteDestinationView(target: target)
+                }
+        }
+        .onChange(of: player.pendingRouteTarget, initial: true) { _, target in
+            consumePendingRouteIfActive(target)
+        }
+        .onChange(of: isSelectedTab) { _, selected in
+            if selected { consumePendingRouteIfActive(player.pendingRouteTarget) }
+        }
+    }
+
+    private func consumePendingRouteIfActive(_ target: CatalogRouteTarget?) {
+        guard isSelectedTab, let target, player.pendingRouteTarget == target else { return }
+        player.pendingRouteTarget = nil
+        navPath.append(target)
+    }
+}
+
+/// iPad 侧边栏「平台歌单 -> 网易云 / QQ 音乐 / 酷狗」专属整合页：
+/// 顶部展示与全站齐平的平台大标题，内置「我喜欢」直达卡片与该平台全部自建/收藏歌单宽屏宫格
+struct IPadPlatformPlaylistHubView: View {
+    let platform: SyncPlatform
+    var isSelectedTab: Bool
+
+    @Environment(PlayerStore.self) private var player
+    @State private var navPath = NavigationPath()
+    @State private var showSettingsSheet = false
+
+    private let gridColumns = [GridItem(.adaptive(minimum: 168, maximum: 224), spacing: 20)]
+
+    private var isLoggedIn: Bool {
+        switch platform {
+        case .netease: return player.accounts.netease.loggedIn
+        case .qq: return player.accounts.qq.loggedIn
+        case .kugou: return player.accounts.kugou.loggedIn
+        }
+    }
+
+    private var nickname: String {
+        switch platform {
+        case .netease: return player.accounts.netease.nickname
+        case .qq: return player.accounts.qq.nickname
+        case .kugou: return player.accounts.kugou.nickname
+        }
+    }
+
+    private var accentColor: Color {
+        switch platform {
+        case .netease: return Color(hex: "#E60026")
+        case .qq: return Color(hex: "#12B76A")
+        case .kugou: return Color(hex: "#2589FF")
+        }
+    }
+
+    var body: some View {
+        let snapshot = player.mirrorStore.snapshot(for: platform)
+        let likedTracks = snapshot?.likedTracks ?? []
+        let created = snapshot?.createdPlaylists ?? []
+        let collected = snapshot?.collectedPlaylists ?? []
+        let isLoading = player.mirrorStore.isLoading(platform)
+        let err = player.mirrorStore.errorMessage(for: platform)
+
+        NavigationStack(path: $navPath) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    HStack(alignment: .center) {
+                        Text(platform.shortName)
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.primary)
+
+                        Spacer()
+
+                        if isLoggedIn {
+                            Button {
+                                Task { await player.mirrorStore.refresh(platform: platform, force: true) }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .opacity(isLoading ? 0.35 : 1.0)
+                                    .frame(width: 40, height: 40)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isLoading)
+                            .glassEffect(.regular.interactive(), in: .circle)
+                            .accessibilityLabel("刷新\(platform.displayName)")
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.top, 4)
+
+                    if !isLoggedIn {
+                        VStack(spacing: 14) {
+                            Image(systemName: platform.systemIcon)
+                                .font(.system(size: 44))
+                                .foregroundStyle(accentColor)
+                            Text("尚未登录\(platform.displayName)")
+                                .font(.headline)
+                            Text("扫码或绑定账号后，即可在此直接浏览并播放\(platform.displayName)的「我喜欢」与个人歌单。")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            GlassCapsuleActionButton(
+                                title: "前往登录",
+                                systemImage: "qrcode",
+                                tint: .accentColor,
+                                prominent: true
+                            ) {
+                                showSettingsSheet = true
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 56)
+                        .padding(.horizontal, 28)
+                    } else {
+                        // 1) 「我喜欢」入口卡片（点击进入完整曲目列表，也可直接点播）
+                        HStack(spacing: 16) {
+                            NavigationLink(value: platform) {
+                                HStack(spacing: 16) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .fill(accentColor.gradient)
+                                            .frame(width: 68, height: 68)
+                                        Image(systemName: "heart.fill")
+                                            .font(.title.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(platform.likedListTitle)
+                                            .font(.title3.bold())
+                                            .foregroundStyle(.primary)
+                                        Text(err ?? (nickname.isEmpty ? "\(likedTracks.count) 首歌曲" : "\(nickname) · \(likedTracks.count) 首歌曲"))
+                                            .font(.subheadline)
+                                            .foregroundStyle(err == nil ? Color.secondary : Color.orange)
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer()
+
+                                    Image(systemName: "chevron.right")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if !likedTracks.isEmpty {
+                                GlassCapsuleActionButton(
+                                    title: "播放",
+                                    systemImage: "play.fill",
+                                    tint: .accentColor,
+                                    prominent: true
+                                ) {
+                                    player.playTrack(likedTracks[0], inQueue: likedTracks, openFullPlayer: true)
+                                }
+                            }
+                        }
+                        .padding(16)
+                        .background(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(Color(.secondarySystemGroupedBackground))
+                        )
+                        .padding(.horizontal, 28)
+
+                        // 2) 自建歌单
+                        if !created.isEmpty {
+                            playlistGridSection(title: "自建歌单（\(created.count)）", cards: created)
+                        }
+
+                        // 3) 收藏歌单
+                        if !collected.isEmpty {
+                            playlistGridSection(title: "收藏歌单（\(collected.count)）", cards: collected)
+                        }
+
+                        if created.isEmpty && collected.isEmpty && !isLoading {
+                            Text("暂无自建或收藏歌单")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 28)
+                        }
+                    }
+                }
+                .padding(.bottom, 130)
+            }
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestinationForArtistSongs()
+            .navigationDestination(for: SyncPlatform.self) { targetPlatform in
+                PlatformLikedTracksView(platform: targetPlatform)
+            }
+            .navigationDestination(for: CatalogCard.self) { card in
+                CatalogCardDestinationView(card: card)
+            }
+            .navigationDestination(for: CatalogRouteTarget.self) { target in
+                CatalogRouteDestinationView(target: target)
+            }
+            .refreshable {
+                if isLoggedIn {
+                    await player.mirrorStore.refresh(platform: platform, force: true)
+                }
+            }
+            .task(id: platform) {
+                if isLoggedIn && player.mirrorStore.snapshot(for: platform) == nil {
+                    await player.mirrorStore.refresh(platform: platform, force: false)
+                }
+            }
+            .sheet(isPresented: $showSettingsSheet) {
+                SettingsSheetView()
+            }
+        }
+        .onChange(of: player.pendingRouteTarget, initial: true) { _, target in
+            consumePendingRouteIfActive(target)
+        }
+        .onChange(of: isSelectedTab) { _, selected in
+            if selected { consumePendingRouteIfActive(player.pendingRouteTarget) }
+        }
+    }
+
+    private func playlistGridSection(title: String, cards: [CatalogCard]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title)
+                .font(.title3.bold())
+                .padding(.horizontal, 28)
+
+            LazyVGrid(columns: gridColumns, spacing: 20) {
+                ForEach(cards) { card in
+                    NavigationLink(value: card) {
+                        VStack(alignment: .leading, spacing: 7) {
+                            ArtworkImageView(
+                                urlString: card.artworkUrl,
+                                cornerRadius: 12,
+                                bridgeBaseURL: player.bridgeBaseURL
+                            )
+                            .aspectRatio(1, contentMode: .fit)
+                            Text(card.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(card.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .hoverEffect(.lift)
+                }
+            }
+            .padding(.horizontal, 28)
+        }
+    }
+
+    private func consumePendingRouteIfActive(_ target: CatalogRouteTarget?) {
+        guard isSelectedTab, let target, player.pendingRouteTarget == target else { return }
+        player.pendingRouteTarget = nil
+        navPath.append(target)
     }
 }
 

@@ -143,7 +143,9 @@ final class PlayerStore {
     private(set) var isAppForeground: Bool = true
     private var lastObservedSystemTrackId: String = ""
     private var playbackSessionId: Int = 0
-    private var lastRecoveredSessionId: Int = -1
+    enum RecoveryStep { case original, downgraded, crossPlatform }
+    private var recoveryStep: RecoveryStep = .original
+    private var recovering = false
     private var pendingBackupStreamUrls: [URL] = []
     private var pendingBackupStreamHeaders: [String: String] = [:]
     private var pendingBackupStreamMime: String?
@@ -310,37 +312,59 @@ final class PlayerStore {
         }
     }
 
+    // 每个平台独立隔离凭据变更，旧扫码、旧校验和旧写入不能越过换号边界。
+    @ObservationIgnored private var accountRevision: [SyncPlatform: UInt64] = [:]
+    @ObservationIgnored private var changingAccounts: Set<SyncPlatform> = []
+    @ObservationIgnored private var qrKeys: [SyncPlatform: String] = [:]
+    @ObservationIgnored private var refreshRevision: UInt64 = 0
+
+    private func beginAccountChange(_ platform: SyncPlatform) -> UInt64 {
+        accountRevision[platform, default: 0] &+= 1
+        changingAccounts.insert(platform)
+        qrKeys[platform] = nil
+        favoriteCoordinator.cancelPendingTasks(for: platform)
+        _ = mirrorStore.updateAccount(platform: platform, accountKey: nil)
+        switch platform {
+        case .netease: accounts.netease = .empty
+        case .qq: accounts.qq = .empty
+        case .kugou: accounts.kugou = .empty
+        }
+        return accountRevision[platform, default: 0]
+    }
+
+    private func finishAccountChange(_ platform: SyncPlatform, revision: UInt64) {
+        guard accountRevision[platform] == revision else { return }
+        changingAccounts.remove(platform)
+        accountRevision[platform, default: 0] &+= 1
+    }
+
     func refreshBridgeHealthAndSettings() async {
-        // 先并发校验手机本地已保存的原生网易云 / QQ / 酷狗概念版账号，确保离线 4G 也能立即可见登录态
-        async let nativeNeTask = NativeNeteaseService.shared.verifyAccount()
-        async let nativeQqTask = NativeQqService.shared.verifyAccount()
-        async let nativeKgTask = NativeKugouService.shared.verifyAccount()
+        refreshRevision &+= 1
+        let request = refreshRevision
+        let revisions = accountRevision
+        async let nativeNe = NativeNeteaseService.shared.verifyAccount()
+        async let nativeQq = NativeQqService.shared.verifyAccount()
+        async let nativeKg = NativeKugouService.shared.verifyAccount()
         async let healthTask = api.checkHealth()
-
-        let health = await healthTask
-        bridgeOnline = (health?.ok == true)
-
-        let nativeNe = await nativeNeTask
-        let nativeQq = await nativeQqTask
-        let nativeKg = await nativeKgTask
-
-        if bridgeOnline, let status = try? await api.fetchAccountStatus() {
-            if let s = status.settings {
-                bridgeSettings = s
-                saveLocalLyricPreferences()
-            }
-            if let a = status.accounts {
-                accounts = AccountsState(
-                    netease: nativeNe.loggedIn ? nativeNe : a.netease,
-                    qq: nativeQq.loggedIn ? nativeQq : a.qq,
-                    kugou: nativeKg
-                )
-                syncAccountScopesAndRefreshMirrors(triggerRefresh: true)
-                return
+        let (ne, qq, kg) = await (nativeNe, nativeQq, nativeKg)
+        guard request == refreshRevision, !Task.isCancelled else { return }
+        // 桥接端的登录凭据不能用于本机直连收藏。桥接离线也不阻塞本机镜像恢复。
+        for platform in SyncPlatform.allCases where revisions[platform] == accountRevision[platform] && !changingAccounts.contains(platform) {
+            switch platform {
+            case .netease: accounts.netease = ne
+            case .qq: accounts.qq = qq
+            case .kugou: accounts.kugou = kg
             }
         }
-        accounts = AccountsState(netease: nativeNe, qq: nativeQq, kugou: nativeKg)
         syncAccountScopesAndRefreshMirrors(triggerRefresh: true)
+        let health = await healthTask
+        guard request == refreshRevision else { return }
+        bridgeOnline = health?.ok == true
+        if bridgeOnline, let status = try? await api.fetchAccountStatus(),
+           request == refreshRevision, let settings = status.settings {
+            bridgeSettings = settings
+            saveLocalLyricPreferences()
+        }
     }
 
     // MARK: - Account Scopes, Mirror Refresh & Unified Favorite Sync
@@ -370,7 +394,19 @@ final class PlayerStore {
         }
     }
 
-    /// 统一判断单曲是否已收藏（含本地收藏与已登录原平台红心镜像）
+    func isTrackInLocalLibrary(_ track: TrackItem) -> Bool {
+        library.containsTrack(track)
+    }
+
+    @discardableResult
+    func toggleLocalLibrary(_ track: TrackItem) -> Bool {
+        let adding = !library.containsTrack(track)
+        library.setMembership(adding, track: track)
+        showTransientBanner(adding ? "已添加到本地资料库" : "已从本地资料库移除")
+        return adding
+    }
+
+    /// 喜欢状态与本地资料库成员身份分开。
     func isTrackFavorite(_ track: TrackItem) -> Bool {
         favoriteCoordinator.isTrackLiked(track)
     }
@@ -383,11 +419,6 @@ final class PlayerStore {
             showTransientBanner(msg)
         }
         return msg
-    }
-
-    /// 仅从本地收藏移除（用于清空本地等管理操作，绝不触发远端取消）
-    func removeLocalFavoriteOnly(_ track: TrackItem) {
-        library.removeFavorite(track)
     }
 
     // MARK: - Artist & Album Navigation / Profile Caching (Validated Keys + In-Flight Dedup + TTL/LRU)
@@ -941,127 +972,158 @@ final class PlayerStore {
     }
 
     func startNeteaseQR() async throws -> QRStartResponse {
-        try await NativeNeteaseService.shared.startQRLogin()
+        let revision = accountRevision[.netease]
+        qrKeys[.netease] = nil
+        let start = try await NativeNeteaseService.shared.startQRLogin()
+        guard !Task.isCancelled, revision == accountRevision[.netease] else { throw CancellationError() }
+        qrKeys[.netease] = start.unikey
+        return start
     }
 
     func pollNeteaseQR(key: String) async throws -> QRPollResponse {
-        let res = try await NativeNeteaseService.shared.pollQRLogin(key: key)
-        if res.loggedIn == true {
-            // F12: 仅当用户显式开启跨设备凭据同步时才上传至桌面桥接
-            if syncCredentialsToBridge && bridgeOnline {
-                let cookie = await NativeNeteaseService.shared.savedCookie()
-                if !cookie.isEmpty {
-                    _ = try? await api.saveNeteaseCookie(cookie)
-                }
-            }
-            await refreshBridgeHealthAndSettings()
+        guard qrKeys[.netease] == key else { throw CancellationError() }
+        let (result, credential) = try await NativeNeteaseService.shared.pollQRLogin(key: key)
+        guard !Task.isCancelled, qrKeys[.netease] == key else { throw CancellationError() }
+        if let credential {
+            _ = await saveNeteaseCookie(credential)
         }
-        return res
+        return result
     }
 
     func saveNeteaseCookie(_ cookie: String) async -> NetEaseAccountInfo {
+        let revision = beginAccountChange(.netease)
+        defer { finishAccountChange(.netease, revision: revision) }
         let norm = await NativeNeteaseService.shared.saveCookie(cookie)
+        guard accountRevision[.netease] == revision else { return .empty }
         if syncCredentialsToBridge && bridgeOnline && !norm.isEmpty {
             _ = try? await api.saveNeteaseCookie(norm)
         }
         let info = await NativeNeteaseService.shared.verifyAccount(rawCookie: norm)
+        guard accountRevision[.netease] == revision else { return .empty }
         accounts.netease = info
         syncAccountScopesAndRefreshMirrors(triggerRefresh: info.loggedIn)
         return info
     }
 
     func logoutNetease() async {
-        favoriteCoordinator.cancelPendingTasks(for: .netease)
+        let revision = beginAccountChange(.netease)
+        defer { finishAccountChange(.netease, revision: revision) }
         await NativeNeteaseService.shared.clearCookie()
+        guard accountRevision[.netease] == revision else { return }
         if syncCredentialsToBridge && bridgeOnline {
             try? await api.logoutNetease()
         }
-        accounts.netease = .empty
-        syncAccountScopesAndRefreshMirrors(triggerRefresh: false)
     }
 
     func startQqQR(mode: String) async throws -> QRStartResponse {
-        try await NativeQqService.shared.startQRLogin(mode: mode)
+        let revision = accountRevision[.qq]
+        qrKeys[.qq] = nil
+        let start = try await NativeQqService.shared.startQRLogin(mode: mode)
+        guard !Task.isCancelled, revision == accountRevision[.qq] else { throw CancellationError() }
+        qrKeys[.qq] = start.key
+        return start
     }
 
     func pollQqQR(key: String) async throws -> QRPollResponse {
-        let res = try await NativeQqService.shared.pollQRLogin(key: key)
-        if res.loggedIn == true {
-            if syncCredentialsToBridge && bridgeOnline {
-                let cookie = await NativeQqService.shared.savedCookie()
-                if !cookie.isEmpty {
-                    _ = try? await api.saveQqCookie(cookie)
-                }
-            }
-            await refreshBridgeHealthAndSettings()
+        guard qrKeys[.qq] == key else { throw CancellationError() }
+        let (result, credential) = try await NativeQqService.shared.pollQRLogin(key: key)
+        guard !Task.isCancelled, qrKeys[.qq] == key else { throw CancellationError() }
+        if let credential {
+            _ = await saveQqCookie(credential)
         }
-        return res
+        return result
     }
 
     func saveQqCookie(_ cookie: String) async -> QQAccountInfo {
+        let revision = beginAccountChange(.qq)
+        defer { finishAccountChange(.qq, revision: revision) }
         let saved = await NativeQqService.shared.saveCookie(cookie)
+        guard accountRevision[.qq] == revision else { return .empty }
         if syncCredentialsToBridge && bridgeOnline && !saved.isEmpty {
             _ = try? await api.saveQqCookie(saved)
         }
         let info = await NativeQqService.shared.verifyAccount(rawCookie: saved)
+        guard accountRevision[.qq] == revision else { return .empty }
         accounts.qq = info
         syncAccountScopesAndRefreshMirrors(triggerRefresh: info.loggedIn)
         return info
     }
 
     func logoutQq() async {
-        favoriteCoordinator.cancelPendingTasks(for: .qq)
+        let revision = beginAccountChange(.qq)
+        defer { finishAccountChange(.qq, revision: revision) }
         await NativeQqService.shared.clearCookie()
+        guard accountRevision[.qq] == revision else { return }
         if syncCredentialsToBridge && bridgeOnline {
             try? await api.logoutQq()
         }
-        accounts.qq = .empty
-        syncAccountScopesAndRefreshMirrors(triggerRefresh: false)
     }
 
     func startKugouQR() async throws -> QRStartResponse {
-        try await NativeKugouService.shared.startQRLogin()
+        let revision = accountRevision[.kugou]
+        qrKeys[.kugou] = nil
+        let start = try await NativeKugouService.shared.startQRLogin()
+        guard !Task.isCancelled, revision == accountRevision[.kugou] else { throw CancellationError() }
+        qrKeys[.kugou] = start.key
+        return start
     }
 
     func pollKugouQR(key: String) async throws -> QRPollResponse {
-        let res = try await NativeKugouService.shared.pollQRLogin(key: key)
-        if res.loggedIn == true {
-            accounts.kugou = await NativeKugouService.shared.verifyAccount()
-            syncAccountScopesAndRefreshMirrors(triggerRefresh: accounts.kugou.loggedIn)
+        guard qrKeys[.kugou] == key else { throw CancellationError() }
+        let (result, credential) = try await NativeKugouService.shared.pollQRLogin(key: key)
+        guard !Task.isCancelled, qrKeys[.kugou] == key else { throw CancellationError() }
+        if let credential {
+            let revision = beginAccountChange(.kugou)
+            defer { finishAccountChange(.kugou, revision: revision) }
+            await NativeKugouService.shared.persistSession(credential)
+            let info = await NativeKugouService.shared.verifyAccount()
+            guard accountRevision[.kugou] == revision else { throw CancellationError() }
+            accounts.kugou = info
+            syncAccountScopesAndRefreshMirrors(triggerRefresh: info.loggedIn)
         }
-        return res
+        return result
     }
 
     func saveKugouCredentials(_ raw: String) async -> KugouAccountInfo {
+        let revision = beginAccountChange(.kugou)
+        defer { finishAccountChange(.kugou, revision: revision) }
         guard await NativeKugouService.shared.saveManualCredentials(raw) != nil else {
             let empty = KugouAccountInfo(
                 loggedIn: false, userid: "", nickname: "", avatarUrl: "",
                 isVip: false, vipLabel: "",
                 message: "未识别到 token 与 userid，请使用上方「酷狗概念版」扫码或粘贴 token=...; userid=..."
             )
+            guard accountRevision[.kugou] == revision else { return .empty }
             accounts.kugou = empty
             syncAccountScopesAndRefreshMirrors(triggerRefresh: false)
             return empty
         }
         let info = await NativeKugouService.shared.verifyAccount()
+        guard accountRevision[.kugou] == revision else { return .empty }
         accounts.kugou = info
         syncAccountScopesAndRefreshMirrors(triggerRefresh: info.loggedIn)
         return info
     }
 
     func logoutKugou() async {
-        favoriteCoordinator.cancelPendingTasks(for: .kugou)
+        let revision = beginAccountChange(.kugou)
+        defer { finishAccountChange(.kugou, revision: revision) }
         await NativeKugouService.shared.clearSession()
-        accounts.kugou = .empty
-        syncAccountScopesAndRefreshMirrors(triggerRefresh: false)
     }
 
     // MARK: - Track Playback Entrypoints
 
-    func playTrack(_ track: TrackItem, inQueue list: [TrackItem]? = nil, openFullPlayer: Bool = false) {
+    func appendToQueue(_ tracks: [TrackItem]) {
+        queue.append(contentsOf: tracks)
+        isPlayingAppQueue = queue.count > 1
+    }
+
+    func playTrack(_ track: TrackItem, inQueue list: [TrackItem]? = nil, at index: Int? = nil, openFullPlayer: Bool = false) {
         activePlayResolutionTask?.cancel()
         activePlayResolutionTask = nil
         playbackSessionId &+= 1
+        recoveryStep = .original
+        recovering = false
         pendingBackupStreamUrls = []
         pendingBackupStreamHeaders = [:]
         pendingBackupStreamMime = nil
@@ -1072,7 +1134,11 @@ final class PlayerStore {
 
         if let list, !list.isEmpty {
             self.queue = list
-            self.queueIndex = list.firstIndex(where: { $0.canonicalKey == track.canonicalKey }) ?? 0
+            if let index, list.indices.contains(index), list[index].canonicalKey == track.canonicalKey {
+                queueIndex = index
+            } else {
+                queueIndex = list.firstIndex(where: { $0.canonicalKey == track.canonicalKey }) ?? 0
+            }
         } else if !queue.contains(where: { $0.canonicalKey == track.canonicalKey }) {
             self.queue.insert(track, at: 0)
             self.queueIndex = 0
@@ -1254,6 +1320,7 @@ final class PlayerStore {
                 allowFallback: true
             ) {
                 guard !Task.isCancelled, sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+                if direct.fallbackUsed { recoveryStep = .crossPlatform }
                 qualityBadge = direct.qualityLabel
                 pendingBackupStreamUrls = direct.backupUrls
                 pendingBackupStreamHeaders = direct.headers
@@ -1491,6 +1558,7 @@ final class PlayerStore {
                 self.stage.updateArtwork(nil)
             }
             self.currentCoverDataUrl = result.dataUrl
+            self.provideWebArtworkIfNeeded()
             // Metal 后端已通过 currentArtworkImage / albumPalette 的 didSet 直接增量更新封面纹理与色盘，无需整曲重排；
             // 仅 WebGL2 兼容后端补发 coverDataUrl（且 WebGL2 侧会跳过歌词重排与滚动复位）(F18)
             if self.stage.backend != .metal, let current = self.currentTrack {
@@ -1518,7 +1586,7 @@ final class PlayerStore {
         }
         if isCurrentTrackPendingLoad {
             let activeQueue = queue.isEmpty ? library.recent : queue
-            playTrack(track, inQueue: activeQueue, openFullPlayer: false)
+            playTrack(track, inQueue: activeQueue, at: queueIndex, openFullPlayer: false)
             return
         }
         if isPlaying {
@@ -1535,7 +1603,7 @@ final class PlayerStore {
         if isCurrentTrackPendingLoad, let track = currentTrack {
             let activeQueue = queue.isEmpty ? library.recent : queue
             if autoPlayIfPaused {
-                playTrack(track, inQueue: activeQueue, openFullPlayer: false)
+                playTrack(track, inQueue: activeQueue, at: queueIndex, openFullPlayer: false)
             }
             return
         }
@@ -1637,7 +1705,7 @@ final class PlayerStore {
         } else {
             queueIndex = (queueIndex + 1) % queue.count
         }
-        playTrack(queue[queueIndex], inQueue: queue, openFullPlayer: false)
+        playTrack(queue[queueIndex], inQueue: queue, at: queueIndex, openFullPlayer: false)
     }
 
     func previousTrack() {
@@ -1651,7 +1719,7 @@ final class PlayerStore {
         }
         guard !queue.isEmpty else { return }
         queueIndex = (queueIndex - 1 + queue.count) % queue.count
-        playTrack(queue[queueIndex], inQueue: queue, openFullPlayer: false)
+        playTrack(queue[queueIndex], inQueue: queue, at: queueIndex, openFullPlayer: false)
     }
 
     func updateVolume(_ val: Float) {
@@ -1762,10 +1830,28 @@ final class PlayerStore {
         defaults.set(mode.rawValue, forKey: lyricEngineModeKey)
     }
 
+    private func provideWebArtworkIfNeeded() {
+        if stage.backend != .metal, currentCoverDataUrl == nil, let image = currentArtworkImage, let track = currentTrack {
+            // Metal 路径不编码封面。首次切到 WebGL 时后台补齐，切歌后丢弃迟到的结果。
+            let session = playbackSessionId
+            Task { [weak self] in
+                let url = await Task.detached(priority: .utility) {
+                    image.jpegData(compressionQuality: 0.8).map { "data:image/jpeg;base64," + $0.base64EncodedString() }
+                }.value
+                guard let self, let url, self.playbackSessionId == session, self.currentArtworkImage === image,
+                      self.stage.backend != .metal else { return }
+                self.currentCoverDataUrl = url
+                self.pushTrackToStage(track: track, format: self.currentLyricFormat, content: self.currentLyricContent,
+                                      translation: self.currentTranslationLrc, coverDataUrl: url)
+            }
+        }
+    }
+
     func setStageRendererBackend(_ backend: StageRendererBackend) {
         stageRendererBackend = backend
         defaults.set(backend.rawValue, forKey: stageRendererBackendKey)
         stage.setBackend(backend)
+        provideWebArtworkIfNeeded()
         stage.setLyricsLayerVisible(showLyrics)
         if let img = currentArtworkImage {
             stage.updateArtwork(img, immediate: true)
@@ -1785,6 +1871,25 @@ final class PlayerStore {
         refreshIdleTimerState()
     }
 
+    @ObservationIgnored private var mirrorBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+    private func finishMirrorFlush() {
+        guard mirrorBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(mirrorBackgroundTask)
+        mirrorBackgroundTask = .invalid
+    }
+
+    private func flushMirrorsInBackground() {
+        guard mirrorBackgroundTask == .invalid else { return }
+        mirrorBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Save library mirrors") { [weak self] in
+            self?.finishMirrorFlush()
+        }
+        Task { @MainActor in
+            await mirrorStore.flushPersistence()
+            finishMirrorFlush()
+        }
+    }
+
     func setAppForeground(_ foreground: Bool) {
         isAppForeground = foreground
         refreshIdleTimerState()
@@ -1794,9 +1899,7 @@ final class PlayerStore {
         } else {
             refreshSystemPollingProfile()
             // 退后台前触发收藏镜像后台队列落盘，避免刚确认的收藏尚未写盘就被系统挂起
-            Task { @MainActor in
-                await mirrorStore.flushPersistence()
-            }
+            flushMirrorsInBackground()
         }
     }
 
@@ -2209,6 +2312,7 @@ final class PlayerStore {
 
         audio.onPlaybackFailed = { [weak self] reason in
             guard let self else { return }
+            guard !self.recovering else { return }
             let failedSession = self.playbackSessionId
             // 1. 优先尝试同音质备用 CDN 节点（如酷狗 backupUrl），无损直切零降质
             if !self.pendingBackupStreamUrls.isEmpty,
@@ -2230,52 +2334,40 @@ final class PlayerStore {
             // 2. 若当前为酷狗直连流全部同档 CDN 均失败，自动降级 320k/128k 或跨源重连一次
             if let track = self.currentTrack,
                track.backend == "kugou",
-               self.lastRecoveredSessionId != failedSession {
-                self.lastRecoveredSessionId = failedSession
-                self.showTransientBanner("酷狗音频节点异常，正在自动切换备用线路...")
-                Task { @MainActor [weak self] in
-                    guard let self,
-                          self.playbackSessionId == failedSession,
-                          self.currentTrack?.canonicalKey == track.canonicalKey else { return }
-                    let downgradeQuality: KugouQuality = (self.kugouQuality == .flac) ? .mp3_320 : .mp3_128
-                    let fallbackStream = await NativeKugouService.shared.resolveStream(track: track, quality: downgradeQuality)
-                    guard self.playbackSessionId == failedSession,
-                          self.currentTrack?.canonicalKey == track.canonicalKey else { return }
-                    if let s = fallbackStream, !s.isTrial {
-                        self.qualityBadge = s.qualityLabel
-                        self.playbackErrorText = nil
-                        self.pendingBackupStreamUrls = s.backupUrls
-                        self.pendingBackupStreamHeaders = s.headers
-                        self.pendingBackupStreamMime = NativeMusicHub.mimeType(for: s.ext)
-                        self.audio.loadStream(
-                            url: s.url,
-                            fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
-                            autoPlay: true,
-                            httpHeaders: s.headers,
-                            overrideMIMEType: NativeMusicHub.mimeType(for: s.ext)
-                        )
-                        return
+               self.recoveryStep != .crossPlatform {
+                self.recovering = true
+                self.showTransientBanner("酷狗音频节点异常，正在自动切换备用线路…")
+                self.activePlayResolutionTask = Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled, self.playbackSessionId == failedSession else { return }
+                    defer {
+                        if self.playbackSessionId == failedSession { self.recovering = false }
                     }
-                    // 酷狗 128k 亦不可用时，跨源尝试 QQ / 网易云完整音源
-                    let cross = await NativeMusicHub.shared.resolveTrackStream(
-                        track: TrackItem(
-                            id: "itunes:\(track.rawId)",
-                            rawId: track.rawId,
-                            backend: "itunes",
-                            title: track.title,
-                            artist: track.artist,
-                            album: track.album,
-                            durationSec: track.durationSec,
-                            artworkUrl: track.artworkUrl
-                        ),
-                        neteaseQuality: self.bridgeSettings.neteaseQuality,
-                        qqQuality: self.bridgeSettings.qqQuality,
-                        kugouQuality: .mp3_128,
-                        allowFallback: true
-                    )
-                    guard self.playbackSessionId == failedSession,
+                    let tryDowngrade = self.recoveryStep == .original && self.kugouQuality != .mp3_128
+                    var stream: NativeMusicHub.ResolvedDirectPlayback?
+                    if tryDowngrade {
+                        self.recoveryStep = .downgraded
+                        stream = await self.musicHub.resolveTrackStream(
+                            track: track, neteaseQuality: self.bridgeSettings.neteaseQuality,
+                            qqQuality: self.bridgeSettings.qqQuality,
+                            kugouQuality: self.kugouQuality == .flac ? .mp3_320 : .mp3_128,
+                            allowFallback: false
+                        )
+                    }
+                    guard !Task.isCancelled, self.playbackSessionId == failedSession else { return }
+                    if stream?.isTrial != false {
+                        self.recoveryStep = .crossPlatform
+                        stream = await self.musicHub.resolveTrackStream(
+                            track: track, neteaseQuality: self.bridgeSettings.neteaseQuality,
+                            qqQuality: self.bridgeSettings.qqQuality, skipOriginal: true
+                        )
+                    }
+                    guard !Task.isCancelled, self.playbackSessionId == failedSession,
                           self.currentTrack?.canonicalKey == track.canonicalKey else { return }
-                    if let cross {
+                    if let cross = stream, !cross.isTrial {
+                        self.pendingBackupStreamUrls = cross.backupUrls
+                        self.pendingBackupStreamHeaders = cross.headers
+                        self.pendingBackupStreamMime = cross.mimeType
+                        self.recovering = false
                         self.qualityBadge = cross.qualityLabel
                         self.playbackErrorText = nil
                         if let r = cross.fallbackReason, !r.isEmpty {

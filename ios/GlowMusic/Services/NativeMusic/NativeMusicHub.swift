@@ -466,13 +466,14 @@ actor NativeMusicHub {
         neteaseQuality: NetEaseQuality,
         qqQuality: QQQuality,
         kugouQuality: KugouQuality = .flac,
-        allowFallback: Bool = true
+        allowFallback: Bool = true,
+        skipOriginal: Bool = false
     ) async -> ResolvedDirectPlayback? {
         if Task.isCancelled { return nil }
 
         // 1. 优先尝试原平台直连（暂存首次试听流，跨源救场失败直接复用，不再重复请求原平台）
         if track.backend == "netease" {
-            let direct = await netease.resolveStream(rawSongId: track.rawId, quality: neteaseQuality)
+            let direct = skipOriginal ? nil : await netease.resolveStream(rawSongId: track.rawId, quality: neteaseQuality)
             if let direct, !direct.isTrial {
                 return wrap(direct, fallbackUsed: false, reason: nil)
             }
@@ -492,7 +493,7 @@ actor NativeMusicHub {
         }
 
         if track.backend == "qq" {
-            if let direct = await qq.resolveStream(rawSongMid: track.rawId, mediaMidOpt: track.mediaMid, quality: qqQuality) {
+            if let direct = skipOriginal ? nil : await qq.resolveStream(rawSongMid: track.rawId, mediaMidOpt: track.mediaMid, quality: qqQuality) {
                 return wrap(direct, fallbackUsed: false, reason: nil)
             }
             if Task.isCancelled { return nil }
@@ -508,7 +509,7 @@ actor NativeMusicHub {
         }
 
         if track.backend == "kugou" {
-            let direct = await kugou.resolveStream(track: track, quality: kugouQuality)
+            let direct = skipOriginal ? nil : await kugou.resolveStream(track: track, quality: kugouQuality)
             if let direct, !direct.isTrial {
                 return wrap(direct, fallbackUsed: false, reason: nil)
             }

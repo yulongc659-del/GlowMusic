@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct TuningView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var showManualImportPicker = false
     @State private var newLineText = ""
@@ -12,7 +13,7 @@ struct TuningView: View {
     @State private var feedbackMessage: String?
 
     private var isRegularWidth: Bool {
-        horizontalSizeClass == .regular
+        horizontalSizeClass == .regular && verticalSizeClass == .regular
     }
 
     var body: some View {
@@ -20,12 +21,12 @@ struct TuningView: View {
 
         NavigationStack {
             List {
-                // 顶部紧凑大标题（与主页、资料库、搜索保持完全一致的垂直起线）
+                // 顶部紧凑大标题（iPhone 与 iPad 均与主页、资料库保持完全一致的垂直起线）
                 Section {
                     Text("调参")
                         .font(.system(size: 34, weight: .bold))
                         .foregroundStyle(.primary)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 0, trailing: 0))
+                        .listRowInsets(EdgeInsets(top: isRegularWidth ? 4 : 6, leading: 0, bottom: 0, trailing: 0))
                         .listRowBackground(Color.clear)
                 }
                 .listSectionSpacing(6)
@@ -359,7 +360,9 @@ struct TuningView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .safeAreaPadding(.bottom, 110)
-            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(isRegularWidth ? .visible : .hidden, for: .navigationBar)
             .fileImporter(
                 isPresented: $showManualImportPicker,
                 allowedContentTypes: [.json]

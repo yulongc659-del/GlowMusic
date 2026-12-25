@@ -1,3 +1,4 @@
+import CryptoKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
@@ -42,8 +43,34 @@ actor NativeNeteaseService {
         credentials.readString(account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
     }
 
+    private struct VerifiedAccount: Codable {
+        let fingerprint: Data
+        let info: NetEaseAccountInfo
+    }
+    private static let verifiedKey = "netease.verified.v1"
+    private var verificationRevision: UInt64 = 0
+
+    private func verifiedAccount(for cookie: String) -> NetEaseAccountInfo? {
+        let raw = credentials.readString(account: Self.verifiedKey)
+        guard let data = raw.data(using: .utf8),
+              let cached = try? JSONDecoder().decode(VerifiedAccount.self, from: data),
+              cached.fingerprint == Data(SHA256.hash(data: Data(cookie.utf8))) else { return nil }
+        return cached.info
+    }
+
+    private func checkedCookie(uid: Int) throws -> String {
+        try Task.checkCancellation()
+        let cookie = savedCookie()
+        guard verifiedAccount(for: cookie)?.uid == uid else {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "网易云账号已变更，请重新验证"])
+        }
+        return cookie
+    }
+
     func saveCookie(_ raw: String) -> String {
         let norm = Self.normalizeCookie(raw)
+        verificationRevision &+= 1
+        if norm != savedCookie() { credentials.delete(account: Self.verifiedKey) }
         if norm.isEmpty {
             credentials.delete(account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
         } else {
@@ -53,6 +80,8 @@ actor NativeNeteaseService {
     }
 
     func clearCookie() {
+        verificationRevision &+= 1
+        credentials.delete(account: Self.verifiedKey)
         credentials.delete(account: Self.cookieKeychainAccount, legacyDefaultsKey: Self.cookieDefaultsKey)
     }
 
@@ -145,7 +174,7 @@ actor NativeNeteaseService {
         )
     }
 
-    func pollQRLogin(key: String) async throws -> QRPollResponse {
+    func pollQRLogin(key: String) async throws -> (QRPollResponse, String?) {
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
         let encoded = key.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? key
         guard let url = URL(string: "https://music.163.com/api/login/qrcode/client/login?key=\(encoded)&type=1&timestamp=\(ts)") else {
@@ -188,10 +217,9 @@ actor NativeNeteaseService {
         let message = ((json["message"] as? String)?.isEmpty == false ? (json["message"] as? String)! : fallbackMsg)
         let norm = Self.normalizeCookie(rawLines.joined(separator: "\n"))
         if code == 803 && Self.hasMusicU(norm) {
-            _ = saveCookie(norm)
-            return QRPollResponse(ok: true, code: code, message: message, loggedIn: true, error: nil)
+            return (QRPollResponse(ok: true, code: code, message: message, loggedIn: true, error: nil), norm)
         }
-        return QRPollResponse(ok: true, code: code, message: message, loggedIn: false, error: nil)
+        return (QRPollResponse(ok: true, code: code, message: message, loggedIn: false, error: nil), nil)
     }
 
     func verifyAccount(rawCookie: String? = nil) async -> NetEaseAccountInfo {
@@ -199,12 +227,17 @@ actor NativeNeteaseService {
         guard Self.hasMusicU(norm) else {
             return .empty
         }
+        verificationRevision &+= 1
+        let revision = verificationRevision
         async let acctTask = try? fetchJSON("https://music.163.com/api/nuser/account/get", cookie: norm, timeout: 8)
         async let vipTask = try? fetchJSON("https://music.163.com/api/music-vip-membership/front/vip/info", cookie: norm, timeout: 8)
         let acctJson = await acctTask
         let vipJson = await vipTask
 
-        guard let json = acctJson else {
+        let canPersist = revision == verificationRevision && !Task.isCancelled && savedCookie() == norm
+        let code = acctJson?["code"] as? Int
+        guard let json = acctJson, (code ?? 200) < 500 else {
+            if let cached = verifiedAccount(for: norm) { return cached }
             return NetEaseAccountInfo(
                 loggedIn: false, uid: 0, nickname: "", avatarUrl: "",
                 isVip: false, vipLabel: "", message: "网络异常，网易云账号校验失败"
@@ -216,7 +249,12 @@ actor NativeNeteaseService {
         let uid = (profile?["userId"] as? Int)
             ?? (!isAnon ? (account?["id"] as? Int) : nil)
             ?? 0
-        guard uid > 0 else {
+        guard uid > 0, code != 301, code != 401 else {
+            if code == 301 || code == 401 {
+                if canPersist { credentials.delete(account: Self.verifiedKey) }
+            } else if let cached = verifiedAccount(for: norm) {
+                return cached
+            }
             return NetEaseAccountInfo(
                 loggedIn: false, uid: 0, nickname: "", avatarUrl: "",
                 isVip: false, vipLabel: "", message: "Cookie 已过期或无效，请重新扫码登录或粘贴最新 MUSIC_U"
@@ -226,7 +264,7 @@ actor NativeNeteaseService {
         let avatarUrl = Self.upgradeCover((profile?["avatarUrl"] as? String) ?? "", dim: 160)
         let vipType = (profile?["vipType"] as? Int) ?? (account?["vipType"] as? Int) ?? 0
         let vip = Self.parseVipInfo(vipJson ?? [:], fallbackVipType: vipType)
-        return NetEaseAccountInfo(
+        let info = NetEaseAccountInfo(
             loggedIn: true,
             uid: uid,
             nickname: nickname,
@@ -235,6 +273,13 @@ actor NativeNeteaseService {
             vipLabel: vip.vipLabel,
             message: "已登录：\(nickname) · \(vip.vipLabel) (UID \(uid))"
         )
+        if canPersist {
+            let entry = VerifiedAccount(fingerprint: Data(SHA256.hash(data: Data(norm.utf8))), info: info)
+            if let data = try? JSONEncoder().encode(entry) {
+                _ = credentials.writeString(String(decoding: data, as: UTF8.self), account: Self.verifiedKey)
+            }
+        }
+        return info
     }
 
     // MARK: - Home / Detail / Search
@@ -509,7 +554,7 @@ actor NativeNeteaseService {
         let maxConcurrency = 4
         var nextIndex = 0
         await withTaskGroup(of: (Int, [TrackItem]?).self) { group in
-            while nextIndex < min(maxConcurrency, chunks.count) {
+            while !Task.isCancelled && nextIndex < min(maxConcurrency, chunks.count) {
                 let cIdx = nextIndex
                 let chunk = chunks[cIdx]
                 nextIndex += 1
@@ -519,6 +564,7 @@ actor NativeNeteaseService {
                 }
             }
             while let (cIdx, items) = await group.next() {
+                if Task.isCancelled { group.cancelAll(); break }
                 if let items {
                     resultsByChunk[cIdx] = items
                 } else {
@@ -845,7 +891,7 @@ actor NativeNeteaseService {
 
     /// 读取网易云「我喜欢的音乐」歌曲 ID 列表（登录失效时抛错而非静默返回空数组）
     func fetchUserLikedSongIds(uid: Int) async throws -> [String] {
-        let cookie = savedCookie()
+        let cookie = try checkedCookie(uid: uid)
         guard Self.hasMusicU(cookie), uid > 0 else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录网易云音乐账号"])
         }
@@ -868,8 +914,8 @@ actor NativeNeteaseService {
     }
 
     /// 通过「我喜欢的音乐」歌单详情接口实时拉取全量 trackIds（无 /api/song/like/get 缓存延迟）
-    func fetchLikedPlaylistTrackIds(playlistId: String) async throws -> [String] {
-        let cookie = savedCookie()
+    func fetchLikedPlaylistTrackIds(playlistId: String, uid: Int) async throws -> [String] {
+        let cookie = try checkedCookie(uid: uid)
         let pid = playlistId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.hasMusicU(cookie), !pid.isEmpty else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录网易云音乐账号"])
@@ -888,11 +934,15 @@ actor NativeNeteaseService {
               let trackIds = pl["trackIds"] as? [[String: Any]] else {
             throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "网易云喜欢歌单未返回曲目列表"])
         }
-        return trackIds.compactMap { item in
+        let ids: [String] = trackIds.compactMap { item in
             guard let idVal = item["id"] else { return nil }
             let s = "\(idVal)"
             return s.allSatisfy(\.isNumber) && !s.isEmpty ? s : nil
         }
+        guard ids.count == trackIds.count, (pl["trackCount"] as? Int ?? ids.count) <= ids.count else {
+            throw URLError(.cannotParseResponse)
+        }
+        return ids
     }
 
     /// 读取网易云「我喜欢的音乐」完整曲目（优先走实时歌单 detail 避免旧缓存，严格按原序重排，并明确报告分片完整度）
@@ -900,17 +950,17 @@ actor NativeNeteaseService {
         uid: Int,
         likedPlaylistId: String? = nil,
         maxCount: Int = 5000
-    ) async throws -> (orderedIds: [String], tracks: [TrackItem], isComplete: Bool) {
-        let cookie = savedCookie()
+    ) async throws -> (orderedIds: [String], tracks: [TrackItem], isComplete: Bool, isCapped: Bool) {
+        let cookie = try checkedCookie(uid: uid)
         var ids: [String] = []
         if let pid = likedPlaylistId, !pid.isEmpty,
-           let liveIds = try? await fetchLikedPlaylistTrackIds(playlistId: pid),
-           !liveIds.isEmpty {
+           let liveIds = try? await fetchLikedPlaylistTrackIds(playlistId: pid, uid: uid) {
             ids = liveIds
         } else {
             ids = try await fetchUserLikedSongIds(uid: uid)
         }
-        guard !ids.isEmpty else { return ([], [], true) }
+        try Task.checkCancellation()
+        guard !ids.isEmpty else { return ([], [], true, false) }
         let truncated = ids.count > maxCount
         let targetIds = truncated ? Array(ids.prefix(maxCount)) : ids
         let batch = await fetchSongsDetailBatch(ids: targetIds, cookie: cookie)
@@ -919,13 +969,14 @@ actor NativeNeteaseService {
         for t in batch.tracks { byId[t.rawId] = t }
         let orderedTracks = targetIds.compactMap { byId[$0] }
         // 若存在详情分片失败或超过单次上限，标记非完整，防止缺失条目被误当成“完整快照”
-        let isComplete = (batch.failedChunks == 0) && !truncated
-        return (ids, orderedTracks, isComplete)
+        try Task.checkCancellation()
+        let clean = batch.failedChunks == 0 && orderedTracks.count == targetIds.count
+        return (ids, orderedTracks, clean && !truncated, clean && truncated)
     }
 
     /// 读取网易云用户自建与收藏歌单（拆分出系统「我喜欢的音乐」specialType == 5）
     func fetchUserPlaylists(uid: Int) async throws -> (likedPlaylistId: String?, created: [CatalogCard], collected: [CatalogCard]) {
-        let cookie = savedCookie()
+        let cookie = try checkedCookie(uid: uid)
         guard Self.hasMusicU(cookie), uid > 0 else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录网易云音乐账号"])
         }
@@ -981,7 +1032,7 @@ actor NativeNeteaseService {
     /// 向网易云同步单曲红心（like = true 添加，false 取消）：
     /// 优先直接操作「我喜欢的音乐」歌单 `/api/playlist/tracks` 保证实时落盘，再同步 `/api/radio/like` 红心状态
     func setSongFavorite(songId: String, like: Bool, uid: Int, likedPlaylistId: String? = nil) async throws -> Bool {
-        let cookie = savedCookie()
+        let cookie = try checkedCookie(uid: uid)
         guard Self.hasMusicU(cookie), uid > 0 else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录网易云账号"])
         }
@@ -997,6 +1048,7 @@ actor NativeNeteaseService {
             resolvedPid = (try? await fetchUserPlaylists(uid: uid).likedPlaylistId) ?? ""
         }
 
+        try Task.checkCancellation()
         let csrf = Self.extractCsrfToken(from: cookie)
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
         var playlistOpSucceeded = false
@@ -1035,6 +1087,7 @@ actor NativeNeteaseService {
         var radioUrl = "https://music.163.com/api/radio/like?alg=itembased&trackId=\(sid)&like=\(like ? "true" : "false")&time=25&timestamp=\(ts)"
         if !csrf.isEmpty { radioUrl += "&csrf_token=\(csrf)" }
         var radioSucceeded = false
+        try Task.checkCancellation()
         if let json = try? await fetchJSON(
             radioUrl,
             method: "POST",
@@ -1063,7 +1116,7 @@ actor NativeNeteaseService {
         }
 
         // 3) 通过实时歌单 detail 回查确认（若未落盘则明确报错，避免伪造本地数量）
-        if !resolvedPid.isEmpty, let liveIds = try? await fetchLikedPlaylistTrackIds(playlistId: resolvedPid) {
+        if !resolvedPid.isEmpty, let liveIds = try? await fetchLikedPlaylistTrackIds(playlistId: resolvedPid, uid: uid) {
             let present = liveIds.contains(sid)
             if present != like {
                 throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "网易云接口未落盘，请重新扫码登录网易云后再试"])
@@ -1187,6 +1240,10 @@ actor NativeNeteaseService {
             req.httpBody = Data(encoded.utf8)
         }
         let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, [301, 401].contains(http.statusCode),
+           urlString.contains("/api/nuser/account/get") {
+            return ["code": http.statusCode]
+        }
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw URLError(.badServerResponse)

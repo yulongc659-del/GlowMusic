@@ -11,11 +11,12 @@ struct SearchView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var navPath = NavigationPath()
 
     private var isRegularWidth: Bool {
-        horizontalSizeClass == .regular
+        horizontalSizeClass == .regular && verticalSizeClass == .regular
     }
 
     private var horizontalPad: CGFloat {
@@ -124,8 +125,55 @@ struct SearchView: View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    // iPhone 紧凑宽：顶部「搜索」34pt 大标题与设置齿轮水平齐平，与主页/调参/资料库同一水平起线
-                    if !isRegularWidth {
+                    // 顶部栏：
+                    // - iPad 宽屏：去掉「搜索」大标题，左侧拉长液态玻璃搜索框，右侧放置设置按钮（与原版图 1 齐平）
+                    // - iPhone 紧凑宽：顶部「搜索」34pt 大标题与右侧设置齿轮水平齐平
+                    if isRegularWidth {
+                        HStack(spacing: 12) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                TextField("艺人、歌曲、歌单以及更多内容", text: $query)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .submitLabel(.search)
+                                    .onSubmit {
+                                        handleSearchSubmit()
+                                    }
+                                if !query.isEmpty {
+                                    Button {
+                                        query = ""
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("清除搜索词")
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(height: 44)
+                            .frame(maxWidth: .infinity)
+                            .glassEffect(.regular.interactive(), in: .capsule)
+
+                            Button {
+                                showSettingsSheet = true
+                            } label: {
+                                Image(systemName: "gearshape.fill")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .glassEffect(.regular.interactive(), in: .circle)
+                            .accessibilityLabel("播放器设置")
+                        }
+                        .padding(.horizontal, horizontalPad)
+                        .padding(.top, 4)
+                    } else {
                         HStack(alignment: .center) {
                             Text("搜索")
                                 .font(.system(size: 34, weight: .bold))
@@ -161,47 +209,26 @@ struct SearchView: View {
                         searchResultsSection
                     }
                 }
-                .padding(.top, isRegularWidth ? 8 : 0)
+                .padding(.top, 0)
                 .padding(.bottom, 130)
             }
             .scrollDismissesKeyboard(.interactively)
-            .navigationTitle(isRegularWidth ? "搜索" : "")
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar(isRegularWidth ? .visible : .hidden, for: .navigationBar)
+            .navigationDestinationForArtistSongs()
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogCardDestinationView(card: card)
             }
             .navigationDestination(for: CatalogRouteTarget.self) { target in
                 CatalogRouteDestinationView(target: target)
             }
-            .onChange(of: player.pendingRouteTarget) { _, target in
-                consumePendingRouteIfActive(target)
-            }
-            .onAppear {
-                consumePendingRouteIfActive(player.pendingRouteTarget)
-            }
-            .searchable(text: $query, prompt: "歌曲、艺人、歌单")
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .onSubmit(of: .search) {
-                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return }
-                player.recordSearchHistory(trimmed)
-                dismissKeyboard()
-                let ctxKey = currentSearchContextKey(for: trimmed)
-                let needed = targetPlatforms(for: sourceFilter)
-                // 若当前词+地区下目标平台均已成功或正在请求中，直接收起键盘展示结果，不再闪烁重刷
-                if ctxKey == activeContextKey {
-                    let allLoaded = needed.allSatisfy { loadedPlatforms.contains($0) }
-                    if allLoaded && searchError == nil {
-                        return
-                    }
-                    let allInFlightOrLoaded = needed.allSatisfy { loadedPlatforms.contains($0) || pendingPlatforms.contains($0) }
-                    if isSearching && allInFlightOrLoaded {
-                        return
-                    }
-                }
-                triggerSearch(immediate: true, force: searchError != nil)
-            }
+            .modifier(CompactSearchableModifier(
+                isEnabled: !isRegularWidth,
+                query: $query,
+                prompt: "歌曲、艺人、歌单",
+                onSubmit: handleSearchSubmit
+            ))
             .onChange(of: query) { _, _ in
                 if skipNextDebouncedSearch {
                     skipNextDebouncedSearch = false
@@ -214,27 +241,8 @@ struct SearchView: View {
                 guard !trimmed.isEmpty else { return }
                 triggerSearch(immediate: true, force: true)
             }
-            .toolbar {
-                // ToolbarItem 原生自带单层液态玻璃圆底，直接放纯图标 Button 避免双层叠玻璃
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showSettingsSheet = true
-                    } label: {
-                        Image(systemName: "gearshape.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                    }
-                    .accessibilityLabel("播放器设置")
-                }
-            }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheetView()
-            }
-            .onDisappear {
-                activeQueryID &+= 1
-                searchTask?.cancel()
-                searchTask = nil
-                pendingPlatforms.removeAll()
-                isSearching = false
             }
             #if DEBUG
             .onAppear {
@@ -246,6 +254,44 @@ struct SearchView: View {
             }
             #endif
         }
+        .onChange(of: player.pendingRouteTarget, initial: true) { _, target in
+            consumePendingRouteIfActive(target)
+        }
+        .onChange(of: isSelectedTab) { _, selected in
+            if selected {
+                consumePendingRouteIfActive(player.pendingRouteTarget)
+                if !query.isEmpty && !isSearching { triggerSearch(immediate: true) }
+            }
+        }
+        .onDisappear {
+            // 从搜索结果压入子页面时 NavigationStack 仍在，继续接收慢平台。
+            activeQueryID &+= 1
+            searchTask?.cancel()
+            searchTask = nil
+            pendingPlatforms.removeAll()
+            isSearching = false
+        }
+    }
+
+    private func handleSearchSubmit() {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        player.recordSearchHistory(trimmed)
+        dismissKeyboard()
+        let ctxKey = currentSearchContextKey(for: trimmed)
+        let needed = targetPlatforms(for: sourceFilter)
+        // 若当前词+地区下目标平台均已成功或正在请求中，直接收起键盘展示结果，不再闪烁重刷
+        if ctxKey == activeContextKey {
+            let allLoaded = needed.allSatisfy { loadedPlatforms.contains($0) }
+            if allLoaded && searchError == nil {
+                return
+            }
+            let allInFlightOrLoaded = needed.allSatisfy { loadedPlatforms.contains($0) || pendingPlatforms.contains($0) }
+            if isSearching && allInFlightOrLoaded {
+                return
+            }
+        }
+        triggerSearch(immediate: true)
     }
 
     private func dismissKeyboard() {
@@ -253,7 +299,7 @@ struct SearchView: View {
     }
 
     private func consumePendingRouteIfActive(_ target: CatalogRouteTarget?) {
-        guard isSelectedTab, let target else { return }
+        guard isSelectedTab, let target, player.pendingRouteTarget == target else { return }
         player.pendingRouteTarget = nil
         navPath.append(target)
     }
@@ -550,20 +596,31 @@ struct SearchView: View {
             .scrollClipDisabled()
 
             if hasVisibleContent {
-                if !remainingPending.isEmpty {
+                if !remainingPending.isEmpty || !failedForCurrent.isEmpty {
                     HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text("正在加载其余平台…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if !remainingPending.isEmpty {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("正在加载其余平台…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if !failedForCurrent.isEmpty {
+                            Text("部分平台连接失败")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("重试失败平台") { triggerSearch(immediate: true) }
+                                .font(.caption.weight(.medium))
+                                .fixedSize()
+                        }
+                        Spacer(minLength: 0)
                     }
                     .padding(.horizontal, horizontalPad)
                 }
 
                 LazyVStack(spacing: 0) {
-                    // 极简样式：最上方仅放最精准匹配的 1–2 位正牌艺人行
-                    ForEach(topArtists) { artist in
+                    // 极简竖排样式：最上方仅放最精准匹配的 1–2 位正牌艺人行
+                    ForEach(topArtists, id: \.compositeKey) { artist in
                         searchArtistRow(artist)
                         Divider().padding(.leading, horizontalPad + 66)
                     }
@@ -571,15 +628,15 @@ struct SearchView: View {
                     // 紧接着干净的歌曲列表行（流式增量补齐时追加在尾部，保证首屏已展示行位置稳定防误点）
                     if isRegularWidth {
                         LazyVGrid(columns: regularSongColumns, spacing: 8) {
-                            ForEach(songs) { track in
-                                searchTrackRow(track: track, allSongs: songs)
+                            ForEach(Array(songs.enumerated()), id: \.offset) { idx, track in
+                                searchTrackRow(track: track, index: idx, allSongs: songs)
                             }
                         }
                         .padding(.horizontal, horizontalPad)
                         .padding(.top, topArtists.isEmpty ? 0 : 8)
                     } else {
-                        ForEach(Array(songs.enumerated()), id: \.element.id) { idx, track in
-                            searchTrackRow(track: track, allSongs: songs)
+                        ForEach(Array(songs.enumerated()), id: \.offset) { idx, track in
+                            searchTrackRow(track: track, index: idx, allSongs: songs)
                                 .padding(.horizontal, horizontalPad)
                             if idx < songs.count - 1 {
                                 Divider().padding(.leading, horizontalPad + 66)
@@ -611,7 +668,7 @@ struct SearchView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     GlassCapsuleActionButton(title: "重试失败平台", systemImage: "arrow.clockwise") {
-                        triggerSearch(immediate: true, force: true)
+                        triggerSearch(immediate: true)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -804,13 +861,13 @@ struct SearchView: View {
         .buttonStyle(.plain)
     }
 
-    private func searchTrackRow(track: TrackItem, allSongs: [TrackItem]) -> some View {
+    private func searchTrackRow(track: TrackItem, index: Int, allSongs: [TrackItem]) -> some View {
         let fav = player.isTrackFavorite(track)
         return HStack(spacing: 14) {
             Button {
                 dismissKeyboard()
                 player.recordSearchHistory(query)
-                player.playTrack(track, inQueue: allSongs, openFullPlayer: true)
+                player.playTrack(track, inQueue: allSongs, at: index, openFullPlayer: true)
             } label: {
                 HStack(spacing: 14) {
                     ArtworkImageView(
@@ -844,10 +901,11 @@ struct SearchView: View {
             }
             .buttonStyle(.plain)
             .contextMenu {
+                LocalLibraryAction(track: track)
                 Button {
                     _ = player.toggleTrackFavorite(track)
                 } label: {
-                    Label(fav ? "取消喜欢" : "喜爱歌曲", systemImage: fav ? "star.slash" : "star.fill")
+                    Label(fav ? "取消喜欢" : "喜欢", systemImage: fav ? "star.slash" : "star.fill")
                 }
                 Button {
                     player.navigateToArtist(from: track)
@@ -895,6 +953,7 @@ struct SearchView: View {
             if searchError == nil, let msg = update.errorMessage, !msg.isEmpty {
                 searchError = msg
             }
+            return
         }
 
         var current = searchResult ?? CatalogSearchResult(
@@ -1037,6 +1096,29 @@ struct SearchView: View {
                 }
             }
             isSearching = !pendingPlatforms.isEmpty
+        }
+    }
+}
+
+/// 仅在紧凑宽（iPhone）挂载系统 `.searchable`（与底栏搜索胶囊联动）；iPad 宽屏使用顶部拉长搜索框 + 右侧设置按钮，避免搜索条缩到右上角
+private struct CompactSearchableModifier: ViewModifier {
+    let isEnabled: Bool
+    @Binding var query: String
+    let prompt: String
+    let onSubmit: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content
+                .searchable(text: $query, prompt: prompt)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onSubmit(of: .search) {
+                    onSubmit()
+                }
+        } else {
+            content
         }
     }
 }

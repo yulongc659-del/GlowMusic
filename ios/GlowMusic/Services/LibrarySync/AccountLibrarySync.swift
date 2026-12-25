@@ -26,6 +26,7 @@ enum FavoriteWriteReceipt: String, Codable, Sendable {
 enum SyncCoverage: String, Codable, Sendable {
     case complete
     case partial
+    case capped  // 正常到达显示上限，缺失的条目仍视为未知
     case unknown
     case unsupported
 }
@@ -160,6 +161,7 @@ actor LibraryMirrorPersistenceActor {
     private let debounceNanoseconds: UInt64
     private var pendingWrites: [String: (platform: SyncPlatform, snapshot: PlatformLibrarySnapshot)] = [:]
     private var debounceTasks: [String: Task<Void, Never>] = [:]
+    private var newest: [String: (generation: UInt64, version: UInt64)] = [:]
     private var minValidGeneration: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
     private(set) var lastWriteError: String?
     private(set) var writeCount: Int = 0
@@ -168,6 +170,10 @@ actor LibraryMirrorPersistenceActor {
         self.storageDirectory = storageDirectory
         self.debounceNanoseconds = debounceNanoseconds
         try? FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        var directory = storageDirectory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? directory.setResourceValues(values)
     }
 
     private func fileKey(platform: SyncPlatform, accountKey: String) -> String {
@@ -184,11 +190,9 @@ actor LibraryMirrorPersistenceActor {
         guard snapshot.generation >= minGen else { return }
 
         let key = fileKey(platform: platform, accountKey: snapshot.accountKey)
-        if let existing = pendingWrites[key],
-           existing.snapshot.generation == snapshot.generation,
-           existing.snapshot.snapshotVersion > snapshot.snapshotVersion {
-            return
-        }
+        let stamp = (snapshot.generation, snapshot.snapshotVersion)
+        if let prior = newest[key], stamp < prior { return }
+        newest[key] = stamp
         pendingWrites[key] = (platform, snapshot)
         debounceTasks[key]?.cancel()
 
@@ -219,6 +223,8 @@ actor LibraryMirrorPersistenceActor {
 
         if let accountKey, !accountKey.isEmpty {
             let key = fileKey(platform: platform, accountKey: accountKey)
+            if let latest = newest[key], latest.generation >= newGeneration { return }
+            newest.removeValue(forKey: key)
             debounceTasks[key]?.cancel()
             debounceTasks.removeValue(forKey: key)
             pendingWrites.removeValue(forKey: key)
@@ -288,6 +294,17 @@ final class LibraryMirrorStore {
     private var lastCommittedRefreshSeq: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
     private var mutationSeqCounter: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
     private var inFlightRefreshes: [SyncPlatform: (scope: AccountScope, seq: UInt64, task: Task<Void, Never>)] = [:]
+    // 以主线程提交顺序串联操作。flush 必须等到尚未进入 actor 的请求也已入队。
+    @ObservationIgnored private var persistenceTail: Task<Void, Never>?
+    private func enqueuePersistence(_ operation: @escaping @Sendable (LibraryMirrorPersistenceActor) async -> Void) {
+        let previous = persistenceTail
+        let store = persistence
+        persistenceTail = Task(priority: .utility) {
+            await previous?.value
+            await operation(store)
+        }
+    }
+
     private var pendingRestoreTasks: [SyncPlatform: Task<Void, Never>] = [:]
     private var confirmedDeltas: [SyncPlatform: [String: ConfirmedFavoriteDelta]] = [:]
 
@@ -335,6 +352,8 @@ final class LibraryMirrorStore {
 
     /// 将后台待写快照立即落盘（应用退后台与单元测试使用）
     func flushPersistence() async {
+        for task in Array(pendingRestoreTasks.values) { await task.value }
+        await persistenceTail?.value
         await persistence.flushAll()
     }
 
@@ -366,8 +385,7 @@ final class LibraryMirrorStore {
                 snapshots.removeValue(forKey: platform)
                 lastErrors.removeValue(forKey: platform)
                 loadingPlatforms.remove(platform)
-                let store = persistence
-                Task.detached(priority: .utility) {
+                enqueuePersistence { store in
                     await store.invalidateAndDelete(platform: platform, accountKey: oldAccount, newGeneration: nextGen)
                 }
             }
@@ -395,22 +413,35 @@ final class LibraryMirrorStore {
         lastErrors.removeValue(forKey: platform)
         loadingPlatforms.remove(platform)
 
-        let store = persistence
-        pendingRestoreTasks[platform] = Task { @MainActor [weak self] in
-            if let oldAccount, oldAccount != trimmed {
+        if let oldAccount, oldAccount != trimmed {
+            enqueuePersistence { store in
                 await store.invalidateAndDelete(platform: platform, accountKey: oldAccount, newGeneration: nextGen)
             }
+        }
+        let store = persistence
+        let previous = persistenceTail
+        pendingRestoreTasks[platform] = Task { @MainActor [weak self] in
+            await previous?.value
             let loaded = await store.loadSnapshot(platform: platform, accountKey: trimmed)
-            guard !Task.isCancelled,
-                  let self,
-                  self.activeScopes[platform] == scope,
-                  self.snapshots[platform] == nil,
-                  var restored = loaded,
-                  restored.accountKey == trimmed else {
-                return
+            guard !Task.isCancelled, let self, self.activeScopes[platform] == scope else { return }
+            self.pendingRestoreTasks[platform] = nil
+            let pending = self.snapshots[platform]
+            if var restored = loaded, restored.accountKey == trimmed, restored.provider == scope.provider {
+                restored.generation = nextGen
+                if let pending {
+                    restored.kugouFileIdByHash.merge(pending.kugouFileIdByHash) { _, new in new }
+                    let changes = self.confirmedDeltas[platform] ?? [:]
+                    for change in changes.values.sorted(by: { $0.mutationSeq < $1.mutationSeq }) where change.scope == scope {
+                        Self.applyFavoriteDelta(liked: change.liked, track: change.track, origin: change.origin, to: &restored)
+                    }
+                    restored.snapshotVersion &+= 1
+                }
+                self.snapshots[platform] = restored
             }
-            restored.generation = nextGen
-            self.snapshots[platform] = restored
+            self.confirmedDeltas[platform] = nil
+            if pending != nil, let merged = self.snapshots[platform] {
+                self.scheduleBackgroundSave(merged, platform: platform)
+            }
         }
         return scope
     }
@@ -419,7 +450,6 @@ final class LibraryMirrorStore {
     func remoteFavoriteState(for origin: TrackOrigin) -> RemoteFavoriteState {
         guard let platform = SyncPlatform(rawValue: origin.provider.lowercased()),
               let snap = snapshots[platform],
-              snap.coverage != .unknown,
               snap.coverage != .unsupported else {
             return .unknown
         }
@@ -431,7 +461,7 @@ final class LibraryMirrorStore {
 
     /// 缓存酷狗新添加曲目的 fileid，确保紧接着取消喜欢时立即可用
     func cacheKugouFileId(_ fileId: String, forHash hash: String, in scope: AccountScope) {
-        guard !fileId.isEmpty, activeScopes[.kugou] == scope else { return }
+        guard (Int64(fileId) ?? 0) > 0, activeScopes[.kugou] == scope else { return }
         var snap = snapshots[.kugou] ?? PlatformLibrarySnapshot.empty(
             provider: scope.provider,
             accountKey: scope.accountKey,
@@ -459,7 +489,7 @@ final class LibraryMirrorStore {
         // 记录已确认变更，防止此刻在途的较旧刷新快照回写后把刚点的红心冲掉
         let mSeq = (mutationSeqCounter[platform] ?? 0) &+ 1
         mutationSeqCounter[platform] = mSeq
-        if inFlightRefreshes[platform] != nil {
+        if inFlightRefreshes[platform] != nil || pendingRestoreTasks[platform] != nil {
             var map = confirmedDeltas[platform] ?? [:]
             map[origin.strictKey] = ConfirmedFavoriteDelta(
                 liked: liked,
@@ -488,6 +518,7 @@ final class LibraryMirrorStore {
                 snap.likedTracks.insert(inserted, at: 0)
             }
         } else {
+            if origin.provider == "kugou" { snap.kugouFileIdByHash.removeValue(forKey: origin.songID.lowercased()) }
             snap.likedSongKeys.remove(origin.strictKey)
             snap.likedTracks.removeAll { $0.resolvedOrigin.strictKey == origin.strictKey }
         }
@@ -502,13 +533,15 @@ final class LibraryMirrorStore {
               let provider = providers[platform] else {
             return
         }
+        await pendingRestoreTasks[platform]?.value
+        guard !Task.isCancelled, activeScopes[platform] == scope else { return }
         if !force {
             if let inFlight = inFlightRefreshes[platform], inFlight.scope == scope {
                 await inFlight.task.value
                 return
             }
             if let existing = snapshots[platform],
-               existing.coverage == .complete,
+               (existing.coverage == .complete || existing.coverage == .capped),
                Date().timeIntervalSince1970 - existing.lastSyncedAt < 90 {
                 return
             }
@@ -538,22 +571,27 @@ final class LibraryMirrorStore {
                 // 提交前校验：1) 账号代次未变；2) 当前请求不旧于已提交的最新刷新序号，彻底防止慢响应回退覆盖新快照
                 guard !Task.isCancelled,
                       self.activeScopes[platform] == scope,
+                      fresh.accountKey == scope.accountKey, fresh.provider == scope.provider,
                       seq >= (self.lastCommittedRefreshSeq[platform] ?? 0) else {
                     return
                 }
 
                 // 重放本次刷新在途期间经 applyConfirmedFavorite 确认的本地红心增删，避免较旧服务端快照冲掉刚点的心
                 if let deltas = self.confirmedDeltas[platform]?.values {
-                    for delta in deltas where delta.scope == scope && delta.mutationSeq > startMutationSeq {
+                    for delta in deltas.sorted(by: { $0.mutationSeq < $1.mutationSeq }) where delta.scope == scope && delta.mutationSeq > startMutationSeq {
+                        if delta.liked, platform == .kugou {
+                            let hash = delta.origin.songID.lowercased()
+                            if let fid = self.snapshots[platform]?.kugouFileIdByHash[hash] { fresh.kugouFileIdByHash[hash] = fid }
+                        }
                         Self.applyFavoriteDelta(liked: delta.liked, track: delta.track, origin: delta.origin, to: &fresh)
                     }
                 }
 
                 // 分页中断/部分拉取保护：若已有同账号完整快照，绝不用残缺分页降级覆盖它导致误熄红心
-                if fresh.coverage != .complete,
+                if fresh.coverage != .complete && fresh.coverage != .capped,
                    let existing = self.snapshots[platform],
                    existing.accountKey == scope.accountKey,
-                   existing.coverage == .complete {
+                   (existing.coverage == .complete || existing.coverage == .capped) {
                     self.lastErrors[platform] = "列表分页未完整拉取，已保留上次完整快照"
                     return
                 }
@@ -566,7 +604,7 @@ final class LibraryMirrorStore {
                 self.lastErrors.removeValue(forKey: platform)
                 self.scheduleBackgroundSave(fresh, platform: platform)
             } catch {
-                guard self.activeScopes[platform] == scope else { return }
+                guard !Task.isCancelled, self.activeScopes[platform] == scope, self.inFlightRefreshes[platform]?.seq == seq else { return }
                 if error is CancellationError { return }
                 if let urlErr = error as? URLError, urlErr.code == .cancelled { return }
                 if (error as NSError).code == NSURLErrorCancelled { return }
@@ -593,8 +631,8 @@ final class LibraryMirrorStore {
     }
 
     private func scheduleBackgroundSave(_ snapshot: PlatformLibrarySnapshot, platform: SyncPlatform) {
-        let store = persistence
-        Task.detached(priority: .utility) {
+        guard pendingRestoreTasks[platform] == nil else { return }
+        enqueuePersistence { store in
             await store.scheduleSave(snapshot, platform: platform)
         }
     }
@@ -649,7 +687,8 @@ final class FavoriteCoordinator {
     var onSyncResultNotice: (@MainActor (String) -> Void)?
 
     private var outbox: [String: FavoriteOutboxItem] = [:]
-    private var inFlightTasks: [String: Task<Void, Never>] = [:]
+    private var inFlightTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var localOnlyKeys: Set<String> = []
     private var revisionCounter: UInt64 = 0
     private let maxRetries: Int
     private let retryBaseDelayNs: UInt64
@@ -697,9 +736,10 @@ final class FavoriteCoordinator {
     /// 账号切换或退出时调用：立即取消并清理该平台的全部在途与排队任务，绝不向新账号补发 (F05)
     func cancelPendingTasks(for platform: SyncPlatform) {
         let prefix = "\(platform.rawValue):"
-        let affected = outbox.keys.filter { $0.hasPrefix(prefix) }
+        localOnlyKeys = localOnlyKeys.filter { !$0.hasPrefix(prefix) }
+        let affected = Set(outbox.keys).union(inFlightTasks.keys).filter { $0.hasPrefix(prefix) }
         for k in affected {
-            inFlightTasks[k]?.cancel()
+            inFlightTasks[k]?.task.cancel()
             inFlightTasks.removeValue(forKey: k)
             outbox.removeValue(forKey: k)
             pendingKeys.remove(k)
@@ -713,28 +753,29 @@ final class FavoriteCoordinator {
         }
     }
 
-    /// 统一判断某首歌当前是否处于已喜欢状态（兼顾本地收藏 + 已登录原平台镜像红心 + 待处理目标）
+    // 同步时以当前账号的红心为准。单纯入库不会点亮星标，关闭同步后只看本地星标。
     func isTrackLiked(_ track: TrackItem) -> Bool {
         let origin = track.resolvedOrigin
-        if let platform = SyncPlatform(rawValue: origin.provider.lowercased()),
-           let scope = mirrorStore.activeScope(for: platform) {
-            let opKey = "\(scope.storageKey)|\(origin.strictKey)"
-            if let pending = outbox[opKey] {
-                return pending.desired
-            }
+        guard origin.isStrictRemoteWritable, let platform = SyncPlatform(rawValue: origin.provider.lowercased()),
+              isSyncEnabled(for: platform), let scope = mirrorStore.activeScope(for: platform) else {
+            return library.isFavorite(track)
         }
-        if let confirmed = confirmedRemoteByOriginKey[origin.strictKey] {
-            if confirmed == .liked { return true }
-            if confirmed == .unliked && !library.isFavorite(track) { return false }
-        }
-        if library.isFavorite(track) { return true }
-        return mirrorStore.remoteFavoriteState(for: origin) == .liked
+        let key = "\(scope.storageKey)|\(origin.strictKey)"
+        if let item = outbox[key], item.scope == scope { return item.desired }
+        if localOnlyKeys.contains(key) { return library.isFavorite(track) }
+        return remoteState(origin) == .liked
+    }
+
+    private func remoteState(_ origin: TrackOrigin) -> RemoteFavoriteState {
+        let state = mirrorStore.remoteFavoriteState(for: origin)
+        if state != .unknown { return state }
+        return confirmedRemoteByOriginKey[origin.strictKey] ?? .unknown
     }
 
     func syncRecord(for track: TrackItem) -> FavoriteSyncRecord {
         let origin = track.resolvedOrigin
-        let local = library.isFavorite(track)
-        let remote = confirmedRemoteByOriginKey[origin.strictKey] ?? mirrorStore.remoteFavoriteState(for: origin)
+        let local = library.containsTrack(track)
+        let remote = remoteState(origin)
         var pending: Bool? = nil
         if let platform = SyncPlatform(rawValue: origin.provider.lowercased()),
            let scope = mirrorStore.activeScope(for: platform) {
@@ -760,21 +801,21 @@ final class FavoriteCoordinator {
         // 2) 校验是否满足严格来源 ID、对应平台已登录且开启同步
         guard origin.isStrictRemoteWritable,
               let platform = SyncPlatform(rawValue: origin.provider.lowercased()) else {
-            let msg = desired ? "已加入 Glow Music 喜爱歌曲" : "已从本地喜爱移除"
+            let msg = desired ? "已在本机标记喜欢" : "已在本机取消喜欢"
             lastSyncNotice = msg
             return msg
         }
 
         guard let scope = mirrorStore.activeScope(for: platform) else {
             let msg = desired
-                ? "已保存到本机（\(platform.shortName)未登录）"
-                : "已从本地移除（\(platform.shortName)未登录）"
+                ? "已在本机标记喜欢（\(platform.shortName)未登录）"
+                : "已在本机取消喜欢（\(platform.shortName)未登录）"
             lastSyncNotice = msg
             return msg
         }
 
         guard isSyncEnabled(for: platform) else {
-            let msg = desired ? "已保存到本机（已关闭\(platform.shortName)同步）" : "已从本地移除"
+            let msg = desired ? "已在本机标记喜欢（已关闭\(platform.shortName)同步）" : "已在本机取消喜欢"
             lastSyncNotice = msg
             return msg
         }
@@ -784,25 +825,10 @@ final class FavoriteCoordinator {
         let rev = revisionCounter
         let opKey = "\(scope.storageKey)|\(origin.strictKey)"
 
-        if var existing = outbox[opKey], inFlightTasks[opKey] == nil {
-            // 尚未发出请求时，直接原地覆盖为最新目标
-            existing.desired = desired
-            existing.revision = rev
-            existing.track = track
-            existing.attempts = 0
-            outbox[opKey] = existing
-        } else {
-            outbox[opKey] = FavoriteOutboxItem(
-                key: opKey,
-                scope: scope,
-                origin: origin,
-                track: track,
-                desired: desired,
-                revision: rev,
-                attempts: 0,
-                lastError: nil
-            )
-        }
+        outbox[opKey] = FavoriteOutboxItem(
+            key: opKey, scope: scope, origin: origin, track: track,
+            desired: desired, revision: rev, attempts: 0, lastError: nil
+        )
         pendingKeys.insert(opKey)
 
         // 若该键当前无在途任务，立即启动串行派发；若有在途任务，等其结束后自动按最新 revision 补偿
@@ -826,137 +852,93 @@ final class FavoriteCoordinator {
         while !inFlightTasks.isEmpty {
             let current = Array(inFlightTasks.values)
             for t in current {
-                await t.value
+                await t.task.value
             }
         }
     }
 
     private func startDispatchLoop(for opKey: String, platform: SyncPlatform) {
+        let token = UUID()
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.inFlightTasks.removeValue(forKey: opKey)
-                self.pendingKeys.remove(opKey)
+                if self.inFlightTasks[opKey]?.token == token {
+                    self.inFlightTasks[opKey] = nil
+                    self.pendingKeys.remove(opKey)
+                    self.outbox[opKey] = nil
+                }
             }
 
-            while !Task.isCancelled {
-                guard let item = self.outbox[opKey] else { break }
-                // 出队前重新核验账号作用域、代次与开关 (F05)
-                guard self.mirrorStore.activeScope(for: platform) == item.scope,
-                      self.isSyncEnabled(for: platform),
-                      let provider = self.providers[platform] else {
-                    self.outbox.removeValue(forKey: opKey)
-                    break
-                }
-
-                // 核验平台当前方向能力（绝不从能添加推断能取消，也不在不支持取消时误报远端已取消 F04）
+            @MainActor func current(_ item: FavoriteOutboxItem) -> Bool {
+                !Task.isCancelled && self.inFlightTasks[opKey]?.token == token
+                    && self.outbox[opKey]?.revision == item.revision
+                    && self.mirrorStore.activeScope(for: platform) == item.scope
+                    && self.isSyncEnabled(for: platform)
+            }
+            guard let provider = self.providers[platform] else { return }
+            while let item = self.outbox[opKey], current(item) {
                 let caps = await provider.capabilities(in: item.scope)
-                guard !Task.isCancelled, self.mirrorStore.activeScope(for: platform) == item.scope else {
-                    self.outbox.removeValue(forKey: opKey)
-                    break
-                }
-                if (item.desired && !caps.addFavorite) || (!item.desired && !caps.removeFavorite) {
-                    if self.outbox[opKey]?.revision == item.revision {
-                        self.outbox.removeValue(forKey: opKey)
-                        let tip = item.desired
-                            ? "\(platform.shortName)暂不支持远端添加喜欢，已仅保存本地"
-                            : "\(platform.shortName)暂不支持远端取消喜欢，已仅取消本地"
-                        self.lastErrorByOriginKey[item.origin.strictKey] = tip
-                        self.lastSyncNotice = tip
-                    }
-                    continue
-                }
-
-                // 执行带有限退避与超时回读的远端写入
-                var succeeded = false
-                var attempt = 0
-                var lastErrMsg: String?
-
-                while attempt <= self.maxRetries && !Task.isCancelled {
-                    // 发送前再次核对是否已有更新意图或已换号
-                    guard self.mirrorStore.activeScope(for: platform) == item.scope,
-                          self.isSyncEnabled(for: platform) else {
-                        self.outbox.removeValue(forKey: opKey)
-                        return
-                    }
-                    if let latest = self.outbox[opKey], latest.revision != item.revision {
-                        break
-                    }
-
-                    do {
-                        let receipt = try await provider.setFavorite(
-                            item.desired,
-                            track: item.track,
-                            origin: item.origin,
-                            in: item.scope
-                        )
-                        // 回包时核对账号代次与 revision (F02 / F05)
-                        guard self.mirrorStore.activeScope(for: platform) == item.scope else {
-                            self.outbox.removeValue(forKey: opKey)
-                            return
-                        }
-                        if receipt == .confirmed {
-                            self.confirmedRemoteByOriginKey[item.origin.strictKey] = item.desired ? .liked : .unliked
-                            self.mirrorStore.applyConfirmedFavorite(item.desired, track: item.track, origin: item.origin, in: item.scope)
-                        }
-                        succeeded = true
-                        break
-                    } catch {
-                        let nsErr = error as NSError
-                        lastErrMsg = error.localizedDescription
-
-                        // 鉴权失效 / 权限不足 / 参数无效立即停止，不重试
-                        if nsErr.code == 401 || nsErr.code == 403 || nsErr.code == 400 {
+                guard current(item) else { continue }
+                let id = item.origin.strictKey
+                let expected: RemoteFavoriteState = item.desired ? .liked : .unliked
+                var message: String?
+                var confirmed = false
+                if item.desired ? !caps.addFavorite : !caps.removeFavorite {
+                    self.localOnlyKeys.insert(opKey)
+                    message = "\(platform.shortName)不支持这项操作，仅更新本机星标"
+                } else {
+                    self.localOnlyKeys.remove(opKey)
+                    for attempt in 0...self.maxRetries {
+                        guard current(item) else { break }
+                        do {
+                            let result = try await provider.setFavorite(item.desired, track: item.track, origin: item.origin, in: item.scope)
+                            if result == .confirmed { confirmed = true }
+                            else { message = "请求已提交，尚未确认平台状态" }
                             break
-                        }
-
-                        // 超时或网络不确定时，先回读远端真实状态，已生效则直接确认避免重复写 (F05)
-                        if caps.readFavorite,
-                           let remoteNow = try? await provider.status(of: item.origin, in: item.scope) {
-                            let expected: RemoteFavoriteState = item.desired ? .liked : .unliked
-                            if remoteNow == expected {
-                                guard self.mirrorStore.activeScope(for: platform) == item.scope else {
-                                    self.outbox.removeValue(forKey: opKey)
-                                    return
+                        } catch {
+                            guard current(item) else { break }
+                            let code = (error as NSError).code
+                            if error is CancellationError || code == NSURLErrorCancelled { return }
+                            message = "\(platform.shortName)同步失败：\(error.localizedDescription)"
+                            if [400,401,403].contains(code) { break }
+                            // 单次操作至多一次回读，避免在断网时重复拉取整个收藏列表。
+                            if attempt == 0 && caps.readFavorite && code != NSURLErrorNotConnectedToInternet {
+                                do {
+                                    let state = try await provider.status(of: item.origin, in: item.scope)
+                                    guard current(item) else { break }
+                                    if state == expected { confirmed = true; break }
+                                } catch {
+                                    if current(item) && (error is CancellationError || (error as NSError).code == NSURLErrorCancelled) { return }
                                 }
-                                self.confirmedRemoteByOriginKey[item.origin.strictKey] = expected
-                                self.mirrorStore.applyConfirmedFavorite(item.desired, track: item.track, origin: item.origin, in: item.scope)
-                                succeeded = true
-                                break
                             }
-                        }
-
-                        attempt += 1
-                        if attempt <= self.maxRetries {
-                            let delay = self.retryBaseDelayNs * UInt64(1 << (attempt - 1))
-                            try? await Task.sleep(nanoseconds: delay)
+                            guard current(item), attempt < self.maxRetries, code != NSURLErrorNotConnectedToInternet else { break }
+                            try? await Task.sleep(nanoseconds: self.retryBaseDelayNs * UInt64(1 << attempt))
                         }
                     }
                 }
-
-                // 若在途期间用户又有新点击（revision 变化），保留新意图进入下一轮补偿；否则清理当前项
-                if let latest = self.outbox[opKey], latest.revision != item.revision {
-                    continue
+                guard current(item) else { continue }
+                if confirmed {
+                    self.confirmedRemoteByOriginKey[id] = expected
+                    self.mirrorStore.applyConfirmedFavorite(item.desired, track: item.track, origin: item.origin, in: item.scope)
+                    self.lastErrorByOriginKey[id] = nil
+                    message = item.desired ? "已同步喜欢到\(platform.displayName)" : "已从\(platform.displayName)取消喜欢"
+                } else {
+                    self.lastErrorByOriginKey[id] = message
                 }
-                self.outbox.removeValue(forKey: opKey)
-
-                if succeeded {
-                    self.lastErrorByOriginKey.removeValue(forKey: item.origin.strictKey)
-                    let okMsg = item.desired
-                        ? "已同步喜欢到\(platform.displayName)"
-                        : "已从\(platform.displayName)取消喜欢"
-                    self.lastSyncNotice = okMsg
-                    self.onSyncResultNotice?(okMsg)
-                } else if let lastErrMsg {
-                    self.lastErrorByOriginKey[item.origin.strictKey] = lastErrMsg
-                    let failMsg = "\(platform.shortName)同步失败：\(lastErrMsg)"
-                    self.lastSyncNotice = failMsg
-                    self.onSyncResultNotice?(failMsg)
+                self.outbox[opKey] = nil
+                if let message {
+                    self.lastSyncNotice = message
+                    self.onSyncResultNotice?(message)
                 }
-                break
             }
         }
-        inFlightTasks[opKey] = task
+        inFlightTasks[opKey] = (token, task)
+    }
+}
+
+extension RemoteFavoriteState {
+    static func fromPage(found: Bool, complete: Bool) -> Self {
+        found ? .liked : (complete ? .unliked : .unknown)
     }
 }
 
@@ -991,7 +973,7 @@ private struct LiveNeteaseLibraryProvider: AccountLibraryProvider {
             collectedPlaylists: plRes.collected,
             likedSongKeys: likedKeys,
             kugouFileIdByHash: [:],
-            coverage: likedRes.isComplete ? .complete : .partial,
+            coverage: likedRes.isComplete ? .complete : (likedRes.isCapped ? .capped : .partial),
             lastSyncedAt: Date().timeIntervalSince1970
         )
     }
@@ -999,13 +981,13 @@ private struct LiveNeteaseLibraryProvider: AccountLibraryProvider {
 
 private struct LiveQqLibraryProvider: AccountLibraryProvider {
     func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
-        let payload = try await NativeQqService.shared.fetchUserLibraryOverview()
+        let payload = try await NativeQqService.shared.fetchUserLibraryOverview(expectedAccountKey: scope.accountKey)
         var likedKeys = Set<String>()
         likedKeys.reserveCapacity(payload.likedTracks.count)
         for t in payload.likedTracks {
             likedKeys.insert(t.resolvedOrigin.strictKey)
         }
-        let coverage: SyncCoverage = (!payload.likedDisstid.isEmpty && payload.isComplete) ? .complete : .partial
+        let coverage: SyncCoverage = (!payload.likedDisstid.isEmpty && payload.isComplete) ? .complete : (payload.isCapped ? .capped : .partial)
         return PlatformLibrarySnapshot(
             provider: SyncPlatform.qq.rawValue,
             accountKey: scope.accountKey,
@@ -1026,14 +1008,14 @@ private struct LiveQqLibraryProvider: AccountLibraryProvider {
 
 private struct LiveKugouLibraryProvider: AccountLibraryProvider {
     func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
-        let payload = try await NativeKugouService.shared.fetchUserLibraryOverview()
+        let payload = try await NativeKugouService.shared.fetchUserLibraryOverview(expectedAccountKey: scope.accountKey)
         var likedKeys = Set<String>()
         var fileIdMap: [String: String] = [:]
         likedKeys.reserveCapacity(payload.likedTracks.count)
         for t in payload.likedTracks {
             let origin = t.resolvedOrigin
             likedKeys.insert(origin.strictKey)
-            if let fid = t.kugouFileId, !fid.isEmpty {
+            if let fid = t.kugouFileId, (Int64(fid) ?? 0) > 0 {
                 fileIdMap[origin.songID.lowercased()] = fid
             }
         }
@@ -1050,7 +1032,7 @@ private struct LiveKugouLibraryProvider: AccountLibraryProvider {
             collectedPlaylists: payload.collectedPlaylists,
             likedSongKeys: likedKeys,
             kugouFileIdByHash: fileIdMap,
-            coverage: payload.isComplete ? .complete : .partial,
+            coverage: payload.isComplete ? .complete : (payload.likedTracks.count == 5000 ? .capped : .partial),
             lastSyncedAt: Date().timeIntervalSince1970
         )
     }
@@ -1067,7 +1049,7 @@ private struct LiveNeteaseFavoriteProvider: FavoriteSyncProvider {
         guard let uid = Int(scope.accountKey), uid > 0 else { return .unknown }
         let cachedPid = await MainActor.run { mirrorStore.snapshot(for: .netease)?.likedContainerId }
         if let pid = cachedPid, !pid.isEmpty,
-           let liveIds = try? await NativeNeteaseService.shared.fetchLikedPlaylistTrackIds(playlistId: pid) {
+           let liveIds = try? await NativeNeteaseService.shared.fetchLikedPlaylistTrackIds(playlistId: pid, uid: uid) {
             return liveIds.contains(origin.songID) ? .liked : .unliked
         }
         let ids = try await NativeNeteaseService.shared.fetchUserLikedSongIds(uid: uid)
@@ -1097,14 +1079,16 @@ private struct LiveQqFavoriteProvider: FavoriteSyncProvider {
     }
 
     func status(of origin: TrackOrigin, in scope: AccountScope) async throws -> RemoteFavoriteState {
-        let payload = try await NativeQqService.shared.fetchUserLibraryOverview()
-        let exists = payload.likedTracks.contains { $0.resolvedOrigin.strictKey == origin.strictKey }
-        return exists ? .liked : .unliked
+        guard let snapshot = await mirrorStore.snapshot(for: .qq),
+              snapshot.accountKey == scope.accountKey, snapshot.generation == scope.generation else { return .unknown }
+        return try await NativeQqService.shared.favoriteStatus(
+            origin: origin, disstid: snapshot.likedContainerId ?? "", accountKey: scope.accountKey
+        )
     }
 
     func setFavorite(_ desired: Bool, track: TrackItem, origin: TrackOrigin, in scope: AccountScope) async throws -> FavoriteWriteReceipt {
         let dirId = await MainActor.run { mirrorStore.snapshot(for: .qq)?.likedDirId ?? 201 }
-        let ok = try await NativeQqService.shared.setSongFavorite(track: track, like: desired, likedDirId: dirId)
+        let ok = try await NativeQqService.shared.setSongFavorite(track: track, like: desired, likedDirId: dirId, expectedAccountKey: scope.accountKey)
         return ok ? .confirmed : .accepted
     }
 }
@@ -1117,9 +1101,14 @@ private struct LiveKugouFavoriteProvider: FavoriteSyncProvider {
     }
 
     func status(of origin: TrackOrigin, in scope: AccountScope) async throws -> RemoteFavoriteState {
-        let payload = try await NativeKugouService.shared.fetchUserLibraryOverview()
-        let exists = payload.likedTracks.contains { $0.resolvedOrigin.strictKey == origin.strictKey }
-        return exists ? .liked : .unliked
+        guard let snapshot = await mirrorStore.snapshot(for: .kugou),
+              snapshot.accountKey == scope.accountKey, snapshot.generation == scope.generation else { return .unknown }
+        let page = try await NativeKugouService.shared.fetchUserPlaylistTracksWithStatus(
+            globalCollectionId: snapshot.likedContainerId ?? "", listId: snapshot.likedDirId ?? 2,
+            maxTracks: 100, expectedAccountKey: scope.accountKey
+        )
+        let found = page.tracks.contains { $0.resolvedOrigin.strictKey == origin.strictKey }
+        return .fromPage(found: found, complete: page.isComplete)
     }
 
     func setFavorite(_ desired: Bool, track: TrackItem, origin: TrackOrigin, in scope: AccountScope) async throws -> FavoriteWriteReceipt {
@@ -1130,9 +1119,9 @@ private struct LiveKugouFavoriteProvider: FavoriteSyncProvider {
         }
         var resolvedListId = cachedListId ?? 0
         var resolvedListVer = cachedListVer ?? 0
-        var resolvedFileId = cachedFileId ?? track.kugouFileId
+        var resolvedFileId = cachedFileId.flatMap { (Int64($0) ?? 0) > 0 ? $0 : nil }
         if resolvedListId <= 0 || (!desired && (resolvedFileId == nil || resolvedFileId?.isEmpty == true)) {
-            if let payload = try? await NativeKugouService.shared.fetchUserLibraryOverview() {
+            if let payload = try? await NativeKugouService.shared.fetchUserLibraryOverview(expectedAccountKey: scope.accountKey) {
                 if resolvedListId <= 0 {
                     resolvedListId = payload.likedListId
                     resolvedListVer = payload.likedListVer
@@ -1147,9 +1136,10 @@ private struct LiveKugouFavoriteProvider: FavoriteSyncProvider {
             like: desired,
             likedListId: resolvedListId > 0 ? resolvedListId : 2,
             likedListVer: resolvedListVer,
-            likedFileIdHint: resolvedFileId
+            likedFileIdHint: resolvedFileId,
+            expectedAccountKey: scope.accountKey
         )
-        if res.ok, let newFid = res.fileId, !newFid.isEmpty {
+        if desired, res.ok, let newFid = res.fileId, (Int64(newFid) ?? 0) > 0 {
             await MainActor.run {
                 mirrorStore.cacheKugouFileId(newFid, forHash: origin.songID, in: scope)
             }

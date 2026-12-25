@@ -135,7 +135,7 @@ actor NativeKugouService {
         return decoded
     }
 
-    private func persistSession(_ sess: StoredSession) {
+    func persistSession(_ sess: StoredSession) {
         if let data = try? JSONEncoder().encode(sess) {
             credentials.writeData(data, account: Self.sessionKeychainAccount, legacyDefaultsKey: Self.sessionDefaultsKey)
         }
@@ -252,7 +252,7 @@ actor NativeKugouService {
         )
     }
 
-    func pollQRLogin(key: String) async throws -> QRPollResponse {
+    func pollQRLogin(key: String) async throws -> (QRPollResponse, StoredSession?) {
         let ts = Int64(Date().timeIntervalSince1970)
         let mid = deviceMid()
         var params: [String: String] = [
@@ -277,30 +277,29 @@ actor NativeKugouService {
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let d = json["data"] as? [String: Any] else {
-            return QRPollResponse(ok: true, code: 801, message: "等待酷狗概念版扫码…", loggedIn: false, error: nil)
+            return (QRPollResponse(ok: true, code: 801, message: "等待酷狗概念版扫码…", loggedIn: false, error: nil), nil)
         }
 
         let status = (d["status"] as? Int) ?? Int("\(d["status"] ?? "1")") ?? 1
         switch status {
         case 0:
-            return QRPollResponse(ok: true, code: 800, message: "酷狗二维码已过期，请重新生成", loggedIn: false, error: nil)
+            return (QRPollResponse(ok: true, code: 800, message: "酷狗二维码已过期，请重新生成", loggedIn: false, error: nil), nil)
         case 1:
-            return QRPollResponse(ok: true, code: 801, message: "请使用酷狗概念版 App 扫一扫", loggedIn: false, error: nil)
+            return (QRPollResponse(ok: true, code: 801, message: "请使用酷狗概念版 App 扫一扫", loggedIn: false, error: nil), nil)
         case 2:
-            return QRPollResponse(ok: true, code: 802, message: "已扫码，请在酷狗概念版点击确认登录", loggedIn: false, error: nil)
+            return (QRPollResponse(ok: true, code: 802, message: "已扫码，请在酷狗概念版点击确认登录", loggedIn: false, error: nil), nil)
         case 4:
             let token = (d["token"] as? String) ?? ""
             let userid = d["userid"].map { "\($0)" } ?? ""
             let nick = (d["nickname"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "酷狗用户 \(userid)"
             let pic = Self.upgradeHttps((d["pic"] as? String) ?? "")
             guard !token.isEmpty, !userid.isEmpty else {
-                return QRPollResponse(ok: true, code: 800, message: "授权成功但未返回 token/userid，请重试", loggedIn: false, error: nil)
+                return (QRPollResponse(ok: true, code: 800, message: "授权成功但未返回 token/userid，请重试", loggedIn: false, error: nil), nil)
             }
             let sess = StoredSession(token: token, userid: userid, nickname: nick, avatarUrl: pic, dfid: deviceDfid())
-            persistSession(sess)
-            return QRPollResponse(ok: true, code: 803, message: "酷狗概念版扫码登录成功！", loggedIn: true, error: nil)
+            return (QRPollResponse(ok: true, code: 803, message: "酷狗概念版扫码登录成功！", loggedIn: true, error: nil), sess)
         default:
-            return QRPollResponse(ok: true, code: 801, message: "等待酷狗概念版扫码…", loggedIn: false, error: nil)
+            return (QRPollResponse(ok: true, code: 801, message: "等待酷狗概念版扫码…", loggedIn: false, error: nil), nil)
         }
     }
 
@@ -953,9 +952,13 @@ actor NativeKugouService {
     }
 
     /// 读取酷狗概念版账号「我喜欢」与自建/收藏歌单
-    func fetchUserLibraryOverview() async throws -> KugouUserLibraryPayload {
+    func fetchUserLibraryOverview(expectedAccountKey: String? = nil) async throws -> KugouUserLibraryPayload {
+        try Task.checkCancellation()
         guard let sess = loadSession() else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录酷狗概念版账号"])
+        }
+        if let expectedAccountKey, sess.userid != expectedAccountKey {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗账号已变更"])
         }
         let ts = Int64(Date().timeIntervalSince1970)
         let mid = deviceMid()
@@ -1003,7 +1006,9 @@ actor NativeKugouService {
         if status == 0 && (errCode == 20018 || errCode == 20001 || errCode == 401) {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版登录态已过期，请重新扫码"])
         }
-        let rawList = ((json["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+        guard status == 1, let rawList = (json["data"] as? [String: Any])?["info"] as? [[String: Any]] else {
+            throw URLError(.badServerResponse)
+        }
 
         var likedListId = 2
         var likedListVer = 0
@@ -1057,7 +1062,8 @@ actor NativeKugouService {
             let res = try await fetchUserPlaylistTracksWithStatus(
                 globalCollectionId: likedGlobalId,
                 listId: likedListId,
-                maxTracks: 5000
+                maxTracks: 5000,
+                expectedAccountKey: sess.userid
             )
             likedTracks = res.tracks
             isComplete = res.isComplete
@@ -1091,30 +1097,35 @@ actor NativeKugouService {
     func fetchUserPlaylistTracksWithStatus(
         globalCollectionId: String,
         listId: Int,
-        maxTracks: Int = 5000
+        maxTracks: Int = 5000,
+        expectedAccountKey: String? = nil
     ) async throws -> (tracks: [TrackItem], isComplete: Bool) {
+        try Task.checkCancellation()
         guard let sess = loadSession() else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录酷狗概念版账号"])
+        }
+        if let expectedAccountKey, sess.userid != expectedAccountKey {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗账号已变更"])
         }
         let dfid = await ensureDeviceDfid()
 
         // 通道 1：优先走 pubsongs/v2/get_other_list_file_nofilt（KuGouMusicApi 实测最稳全量歌单曲目接口）
         if !globalCollectionId.isEmpty {
-            if let pubRes = await fetchUserPlaylistViaPubsongs(sess: sess, dfid: dfid, globalCollectionId: globalCollectionId, maxTracks: maxTracks) {
+            if let pubRes = try await fetchUserPlaylistViaPubsongs(sess: sess, dfid: dfid, globalCollectionId: globalCollectionId, maxTracks: maxTracks) {
                 return pubRes
             }
         }
 
         // 通道 2：走 cloudlist POST /v4/get_list_all_file（含 fileid）
         if listId > 0 {
-            if let v4Res = await fetchUserPlaylistViaCloudlistV4(sess: sess, dfid: dfid, listId: listId, maxTracks: maxTracks) {
+            if let v4Res = try await fetchUserPlaylistViaCloudlistV4(sess: sess, dfid: dfid, listId: listId, maxTracks: maxTracks) {
                 return v4Res
             }
         }
 
         // 通道 3：兜底 cloudlist GET /v4/get_list_all_file
         if listId > 0 {
-            if let legacyRes = await fetchUserPlaylistViaCloudlistLegacyGet(sess: sess, dfid: dfid, listId: listId, maxTracks: maxTracks) {
+            if let legacyRes = try await fetchUserPlaylistViaCloudlistLegacyGet(sess: sess, dfid: dfid, listId: listId, maxTracks: maxTracks) {
                 return legacyRes
             }
         }
@@ -1127,14 +1138,17 @@ actor NativeKugouService {
         dfid: String,
         listId: Int,
         maxTracks: Int
-    ) async -> (tracks: [TrackItem], isComplete: Bool)? {
+    ) async throws -> (tracks: [TrackItem], isComplete: Bool)? {
         var all: [TrackItem] = []
         var page = 1
         let pageSize = 100
         var gotValidResponse = false
         var completedCleanly = false
 
-        while all.count < maxTracks {
+        var pages = 0
+        while all.count < maxTracks && pages < 60 {
+            try Task.checkCancellation()
+            pages += 1
             let ts = Int64(Date().timeIntervalSince1970)
             let mid = deviceMid()
             let bodyDict: [String: Any] = [
@@ -1176,22 +1190,25 @@ actor NativeKugouService {
                 completedCleanly = false
                 break
             }
-            gotValidResponse = true
-            let rawSongs = ((json["data"] as? [String: Any])?["songs"] as? [[String: Any]])
+            try Task.checkCancellation()
+            guard let rawSongs = ((json["data"] as? [String: Any])?["songs"] as? [[String: Any]])
                 ?? ((json["data"] as? [String: Any])?["info"] as? [[String: Any]])
-                ?? []
+                else { break }
+            gotValidResponse = true
             if rawSongs.isEmpty {
                 completedCleanly = true
                 break
             }
-            all.append(contentsOf: rawSongs.compactMap { Self.parseUserPlaylistSong($0) })
+            let parsed = rawSongs.compactMap { Self.parseUserPlaylistSong($0) }
+            all.append(contentsOf: parsed.prefix(maxTracks - all.count))
             if rawSongs.count < pageSize {
                 completedCleanly = true
                 break
             }
             page += 1
         }
-        return gotValidResponse ? (all, completedCleanly) : nil
+        try Task.checkCancellation()
+        return gotValidResponse ? (all, completedCleanly && all.count < maxTracks) : nil
     }
 
     private func fetchUserPlaylistViaPubsongs(
@@ -1199,14 +1216,17 @@ actor NativeKugouService {
         dfid: String,
         globalCollectionId: String,
         maxTracks: Int
-    ) async -> (tracks: [TrackItem], isComplete: Bool)? {
+    ) async throws -> (tracks: [TrackItem], isComplete: Bool)? {
         var all: [TrackItem] = []
         var beginIdx = 0
         let pageSize = 100
         var gotValidResponse = false
         var completedCleanly = false
 
-        while all.count < maxTracks {
+        var pages = 0
+        while all.count < maxTracks && pages < 60 {
+            try Task.checkCancellation()
+            pages += 1
             let ts = Int64(Date().timeIntervalSince1970)
             let mid = deviceMid()
             var params: [String: String] = [
@@ -1231,6 +1251,7 @@ actor NativeKugouService {
 
             var pageJson: [String: Any]?
             for router in ["cloudlist.service.kugou.com", "", "pubsongs.kugou.com"] {
+                try Task.checkCancellation()
                 var req = URLRequest(url: url, timeoutInterval: 10)
                 Self.applyAndroidHeaders(&req, dfid: dfid, mid: mid, ts: ts)
                 if !router.isEmpty {
@@ -1248,22 +1269,25 @@ actor NativeKugouService {
                 completedCleanly = false
                 break
             }
-            gotValidResponse = true
-            let rawSongs = ((json["data"] as? [String: Any])?["songs"] as? [[String: Any]])
+            try Task.checkCancellation()
+            guard let rawSongs = ((json["data"] as? [String: Any])?["songs"] as? [[String: Any]])
                 ?? ((json["data"] as? [String: Any])?["info"] as? [[String: Any]])
-                ?? []
+                else { break }
+            gotValidResponse = true
             if rawSongs.isEmpty {
                 completedCleanly = true
                 break
             }
-            all.append(contentsOf: rawSongs.compactMap { Self.parseUserPlaylistSong($0) })
+            let parsed = rawSongs.compactMap { Self.parseUserPlaylistSong($0) }
+            all.append(contentsOf: parsed.prefix(maxTracks - all.count))
             if rawSongs.count < pageSize {
                 completedCleanly = true
                 break
             }
             beginIdx += rawSongs.count
         }
-        return gotValidResponse ? (all, completedCleanly) : nil
+        try Task.checkCancellation()
+        return gotValidResponse ? (all, completedCleanly && all.count < maxTracks) : nil
     }
 
     private func fetchUserPlaylistViaCloudlistLegacyGet(
@@ -1271,14 +1295,17 @@ actor NativeKugouService {
         dfid: String,
         listId: Int,
         maxTracks: Int
-    ) async -> (tracks: [TrackItem], isComplete: Bool)? {
+    ) async throws -> (tracks: [TrackItem], isComplete: Bool)? {
         var all: [TrackItem] = []
         var page = 1
         let pageSize = 100
         var gotValidResponse = false
         var completedCleanly = false
 
-        while all.count < maxTracks {
+        var pages = 0
+        while all.count < maxTracks && pages < 60 {
+            try Task.checkCancellation()
+            pages += 1
             let ts = Int64(Date().timeIntervalSince1970)
             let mid = deviceMid()
             var params: [String: String] = [
@@ -1308,22 +1335,25 @@ actor NativeKugouService {
                 completedCleanly = false
                 break
             }
-            gotValidResponse = true
-            let rawSongs = ((json["data"] as? [String: Any])?["songs"] as? [[String: Any]])
+            try Task.checkCancellation()
+            guard let rawSongs = ((json["data"] as? [String: Any])?["songs"] as? [[String: Any]])
                 ?? ((json["data"] as? [String: Any])?["info"] as? [[String: Any]])
-                ?? []
+                else { break }
+            gotValidResponse = true
             if rawSongs.isEmpty {
                 completedCleanly = true
                 break
             }
-            all.append(contentsOf: rawSongs.compactMap { Self.parseUserPlaylistSong($0) })
+            let parsed = rawSongs.compactMap { Self.parseUserPlaylistSong($0) }
+            all.append(contentsOf: parsed.prefix(maxTracks - all.count))
             if rawSongs.count < pageSize {
                 completedCleanly = true
                 break
             }
             page += 1
         }
-        return gotValidResponse ? (all, completedCleanly) : nil
+        try Task.checkCancellation()
+        return gotValidResponse ? (all, completedCleanly && all.count < maxTracks) : nil
     }
 
     /// 同步单曲红心到酷狗概念版「我喜欢」歌单（1:1 对齐 KuGouMusicApi 实测协议：
@@ -1335,10 +1365,15 @@ actor NativeKugouService {
         like: Bool,
         likedListId: Int = 2,
         likedListVer: Int = 0,
-        likedFileIdHint: String? = nil
+        likedFileIdHint: String? = nil,
+        expectedAccountKey: String? = nil
     ) async throws -> (ok: Bool, fileId: String?) {
+        try Task.checkCancellation()
         guard let sess = loadSession() else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录酷狗概念版账号"])
+        }
+        if let expectedAccountKey, sess.userid != expectedAccountKey {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗账号已变更"])
         }
         let hash = track.resolvedOrigin.songID.lowercased()
         guard !hash.isEmpty else {
@@ -1346,6 +1381,7 @@ actor NativeKugouService {
         }
         let mid = deviceMid()
         let dfid = await ensureDeviceDfid()
+        try Task.checkCancellation()
         let uidInt = Int64(sess.userid) ?? 0
         let filename = "\(track.artist) - \(track.title)"
         let albumId = Int64(track.kugouAlbumId ?? track.albumId ?? "0") ?? 0
@@ -1418,7 +1454,7 @@ actor NativeKugouService {
                 } else if let arr = json["data"] as? [[String: Any]], let fid = arr.first?["fileid"] {
                     createdFileId = "\(fid)"
                 }
-                return (true, createdFileId)
+                return (true, (Int64(createdFileId ?? "") ?? 0) > 0 ? createdFileId : nil)
             }
             if ec == 20018 || ec == 20001 || ec == 401 {
                 throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "酷狗概念版登录态失效，请重新扫码"])
@@ -1426,7 +1462,7 @@ actor NativeKugouService {
             let msg = (json["error"] as? String) ?? (json["errmsg"] as? String) ?? "酷狗概念版同步喜欢失败 (status \(st), code \(ec))"
             throw NSError(domain: "GlowMusic", code: ec, userInfo: [NSLocalizedDescriptionKey: msg])
         } else {
-            let fileIdStr = likedFileIdHint ?? track.kugouFileId ?? ""
+            let fileIdStr = likedFileIdHint ?? ""
             guard let fileId = Int64(fileIdStr), fileId > 0 else {
                 throw NSError(domain: "GlowMusic", code: 400, userInfo: [NSLocalizedDescriptionKey: "酷狗喜欢列表中未找到该曲目 fileid"])
             }
@@ -1512,7 +1548,7 @@ actor NativeKugouService {
         let durSec = timelen > 1000 ? round(timelen / 1000.0) : Double((v["duration"] as? Int) ?? 0)
         let cover = upgradeHttps((v["cover"] as? String) ?? ((v["trans_param"] as? [String: Any])?["union_cover"] as? String) ?? "")
         let mixSongId = (v["mixsongid"] ?? v["album_audio_id"] ?? v["audio_id"]).map { "\($0)" }
-        let fileId = v["fileid"].map { "\($0)" }
+        let fileId = v["fileid"].flatMap { Int64("\($0)") }.flatMap { $0 > 0 ? String($0) : nil }
 
         var hqHash = ""
         var sqHash = ""
@@ -1928,7 +1964,7 @@ actor NativeKugouService {
             }
             return nil
         }()
-        let fileId = v["fileid"].map { "\($0)" }
+        let fileId = v["fileid"].flatMap { Int64("\($0)") }.flatMap { $0 > 0 ? String($0) : nil }
 
         var traits: [String] = []
         if !sqHash.isEmpty { traits.append("lossless") }

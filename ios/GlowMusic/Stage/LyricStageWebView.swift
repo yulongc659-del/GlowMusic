@@ -22,10 +22,17 @@ final class LyricStageController {
     private(set) var renderProfile: StageRenderProfile = .balanced
 
     private var pendingTrackPayload: [String: Any]?
-    private var pendingClockPayload: [String: Any]?
+    // Metal 只保留数值快照，切换到 WebGL 时才构建桥接字典。
+    private var lastClock: (trackKey: String, pos: Double, duration: Double, playing: Bool, seq: Int, calibrated: Bool)?
+    private var resumeClock: [String: Any]? {
+        guard let c = lastClock else { return nil }
+        return ["trackKey": c.trackKey, "positionSec": c.pos, "durationSec": c.duration,
+                "isPlaying": c.playing, "timelineSeq": c.seq, "positionCalibrated": c.calibrated,
+                "discontinuity": true]
+    }
     private var pendingOptionsPayload: [String: Any] = [:]
     private var lastLoadedTrackMeta: (
-        id: String,
+        id: String, title: String, artist: String, album: String,
         durationSec: Double,
         coverDataUrl: String?,
         lyricFormat: LyricFormat,
@@ -111,17 +118,25 @@ final class LyricStageController {
             // 切到 WebGL2 对比时暂停 Metal MTKView，避免双渲染
             metalStage.updateOptions(pausedVisual: true)
             if webTransport == nil { _ = reusableWebView() }
-            if isReady {
-                if !pendingOptionsPayload.isEmpty {
-                    sendJS(method: "updateOptions", payload: pendingOptionsPayload)
-                }
-                if let track = pendingTrackPayload {
-                    sendJS(method: "loadTrack", payload: track)
-                }
-                if let clock = pendingClockPayload {
-                    sendJS(method: "syncClock", payload: clock, wakeInteractive: true)
-                }
-            }
+            if isReady { restoreWebState() }
+        }
+    }
+
+    private func restoreWebState() {
+        if !pendingOptionsPayload.isEmpty {
+            sendJS(method: "updateOptions", payload: pendingOptionsPayload)
+        }
+        if let track = pendingTrackPayload {
+            sendJS(method: "loadTrack", payload: track)
+        } else if let m = lastLoadedTrackMeta {
+            loadTrack(id: m.id, title: m.title, artist: m.artist, album: m.album,
+                      durationSec: m.durationSec, coverDataUrl: m.coverDataUrl,
+                      lyricFormat: m.lyricFormat, lyricContent: m.lyricContent,
+                      translationLrc: m.translationLrc, manualGlowTrackKey: m.manualGlowTrackKey,
+                      chineseScriptMode: m.chineseScriptMode)
+        }
+        if let clock = resumeClock {
+            sendJS(method: "syncClock", payload: clock, wakeInteractive: true)
         }
     }
 
@@ -146,22 +161,10 @@ final class LyricStageController {
                 chineseScriptMode: meta.chineseScriptMode
             )
         }
-        if let clock = pendingClockPayload,
-           let trackKey = clock["trackKey"] as? String,
-           let pos = clock["positionSec"] as? Double,
-           let dur = clock["durationSec"] as? Double,
-           let playing = clock["isPlaying"] as? Bool,
-           let seq = clock["timelineSeq"] as? Int {
-            metalStage.syncClock(
-                trackKey: trackKey,
-                positionSec: pos,
-                durationSec: dur,
-                isPlaying: playing,
-                timelineSeq: seq,
-                positionCalibrated: true,
-                discontinuity: true,
-                wakeInteractiveFrameRate: true
-            )
+        if let c = lastClock {
+            metalStage.syncClock(trackKey: c.trackKey, positionSec: c.pos, durationSec: c.duration,
+                                 isPlaying: c.playing, timelineSeq: c.seq, positionCalibrated: c.calibrated,
+                                 discontinuity: true, wakeInteractiveFrameRate: true)
         }
     }
 
@@ -458,17 +461,13 @@ final class LyricStageController {
 
     func handleReady() {
         isReady = true
+        guard backend != .metal else {
+            sendJS(method: "updateOptions", payload: ["pausedVisual": true])
+            return
+        }
         applyRenderProfile(renderProfile)
         onReady?()
-        if !pendingOptionsPayload.isEmpty {
-            sendJS(method: "updateOptions", payload: pendingOptionsPayload)
-        }
-        if let track = pendingTrackPayload {
-            sendJS(method: "loadTrack", payload: track)
-        }
-        if let clock = pendingClockPayload {
-            sendJS(method: "syncClock", payload: clock)
-        }
+        restoreWebState()
     }
 
     func loadTrack(
@@ -484,8 +483,9 @@ final class LyricStageController {
         manualGlowTrackKey: String?,
         chineseScriptMode: ChineseScriptMode = .original
     ) {
+        if lastClock?.trackKey != id { lastClock = nil }
         lastLoadedTrackMeta = (
-            id: id,
+            id: id, title: title, artist: artist, album: album,
             durationSec: durationSec,
             coverDataUrl: coverDataUrl,
             lyricFormat: lyricFormat,
@@ -559,6 +559,7 @@ final class LyricStageController {
         discontinuity: Bool = false,
         wakeInteractiveFrameRate: Bool = false
     ) {
+        lastClock = (trackKey, positionSec, durationSec, isPlaying, timelineSeq, positionCalibrated)
         if backend == .metal {
             // 默认 Metal 模式下直接透传原生时钟，避免 4Hz 分配 WebView 字典
             metalStage.syncClock(
@@ -585,7 +586,6 @@ final class LyricStageController {
         if discontinuity {
             payload["discontinuity"] = true
         }
-        pendingClockPayload = payload
 
         if isReady {
             sendJS(

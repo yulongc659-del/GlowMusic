@@ -6,11 +6,12 @@ struct HomeView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var navPath = NavigationPath()
 
     private var isRegularWidth: Bool {
-        horizontalSizeClass == .regular
+        horizontalSizeClass == .regular && verticalSizeClass == .regular
     }
 
     private var horizontalPad: CGFloat {
@@ -28,12 +29,12 @@ struct HomeView: View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    // 顶部紧凑大标题（与资料库、原版保持同一垂直起线，消除上方多余空白）
+                    // 顶部紧凑大标题（iPhone 与 iPad 统一同一垂直起线）
                     Text("主页")
                         .font(.system(size: 34, weight: .bold))
                         .foregroundStyle(.primary)
                         .padding(.horizontal, horizontalPad)
-                        .padding(.top, 6)
+                        .padding(.top, isRegularWidth ? 4 : 6)
 
                     if !library.recent.isEmpty {
                         recentPlaysSection
@@ -43,27 +44,30 @@ struct HomeView: View {
                 }
                 .padding(.bottom, 130)
             }
-            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(isRegularWidth ? .visible : .hidden, for: .navigationBar)
+            .navigationDestinationForArtistSongs()
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogCardDestinationView(card: card)
             }
             .navigationDestination(for: CatalogRouteTarget.self) { target in
                 CatalogRouteDestinationView(target: target)
             }
-            .onChange(of: player.pendingRouteTarget) { _, target in
-                consumePendingRouteIfActive(target)
-            }
-            .onAppear {
-                consumePendingRouteIfActive(player.pendingRouteTarget)
-            }
             .refreshable {
                 await player.bootstrap()
             }
         }
+        .onChange(of: player.pendingRouteTarget, initial: true) { _, target in
+            consumePendingRouteIfActive(target)
+        }
+        .onChange(of: isSelectedTab) { _, selected in
+            if selected { consumePendingRouteIfActive(player.pendingRouteTarget) }
+        }
     }
 
     private func consumePendingRouteIfActive(_ target: CatalogRouteTarget?) {
-        guard isSelectedTab, let target else { return }
+        guard isSelectedTab, let target, player.pendingRouteTarget == target else { return }
         player.pendingRouteTarget = nil
         navPath.append(target)
     }
@@ -212,15 +216,15 @@ struct HomeView: View {
             } else if let tracks = shelf.tracks, !tracks.isEmpty {
                 if isRegularWidth {
                     LazyVGrid(columns: regularTrackColumns, spacing: 8) {
-                        ForEach(Array(tracks.prefix(8))) { track in
-                            homeTrackRow(track: track, queue: tracks)
+                        ForEach(tracks.prefix(8).indices, id: \.self) { index in
+                            homeTrackRow(track: tracks[index], queue: tracks, index: index)
                         }
                     }
                     .padding(.horizontal, horizontalPad)
                 } else {
                     VStack(spacing: 4) {
-                        ForEach(Array(tracks.prefix(6))) { track in
-                            homeTrackRow(track: track, queue: tracks)
+                        ForEach(tracks.prefix(6).indices, id: \.self) { index in
+                            homeTrackRow(track: tracks[index], queue: tracks, index: index)
                                 .padding(.horizontal, horizontalPad)
                         }
                     }
@@ -229,10 +233,10 @@ struct HomeView: View {
         }
     }
 
-    private func homeTrackRow(track: TrackItem, queue: [TrackItem]) -> some View {
+    private func homeTrackRow(track: TrackItem, queue: [TrackItem], index: Int) -> some View {
         HStack(spacing: 12) {
             Button {
-                player.playTrack(track, inQueue: queue, openFullPlayer: true)
+                player.playTrack(track, inQueue: queue, at: index, openFullPlayer: true)
             } label: {
                 HStack(spacing: 12) {
                     ArtworkImageView(
@@ -257,6 +261,7 @@ struct HomeView: View {
             }
             .buttonStyle(.plain)
 
+            LocalLibraryAction(track: track, compact: true)
             let fav = player.isTrackFavorite(track)
             ListRowCircleIconButton(
                 systemImage: fav ? "star.fill" : "star",

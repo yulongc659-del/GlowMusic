@@ -235,3 +235,35 @@ func formatWholeSeconds(_ totalSec: Int) -> String {
     let s = clamped % 60
     return String(format: "%d:%02d", m, s)
 }
+
+/// 该入口只改变本机资料库。星标和平台红心由独立操作处理。
+struct LocalLibraryAction: View {
+    @Environment(PlayerStore.self) private var player
+    let track: TrackItem
+    var compact = false
+
+    var body: some View {
+        let saved = player.isTrackInLocalLibrary(track)
+        let title = saved ? "从资料库移除" : "添加到资料库"
+        if compact {
+            ListRowCircleIconButton(
+                systemImage: saved ? "checkmark" : "plus",
+                size: 34,
+                iconFont: .system(size: 14, weight: .semibold),
+                foreground: saved ? Color.accentColor : .secondary,
+                isActive: saved,
+                activeTint: Color.accentColor.opacity(0.16)
+            ) {
+                _ = player.toggleLocalLibrary(track)
+            }
+            .accessibilityLabel(title)
+            .accessibilityHint("只影响本机，不会更改平台喜欢")
+        } else {
+            Button {
+                _ = player.toggleLocalLibrary(track)
+            } label: {
+                Label(title, systemImage: saved ? "minus.circle" : "plus.circle")
+            }
+        }
+    }
+}

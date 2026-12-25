@@ -17,7 +17,7 @@ struct ArtistDetailView: View {
     @State private var themeColor: Color = Color(red: 0.34, green: 0.22, blue: 0.14)
     @State private var hasInitializedTheme: Bool = false
     @State private var showBioSheet: Bool = false
-    @State private var showAllTopSongs: Bool = false
+    @State private var songsRouteID = UUID()
     @State private var isArtistStarred: Bool = false
 
     private var isRegularWidth: Bool { horizontalSizeClass == .regular }
@@ -119,15 +119,6 @@ struct ArtistDetailView: View {
                 ArtistBioSheetView(profile: p, themeColor: themeColor)
                     .environment(player)
                     .preferredColorScheme(.dark)
-            }
-        }
-        .navigationDestination(isPresented: $showAllTopSongs) {
-            if let p = activeProfile {
-                ArtistAllSongsView(
-                    artistName: p.name,
-                    tracks: p.topSongs,
-                    themeColor: themeColor
-                )
             }
         }
         .onAppear {
@@ -304,9 +295,7 @@ struct ArtistDetailView: View {
     private func topSongsSection(_ songs: [TrackItem]) -> some View {
         let previewSongs = Array(songs.prefix(isRegularWidth ? 8 : 5))
         return VStack(alignment: .leading, spacing: 12) {
-            Button {
-                showAllTopSongs = true
-            } label: {
+            NavigationLink(value: ArtistSongsRoute(id: songsRouteID, artistName: activeProfile?.name ?? artistName, tracks: songs, theme: themeColor)) {
                 HStack(spacing: 4) {
                     Text("歌曲排行")
                         .font(.title2.bold())
@@ -321,8 +310,8 @@ struct ArtistDetailView: View {
             .buttonStyle(.plain)
 
             VStack(spacing: 0) {
-                ForEach(Array(previewSongs.enumerated()), id: \.element.canonicalKey) { idx, track in
-                    artistSongRow(track: track, allTracks: songs)
+                ForEach(Array(previewSongs.enumerated()), id: \.offset) { idx, track in
+                    artistSongRow(track: track, index: idx, allTracks: songs)
                     if idx < previewSongs.count - 1 {
                         Divider()
                             .overlay(Color.white.opacity(0.12))
@@ -345,13 +334,13 @@ struct ArtistDetailView: View {
         return isNoisyPromo ? track.artist : raw
     }
 
-    private func artistSongRow(track: TrackItem, allTracks: [TrackItem]) -> some View {
+    private func artistSongRow(track: TrackItem, index: Int, allTracks: [TrackItem]) -> some View {
         let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey
         let liked = player.isTrackFavorite(track)
 
         return HStack(spacing: 12) {
             Button {
-                player.playTrack(track, inQueue: allTracks, openFullPlayer: true)
+                player.playTrack(track, inQueue: allTracks, at: index, openFullPlayer: true)
             } label: {
                 HStack(spacing: 12) {
                     ArtworkImageView(
@@ -379,10 +368,11 @@ struct ArtistDetailView: View {
             .buttonStyle(.plain)
 
             Menu {
+                LocalLibraryAction(track: track)
                 Button {
                     _ = player.toggleTrackFavorite(track)
                 } label: {
-                    Label(liked ? "取消喜欢" : "喜爱歌曲", systemImage: liked ? "star.slash" : "star.fill")
+                    Label(liked ? "取消喜欢" : "喜欢", systemImage: liked ? "star.slash" : "star.fill")
                 }
                 if !track.album.isEmpty {
                     Button {
@@ -737,12 +727,12 @@ private struct ArtistAllSongsView: View {
 
             ScrollView {
                 LazyVStack(spacing: 4) {
-                    ForEach(Array(tracks.enumerated()), id: \.element.canonicalKey) { index, track in
+                    ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
                         let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey
                         let liked = player.isTrackFavorite(track)
                         HStack(spacing: 12) {
                             Button {
-                                player.playTrack(track, inQueue: tracks, openFullPlayer: true)
+                                player.playTrack(track, inQueue: tracks, at: index, openFullPlayer: true)
                             } label: {
                                 HStack(spacing: 12) {
                                     Text("\(index + 1)")
@@ -767,6 +757,7 @@ private struct ArtistAllSongsView: View {
                             }
                             .buttonStyle(.plain)
 
+                            LocalLibraryAction(track: track, compact: true)
                             Button {
                                 _ = player.toggleTrackFavorite(track)
                             } label: {
@@ -859,5 +850,23 @@ struct ArtistAlbumGridView: View {
         }
         .navigationTitle(sectionTitle)
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// 使用每次导航的独立标识，避免栈内嵌套不同艺人时读取到外层艺人的数据。
+private struct ArtistSongsRoute: Hashable {
+    let id: UUID
+    let artistName: String
+    let tracks: [TrackItem]
+    let theme: Color
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+extension View {
+    func navigationDestinationForArtistSongs() -> some View {
+        navigationDestination(for: ArtistSongsRoute.self) { route in
+            ArtistAllSongsView(artistName: route.artistName, tracks: route.tracks, themeColor: route.theme)
+        }
     }
 }

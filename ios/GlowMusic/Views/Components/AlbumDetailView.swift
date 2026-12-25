@@ -293,7 +293,7 @@ struct AlbumDetailView: View {
                 if player.queue.isEmpty {
                     player.playTrack(tracks[0], inQueue: tracks, openFullPlayer: false)
                 } else {
-                    player.queue.append(contentsOf: tracks)
+                    player.appendToQueue(tracks)
                 }
                 player.showTransientBanner("已将《\(displayTitle)》\(tracks.count) 首加入待播列表")
             } label: {
@@ -319,7 +319,8 @@ struct AlbumDetailView: View {
         let showDiscHeader = sections.count > 1
 
         return LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(sections, id: \.disc) { section in
+            ForEach(Array(sections.enumerated()), id: \.offset) { sectionIndex, section in
+                let start = sections.prefix(sectionIndex).reduce(0) { $0 + $1.tracks.count }
                 if showDiscHeader {
                     Text("光盘 \(section.disc)")
                         .font(.subheadline.bold())
@@ -339,6 +340,7 @@ struct AlbumDetailView: View {
                 ForEach(Array(section.tracks.enumerated()), id: \.offset) { idx, track in
                     AlbumTrackRowView(
                         track: track,
+                        index: start + idx,
                         displayNum: track.trackNumber ?? (idx + 1),
                         albumArtist: displayArtist,
                         allTracks: allTracks,
@@ -476,6 +478,7 @@ struct AlbumDetailView: View {
 /// 独立专辑曲目行视图：配合 LazyVStack 缩减长专辑首屏布局和状态订阅范围
 private struct AlbumTrackRowView: View {
     let track: TrackItem
+    let index: Int
     let displayNum: Int
     let albumArtist: String
     let allTracks: [TrackItem]
@@ -494,7 +497,7 @@ private struct AlbumTrackRowView: View {
             HStack(spacing: 10) {
                 Button {
                     guard !unplayable else { return }
-                    player.playTrack(track, inQueue: allTracks, openFullPlayer: true)
+                    player.playTrack(track, inQueue: allTracks, at: index, openFullPlayer: true)
                 } label: {
                     HStack(spacing: 0) {
                         Circle()
@@ -527,10 +530,11 @@ private struct AlbumTrackRowView: View {
                 .buttonStyle(.plain)
 
                 Menu {
+                    LocalLibraryAction(track: track)
                     Button {
                         _ = player.toggleTrackFavorite(track)
                     } label: {
-                        Label(liked ? "取消喜欢" : "喜爱歌曲", systemImage: liked ? "star.slash" : "star.fill")
+                        Label(liked ? "取消喜欢" : "喜欢", systemImage: liked ? "star.slash" : "star.fill")
                     }
                     Button {
                         player.navigateToArtist(from: track)

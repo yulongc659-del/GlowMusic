@@ -52,10 +52,10 @@ struct QueueSheetView: View {
                     )
                 } else {
                     List {
-                        ForEach(Array(list.enumerated()), id: \.element.canonicalKey) { _, track in
-                            let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey
+                        ForEach(Array(list.enumerated()), id: \.offset) { index, track in
+                            let isCurrent = player.currentTrack?.canonicalKey == track.canonicalKey && (selectedSection != 0 || player.queueIndex == index)
                             Button {
-                                player.playTrack(track, inQueue: list, openFullPlayer: false)
+                                player.playTrack(track, inQueue: list, at: index, openFullPlayer: false)
                                 dismiss()
                             } label: {
                                 HStack(spacing: 12) {

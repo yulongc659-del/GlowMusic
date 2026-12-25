@@ -178,7 +178,6 @@ actor AppleCatalogService {
         let allAlbums = albumsRaw
             .filter { ($0["wrapperType"] as? String) == "collection" }
             .compactMap { Self.parseAlbumCard($0, storefront: cc) }
-            .sorted { ($0.releaseDate ?? "") > ($1.releaseDate ?? "") }
 
         let topSongs = songsRaw
             .filter { ($0["wrapperType"] as? String) == "track" && ($0["kind"] as? String) == "song" }
@@ -376,7 +375,7 @@ actor AppleCatalogService {
             recordLabel: nil,
             copyright: copyright,
             editorialNotes: nil,
-            isLossless: true,
+            isLossless: false,
             isHiRes: false,
             trackCount: max(trackCount, tracks.count),
             tracks: tracks
@@ -472,6 +471,15 @@ actor AppleCatalogService {
     }
 
     /// 将艺人的全部发行作品按规则分为：最新发布、代表专辑、正式专辑、单曲与 EP
+    static func releaseOrder(_ card: CatalogCard) -> Int {
+        let parts = (card.releaseDate ?? "").split(whereSeparator: { !$0.isNumber }).prefix(3).compactMap { Int($0) }
+        let year = parts.first ?? Int(card.releaseYear ?? "") ?? 0
+        guard (1...9999).contains(year) else { return 0 }
+        let month = parts.count > 1 && (1...12).contains(parts[1]) ? parts[1] : 0
+        let day = parts.count > 2 && (1...31).contains(parts[2]) ? parts[2] : 0
+        return year * 10000 + month * 100 + day
+    }
+
     static func classifyArtistReleases(_ all: [CatalogCard]) -> (
         latestRelease: CatalogCard?,
         essentialAlbums: [CatalogCard],
@@ -479,8 +487,7 @@ actor AppleCatalogService {
         singlesAndEPs: [CatalogCard]
     ) {
         var seen = Set<String>()
-        let unique = all.filter { seen.insert("\($0.title.lowercased())|\($0.releaseYear ?? "")").inserted }
-        let sorted = unique.sorted { ($0.releaseYear ?? "") > ($1.releaseYear ?? "") }
+        let sorted = all.map { ($0, releaseOrder($0)) }.sorted { $0.1 > $1.1 }.map(\.0).filter { seen.insert("\($0.title.lowercased())|\($0.releaseYear ?? "")").inserted }
 
         var albums: [CatalogCard] = []
         var singles: [CatalogCard] = []
@@ -526,8 +533,8 @@ actor AppleCatalogService {
     }
 
     static func formatChineseDate(millis: Double) -> (date: String?, year: String?) {
-        guard millis > 0 else { return (nil, nil) }
-        let sec = millis > 10_000_000_000 ? millis / 1000.0 : millis
+        guard millis.isFinite, millis != 0 else { return (nil, nil) }
+        let sec = abs(millis) > 10_000_000_000 ? millis / 1000.0 : millis
         let dt = Date(timeIntervalSince1970: sec)
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600) ?? .current

@@ -1058,7 +1058,7 @@ actor NativeLyricsService {
         if let data = try? JSONEncoder().encode(resp) {
             try? data.write(to: url, options: .atomic)
             diskCacheWriteCount += 1
-            if diskCacheWriteCount % 32 == 0 {
+            if diskCacheWriteCount == 1 || diskCacheWriteCount % 32 == 0 {
                 let dir = url.deletingLastPathComponent()
                 Task.detached(priority: .utility) {
                     Self.pruneDiskCacheDirectory(dir)
@@ -1067,7 +1067,7 @@ actor NativeLyricsService {
         }
     }
 
-    private static func pruneDiskCacheDirectory(_ dir: URL) {
+    static func pruneDiskCacheDirectory(_ dir: URL) {
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
         guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else {
@@ -1075,7 +1075,7 @@ actor NativeLyricsService {
         }
         var items: [(url: URL, mod: Date, size: Int)] = []
         var totalSize = 0
-        for u in urls where u.pathExtension.lowercased() == "json" {
+        for u in urls where u.lastPathComponent.hasPrefix("\(cacheVersion)-") && u.pathExtension == "json" {
             guard let vals = try? u.resourceValues(forKeys: keys), vals.isRegularFile == true else { continue }
             let sz = vals.fileSize ?? 0
             totalSize += sz

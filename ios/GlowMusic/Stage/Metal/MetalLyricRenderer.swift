@@ -411,7 +411,7 @@ final class MetalLyricRenderer {
         mobileTypography: Bool
     ) -> (lead: Double, backing: Double, leadTrans: Double, backingTrans: Double) {
         if widescreen {
-            let lead = round(min(48.0, max(38.0, contentWidth * 0.082)))
+            let lead: Double = contentWidth < 500 ? 38 : (contentWidth < 560 ? 44 : 48)
             let backing = round(lead * (32.0 / 48.0))
             let leadTrans = round(lead * (28.0 / 48.0))
             let backingTrans = round(max(15.0, backing * (15.0 / 32.0)))

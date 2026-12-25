@@ -93,7 +93,7 @@ npm run dev
 
 ## 自动化测试与性能观测
 
-项目已建立覆盖 Swift 原生与 TypeScript / Node.js 的双端自动化回归测试与 CI 门禁（Web/Node **67/67** + iOS 模拟器 XCTest **68/68** 全部通过，主模块编译零并发警告）。使用 Node.js 24 安装锁定依赖，运行 `npm run test:unit`、`npm run test:all` 或 `npm run build:stage` 生成 iOS 离线舞台，共享 Xcode scheme 可直接运行 `GlowMusicTests`。
+项目已建立覆盖 Swift 原生与 TypeScript / Node.js 的双端自动化回归测试与 CI 门禁（Web/Node **67/67** + iOS 模拟器 XCTest **83/83** 全部通过，主模块编译零并发警告）。使用 Node.js 24 安装锁定依赖，运行 `npm run test:unit`、`npm run test:all` 或 `npm run build:stage` 生成 iOS 离线舞台，共享 Xcode scheme 可直接运行 `GlowMusicTests`。
 
 - [自动化测试基线与验收记录](docs/AUTOMATED_TEST_BASELINE.md)
 - [真机性能测试方案](docs/PERFORMANCE_BENCHMARK_PLAN.md)

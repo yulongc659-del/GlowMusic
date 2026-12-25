@@ -41,7 +41,7 @@ struct CatalogDetailView: View {
                     .padding(.top, 28)
                 } else if let tracks = activeDetail?.tracks, !tracks.isEmpty {
                     LazyVStack(spacing: 2) {
-                        ForEach(Array(tracks.enumerated()), id: \.element.canonicalKey) { index, track in
+                        ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
                             trackRow(track: track, index: index, allTracks: tracks)
                         }
                     }
@@ -188,7 +188,7 @@ struct CatalogDetailView: View {
 
         return HStack(spacing: 12) {
             Button {
-                player.playTrack(track, inQueue: allTracks, openFullPlayer: true)
+                player.playTrack(track, inQueue: allTracks, at: index, openFullPlayer: true)
             } label: {
                 HStack(spacing: 12) {
                     Text("\(index + 1)")
@@ -215,10 +215,11 @@ struct CatalogDetailView: View {
             }
             .buttonStyle(.plain)
             .contextMenu {
+                LocalLibraryAction(track: track)
                 Button {
                     _ = player.toggleTrackFavorite(track)
                 } label: {
-                    Label(fav ? "取消喜欢" : "喜爱歌曲", systemImage: fav ? "star.slash" : "star.fill")
+                    Label(fav ? "取消喜欢" : "喜欢", systemImage: fav ? "star.slash" : "star.fill")
                 }
                 Button {
                     player.navigateToArtist(from: track)

@@ -1060,3 +1060,29 @@ extension Color {
         self.init(red: r, green: g, blue: b)
     }
 }
+
+/// 播放页、转场和手势共用同一套几何边界。
+enum PlayerLayout {
+    static let wideBarMinimum: CGFloat = 600
+
+    static func tabletSplit(_ size: CGSize) -> Bool {
+        size.height >= 560 && size.width >= 760 && size.width > size.height * 0.92
+    }
+
+    static func shortLandscape(_ size: CGSize) -> Bool {
+        size.height > 0 && size.height < 560 && size.width >= 540 && size.width > size.height
+    }
+
+    static func controlsWidth(_ width: CGFloat) -> CGFloat {
+        min(350, max(270, width * 0.4))
+    }
+
+    static func lyricStart(_ size: CGSize) -> CGFloat {
+        let w = size.width
+        if shortLandscape(size) { return controlsWidth(w) + min(78, w * 0.09) }
+        guard tabletSplit(size) else { return 0 }
+        let margin = min(68, max(36, w * 0.052))
+        let column = min(430, max(330, w * 0.365))
+        return margin + column + min(64, max(36, w * 0.042))
+    }
+}

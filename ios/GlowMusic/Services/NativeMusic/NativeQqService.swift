@@ -240,10 +240,10 @@ actor NativeQqService {
         )
     }
 
-    func pollQRLogin(key: String) async throws -> QRPollResponse {
+    func pollQRLogin(key: String) async throws -> (QRPollResponse, String?) {
         cleanupSessions()
         guard let sess = qrSessions[key] else {
-            return QRPollResponse(ok: true, code: 800, message: "二维码会话已失效，请重新生成", loggedIn: false, error: nil)
+            return (QRPollResponse(ok: true, code: 800, message: "二维码会话已失效，请重新生成", loggedIn: false, error: nil), nil)
         }
 
         if sess.mode == "wx" {
@@ -259,16 +259,16 @@ actor NativeQqService {
                 let (data, _) = try await session.data(for: req)
                 text = String(data: data, encoding: .utf8) ?? ""
             } catch {
-                return QRPollResponse(ok: true, code: 801, message: "等待微信扫码…", loggedIn: false, error: nil)
+                return (QRPollResponse(ok: true, code: 801, message: "等待微信扫码…", loggedIn: false, error: nil), nil)
             }
             let errCode = Self.firstGroupInt(in: text, pattern: #"wx_errcode\s*=\s*(\d+)"#) ?? 408
             let wxCode = Self.firstGroupString(in: text, pattern: #"wx_code\s*=\s*'([^']*)'"#) ?? ""
 
-            if errCode == 408 { return QRPollResponse(ok: true, code: 801, message: "等待微信扫码…", loggedIn: false, error: nil) }
-            if errCode == 404 { return QRPollResponse(ok: true, code: 802, message: "已扫码，请在微信点击确认登录", loggedIn: false, error: nil) }
+            if errCode == 408 { return (QRPollResponse(ok: true, code: 801, message: "等待微信扫码…", loggedIn: false, error: nil), nil) }
+            if errCode == 404 { return (QRPollResponse(ok: true, code: 802, message: "已扫码，请在微信点击确认登录", loggedIn: false, error: nil), nil) }
             if [402, 403, 500].contains(errCode) {
                 qrSessions.removeValue(forKey: key)
-                return QRPollResponse(ok: true, code: 800, message: "微信二维码已过期或已取消，请重新获取", loggedIn: false, error: nil)
+                return (QRPollResponse(ok: true, code: 800, message: "微信二维码已过期或已取消，请重新获取", loggedIn: false, error: nil), nil)
             }
             if errCode == 405 && !wxCode.isEmpty {
                 qrSessions.removeValue(forKey: key)
@@ -284,12 +284,11 @@ actor NativeQqService {
                 let loginData = ((exch["req"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
                 let cookie = Self.buildCookieFromLoginData(loginData, loginType: "1")
                 if cookie.isEmpty {
-                    return QRPollResponse(ok: true, code: 800, message: "微信授权成功，但换取 QQ 音乐凭证失败", loggedIn: false, error: nil)
+                    return (QRPollResponse(ok: true, code: 800, message: "微信授权成功，但换取 QQ 音乐凭证失败", loggedIn: false, error: nil), nil)
                 }
-                _ = saveCookie(cookie)
-                return QRPollResponse(ok: true, code: 803, message: "微信扫码登录成功！", loggedIn: true, error: nil)
+                return (QRPollResponse(ok: true, code: 803, message: "微信扫码登录成功！", loggedIn: true, error: nil), cookie)
             }
-            return QRPollResponse(ok: true, code: 801, message: "等待微信扫码…", loggedIn: false, error: nil)
+            return (QRPollResponse(ok: true, code: 801, message: "等待微信扫码…", loggedIn: false, error: nil), nil)
         }
 
         // QQ App poll
@@ -326,18 +325,18 @@ actor NativeQqService {
         // 腾讯 ptqrlogin 返回如 ptuiCB('66','0','','0','二维码未失效。', '')，第 6 个参数逗号后带空格，必须允许 \s*
         guard let regex = try? NSRegularExpression(pattern: #"ptuiCB\(\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*\)"#),
               let m = regex.firstMatch(in: body, range: NSRange(location: 0, length: (body as NSString).length)) else {
-            return QRPollResponse(ok: true, code: 801, message: "等待手机 QQ 扫码…", loggedIn: false, error: nil)
+            return (QRPollResponse(ok: true, code: 801, message: "等待手机 QQ 扫码…", loggedIn: false, error: nil), nil)
         }
         let ns = body as NSString
         let status = ns.substring(with: m.range(at: 1))
         let sigxUrl = ns.substring(with: m.range(at: 3))
         let msg = ns.substring(with: m.range(at: 5))
 
-        if status == "66" { return QRPollResponse(ok: true, code: 801, message: "请打开手机 QQ 扫一扫", loggedIn: false, error: nil) }
-        if status == "67" { return QRPollResponse(ok: true, code: 802, message: "已扫码，请在手机 QQ 点击确认登录", loggedIn: false, error: nil) }
+        if status == "66" { return (QRPollResponse(ok: true, code: 801, message: "请打开手机 QQ 扫一扫", loggedIn: false, error: nil), nil) }
+        if status == "67" { return (QRPollResponse(ok: true, code: 802, message: "已扫码，请在手机 QQ 点击确认登录", loggedIn: false, error: nil), nil) }
         if status == "65" || status == "68" {
             qrSessions.removeValue(forKey: key)
-            return QRPollResponse(ok: true, code: 800, message: msg.isEmpty ? "QQ 二维码已过期，请重新生成" : msg, loggedIn: false, error: nil)
+            return (QRPollResponse(ok: true, code: 800, message: msg.isEmpty ? "QQ 二维码已过期，请重新生成" : msg, loggedIn: false, error: nil), nil)
         }
 
         if status == "0", let sigURL = URL(string: sigxUrl) {
@@ -362,7 +361,7 @@ actor NativeQqService {
             let fallbackUin = (jar["uin"] ?? jar["p_uin"] ?? "")
                 .replacingOccurrences(of: #"^[oO]+|^0+"#, with: "", options: .regularExpression)
             guard !pSkey.isEmpty else {
-                return QRPollResponse(ok: true, code: 800, message: "QQ 授权未返回 p_skey，请重试或改用微信扫码", loggedIn: false, error: nil)
+                return (QRPollResponse(ok: true, code: 800, message: "QQ 授权未返回 p_skey，请重试或改用微信扫码", loggedIn: false, error: nil), nil)
             }
 
             // Step 2: graph.qq.com/oauth2.0/authorize without auto-redirect to capture Location code
@@ -408,7 +407,7 @@ actor NativeQqService {
             guard !oauthCode.isEmpty else {
                 let errCode = Self.firstGroupString(in: loc, pattern: #"[?&]error=([^&]+)"#)
                 let detail = errCode.map { "（error=\($0)）" } ?? ""
-                return QRPollResponse(ok: true, code: 800, message: "未能换取 QQ 互联授权码\(detail)，请重试或改用微信扫码", loggedIn: false, error: nil)
+                return (QRPollResponse(ok: true, code: 800, message: "未能换取 QQ 互联授权码\(detail)，请重试或改用微信扫码", loggedIn: false, error: nil), nil)
             }
 
             // Step 3: Exchange OAuth code for QQ Music musicid + musickey
@@ -426,13 +425,12 @@ actor NativeQqService {
             let cookie = Self.buildCookieFromLoginData(loginData, loginType: "2", fallbackUin: fallbackUin)
             if cookie.isEmpty {
                 let rc = reqObj["code"].map { "\($0)" } ?? "unknown"
-                return QRPollResponse(ok: true, code: 800, message: "QQ 授权成功，但换取 QQ 音乐凭证失败（code=\(rc)）", loggedIn: false, error: nil)
+                return (QRPollResponse(ok: true, code: 800, message: "QQ 授权成功，但换取 QQ 音乐凭证失败（code=\(rc)）", loggedIn: false, error: nil), nil)
             }
-            _ = saveCookie(cookie)
-            return QRPollResponse(ok: true, code: 803, message: "手机 QQ 扫码登录成功！", loggedIn: true, error: nil)
+            return (QRPollResponse(ok: true, code: 803, message: "手机 QQ 扫码登录成功！", loggedIn: true, error: nil), cookie)
         }
 
-        return QRPollResponse(ok: true, code: 801, message: msg.isEmpty ? "等待扫码…" : msg, loggedIn: false, error: nil)
+        return (QRPollResponse(ok: true, code: 801, message: msg.isEmpty ? "等待扫码…" : msg, loggedIn: false, error: nil), nil)
     }
 
     func verifyAccount(rawCookie: String? = nil) async -> QQAccountInfo {
@@ -1215,13 +1213,18 @@ actor NativeQqService {
         var createdPlaylists: [CatalogCard]
         var collectedPlaylists: [CatalogCard]
         var isComplete: Bool
+        var isCapped: Bool
     }
 
     /// 读取 QQ 音乐用户「我喜欢」歌单及自建/收藏歌单
-    func fetchUserLibraryOverview() async throws -> QQUserLibraryPayload {
+    func fetchUserLibraryOverview(expectedAccountKey: String? = nil) async throws -> QQUserLibraryPayload {
         let cookie = savedCookie()
         let normCookie = Self.normalizedCookieHeader(cookie)
         let fields = Self.parseCookieFields(normCookie)
+        try Task.checkCancellation()
+        if let expectedAccountKey, fields.uin != expectedAccountKey {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐账号已变更"])
+        }
         guard !fields.uin.isEmpty, !fields.keyst.isEmpty else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录 QQ 音乐账号"])
         }
@@ -1252,6 +1255,7 @@ actor NativeQqService {
             }
         }
 
+        try Task.checkCancellation()
         // 1) 通过 profile_homepage 获取系统「我喜欢」的 tid（dirid == 201）及自建歌单
         if let hpURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/rsc/fcgi-bin/fcg_get_profile_homepage.fcg", query: [
             ("g_tk", "\(gtk)"), ("uin", fields.uin), ("format", "json"),
@@ -1301,6 +1305,7 @@ actor NativeQqService {
             }
         }
 
+        try Task.checkCancellation()
         // 2) 兜底：通过 fcg_user_created_diss 补齐自建歌单与系统「我喜欢」
         if likedDisstid.isEmpty || created.isEmpty {
             if let createdURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/rsc/fcgi-bin/fcg_user_created_diss", query: [
@@ -1341,6 +1346,7 @@ actor NativeQqService {
             }
         }
 
+        try Task.checkCancellation()
         // 3) 读取收藏歌单
         if let colURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/fav/fcgi-bin/fcg_get_profile_order_asset.fcg", query: [
             ("g_tk", "\(gtk)"), ("uin", fields.uin), ("format", "json"),
@@ -1374,32 +1380,52 @@ actor NativeQqService {
             }
         }
 
+        try Task.checkCancellation()
         // 4) 拉取「我喜欢」全量曲目列表（分页读取，保留原序与重复项，取消 300 首限制，并精确记录分页完整度）
         var likedTracks: [TrackItem] = []
         var isComplete = false
+        var isCapped = false
         if !likedDisstid.isEmpty, let tidInt = Int64(likedDisstid), tidInt > 0 {
             let pageRes = try await fetchPlaylistTracksPaginated(disstid: tidInt, cookie: normCookie, maxTracks: 5000)
             likedTracks = pageRes.tracks
             isComplete = pageRes.isComplete
+            isCapped = pageRes.isCapped
         }
 
+        guard (Int64(likedDisstid) ?? 0) > 0 || !created.isEmpty || !collected.isEmpty else {
+            throw NSError(domain: "GlowMusic", code: 502, userInfo: [NSLocalizedDescriptionKey: "未读取到 QQ 音乐资料库，请稍后重试"])
+        }
         return QQUserLibraryPayload(
             likedDirId: likedDirId,
             likedDisstid: likedDisstid,
             likedTracks: likedTracks,
             createdPlaylists: created,
             collectedPlaylists: collected,
-            isComplete: isComplete
+            isComplete: isComplete,
+            isCapped: isCapped
         )
     }
 
-    private func fetchPlaylistTracksPaginated(disstid: Int64, cookie: String, maxTracks: Int) async throws -> (tracks: [TrackItem], isComplete: Bool) {
+    /// 写入超时只回读一页。未读完时只能确认命中，不能确认取消。
+    func favoriteStatus(origin: TrackOrigin, disstid: String, accountKey: String) async throws -> RemoteFavoriteState {
+        let cookie = Self.normalizedCookieHeader(savedCookie())
+        let fields = Self.parseCookieFields(cookie)
+        guard fields.uin == accountKey, !fields.keyst.isEmpty,
+              let id = Int64(disstid), id > 0 else { return .unknown }
+        let page = try await fetchPlaylistTracksPaginated(disstid: id, cookie: cookie, maxTracks: 100)
+        let found = page.tracks.contains { $0.resolvedOrigin.strictKey == origin.strictKey }
+        return .fromPage(found: found, complete: page.isComplete)
+    }
+
+    private func fetchPlaylistTracksPaginated(disstid: Int64, cookie: String, maxTracks: Int) async throws -> (tracks: [TrackItem], isComplete: Bool, isCapped: Bool) {
         var all: [TrackItem] = []
         var begin = 0
         let pageSize = 100
         var totalExpected: Int?
         var completedCleanly = true
+        var exhausted = false
         while begin < maxTracks {
+            try Task.checkCancellation()
             let json: [String: Any]
             do {
                 json = try await qqMusicu([
@@ -1416,7 +1442,7 @@ actor NativeQqService {
                     ],
                 ], cookie: cookie)
             } catch {
-                if begin == 0 || error is CancellationError {
+                if begin == 0 || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
                     throw error
                 }
                 // 后续页网络中断：不把截断数据标记为 complete，防止误熄未覆盖曲目的红心
@@ -1432,28 +1458,33 @@ actor NativeQqService {
                 break
             }
             let plData = (pl["data"] as? [String: Any]) ?? [:]
-            let rawSongs = (plData["songlist"] as? [[String: Any]]) ?? []
-            if let t = plData["total_song_num"] as? Int, t >= 0 {
-                totalExpected = t
+            guard let rawSongs = plData["songlist"] as? [[String: Any]] else {
+                throw URLError(.cannotParseResponse)
             }
-            if rawSongs.isEmpty { break }
+            if let t = plData["total_song_num"] as? Int, t >= 0 { totalExpected = t }
             let parsed = rawSongs.compactMap { Self.parseSong($0) }
-            all.append(contentsOf: parsed)
-            let total = totalExpected ?? all.count
+            all.append(contentsOf: parsed.prefix(maxTracks - all.count))
             begin += rawSongs.count
-            if begin >= total || rawSongs.count < pageSize { break }
+            if rawSongs.count < pageSize || (totalExpected.map { begin >= $0 } ?? false) {
+                exhausted = true
+                break
+            }
         }
-        if let totalExpected, begin < totalExpected {
-            completedCleanly = false
-        }
-        return (all, completedCleanly)
+        try Task.checkCancellation()
+        // 仅当真正未读到末页或达到 maxTracks 上限时标为 capped；单页内跳过极个别下架/空 mid 占位条目属正常现象，不误判为分页失败
+        let capped = !exhausted || (begin >= maxTracks && (totalExpected.map { begin < $0 } ?? true))
+        return (all, completedCleanly && !capped, completedCleanly && capped)
     }
 
     /// 同步单曲红心到 QQ 音乐系统「我喜欢」(dirId = 201)
-    func setSongFavorite(track: TrackItem, like: Bool, likedDirId: Int = 201) async throws -> Bool {
+    func setSongFavorite(track: TrackItem, like: Bool, likedDirId: Int = 201, expectedAccountKey: String? = nil) async throws -> Bool {
         let cookie = savedCookie()
         let normCookie = Self.normalizedCookieHeader(cookie)
         let fields = Self.parseCookieFields(normCookie)
+        try Task.checkCancellation()
+        if let expectedAccountKey, fields.uin != expectedAccountKey {
+            throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "QQ 音乐账号已变更"])
+        }
         guard !fields.uin.isEmpty, !fields.keyst.isEmpty else {
             throw NSError(domain: "GlowMusic", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先登录 QQ 音乐账号"])
         }
@@ -1473,20 +1504,11 @@ actor NativeQqService {
                 ],
             ], cookie: normCookie, timeout: 6),
                let trackInfo = (((detail["songinfo"] as? [String: Any])?["data"] as? [String: Any])?["track_info"] as? [String: Any]),
-               let idVal = trackInfo["id"] as? Int64 {
-                numericId = idVal
-            } else if let detail = try? await qqMusicu([
-                "songinfo": [
-                    "module": "music.pf_song_detail_svr",
-                    "method": "get_song_detail_yqq",
-                    "param": ["song_mid": songMid, "song_type": 0],
-                ],
-            ], cookie: normCookie, timeout: 6),
-                      let trackInfo = (((detail["songinfo"] as? [String: Any])?["data"] as? [String: Any])?["track_info"] as? [String: Any]),
-                      let idVal = trackInfo["id"] as? Int {
-                numericId = Int64(idVal)
+               let idVal = trackInfo["id"] as? NSNumber {
+                numericId = idVal.int64Value
             }
         }
+        try Task.checkCancellation()
         guard numericId > 0 else {
             throw NSError(domain: "GlowMusic", code: 400, userInfo: [NSLocalizedDescriptionKey: "未能解析 QQ 音乐歌曲数字 ID"])
         }
@@ -1516,6 +1538,7 @@ actor NativeQqService {
             }
         }
 
+        try Task.checkCancellation()
         // 兜底经典 Web 接口（适用于部分登录凭证）
         let gtk = Self.calcGtk(fields.keyst)
         let path = like

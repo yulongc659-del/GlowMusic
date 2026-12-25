@@ -857,7 +857,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         let right = min(w * 0.4, max(0, rightInsetPx))
         let top = min(0.55, max(0, topInsetPx / h))
         let bottom = min(0.86 - top, max(0, displayedBottomInsetPx / h))
-        let isSplitColumns = widescreenLayout && left > 120.0
+        let isSplitColumns = left > 120.0 && left > right + 1
         if isSplitColumns {
             // 横屏左右分栏模式：右侧歌词无顶部小封面遮挡，当前演唱行落在屏幕约 29% 黄金视线位
             scroll.setAnchorYRatio(max(0.27, top + 0.20))
@@ -867,7 +867,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
         let topFadeSpan = isSplitColumns ? 0.09 : 0.06
         let botFadeSpan = isSplitColumns ? 0.10 : 0.06
-        r.resize(cssWidth: w, cssHeight: h, drawableWidth: fbW, drawableHeight: fbH, config: config, relayoutExisting: relayoutExisting)
+        let resized = r.resize(cssWidth: w, cssHeight: h, drawableWidth: fbW, drawableHeight: fbH, config: config, relayoutExisting: false)
         let stageLayout = MetalStageLayout(
             contentLeftPx: left,
             contentWidthPx: max(220.0, w - left - right),
@@ -879,7 +879,8 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             mobileTypography: true,
             widescreen: widescreenLayout
         )
-        _ = r.setStageLayout(stageLayout, config: config, relayoutExisting: relayoutExisting)
+        let changed = r.setStageLayout(stageLayout, config: config, relayoutExisting: false)
+        if relayoutExisting && (resized || changed) && !r.lines.isEmpty { r.relayout(config: config) }
         if relayoutExisting {
             scroll.updateLayoutMetrics(
                 lineLayoutYs: r.lineDocYs,
@@ -915,10 +916,11 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         let hView = max(320.0, currentViewHeight)
         let top = min(0.55, max(0, topInsetPx / hView))
         let bottom = min(0.86 - top, max(0, displayedBottomInsetPx / hView))
+        let split = leftInsetPx > 120 && leftInsetPx > rightInsetPx + 1
         renderer.updateEdgeMask(
             edgeTopStart: top > 0 ? top : nil,
-            edgeTopSolid: top > 0 ? (top + 0.06) : nil,
-            edgeBotSolid: bottom > 0 ? (1.0 - bottom - 0.06) : nil,
+            edgeTopSolid: top > 0 ? (top + (split ? 0.09 : 0.06)) : nil,
+            edgeBotSolid: bottom > 0 ? (1.0 - bottom - (split ? 0.10 : 0.06)) : nil,
             edgeBotEnd: bottom > 0 ? (1.0 - bottom) : nil
         )
     }
@@ -1069,6 +1071,13 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         return Double(pt.y) > currentViewHeight - bottomTapAreaHeight
     }
 
+    private func aboveLyrics(_ point: CGPoint, forPan: Bool = false) -> Bool {
+        if leftInsetPx > 120 && leftInsetPx > rightInsetPx + 1 {
+            return Double(point.x) < leftInsetPx || Double(point.y) < topInsetPx
+        }
+        return Double(point.y) < (forPan ? 168 : max(120, topInsetPx - 8))
+    }
+
     private func isInVisibleControlsArea(_ pt: CGPoint) -> Bool {
         Self.isPointInVisibleControlsArea(
             y: Double(pt.y),
@@ -1099,7 +1108,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             onWindowInteraction?()
         }
         guard let r = renderer, !lines.isEmpty, !currentTrackId.isEmpty else { return }
-        if Double(pt.y) < max(120.0, topInsetPx - 8.0) { return }
+        if aboveLyrics(pt) { return }
         // 全屏态点底部唤出热区不显示歌词行按压高亮，明确区分「唤出播控」与「点选歌词」
         if isInBottomRevealArea(pt) { return }
         // 非全屏态且落在底部播控区之内不触发歌词按压
@@ -1202,7 +1211,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
         guard let r = renderer, !lines.isEmpty, !currentTrackId.isEmpty else { return }
         // 顶部抬头区域不触发歌词点选跳转
-        if Double(pt.y) < max(120.0, topInsetPx - 8.0) { return }
+        if aboveLyrics(pt) { return }
         let hitIndex = r.hitTestLine(y: Double(pt.y), x: Double(pt.x), springStates: scroll.states)
         guard hitIndex >= 0, hitIndex < lines.count else { return }
 
@@ -1227,7 +1236,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         if gestureRecognizer === panGesture, let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view {
             let loc = pan.location(in: view)
             // 顶部 168pt 抬头区让给系统原生 Zoom 下拉收起
-            if loc.y < 168 { return false }
+            if aboveLyrics(loc, forPan: true) { return false }
             // 播控可见态底部播控区让给进度条/音量条与按钮交互，不触发底层歌词误滚
             if isInVisibleControlsArea(loc) { return false }
             let vel = pan.velocity(in: view)

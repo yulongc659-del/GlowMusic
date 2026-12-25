@@ -955,3 +955,325 @@ final class AuditV4PerformanceAndSyncTests: XCTestCase {
         XCTAssertFalse(urls.contains(where: { $0.contains("entity=album") || $0.contains("entity=musicArtist") }))
     }
 }
+
+
+extension MusicProfileAndSyncTests {
+    private func song(_ id: String) -> TrackItem {
+        TrackItem(id: "ne:\(id)", rawId: id, backend: "netease", title: id, artist: "Test", album: "Test",
+                  origin: TrackOrigin(provider: "netease", namespace: "song_id", songID: id, storefront: nil))
+    }
+
+    @MainActor
+    func testLocalLibraryActionsNeverWriteOrClearPlatformLike() async throws {
+        let dir = makeTempDir("membership")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let library = LibraryStore(storageDirectory: dir)
+        let player = PlayerStore(library: library, defaults: makeTestDefaults("membership"))
+        let mirror = LibraryMirrorStore(providers: [:], storageDirectory: dir)
+        let scope = try XCTUnwrap(mirror.updateAccount(platform: .netease, accountKey: "1"))
+        let provider = MockFavoriteSyncProvider()
+        let coord = FavoriteCoordinator(library: library, mirrorStore: mirror, providers: [.netease: provider],
+                                        defaults: makeTestDefaults("membership-sync"))
+        let track = song("12")
+        mirror.applyConfirmedFavorite(true, track: track, origin: track.resolvedOrigin, in: scope)
+        XCTAssertTrue(coord.isTrackLiked(track))
+        XCTAssertFalse(player.isTrackInLocalLibrary(track))
+        XCTAssertTrue(player.toggleLocalLibrary(track))
+        XCTAssertEqual(library.favorites.first?.rawId, "12")
+        XCTAssertFalse(player.toggleLocalLibrary(track))
+        XCTAssertTrue(coord.isTrackLiked(track))
+        coord.setSyncEnabled(false, for: .netease)
+        XCTAssertFalse(coord.isTrackLiked(track))
+        coord.toggleFavorite(for: track)
+        XCTAssertTrue(coord.isTrackLiked(track))
+        XCTAssertTrue(player.isTrackInLocalLibrary(track))
+        coord.toggleFavorite(for: track)
+        XCTAssertFalse(coord.isTrackLiked(track))
+        XCTAssertTrue(player.isTrackInLocalLibrary(track))
+        coord.setSyncEnabled(true, for: .netease)
+        XCTAssertTrue(coord.isTrackLiked(track))
+        await coord.waitUntilIdle()
+        XCTAssertTrue(provider.writes.isEmpty)
+        await mirror.flushPersistence()
+        library.flushPendingWrites()
+    }
+
+    @MainActor
+    func testLibraryMigratesLegacyBackupAndPersistsIndependentStars() throws {
+        let dir = makeTempDir("migration")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let library = LibraryStore(storageDirectory: dir)
+        let a = song("1"), b = song("2")
+        let legacy = LibraryBackupBundle(favorites: [a], recent: [])
+        _ = try library.importBackupData(JSONEncoder().encode(legacy), replace: true)
+        XCTAssertTrue(library.isFavorite(a))
+        library.setMembership(false, track: a)
+        library.setMembership(true, track: b)
+        library.flushPendingWrites()
+        let restored = LibraryStore(storageDirectory: dir)
+        XCTAssertTrue(restored.isFavorite(a))
+        XCTAssertFalse(restored.containsTrack(a))
+        XCTAssertFalse(restored.isFavorite(b))
+        XCTAssertTrue(restored.containsTrack(b))
+        let data = try restored.exportBackupData()
+        _ = try library.importBackupData(data, replace: true)
+        XCTAssertTrue(library.isFavorite(a))
+        XCTAssertFalse(library.isFavorite(b))
+        library.flushPendingWrites()
+    }
+
+    @MainActor
+    func testCancelledWriteCannotCommitOrCleanUpReplacement() async throws {
+        let dir = makeTempDir("replacement")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mirror = LibraryMirrorStore(providers: [:], storageDirectory: dir)
+        _ = mirror.updateAccount(platform: .netease, accountKey: "1")
+        let provider = MockFavoriteSyncProvider()
+        let lib = LibraryStore(storageDirectory: dir)
+        let coord = FavoriteCoordinator(library: lib, mirrorStore: mirror, providers: [.netease: provider],
+                                        defaults: makeTestDefaults("replacement"))
+        var notices: [String] = []
+        coord.onSyncResultNotice = { notices.append($0) }
+        let entered = expectation(description: "first request")
+        var resume: CheckedContinuation<Void, Never>?
+        provider.setHandler = { desired, _, _, _ in
+            if desired {
+                await withCheckedContinuation { resume = $0; entered.fulfill() }
+            } else {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            return .confirmed
+        }
+        let track = song("13")
+        coord.setFavorite(true, for: track)
+        await fulfillment(of: [entered], timeout: 2)
+        coord.setSyncEnabled(false, for: .netease)
+        coord.setSyncEnabled(true, for: .netease)
+        coord.setFavorite(false, for: track)
+        resume?.resume()
+        await coord.waitUntilIdle()
+        XCTAssertEqual(provider.writes.map(\.desired), [true, false])
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertFalse(coord.isTrackLiked(track))
+        await mirror.flushPersistence()
+        lib.flushPendingWrites()
+    }
+
+    @MainActor
+    func testCappedMirrorUpdatesWithoutProvingAbsenceAndUsesTTL() async {
+        let dir = makeTempDir("capped")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mock = MockAccountLibraryProvider()
+        let mirror = LibraryMirrorStore(providers: [.netease: mock], storageDirectory: dir)
+        let track = song("14")
+        mock.handler = { scope in
+            var snap = PlatformLibrarySnapshot.empty(provider: scope.provider, accountKey: scope.accountKey)
+            snap.coverage = .capped
+            snap.likedSongKeys.insert(track.resolvedOrigin.strictKey)
+            return snap
+        }
+        _ = mirror.updateAccount(platform: .netease, accountKey: "2")
+        await mirror.refresh(platform: .netease)
+        await mirror.refresh(platform: .netease)
+        XCTAssertEqual(mock.callCount, 1)
+        XCTAssertEqual(mirror.remoteFavoriteState(for: track.resolvedOrigin), .liked)
+        XCTAssertEqual(mirror.remoteFavoriteState(for: song("15").resolvedOrigin), .unknown)
+        XCTAssertEqual(RemoteFavoriteState.fromPage(found: false, complete: false), .unknown)
+        XCTAssertEqual(RemoteFavoriteState.fromPage(found: false, complete: true), .unliked)
+        await mirror.flushPersistence()
+    }
+
+    @MainActor
+    func testPersistenceRejectsLateSaveAndMergesColdStartEdits() async throws {
+        let dir = makeTempDir("restore")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let disk = LibraryMirrorPersistenceActor(storageDirectory: dir, debounceNanoseconds: 0)
+        var snap = PlatformLibrarySnapshot.empty(provider: "netease", accountKey: "1")
+        let first = song("16"), second = song("17")
+        snap.snapshotVersion = 8
+        snap.likedTracks = [first]
+        snap.likedSongKeys = [first.resolvedOrigin.strictKey]
+        snap.coverage = .complete
+        await disk.scheduleSave(snap, platform: .netease)
+        snap.snapshotVersion = 7
+        snap.likedTracks = []
+        await disk.scheduleSave(snap, platform: .netease)
+        let mirror = LibraryMirrorStore(providers: [:], storageDirectory: dir)
+        let scope = try XCTUnwrap(mirror.updateAccount(platform: .netease, accountKey: "1"))
+        mirror.applyConfirmedFavorite(true, track: second, origin: second.resolvedOrigin, in: scope)
+        await mirror.flushPersistence()
+        let loaded = await disk.loadSnapshot(platform: .netease, accountKey: "1")
+        XCTAssertEqual(loaded?.likedTracks.map(\.rawId), ["17", "16"])
+        XCTAssertEqual(loaded?.coverage, .complete)
+    }
+
+    @MainActor
+    func testDuplicateQueueKeepsSelectedOccurrenceThroughTail() throws {
+        let dir = makeTempDir("duplicate")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let player = PlayerStore(library: LibraryStore(storageDirectory: dir), defaults: makeTestDefaults("duplicate"))
+        defer { player.audio.stopForTrackSwitch() }
+        let a = BuiltInDemoTracks.all[0], b = BuiltInDemoTracks.all[1]
+        player.playTrack(a, inQueue: [a,b,a], at: 2)
+        XCTAssertEqual(player.queueIndex, 2)
+        player.previousTrack()
+        XCTAssertEqual(player.queueIndex, 1)
+        player.nextTrack()
+        XCTAssertEqual(player.queueIndex, 2)
+        player.repeatMode = .off
+        try XCTUnwrap(player.audio.onTrackEnded)()
+        XCTAssertEqual(player.queueIndex, 2)
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    @MainActor
+    func testWebStageRestoresColdAndWarmMetalTracksAndClock() {
+        var events: [String] = []
+        let stage = LyricStageController { method, payload in
+            if method == "loadTrack" { events.append(payload["title"] as? String ?? "") }
+            if method == "syncClock" { events.append(String(payload["positionSec"] as? Double ?? -1)) }
+        }
+        for i in 1...2 {
+            if i == 2 { stage.setBackend(.metal) }
+            stage.loadTrack(id: "\(i)", title: "t\(i)", artist: "a", album: "b", durationSec: 12, coverDataUrl: nil,
+                            lyricFormat: .lrc, lyricContent: "", translationLrc: nil, manualGlowTrackKey: nil)
+            stage.syncClock(trackKey: "\(i)", positionSec: Double(i), durationSec: 12, isPlaying: false, timelineSeq: i)
+            stage.setBackend(.webgl2)
+            if i == 1 { stage.handleReady() }
+        }
+        XCTAssertEqual(events, ["t1", "1.0", "t2", "2.0"])
+    }
+
+    func testLyricsCleanupDoesNotEvictLongLivedIndexes() throws {
+        let dir = makeTempDir("cleanup")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let index = dir.appendingPathComponent("lunabeat-songs.json")
+        try Data("[]".utf8).write(to: index)
+        try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: index.path)
+        for i in 0...500 { try Data().write(to: dir.appendingPathComponent("v1-\(i).json")) }
+        NativeLyricsService.pruneDiskCacheDirectory(dir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: index.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 501)
+    }
+
+    func testReleaseOrderingUsesMonthDayAndNegativeTimestamps() {
+        let cards = ["2024年9月2日", "2024年12月2日", "2024-12-10"].map {
+            CatalogCard(id: $0, kind: "album", backend: "qq", title: $0, subtitle: "", artworkUrl: "", releaseDate: $0, releaseYear: "2024")
+        }
+        XCTAssertEqual(AppleCatalogService.classifyArtistReleases(cards).0?.title, "2024-12-10")
+        XCTAssertEqual(AppleCatalogService.formatChineseDate(millis: -315619200000).year, "1960")
+    }
+
+    func testCompactLandscapeDoesNotUseTabletGeometry() {
+        let phone = CGSize(width: 844, height: 390)
+        XCTAssertFalse(PlayerLayout.tabletSplit(phone))
+        XCTAssertTrue(PlayerLayout.shortLandscape(phone))
+        let tablet = CGSize(width: 1366, height: 1024)
+        XCTAssertTrue(PlayerLayout.tabletSplit(tablet))
+        XCTAssertLessThan(PlayerLayout.lyricStart(tablet), tablet.width * 0.46)
+        XCTAssertEqual(PlayerLayout.lyricStart(CGSize(width: 768, height: 1024)), 0)
+    }
+}
+
+extension AuditV4PerformanceAndSyncTests {
+    func testOfflineIdentityIsBoundToVerifiedCookieAndRejectsMismatchedUID() async throws {
+        let token = UUID().uuidString
+        let credentials = KeychainCredentialStore(service: token, backend: TestMemoryCredentialBackend(),
+                                                  legacyDefaults: UserDefaults(suiteName: token)!)
+        defer { AuditMockURLProtocol.unregister(token: token) }
+        AuditMockURLProtocol.register(token: token) { _ in
+            (200, self.jsonData(["code": 200, "profile": ["userId": 42, "nickname": "test"]]), 0)
+        }
+        let service = NativeNeteaseService(credentials: credentials, session: AuditMockURLProtocol.makeSession(token: token))
+        _ = await service.saveCookie("MUSIC_U=test-a")
+        let verified = await service.verifyAccount()
+        XCTAssertEqual(verified.uid, 42)
+        AuditMockURLProtocol.register(token: token) { _ in (500, Data(), 0) }
+        let offline = await service.verifyAccount()
+        XCTAssertEqual(offline.uid, 42)
+        _ = await service.saveCookie("MUSIC_U=test-b")
+        let changed = await service.verifyAccount()
+        XCTAssertFalse(changed.loggedIn)
+        let before = AuditMockURLProtocol.urls(for: token).count
+        do {
+            _ = try await service.setSongFavorite(songId: "123", like: true, uid: 42)
+            XCTFail("Mismatched account must be rejected before any request")
+        } catch { XCTAssertEqual((error as NSError).code, 401) }
+        XCTAssertEqual(AuditMockURLProtocol.urls(for: token).count, before)
+    }
+}
+
+
+extension AuditV4PerformanceAndSyncTests {
+    func testQQReadbackUsesOnePageAndDoesNotConfirmMissingTrack() async throws {
+        let token = UUID().uuidString
+        defer { AuditMockURLProtocol.unregister(token: token) }
+        let store = KeychainCredentialStore(service: token, backend: TestMemoryCredentialBackend(),
+                                            legacyDefaults: UserDefaults(suiteName: token)!)
+        let service = NativeQqService(credentials: store, session: AuditMockURLProtocol.makeSession(token: token))
+        _ = await service.saveCookie("uin=12345678; qm_keyst=test")
+        let items = (1...100).map { ["mid": "song\($0)", "title": "Test"] }
+        AuditMockURLProtocol.register(token: token) { _ in
+            (200, self.jsonData(["pl": ["code": 0, "data": ["songlist": items, "total_song_num": 6000]]]), 0)
+        }
+        let origin = TrackOrigin(provider: "qq", namespace: "song_mid", songID: "other", storefront: nil)
+        let state = try await service.favoriteStatus(origin: origin, disstid: "1234", accountKey: "12345678")
+        XCTAssertEqual(state, .unknown)
+        XCTAssertEqual(AuditMockURLProtocol.urls(for: token).count, 1)
+    }
+
+    func testQQAndKugouAccountMismatchStopsBeforeNetwork() async throws {
+        let token = UUID().uuidString
+        defer { AuditMockURLProtocol.unregister(token: token) }
+        AuditMockURLProtocol.register(token: token) { _ in throw URLError(.unsupportedURL) }
+        let store = KeychainCredentialStore(service: token, backend: TestMemoryCredentialBackend(),
+                                            legacyDefaults: UserDefaults(suiteName: token)!)
+        let session = AuditMockURLProtocol.makeSession(token: token)
+        let qq = NativeQqService(credentials: store, session: session)
+        let kg = NativeKugouService(credentials: store, session: session)
+        _ = await qq.saveCookie("uin=12345678; qm_keyst=test")
+        await kg.persistSession(.init(token: "mock", userid: "12345678", nickname: "Test", avatarUrl: "", dfid: "-"))
+        let track = TrackItem(id: "test", rawId: "123", backend: "qq", title: "T", artist: "A", album: "")
+        do {
+            _ = try await qq.setSongFavorite(track: track, like: true, expectedAccountKey: "99")
+            XCTFail("QQ stale account")
+        } catch { XCTAssertEqual((error as NSError).code, 401) }
+        do {
+            _ = try await kg.setSongFavorite(track: track, like: false, likedFileIdHint: "3", expectedAccountKey: "99")
+            XCTFail("Kugou stale account")
+        } catch { XCTAssertEqual((error as NSError).code, 401) }
+        XCTAssertTrue(AuditMockURLProtocol.urls(for: token).isEmpty)
+    }
+
+    func testKugouCrossPlatformRecoveryDoesNotRequeryOriginalProvider() async {
+        let token = UUID().uuidString
+        defer { AuditMockURLProtocol.unregister(token: token) }
+        AuditMockURLProtocol.register(token: token) { _ in (200, self.jsonData([:]), 0) }
+        let track = TrackItem(id: "kg:123", rawId: "123", backend: "kugou", title: "Test", artist: "Test", album: "")
+        let result = await makeMockHub(token: token).resolveTrackStream(
+            track: track, neteaseQuality: .standard, qqQuality: .mp3_128, skipOriginal: true
+        )
+        XCTAssertNil(result)
+        let requests = AuditMockURLProtocol.urls(for: token)
+        XCTAssertTrue(requests.contains { $0.contains("qq.com") })
+        XCTAssertTrue(requests.contains { $0.contains("163.com") })
+        XCTAssertFalse(requests.contains { $0.contains("kugou.com") })
+    }
+}
+
+extension MusicProfileAndSyncTests {
+    @MainActor
+    func testRemovingKugouLikeInvalidatesEntryID() async throws {
+        let dir = makeTempDir("fileID")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mirror = LibraryMirrorStore(providers: [:], storageDirectory: dir)
+        let scope = try XCTUnwrap(mirror.updateAccount(platform: .kugou, accountKey: "1"))
+        let origin = TrackOrigin(provider: "kugou", namespace: "hash", songID: "ABC", storefront: nil)
+        mirror.cacheKugouFileId("101", forHash: "ABC", in: scope)
+        mirror.cacheKugouFileId("<null>", forHash: "ABC", in: scope)
+        XCTAssertEqual(mirror.snapshot(for: .kugou)?.kugouFileIdByHash["abc"], "101")
+        mirror.applyConfirmedFavorite(false, track: song("1"), origin: origin, in: scope)
+        await mirror.flushPersistence()
+        XCTAssertNil(mirror.snapshot(for: .kugou)?.kugouFileIdByHash["abc"])
+    }
+}

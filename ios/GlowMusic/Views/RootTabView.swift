@@ -1,84 +1,70 @@
 import SwiftUI
 import UIKit
 
+/// iPad 侧边栏导航项：
+/// - 顶部主入口：搜索 / 主页 / 调参
+/// - 可折叠「资料库」分组：最近添加 / 最近播放 / 喜爱歌曲
+/// - 可折叠「平台歌单」分组：网易云 / QQ 音乐 / 酷狗
+private enum IPadSidebarItem: Hashable {
+    case search
+    case home
+    case tuning
+    case recentlyAdded
+    case recentlyPlayed
+    case favorites
+    case platform(SyncPlatform)
+}
+
 /// 应用根视图：
-/// - 底部原生 iOS 26 悬浮液态玻璃 TabView（4 项：主页 / 调参 / 资料库 / 搜索）
-/// - `.tabViewBottomAccessory` 稳定单次挂载原生液态玻璃迷你播控条，并绑定 UIKit Zoom 转场锚点
-/// - 全屏播放页通过官方 `UIViewController.Transition.zoom(options:)` 呈现：
-///   1) `interactiveDismissShouldBegin` 严格限定仅向下纵向拖动才可收起，彻底禁用左滑/右滑与上滑误收起；
-///   2) 歌词模式下仅顶部 168pt 抬头区响应下拉收起，下方歌词区 100% 归属 1:1 自由上下翻词，彻底消除手势冲突。
+/// - iPhone 紧凑宽：底部原生悬浮液态玻璃 TabView（主页 / 调参 / 资料库 / 搜索）+ 底部迷你播控条
+/// - iPad 宽屏：原生可折叠侧边栏（搜索 / 主页 / 调参 + 可折叠「资料库」与「平台歌单」分区）+ 底部居中悬浮液态玻璃迷你播控栏
 struct RootTabView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var selectedTab: AppTab = .home
+    @State private var selectedSidebarItem: IPadSidebarItem = .home
     @State private var hasRunStartupBootstrap: Bool = false
     @State private var zoomPresenter = ZoomPlayerPresenter()
     @State private var showMiniQueueSheet: Bool = false
 
     private var isRegularWidth: Bool {
-        horizontalSizeClass == .regular
+        horizontalSizeClass == .regular && verticalSizeClass == .regular
     }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            Tab(AppTab.home.title, systemImage: AppTab.home.systemImage, value: AppTab.home) {
-                HomeView(isSelectedTab: selectedTab == .home)
-                    .modifier(iPadFloatingMiniPlayerModifier(
-                        isEnabled: isRegularWidth && selectedTab == .home,
-                        isDarkMode: colorScheme == .dark,
-                        presenter: zoomPresenter,
-                        onOpenQueue: { showMiniQueueSheet = true }
-                    ))
-            }
-
-            Tab(AppTab.tuning.title, systemImage: AppTab.tuning.systemImage, value: AppTab.tuning) {
-                TuningView()
-                    .modifier(iPadFloatingMiniPlayerModifier(
-                        isEnabled: isRegularWidth && selectedTab == .tuning,
-                        isDarkMode: colorScheme == .dark,
-                        presenter: zoomPresenter,
-                        onOpenQueue: { showMiniQueueSheet = true }
-                    ))
-            }
-
-            Tab(AppTab.library.title, systemImage: AppTab.library.systemImage, value: AppTab.library) {
-                LibraryView(selectedTab: $selectedTab, isSelectedTab: selectedTab == .library)
-                    .modifier(iPadFloatingMiniPlayerModifier(
-                        isEnabled: isRegularWidth && selectedTab == .library,
-                        isDarkMode: colorScheme == .dark,
-                        presenter: zoomPresenter,
-                        onOpenQueue: { showMiniQueueSheet = true }
-                    ))
-            }
-
-            Tab(AppTab.search.title, systemImage: AppTab.search.systemImage, value: AppTab.search, role: .search) {
-                SearchView(isSelectedTab: selectedTab == .search)
-                    .modifier(iPadFloatingMiniPlayerModifier(
-                        isEnabled: isRegularWidth && selectedTab == .search,
-                        isDarkMode: colorScheme == .dark,
-                        presenter: zoomPresenter,
-                        onOpenQueue: { showMiniQueueSheet = true }
-                    ))
+        Group {
+            if isRegularWidth {
+                iPadSidebarTabView
+            } else {
+                compactPhoneTabView
             }
         }
-        .tabViewStyle(.sidebarAdaptable)
-        .tabBarMinimizeBehavior(.onScrollDown)
-        .modifier(CompactBottomAccessoryModifier(
-            isEnabled: !isRegularWidth,
-            isDarkMode: colorScheme == .dark,
-            presenter: zoomPresenter
-        ))
+        .overlay(alignment: .top) {
+            if !player.isPlayerExpanded, let notice = player.statusBanner {
+                Text(notice)
+                    .font(.callout)
+                    .padding(12)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.horizontal)
+                    .allowsHitTesting(false)
+            }
+        }
         .sheet(isPresented: $showMiniQueueSheet) {
             QueueSheetView()
                 .preferredColorScheme(.dark)
         }
         .onChange(of: player.pendingRouteTarget) { _, target in
-            // 若当前停留在没有独立目录栈的「调参」Tab，切回主页承接艺人/专辑跳转
-            if target != nil && selectedTab == .tuning {
+            guard target != nil else { return }
+            if isRegularWidth {
+                if selectedSidebarItem == .tuning {
+                    selectedSidebarItem = .home
+                }
+            } else if selectedTab == .tuning {
                 selectedTab = .home
             }
         }
@@ -118,12 +104,170 @@ struct RootTabView: View {
         }
     }
 
+    // MARK: - iPhone 紧凑底栏
+
+    private var compactPhoneTabView: some View {
+        TabView(selection: $selectedTab) {
+            Tab(AppTab.home.title, systemImage: AppTab.home.systemImage, value: AppTab.home) {
+                HomeView(isSelectedTab: selectedTab == .home)
+            }
+
+            Tab(AppTab.tuning.title, systemImage: AppTab.tuning.systemImage, value: AppTab.tuning) {
+                TuningView()
+            }
+
+            Tab(AppTab.library.title, systemImage: AppTab.library.systemImage, value: AppTab.library) {
+                LibraryView(selectedTab: $selectedTab, isSelectedTab: selectedTab == .library)
+            }
+
+            Tab(AppTab.search.title, systemImage: AppTab.search.systemImage, value: AppTab.search, role: .search) {
+                SearchView(isSelectedTab: selectedTab == .search)
+            }
+        }
+        .tabViewStyle(.sidebarAdaptable)
+        .tabBarMinimizeBehavior(.onScrollDown)
+        .modifier(CompactBottomAccessoryModifier(
+            isEnabled: true,
+            isDarkMode: colorScheme == .dark,
+            presenter: zoomPresenter
+        ))
+    }
+
+    // MARK: - iPad 原生可折叠侧边栏（搜索 / 主页 / 调参 + 可折叠资料库 + 可折叠平台歌单）
+
+    private var iPadSidebarTabView: some View {
+        TabView(selection: $selectedSidebarItem) {
+            Tab("搜索", systemImage: "magnifyingglass", value: IPadSidebarItem.search) {
+                SearchView(isSelectedTab: selectedSidebarItem == .search)
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: selectedSidebarItem == .search,
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
+            }
+
+            Tab("主页", systemImage: "house", value: IPadSidebarItem.home) {
+                HomeView(isSelectedTab: selectedSidebarItem == .home)
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: selectedSidebarItem == .home,
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
+            }
+
+            Tab("调参", systemImage: "slider.horizontal.3", value: IPadSidebarItem.tuning) {
+                TuningView()
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: selectedSidebarItem == .tuning,
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
+            }
+
+            TabSection("资料库") {
+                Tab("最近添加", systemImage: "clock", value: IPadSidebarItem.recentlyAdded) {
+                    IPadRecentlyAddedView(
+                        isSelectedTab: selectedSidebarItem == .recentlyAdded,
+                        onOpenSearch: { selectedSidebarItem = .search }
+                    )
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: selectedSidebarItem == .recentlyAdded,
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
+                }
+
+                Tab("最近播放", systemImage: "clock.arrow.circlepath", value: IPadSidebarItem.recentlyPlayed) {
+                    IPadLibraryTrackListRootView(
+                        title: "最近播放",
+                        showsRecent: true,
+                        emptyText: "播放过的歌曲会记录在这里。",
+                        isSelectedTab: selectedSidebarItem == .recentlyPlayed
+                    )
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: selectedSidebarItem == .recentlyPlayed,
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
+                }
+
+                Tab("喜爱歌曲", systemImage: "star.fill", value: IPadSidebarItem.favorites) {
+                    IPadLibraryTrackListRootView(
+                        title: "喜爱歌曲",
+                        showsRecent: false,
+                        emptyText: "点＋或在歌曲菜单中选择「添加到资料库」。",
+                        isSelectedTab: selectedSidebarItem == .favorites
+                    )
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: selectedSidebarItem == .favorites,
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
+                }
+            }
+
+            TabSection("平台歌单") {
+                Tab("网易云", systemImage: SyncPlatform.netease.systemIcon, value: IPadSidebarItem.platform(.netease)) {
+                    IPadPlatformPlaylistHubView(
+                        platform: .netease,
+                        isSelectedTab: selectedSidebarItem == .platform(.netease)
+                    )
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: selectedSidebarItem == .platform(.netease),
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
+                }
+
+                Tab("QQ 音乐", systemImage: SyncPlatform.qq.systemIcon, value: IPadSidebarItem.platform(.qq)) {
+                    IPadPlatformPlaylistHubView(
+                        platform: .qq,
+                        isSelectedTab: selectedSidebarItem == .platform(.qq)
+                    )
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: selectedSidebarItem == .platform(.qq),
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
+                }
+
+                Tab("酷狗", systemImage: SyncPlatform.kugou.systemIcon, value: IPadSidebarItem.platform(.kugou)) {
+                    IPadPlatformPlaylistHubView(
+                        platform: .kugou,
+                        isSelectedTab: selectedSidebarItem == .platform(.kugou)
+                    )
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: selectedSidebarItem == .platform(.kugou),
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
+                }
+            }
+        }
+        .tabViewStyle(.sidebarAdaptable)
+    }
+
     #if DEBUG
     private func applyDebugLaunchArgumentsIfNeeded() {
         let args = ProcessInfo.processInfo.arguments
         if let idx = args.firstIndex(of: "--demo-tab"), idx + 1 < args.count {
             if let tab = AppTab(rawValue: args[idx + 1]) {
                 selectedTab = tab
+                switch tab {
+                case .home: selectedSidebarItem = .home
+                case .tuning: selectedSidebarItem = .tuning
+                case .library: selectedSidebarItem = .recentlyAdded
+                case .search: selectedSidebarItem = .search
+                }
             }
         }
         if args.contains("--demo-open-cover") {
@@ -171,16 +315,19 @@ private struct iPadFloatingMiniPlayerModifier: ViewModifier {
     let presenter: ZoomPlayerPresenter
     let onOpenQueue: () -> Void
 
+    @State private var barWidth: CGFloat = 0
+
     func body(content: Content) -> some View {
         content.overlay(alignment: .bottom) {
             if isEnabled {
                 MiniPlayerBarView(
                     isSystemDarkMode: isDarkMode,
-                    isRegularWide: true,
+                    isRegularWide: barWidth >= PlayerLayout.wideBarMinimum,
                     onOpenQueue: onOpenQueue
                 )
                 .frame(height: 64)
                 .frame(maxWidth: 696)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
                 .glassEffect(.regular.interactive(), in: .capsule)
                 .background(MiniPlayerSourceViewProbe(presenter: presenter))
                 .padding(.horizontal, 24)
@@ -312,10 +459,10 @@ private final class NowPlayingHostingController<Content: View>: UIHostingControl
             return false
         }
         let location = pan.location(in: view)
-        let isSplitLandscape = view.bounds.width >= 760 && view.bounds.width > view.bounds.height * 0.92
-        if isSplitLandscape {
+        let lyricStart = PlayerLayout.lyricStart(view.bounds.size)
+        if lyricStart > 0 {
             // iPad 横屏分栏：左侧封面/播控栏与顶部抓手区允许下拉收起；右侧歌词栏完全让给 1:1 自由上下翻词
-            if player.showLyrics && location.x >= view.bounds.width * 0.46 && location.y >= 110 {
+            if player.showLyrics && location.x >= lyricStart && location.y >= max(36, view.safeAreaInsets.top + 22) {
                 return false
             }
         } else {
@@ -499,7 +646,7 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
         guard let player, targetSize.width > 40, targetSize.height > 20 else {
             return cachedMiniSnapshotImage
         }
-        let isRegularWide = targetSize.width >= 460
+        let isRegularWide = targetSize.width >= PlayerLayout.wideBarMinimum && targetSize.height >= 63
         let isInlineCompact = !isRegularWide && targetSize.width < 290
         let key = currentMiniSnapshotKey(size: targetSize, isDarkMode: isDarkMode, isInlineCompact: isInlineCompact, isRegularWide: isRegularWide)
         if let cached = cachedMiniSnapshotImage,
@@ -772,6 +919,7 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
                 if toView.superview == nil {
                     container.insertSubview(toView, belowSubview: fromView)
                 }
+                toView.layoutIfNeeded()
             }
 
             let geom = delegate?.resolvePillGeometry(in: container)
