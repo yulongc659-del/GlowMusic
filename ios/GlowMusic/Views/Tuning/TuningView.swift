@@ -21,18 +21,6 @@ struct TuningView: View {
 
         NavigationStack {
             List {
-                // iPhone 紧凑宽保留首节大标题；iPad 宽屏大标题放入导航顶栏与左侧收起侧边栏按钮齐平，内容整体上移
-                if !isRegularWidth {
-                    Section {
-                        Text("调参")
-                            .font(.system(size: 34, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 0, trailing: 0))
-                            .listRowBackground(Color.clear)
-                    }
-                    .listSectionSpacing(6)
-                }
-
                 // 快捷操作与诊断状态
                 Section {
                     HStack(spacing: 10) {
@@ -356,7 +344,7 @@ struct TuningView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .contentMargins(.top, isRegularWidth ? 8 : 0, for: .scrollContent)
+            .contentMargins(.top, 8, for: .scrollContent)
             .scrollContentBackground(isRegularWidth ? .hidden : .automatic)
             .frame(maxWidth: isRegularWidth ? 740 : .infinity)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -364,17 +352,15 @@ struct TuningView: View {
             .safeAreaPadding(.bottom, 110)
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar(isRegularWidth ? .visible : .hidden, for: .navigationBar)
+            .toolbar(.visible, for: .navigationBar)
             .toolbar {
-                if isRegularWidth {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Text("调参")
-                            .font(.system(size: 32, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .fixedSize()
-                    }
-                    .sharedBackgroundVisibility(.hidden)
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("调参")
+                        .font(.system(size: isRegularWidth ? 32 : 34, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
             .fileImporter(
                 isPresented: $showManualImportPicker,

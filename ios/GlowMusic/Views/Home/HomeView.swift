@@ -29,37 +29,26 @@ struct HomeView: View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    // iPhone 紧凑宽保留内容区顶部大标题；iPad 宽屏将大标题直接放入顶栏与左侧收起侧边栏按钮齐平，内容整体上移
-                    if !isRegularWidth {
-                        Text("主页")
-                            .font(.system(size: 34, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, horizontalPad)
-                            .padding(.top, 6)
-                    }
-
                     if !library.recent.isEmpty {
                         recentPlaysSection
                     }
 
                     curatedCatalogSection
                 }
-                .padding(.top, isRegularWidth ? 10 : 0)
+                .padding(.top, 10)
                 .padding(.bottom, 130)
             }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar(isRegularWidth ? .visible : .hidden, for: .navigationBar)
+            .toolbar(.visible, for: .navigationBar)
             .toolbar {
-                if isRegularWidth {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Text("主页")
-                            .font(.system(size: 32, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .fixedSize()
-                    }
-                    .sharedBackgroundVisibility(.hidden)
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("主页")
+                        .font(.system(size: isRegularWidth ? 32 : 34, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
             .navigationDestinationForArtistSongs()
             .navigationDestination(for: CatalogCard.self) { card in

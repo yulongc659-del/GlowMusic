@@ -61,51 +61,6 @@ struct LibraryView: View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    // 原版齐平顶部栏：「资料库」大标题与右上角双按钮胶囊水平居中齐平，零多余顶部空行
-                    HStack(alignment: .center) {
-                        if !isRegularWidth {
-                            Text("资料库")
-                                .font(.system(size: 34, weight: .bold))
-                                .foregroundStyle(.primary)
-                        }
-
-                        Spacer()
-
-                        HStack(spacing: 18) {
-                            Button {
-                                showImportPicker = true
-                            } label: {
-                                Image(systemName: "square.and.arrow.down")
-                                    .font(.system(size: 17, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("导入收藏备份")
-
-                            Button {
-                                if let data = try? library.exportBackupData() {
-                                    exportDocument = LibraryJSONDocument(data: data)
-                                    showExportSheet = true
-                                }
-                            } label: {
-                                Image(systemName: "square.and.arrow.up")
-                                    .font(.system(size: 17, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("导出收藏备份")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                    }
-                    .padding(.horizontal, horizontalPad)
-                    .padding(.top, 6)
-
                     if let toastMessage {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.circle.fill")
@@ -235,10 +190,40 @@ struct LibraryView: View {
                         }
                     }
                 }
+                .padding(.top, 8)
                 .padding(.bottom, 130)
             }
-            .navigationTitle(isRegularWidth ? "资料库" : "")
-            .toolbar(isRegularWidth ? .visible : .hidden, for: .navigationBar)
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("资料库")
+                        .font(.system(size: isRegularWidth ? 32 : 34, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+                .sharedBackgroundVisibility(.hidden)
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showImportPicker = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .accessibilityLabel("导入收藏备份")
+
+                    Button {
+                        if let data = try? library.exportBackupData() {
+                            exportDocument = LibraryJSONDocument(data: data)
+                            showExportSheet = true
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("导出收藏备份")
+                }
+            }
             .navigationDestination(for: LibraryHubRoute.self) { route in
                 switch route {
                 case .local:
@@ -439,26 +424,24 @@ struct PlatformLikedHubView: View {
         let isRefreshing = !player.mirrorStore.loadingPlatforms.isEmpty
         List {
             Section {
-                Text("平台收藏")
-                    .font(.system(size: 34, weight: .bold))
-                    .foregroundStyle(.primary)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
-                    .listRowBackground(Color.clear)
-            }
-            .listSectionSpacing(6)
-
-            Section {
                 ForEach(SyncPlatform.allCases) { platform in
                     platformRow(platform)
                 }
+            } header: {
+                Text("平台收藏")
+                    .font(.system(size: 34, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .textCase(nil)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 10, trailing: 0))
             } footer: {
                 Text("＋ 只添加到本地资料库。开启对应平台同步后，星标会同步到该平台的喜欢列表。")
             }
         }
         .listStyle(.insetGrouped)
-        .contentMargins(.top, 0, for: .scrollContent)
+        .contentMargins(.top, 4, for: .scrollContent)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -602,13 +585,15 @@ struct PlatformPlaylistsHubView: View {
             } else {
                 List {
                     Section {
+                        EmptyView()
+                    } header: {
                         Text("平台歌单")
                             .font(.system(size: 34, weight: .bold))
                             .foregroundStyle(.primary)
-                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
-                            .listRowBackground(Color.clear)
+                            .textCase(nil)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 2, trailing: 0))
                     }
-                    .listSectionSpacing(6)
+                    .listSectionSpacing(8)
 
                     ForEach(SyncPlatform.allCases) { platform in
                         if isLoggedIn(platform) {
@@ -664,6 +649,7 @@ struct PlatformPlaylistsHubView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -736,15 +722,6 @@ struct PlatformLikedTracksView: View {
             } else {
                 List {
                     Section {
-                        Text(platform.likedListTitle)
-                            .font(.system(size: 34, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
-                            .listRowBackground(Color.clear)
-                    }
-                    .listSectionSpacing(6)
-
-                    Section {
                         GlassEffectContainer(spacing: 12) {
                             HStack(spacing: 12) {
                                 GlassCapsuleActionButton(
@@ -772,19 +749,27 @@ struct PlatformLikedTracksView: View {
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     } header: {
-                        HStack {
-                            let sync = player.favoriteCoordinator.isSyncEnabled(for: platform)
-                            Text("\(tracks.count) 首歌曲 · \(sync ? "星标同步已开启" : "星标仅保存在本机")")
-                            if snapshot?.coverage == .capped || snapshot?.coverage == .partial {
-                                Text("仅显示部分曲目").foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(platform.likedListTitle)
+                                .font(.system(size: 34, weight: .bold))
+                                .foregroundStyle(.primary)
+                            HStack {
+                                let sync = player.favoriteCoordinator.isSyncEnabled(for: platform)
+                                Text("\(tracks.count) 首歌曲 · \(sync ? "星标同步已开启" : "星标仅保存在本机")")
+                                if snapshot?.coverage == .capped || snapshot?.coverage == .partial {
+                                    Text("仅显示部分曲目").foregroundStyle(.secondary)
+                                }
+                                if let err = errorMsg {
+                                    Spacer()
+                                    Text(err)
+                                        .foregroundStyle(.orange)
+                                }
                             }
-                            if let err = errorMsg {
-                                Spacer()
-                                Text(err)
-                                    .foregroundStyle(.orange)
-                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         }
-                        .font(.caption)
+                        .textCase(nil)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 10, trailing: 0))
                     }
 
                     Section {
@@ -864,6 +849,7 @@ struct PlatformLikedTracksView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -903,17 +889,6 @@ struct LibraryTrackListView: View {
                 ContentUnavailableView(title, systemImage: "music.note", description: Text(emptyText))
             } else {
                 List {
-                    if showInlineHeader {
-                        Section {
-                            Text(title)
-                                .font(.system(size: 34, weight: .bold))
-                                .foregroundStyle(.primary)
-                                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
-                                .listRowBackground(Color.clear)
-                        }
-                        .listSectionSpacing(6)
-                    }
-
                     Section {
                         GlassEffectContainer(spacing: 12) {
                             HStack(spacing: 12) {
@@ -941,6 +916,14 @@ struct LibraryTrackListView: View {
                         }
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    } header: {
+                        if showInlineHeader {
+                            Text(title)
+                                .font(.system(size: 34, weight: .bold))
+                                .foregroundStyle(.primary)
+                                .textCase(nil)
+                                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 10, trailing: 0))
+                        }
                     }
 
                     Section {
@@ -1013,6 +996,7 @@ struct LibraryTrackListView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
     }
 }
 

@@ -126,31 +126,6 @@ struct SearchView: View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    // iPhone 紧凑宽保留顶部「搜索」34pt 大标题与设置齿轮；
-                    // iPad 宽屏去掉「搜索」大标题，把拉长搜索条与设置按钮放进导航顶栏，与左侧收起侧边栏按钮完全齐平、内容整体上移
-                    if !isRegularWidth {
-                        HStack(alignment: .center) {
-                            Text("搜索")
-                                .font(.system(size: 34, weight: .bold))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Button {
-                                showSettingsSheet = true
-                            } label: {
-                                Image(systemName: "gearshape.fill")
-                                    .font(.system(size: 17, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 40, height: 40)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .glassEffect(.regular.interactive(), in: .circle)
-                            .accessibilityLabel("播放器设置")
-                        }
-                        .padding(.horizontal, horizontalPad)
-                        .padding(.top, 6)
-                    }
-
                     if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         if !player.searchHistory.isEmpty {
                             recentSearchesSection
@@ -164,7 +139,7 @@ struct SearchView: View {
                         searchResultsSection
                     }
                 }
-                .padding(.top, isRegularWidth ? 10 : 0)
+                .padding(.top, 10)
                 .padding(.bottom, 130)
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
@@ -173,10 +148,10 @@ struct SearchView: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar(isRegularWidth ? .visible : .hidden, for: .navigationBar)
+            .toolbar(.visible, for: .navigationBar)
             .toolbar {
-                if isRegularWidth {
-                    ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .topBarLeading) {
+                    if isRegularWidth {
                         HStack(spacing: 10) {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 15, weight: .medium))
@@ -203,18 +178,23 @@ struct SearchView: View {
                         .padding(.horizontal, 14)
                         .frame(width: max(280, min(680, detailWidth - 156)), height: 40)
                         .glassEffect(.regular.interactive(), in: .capsule)
+                    } else {
+                        Text("搜索")
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .fixedSize()
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                }
+                .sharedBackgroundVisibility(.hidden)
 
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            showSettingsSheet = true
-                        } label: {
-                            Image(systemName: "gearshape.fill")
-                                .font(.system(size: 16, weight: .semibold))
-                        }
-                        .accessibilityLabel("播放器设置")
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showSettingsSheet = true
+                    } label: {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 16, weight: .semibold))
                     }
+                    .accessibilityLabel("播放器设置")
                 }
             }
             .navigationDestinationForArtistSongs()
