@@ -39,6 +39,7 @@ struct SearchView: View {
     @State private var loadedPlatforms: Set<SearchSourceFilter> = []
     @State private var failedPlatforms: Set<SearchSourceFilter> = []
     @State private var pendingPlatforms: Set<SearchSourceFilter> = []
+    @State private var detailWidth: CGFloat = 760
 
     private enum BrowsePlatformFilter: String, CaseIterable, Identifiable {
         case all, netease, qq, kugou
@@ -125,55 +126,9 @@ struct SearchView: View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    // 顶部栏：
-                    // - iPad 宽屏：去掉「搜索」大标题，左侧拉长液态玻璃搜索框，右侧放置设置按钮（与原版图 1 齐平）
-                    // - iPhone 紧凑宽：顶部「搜索」34pt 大标题与右侧设置齿轮水平齐平
-                    if isRegularWidth {
-                        HStack(spacing: 12) {
-                            HStack(spacing: 10) {
-                                Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                TextField("艺人、歌曲、歌单以及更多内容", text: $query)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .submitLabel(.search)
-                                    .onSubmit {
-                                        handleSearchSubmit()
-                                    }
-                                if !query.isEmpty {
-                                    Button {
-                                        query = ""
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 16))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("清除搜索词")
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .frame(height: 44)
-                            .frame(maxWidth: .infinity)
-                            .glassEffect(.regular.interactive(), in: .capsule)
-
-                            Button {
-                                showSettingsSheet = true
-                            } label: {
-                                Image(systemName: "gearshape.fill")
-                                    .font(.system(size: 17, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .glassEffect(.regular.interactive(), in: .circle)
-                            .accessibilityLabel("播放器设置")
-                        }
-                        .padding(.horizontal, horizontalPad)
-                        .padding(.top, 4)
-                    } else {
+                    // iPhone 紧凑宽保留顶部「搜索」34pt 大标题与设置齿轮；
+                    // iPad 宽屏去掉「搜索」大标题，把拉长搜索条与设置按钮放进导航顶栏，与左侧收起侧边栏按钮完全齐平、内容整体上移
+                    if !isRegularWidth {
                         HStack(alignment: .center) {
                             Text("搜索")
                                 .font(.system(size: 34, weight: .bold))
@@ -209,13 +164,59 @@ struct SearchView: View {
                         searchResultsSection
                     }
                 }
-                .padding(.top, 0)
+                .padding(.top, isRegularWidth ? 10 : 0)
                 .padding(.bottom, 130)
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
+                if w > 0 { detailWidth = w }
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(isRegularWidth ? .visible : .hidden, for: .navigationBar)
+            .toolbar {
+                if isRegularWidth {
+                    ToolbarItem(placement: .topBarLeading) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            TextField("艺人、歌曲、歌单以及更多内容", text: $query)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .submitLabel(.search)
+                                .onSubmit {
+                                    handleSearchSubmit()
+                                }
+                            if !query.isEmpty {
+                                Button {
+                                    query = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("清除搜索词")
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(width: max(280, min(680, detailWidth - 156)), height: 40)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showSettingsSheet = true
+                        } label: {
+                            Image(systemName: "gearshape.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .accessibilityLabel("播放器设置")
+                    }
+                }
+            }
             .navigationDestinationForArtistSongs()
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogCardDestinationView(card: card)

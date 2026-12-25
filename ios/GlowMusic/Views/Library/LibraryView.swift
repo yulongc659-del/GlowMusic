@@ -891,6 +891,7 @@ struct LibraryTrackListView: View {
     let title: String
     let showsRecent: Bool
     let emptyText: String
+    var showInlineHeader: Bool = true
 
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
@@ -902,14 +903,16 @@ struct LibraryTrackListView: View {
                 ContentUnavailableView(title, systemImage: "music.note", description: Text(emptyText))
             } else {
                 List {
-                    Section {
-                        Text(title)
-                            .font(.system(size: 34, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
-                            .listRowBackground(Color.clear)
+                    if showInlineHeader {
+                        Section {
+                            Text(title)
+                                .font(.system(size: 34, weight: .bold))
+                                .foregroundStyle(.primary)
+                                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 0, trailing: 0))
+                                .listRowBackground(Color.clear)
+                        }
+                        .listSectionSpacing(6)
                     }
-                    .listSectionSpacing(6)
 
                     Section {
                         GlassEffectContainer(spacing: 12) {
@@ -1004,7 +1007,7 @@ struct LibraryTrackListView: View {
                     }
                 }
                 .listStyle(.insetGrouped)
-                .contentMargins(.top, 0, for: .scrollContent)
+                .contentMargins(.top, showInlineHeader ? 0 : 8, for: .scrollContent)
                 .safeAreaPadding(.bottom, 110)
             }
         }
@@ -1015,7 +1018,7 @@ struct LibraryTrackListView: View {
 
 // MARK: - iPad 侧边栏专属一级视图（最近添加 / 最近播放 / 喜爱歌曲 / 平台歌单分平台页）
 
-/// iPad 侧边栏「资料库 -> 最近添加」：大标题与全站齐平，右侧提供备份导入/导出，下方展示宽屏封面墙
+/// iPad 侧边栏「资料库 -> 最近添加」：大标题与导入/导出按钮直接放入导航顶栏与左侧收起侧边栏按钮齐平，封面墙整体上移
 struct IPadRecentlyAddedView: View {
     var isSelectedTab: Bool
     var onOpenSearch: () -> Void
@@ -1035,48 +1038,6 @@ struct IPadRecentlyAddedView: View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    HStack(alignment: .center) {
-                        Text("最近添加")
-                            .font(.system(size: 34, weight: .bold))
-                            .foregroundStyle(.primary)
-
-                        Spacer()
-
-                        HStack(spacing: 18) {
-                            Button {
-                                showImportPicker = true
-                            } label: {
-                                Image(systemName: "square.and.arrow.down")
-                                    .font(.system(size: 17, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("导入收藏备份")
-
-                            Button {
-                                if let data = try? library.exportBackupData() {
-                                    exportDocument = LibraryJSONDocument(data: data)
-                                    showExportSheet = true
-                                }
-                            } label: {
-                                Image(systemName: "square.and.arrow.up")
-                                    .font(.system(size: 17, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("导出收藏备份")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                    }
-                    .padding(.horizontal, 28)
-                    .padding(.top, 4)
-
                     if let toastMessage {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.circle.fill")
@@ -1159,10 +1120,39 @@ struct IPadRecentlyAddedView: View {
                         .padding(.horizontal, 28)
                     }
                 }
+                .padding(.top, 10)
                 .padding(.bottom, 130)
             }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("最近添加")
+                        .font(.system(size: 32, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+                .sharedBackgroundVisibility(.hidden)
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showImportPicker = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .accessibilityLabel("导入收藏备份")
+
+                    Button {
+                        if let data = try? library.exportBackupData() {
+                            exportDocument = LibraryJSONDocument(data: data)
+                            showExportSheet = true
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("导出收藏备份")
+                }
+            }
             .navigationDestinationForArtistSongs()
             .navigationDestination(for: CatalogCard.self) { card in
                 CatalogCardDestinationView(card: card)
@@ -1219,7 +1209,7 @@ struct IPadRecentlyAddedView: View {
     }
 }
 
-/// iPad 侧边栏「资料库 -> 最近播放 / 喜爱歌曲」独立根页（自带 NavigationStack 与全站齐平 34pt 大标题）
+/// iPad 侧边栏「资料库 -> 最近播放 / 喜爱歌曲」独立根页（大标题直接放入导航顶栏与左侧收起侧边栏按钮齐平）
 struct IPadLibraryTrackListRootView: View {
     let title: String
     let showsRecent: Bool
@@ -1231,7 +1221,16 @@ struct IPadLibraryTrackListRootView: View {
 
     var body: some View {
         NavigationStack(path: $navPath) {
-            LibraryTrackListView(title: title, showsRecent: showsRecent, emptyText: emptyText)
+            LibraryTrackListView(title: title, showsRecent: showsRecent, emptyText: emptyText, showInlineHeader: false)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Text(title)
+                            .font(.system(size: 32, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .fixedSize()
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                }
                 .navigationDestinationForArtistSongs()
                 .navigationDestination(for: CatalogCard.self) { card in
                     CatalogCardDestinationView(card: card)
@@ -1302,33 +1301,6 @@ struct IPadPlatformPlaylistHubView: View {
         NavigationStack(path: $navPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    HStack(alignment: .center) {
-                        Text(platform.shortName)
-                            .font(.system(size: 34, weight: .bold))
-                            .foregroundStyle(.primary)
-
-                        Spacer()
-
-                        if isLoggedIn {
-                            Button {
-                                Task { await player.mirrorStore.refresh(platform: platform, force: true) }
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .opacity(isLoading ? 0.35 : 1.0)
-                                    .frame(width: 40, height: 40)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isLoading)
-                            .glassEffect(.regular.interactive(), in: .circle)
-                            .accessibilityLabel("刷新\(platform.displayName)")
-                        }
-                    }
-                    .padding(.horizontal, 28)
-                    .padding(.top, 4)
-
                     if !isLoggedIn {
                         VStack(spacing: 14) {
                             Image(systemName: platform.systemIcon)
@@ -1422,10 +1394,33 @@ struct IPadPlatformPlaylistHubView: View {
                         }
                     }
                 }
+                .padding(.top, 10)
                 .padding(.bottom, 130)
             }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text(platform.shortName)
+                        .font(.system(size: 32, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+                .sharedBackgroundVisibility(.hidden)
+
+                if isLoggedIn {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            Task { await player.mirrorStore.refresh(platform: platform, force: true) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .opacity(isLoading ? 0.35 : 1.0)
+                        }
+                        .disabled(isLoading)
+                        .accessibilityLabel("刷新\(platform.displayName)")
+                    }
+                }
+            }
             .navigationDestinationForArtistSongs()
             .navigationDestination(for: SyncPlatform.self) { targetPlatform in
                 PlatformLikedTracksView(platform: targetPlatform)
