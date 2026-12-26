@@ -772,13 +772,15 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
         all: searchResult?.songs?.length || 0,
         netease: searchResult?.byPlatform?.netease?.songs?.length ?? (searchResult?.backend === 'netease' ? searchResult.songs.length : 0),
         qq: searchResult?.byPlatform?.qq?.songs?.length ?? (searchResult?.backend === 'qq' ? searchResult.songs.length : 0),
+        kugou: searchResult?.byPlatform?.kugou?.songs?.length ?? (searchResult?.backend === 'kugou' ? searchResult.songs.length : 0),
         itunes: searchResult?.byPlatform?.itunes?.songs?.length ?? (searchResult?.backend === 'itunes' ? searchResult.songs.length : 0),
       };
 
       const sourceLabelMap: Record<SearchSourceFilter, string> = {
-        all: '全平台聚合（QQ 音乐 · 网易云 · Apple Music）',
+        all: '全平台聚合（QQ 音乐 · 网易云 · 酷狗 · Apple Music）',
         netease: '网易云音乐',
         qq: 'QQ 音乐',
+        kugou: '酷狗概念版',
         itunes: 'Apple Music 曲库',
       };
 
@@ -925,6 +927,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                       { id: 'all', label: '全部聚合', count: counts.all },
                       { id: 'qq', label: 'QQ 音乐', count: counts.qq },
                       { id: 'netease', label: '网易云', count: counts.netease },
+                      { id: 'kugou', label: '酷狗', count: counts.kugou },
                       { id: 'itunes', label: 'Apple Music', count: counts.itunes },
                     ] as const
                   ).map((item) => (
@@ -954,7 +957,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
               {searching ? (
                 <div className="pl-empty-state">
                   <Loader2 size={24} className="pl-spin" />
-                  <div>正在全平台并行检索（QQ 音乐 · 网易云 · Apple Music）…</div>
+                  <div>正在全平台并行检索（QQ 音乐 · 网易云 · 酷狗 · Apple Music）…</div>
                 </div>
               ) : songs.length === 0 && playlists.length === 0 && albums.length === 0 ? (
                 <div className="pl-empty-state">
@@ -977,9 +980,11 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                 const topSrcLabel =
                   topHit.backend === 'qq'
                     ? 'QQ 音乐'
-                    : topHit.backend === 'itunes'
-                      ? 'Apple Music'
-                      : '网易云音乐';
+                    : topHit.backend === 'kugou'
+                      ? '酷狗概念版'
+                      : topHit.backend === 'itunes'
+                        ? 'Apple Music'
+                        : '网易云音乐';
                 const visibleSongs = showAllSearchSongs ? songs : songs.slice(0, 12);
                 return (
                   <>
@@ -1005,9 +1010,11 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                               className={`pl-trait-badge ${
                                 topHit.backend === 'qq'
                                   ? 'src-qq'
-                                  : topHit.backend === 'itunes'
-                                    ? 'src-am'
-                                    : 'src-ne'
+                                  : topHit.backend === 'kugou'
+                                    ? 'src-kg'
+                                    : topHit.backend === 'itunes'
+                                      ? 'src-am'
+                                      : 'src-ne'
                               }`}
                             >
                               {topSrcLabel}

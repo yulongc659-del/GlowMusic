@@ -2,7 +2,7 @@ import type { LyricSourcePref } from './liveSync';
 
 export type MusicBackend = 'smtc' | 'netease' | 'qq';
 export type SyncPlatform = 'netease' | 'qq' | 'kugou';
-export type SearchSourceFilter = 'all' | 'netease' | 'qq' | 'itunes';
+export type SearchSourceFilter = 'all' | 'netease' | 'qq' | 'kugou' | 'itunes';
 export type StorefrontCode = 'cn' | 'hk' | 'tw' | 'jp' | 'kr' | 'us' | 'gb' | 'sg';
 export type NetEaseQuality = 'standard' | 'exhigh' | 'lossless' | 'hires';
 export type QQQuality = 'm4a' | 'mp3_128' | 'mp3_320' | 'flac';
@@ -232,6 +232,7 @@ export interface CatalogSearchResult {
   byPlatform?: {
     netease: CatalogSearchResult;
     qq: CatalogSearchResult;
+    kugou?: CatalogSearchResult;
     itunes: CatalogSearchResult;
   };
 }

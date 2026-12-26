@@ -61,6 +61,7 @@ import {
   parseManualKugouCredentials,
   pollKugouQrLogin,
   resolveKugouStream,
+  searchKugouCatalog,
   setKugouSongFavorite,
   startKugouQrLogin,
   verifyKugouAccount,
@@ -1726,24 +1727,28 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (backend === 'all') {
-        const [neRes, qqRes, amRes] = await Promise.allSettled([
+        const kgSess = getKugouSessionFromSettings(settings);
+        const [neRes, qqRes, kgRes, amRes] = await Promise.allSettled([
           searchNeteaseCatalog(q, settings.neteaseCookie),
           searchQqCatalog(q, settings.qqCookie),
+          searchKugouCatalog(q, kgSess, 20),
           searchItunesCatalog(q, storefront),
         ]);
         const empty = { songs: [], playlists: [], albums: [], artists: [] };
         const ne = neRes.status === 'fulfilled' ? neRes.value : empty;
         const qq = qqRes.status === 'fulfilled' ? qqRes.value : empty;
+        const kg = kgRes.status === 'fulfilled' ? kgRes.value : empty;
         const am = amRes.status === 'fulfilled' ? amRes.value : empty;
         sendJson(res, 200, {
           backend: 'all',
-          songs: interleaveArrays([qq.songs || [], ne.songs || [], am.songs || []], 42),
-          playlists: interleaveArrays([ne.playlists || [], qq.playlists || []], 16),
-          albums: interleaveArrays([qq.albums || [], ne.albums || [], am.albums || []], 18),
-          artists: interleaveArrays([qq.artists || [], ne.artists || []], 12),
+          songs: interleaveArrays([qq.songs || [], ne.songs || [], kg.songs || [], am.songs || []], 48),
+          playlists: interleaveArrays([ne.playlists || [], qq.playlists || [], kg.playlists || []], 18),
+          albums: interleaveArrays([qq.albums || [], ne.albums || [], kg.albums || [], am.albums || []], 20),
+          artists: interleaveArrays([qq.artists || [], ne.artists || [], kg.artists || []], 14),
           byPlatform: {
             netease: { backend: 'netease', ...ne },
             qq: { backend: 'qq', ...qq },
+            kugou: { backend: 'kugou', ...kg },
             itunes: { backend: 'itunes', ...am },
           },
         });
@@ -1752,6 +1757,11 @@ const server = http.createServer(async (req, res) => {
       if (backend === 'qq') {
         const data = await searchQqCatalog(q, settings.qqCookie);
         sendJson(res, 200, { backend: 'qq', ...data });
+        return;
+      }
+      if (backend === 'kugou') {
+        const data = await searchKugouCatalog(q, getKugouSessionFromSettings(settings), 25);
+        sendJson(res, 200, { backend: 'kugou', ...data });
         return;
       }
       if (backend === 'itunes' || backend === 'smtc') {

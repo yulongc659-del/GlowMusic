@@ -393,14 +393,14 @@ export async function verifyKugouAccount(sess = getKugouSessionFromSettings()) {
 /* ==================== Song Parsers ==================== */
 
 function parseUserPlaylistSong(v, fallbackArt = '') {
-  const hash = String(v?.hash || v?.FileHash || '').trim().toLowerCase();
+  const hash = String(v?.FileHash || v?.hash || '').trim().toLowerCase();
   if (!hash) return null;
 
   const rawName = stripHtmlTags(v?.name || v?.filename || '');
-  let title = stripHtmlTags(v?.songname || v?.SongName || '');
+  let title = stripHtmlTags(v?.SongName || v?.OriSongName || v?.songname || '');
   let artist = '';
   let firstArtistId;
-  if (Array.isArray(v?.singerinfo)) {
+  if (Array.isArray(v?.singerinfo) && v.singerinfo.length > 0) {
     artist = v.singerinfo
       .map((s) => stripHtmlTags(s?.name || ''))
       .filter(Boolean)
@@ -408,11 +408,24 @@ function parseUserPlaylistSong(v, fallbackArt = '') {
     if (v.singerinfo[0]?.id && String(v.singerinfo[0].id) !== '0') {
       firstArtistId = String(v.singerinfo[0].id);
     }
-  } else if (v?.singername) {
-    artist = stripHtmlTags(v.singername).replace(/、/g, ' / ');
+  } else if (v?.SingerName || v?.singername) {
+    artist = stripHtmlTags(v.SingerName || v.singername).replace(/、/g, ' / ');
+  } else if (Array.isArray(v?.authors) && v.authors.length > 0) {
+    artist = v.authors
+      .map((a) => stripHtmlTags(a?.author_name || a?.name || ''))
+      .filter(Boolean)
+      .join(' / ');
   }
-  if (!firstArtistId && v?.singerid && String(v.singerid) !== '0') {
-    firstArtistId = String(v.singerid);
+  if (!firstArtistId && Array.isArray(v?.authors) && v.authors[0]?.author_id) {
+    const aid = String(v.authors[0].author_id);
+    if (aid && aid !== '0') firstArtistId = aid;
+  }
+  if (!firstArtistId) {
+    const rawSid = v?.SingerId ?? v?.singerid;
+    const candidate = Array.isArray(rawSid) ? rawSid[0] : rawSid;
+    if (candidate != null && String(candidate) !== '0' && String(candidate).trim() !== '') {
+      firstArtistId = String(candidate).trim();
+    }
   }
   if ((!title || !artist) && rawName.includes(' - ')) {
     const idx = rawName.indexOf(' - ');
@@ -425,18 +438,36 @@ function parseUserPlaylistSong(v, fallbackArt = '') {
   if (!title) return null;
 
   const albumInfo = v?.albuminfo && typeof v.albuminfo === 'object' ? v.albuminfo : null;
-  const album = stripHtmlTags(albumInfo?.name || v?.album_name || v?.remark || '');
-  const rawAlbumId = albumInfo?.id ?? v?.album_id;
-  const albumId = rawAlbumId != null && String(rawAlbumId) !== '0' ? String(rawAlbumId) : undefined;
+  const rawAlbumName = stripHtmlTags(albumInfo?.name || v?.AlbumName || v?.album_name || '');
+  const rawRemark = stripHtmlTags(v?.remark || '');
+  const isPromoRemark = /勋章|上线|活动|主题曲|宣传/.test(rawRemark);
+  const album = rawAlbumName || (isPromoRemark ? '' : rawRemark);
+  const rawAlbumId = albumInfo?.id ?? v?.AlbumID ?? v?.album_id;
+  const albumId =
+    rawAlbumId != null && String(rawAlbumId).trim() !== '' && String(rawAlbumId) !== '0'
+      ? String(rawAlbumId).trim()
+      : undefined;
   const timelen = Number(v?.timelen || 0);
-  const durationSec = timelen > 1000 ? Math.round(timelen / 1000) : Math.round(Number(v?.duration || 0));
+  const rawDur = Number(v?.Duration ?? v?.duration ?? 0);
+  const durationSec = timelen > 1000 ? Math.round(timelen / 1000) : Math.round(rawDur);
   const artworkUrl = upgradeHttps(
-    v?.cover || v?.trans_param?.union_cover || v?.sizable_cover || v?.img || fallbackArt || ''
+    v?.Image ||
+      v?.album_sizable_cover ||
+      v?.cover ||
+      v?.trans_param?.union_cover ||
+      v?.sizable_cover ||
+      v?.img ||
+      fallbackArt ||
+      ''
   );
-  const mixRaw = v?.mixsongid ?? v?.album_audio_id ?? v?.audio_id;
-  const kugouAlbumAudioId = mixRaw != null && String(mixRaw) !== '0' ? String(mixRaw) : undefined;
+  const mixRaw = v?.MixSongID ?? v?.mixsongid ?? v?.album_audio_id ?? v?.Audioid ?? v?.audio_id;
+  const kugouAlbumAudioId =
+    mixRaw != null && String(mixRaw).trim() !== '' && String(mixRaw) !== '0'
+      ? String(mixRaw).trim()
+      : undefined;
   const fileIdNum = Number(v?.fileid || 0);
-  const kugouFileId = Number.isFinite(fileIdNum) && fileIdNum > 0 ? String(Math.trunc(fileIdNum)) : undefined;
+  const kugouFileId =
+    Number.isFinite(fileIdNum) && fileIdNum > 0 ? String(Math.trunc(fileIdNum)) : undefined;
 
   let hqHash = '';
   let sqHash = '';
@@ -448,11 +479,13 @@ function parseUserPlaylistSong(v, fallbackArt = '') {
       if (lvl === 5 && gh) sqHash = gh;
     }
   }
-  if (!hqHash) hqHash = String(v?.['320hash'] || '').trim().toLowerCase();
-  if (!sqHash) sqHash = String(v?.sqhash || '').trim().toLowerCase();
+  if (!hqHash) hqHash = String(v?.HQFileHash || v?.['320hash'] || v?.hash_high || '').trim().toLowerCase();
+  if (!sqHash) sqHash = String(v?.SQFileHash || v?.sqhash || v?.hash_super || '').trim().toLowerCase();
 
   const traits = [];
   if (sqHash) traits.push('lossless');
+  const priv = Number(v?.Privilege ?? v?.privilege ?? v?.AlbumPrivilege ?? 0);
+  if (priv >= 8) traits.push('vip');
 
   return {
     id: `kugou:${hash}`,
@@ -1266,9 +1299,107 @@ export async function resolveKugouStream(rawHash, opts = {}, quality = 'flac', s
   throw new Error('该曲目在酷狗需要概念版 VIP 或暂不可播（可在设置中扫码登录酷狗概念版）');
 }
 
-/* ==================== Immersive Artist & Album Profiles (1:1 iOS v4.0.1) ==================== */
+/* ==================== Search Catalog (1:1 iOS NativeKugouService) ==================== */
 
-async function searchKugouSongsPublic(query, limit = 15) {
+async function searchKugouSongsGateway(query, sess, limit = 20) {
+  const ts = Math.floor(Date.now() / 1000);
+  const mid = ensureDeviceMid();
+  const dfid = sess?.dfid || String(loadSettings()?.kugouDfid || '-').trim() || '-';
+  const params = {
+    dfid,
+    mid,
+    uuid: '-',
+    appid: String(LITE_APPID),
+    clientver: '201',
+    clienttime: String(ts),
+    keyword: query,
+    page: '1',
+    pagesize: String(limit),
+    platform: 'AndroidFilter',
+    iscorrection: '1',
+    privilegefilter: '0',
+    area_code: '1',
+    dopicfull: '1',
+  };
+  if (sess?.token && sess?.userid) {
+    params.token = sess.token;
+    params.userid = sess.userid;
+  }
+  params.signature = signatureAndroid(params);
+
+  try {
+    const resp = await fetch(buildUrl('https://gateway.kugou.com/v2/search/song', params), {
+      headers: androidHeaders(dfid, mid, ts, { 'x-router': 'complexsearch.kugou.com' }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) return [];
+    const json = await resp.json();
+    const lists = json?.data?.lists;
+    return Array.isArray(lists) ? lists.map((v) => parseUserPlaylistSong(v)).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function searchKugouPlaylistsGateway(query, sess, limit = 10) {
+  const ts = Math.floor(Date.now() / 1000);
+  const mid = ensureDeviceMid();
+  const dfid = sess?.dfid || String(loadSettings()?.kugouDfid || '-').trim() || '-';
+  const params = {
+    dfid,
+    mid,
+    uuid: '-',
+    appid: String(LITE_APPID),
+    clientver: String(LITE_CLIENTVER),
+    clienttime: String(ts),
+    keyword: query,
+    page: '1',
+    pagesize: String(limit),
+    platform: 'AndroidFilter',
+    iscorrection: '1',
+    area_code: '1',
+  };
+  if (sess?.token && sess?.userid) {
+    params.token = sess.token;
+    params.userid = sess.userid;
+  }
+  params.signature = signatureAndroid(params);
+
+  try {
+    const resp = await fetch(buildUrl('https://gateway.kugou.com/v1/search/special', params), {
+      headers: androidHeaders(dfid, mid, ts, { 'x-router': 'complexsearch.kugou.com' }),
+      signal: AbortSignal.timeout(7500),
+    });
+    if (!resp.ok) return [];
+    const json = await resp.json();
+    const lists = json?.data?.lists || json?.data?.info || [];
+    const seen = new Set();
+    return lists
+      .map((item) => {
+        const id = item?.specialid != null ? String(item.specialid).trim() : '';
+        const title = stripHtmlTags(item?.specialname || '');
+        if (!id || id === '0' || !title || seen.has(id)) return null;
+        seen.add(id);
+        const nick = stripHtmlTags(item?.nickname || item?.username || '');
+        const count = Number(item?.song_count ?? item?.songcount ?? 0) || undefined;
+        return {
+          id,
+          kind: 'kg-playlist',
+          backend: 'kugou',
+          title,
+          subtitle: nick ? `by ${nick}` : '酷狗歌单',
+          badge: '酷狗歌单',
+          artworkUrl: upgradeHttps(item?.imgurl || item?.img || ''),
+          trackCount: count,
+        };
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function searchKugouSongsPublic(query, limit = 20) {
   const q = String(query || '').trim();
   if (!q) return [];
   try {
@@ -1285,6 +1416,55 @@ async function searchKugouSongsPublic(query, limit = 15) {
     return [];
   }
 }
+
+export async function searchKugouCatalog(query, sess = getKugouSessionFromSettings(), limit = 20) {
+  const q = String(query || '').trim();
+  if (!q) return { songs: [], playlists: [], albums: [], artists: [] };
+
+  const [gwSongs, playlists] = await Promise.all([
+    searchKugouSongsGateway(q, sess, limit),
+    searchKugouPlaylistsGateway(q, sess, 10),
+  ]);
+  const songs = gwSongs.length > 0 ? gwSongs : await searchKugouSongsPublic(q, limit);
+
+  // Derive unique albums & artists from matched Kugou songs so users can jump straight to Album/Artist pages
+  const seenAlb = new Set();
+  const albums = [];
+  const seenArt = new Set();
+  const artists = [];
+  for (const s of songs) {
+    if (s.albumId && s.album && !seenAlb.has(s.albumId) && albums.length < 10) {
+      seenAlb.add(s.albumId);
+      albums.push({
+        id: s.albumId,
+        kind: 'kg-album',
+        backend: 'kugou',
+        title: s.album,
+        subtitle: s.artist || '酷狗专辑',
+        badge: '专辑',
+        artworkUrl: s.artworkUrl || '',
+        artistId: s.artistId,
+      });
+    }
+    if (s.artistId && s.artist && !seenArt.has(s.artistId) && artists.length < 6) {
+      const primaryName = s.artist.split(/\s*[\/、]\s*/)[0]?.trim() || s.artist;
+      seenArt.add(s.artistId);
+      artists.push({
+        id: s.artistId,
+        kind: 'kg-artist',
+        backend: 'kugou',
+        title: primaryName,
+        subtitle: '酷狗艺人',
+        badge: '艺人',
+        artworkUrl: s.artworkUrl || '',
+      });
+    }
+  }
+
+  return { songs, playlists, albums, artists };
+}
+
+/* ==================== Immersive Artist & Album Profiles (1:1 iOS v4.0.1) ==================== */
 
 export async function fetchKugouArtistProfile(id, nameHint = '') {
   let resolvedId = String(id || '').trim().replace(/^kg-artist:|^kugou:/i, '');
