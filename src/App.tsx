@@ -2060,7 +2060,7 @@ export const App: React.FC = () => {
 
   useEffect(() => () => clearSheetTimer(), [clearSheetTimer]);
 
-  // Electron Windows 11 frameless fluid titlebar + system tray media controls
+  // Electron Windows 11 frameless fluid titlebar + dynamic light/dark caption symbols + system tray media controls
   useEffect(() => {
     const desktop = window.glowDesktop;
     if (!desktop?.isElectron) return;
@@ -2075,6 +2075,15 @@ export const App: React.FC = () => {
       document.documentElement.classList.remove('electron-frameless');
     };
   }, [handleNextTrack, handlePrevTrack, handleTogglePlayGlobal]);
+
+  useEffect(() => {
+    const desktop = window.glowDesktop;
+    if (!desktop?.isElectron) return;
+    const isDarkSurface =
+      surfaceMode === 'lab' ||
+      ((surfaceMode === 'dual' || surfaceMode === 'phone') && sheetPhase !== 'closed');
+    void desktop.setTitlebarTheme?.(isDarkSurface ? 'dark' : 'light');
+  }, [sheetPhase, surfaceMode]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -2159,6 +2168,18 @@ export const App: React.FC = () => {
             repeatMode={repeatMode}
             queueCount={catalogQueue.length}
             queueOpen={queueOpen}
+            engineConfig={config}
+            activeLocalTrackId={liveStatus.enabled || catalogTrack ? '' : activeMockOrLocalTrack.id}
+            manualGlowTrackKey={manualGlowTrackKey}
+            manualGlowLines={manualGlowLines}
+            manualGlowMarks={manualGlowMarks}
+            dropHint={dropHint}
+            diagnosticSlot={diagnosticNode}
+            onChangeEngineConfig={handleChangeConfig}
+            onResetEngineConfig={handleResetConfig}
+            onChangeLyricOffset={handleChangeLyricOffset}
+            onRefetchLiveLyrics={handleRefetchLiveLyrics}
+            onManualGlowMark={handleManualGlowMark}
             isTrackFavorited={isTrackFavorited}
             isTrackInLocalLibrary={isTrackInLocalLibrary}
             onChangeTab={setShellTab}

@@ -386,7 +386,7 @@ export async function verifyKugouAccount(sess = getKugouSessionFromSettings()) {
 
 /* ==================== Song Parsers ==================== */
 
-function parseUserPlaylistSong(v) {
+function parseUserPlaylistSong(v, fallbackArt = '') {
   const hash = String(v?.hash || v?.FileHash || '').trim().toLowerCase();
   if (!hash) return null;
 
@@ -398,6 +398,8 @@ function parseUserPlaylistSong(v) {
       .map((s) => stripHtmlTags(s?.name || ''))
       .filter(Boolean)
       .join(' / ');
+  } else if (v?.singername) {
+    artist = stripHtmlTags(v.singername).replace(/、/g, ' / ');
   }
   if ((!title || !artist) && rawName.includes(' - ')) {
     const idx = rawName.indexOf(' - ');
@@ -415,7 +417,9 @@ function parseUserPlaylistSong(v) {
   const albumId = rawAlbumId != null && String(rawAlbumId) !== '0' ? String(rawAlbumId) : undefined;
   const timelen = Number(v?.timelen || 0);
   const durationSec = timelen > 1000 ? Math.round(timelen / 1000) : Math.round(Number(v?.duration || 0));
-  const artworkUrl = upgradeHttps(v?.cover || v?.trans_param?.union_cover || '');
+  const artworkUrl = upgradeHttps(
+    v?.cover || v?.trans_param?.union_cover || v?.sizable_cover || v?.img || fallbackArt || ''
+  );
   const mixRaw = v?.mixsongid ?? v?.album_audio_id ?? v?.audio_id;
   const kugouAlbumAudioId = mixRaw != null && String(mixRaw) !== '0' ? String(mixRaw) : undefined;
   const fileIdNum = Number(v?.fileid || 0);
@@ -982,8 +986,74 @@ export async function setKugouSongFavorite(
 
 /* ==================== Kugou Playlist Detail & Audio Stream ==================== */
 
+async function requestMobileCdnGateway(path, extraParams = {}) {
+  const ts = Math.floor(Date.now() / 1000);
+  const mid = ensureDeviceMid();
+  const dfid = await ensureDeviceDfid();
+  const params = {
+    ...extraParams,
+    dfid,
+    mid,
+    uuid: '-',
+    appid: String(LITE_APPID),
+    clientver: String(LITE_CLIENTVER),
+    clienttime: String(ts),
+  };
+  params.signature = signatureAndroid(params);
+  try {
+    const resp = await fetch(buildUrl(`https://gateway.kugou.com${path}`, params), {
+      headers: androidHeaders(dfid, mid, ts, { 'x-router': 'mobilecdn.kugou.com' }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchKugouRankSongs(rankId, limit = 60) {
+  const gwJson = await requestMobileCdnGateway('/api/v3/rank/song', {
+    ranktype: '1',
+    plat: '0',
+    pagesize: String(limit),
+    area_code: '1',
+    page: '1',
+    rankid: String(rankId),
+    with_res_tag: '0',
+    version: '9108',
+  });
+  const gwList = gwJson?.data?.info;
+  if (Array.isArray(gwList) && gwList.length > 0) {
+    const parsed = gwList.map((s) => parseUserPlaylistSong(s)).filter(Boolean);
+    if (parsed.length > 0) return parsed;
+  }
+
+  try {
+    const resp = await fetch(
+      `https://m.kugou.com/rank/info/?rankid=${encodeURIComponent(rankId)}&page=1&json=true`,
+      {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+        },
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    if (resp.ok) {
+      const json = await resp.json();
+      const list = json?.songs?.list;
+      if (Array.isArray(list)) {
+        return list.map((s) => parseUserPlaylistSong(s)).filter(Boolean);
+      }
+    }
+  } catch {}
+  return [];
+}
+
 export async function fetchKugouDetail(kind, id, titleHint = '', sess = getKugouSessionFromSettings()) {
   const rawId = String(id || '').trim();
+  if (!rawId) throw new Error('缺少酷狗榜单或歌单 ID');
+
   if (kind === 'kg-user-playlist') {
     const globalCollectionId = rawId.startsWith('gid:') ? rawId.slice(4) : '';
     const listId = rawId.startsWith('lid:') ? Number(rawId.slice(4)) || 2 : 0;
@@ -999,10 +1069,71 @@ export async function fetchKugouDetail(kind, id, titleHint = '', sess = getKugou
       title: titleHint || '酷狗歌单',
       subtitle: `酷狗概念版 · ${tracks.length} 首歌曲`,
       description: '',
-      artworkUrl: tracks[0]?.artworkUrl || '',
+      artworkUrl: tracks.find((t) => t.artworkUrl)?.artworkUrl || '',
       tracks,
     };
   }
+
+  if (kind === 'kg-toplist' || kind === 'kugou-toplist') {
+    const tracks = await fetchKugouRankSongs(rawId, 60);
+    return {
+      id: rawId,
+      kind: 'kg-toplist',
+      backend: 'kugou',
+      title: titleHint || '酷狗官方榜',
+      subtitle: `酷狗官方排行榜 · ${tracks.length} 首歌曲`,
+      description: '',
+      artworkUrl: tracks.find((t) => t.artworkUrl)?.artworkUrl || '',
+      tracks,
+    };
+  }
+
+  if (kind === 'kg-playlist' || kind === 'kugou-playlist') {
+    const [metaJson, gwJson] = await Promise.all([
+      (async () => {
+        try {
+          const resp = await fetch(`https://m.kugou.com/plist/list/${encodeURIComponent(rawId)}?json=true`, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+            },
+            signal: AbortSignal.timeout(8000),
+          });
+          return resp.ok ? await resp.json() : null;
+        } catch {
+          return null;
+        }
+      })(),
+      requestMobileCdnGateway('/api/v3/special/song', {
+        specialid: rawId,
+        page: '1',
+        pagesize: '80',
+        plat: '0',
+        version: '9108',
+      }),
+    ]);
+
+    const info = metaJson?.info?.list || {};
+    const title = stripHtmlTags(info.specialname || '') || titleHint || '酷狗歌单';
+    const creator = stripHtmlTags(info.nickname || info.username || '');
+    const description = stripHtmlTags(info.intro || '');
+    const cover = upgradeHttps(info.imgurl || '');
+    const rawSongs =
+      (Array.isArray(gwJson?.data?.info) && gwJson.data.info.length > 0 ? gwJson.data.info : null) ||
+      (Array.isArray(metaJson?.list?.list?.info) ? metaJson.list.list.info : []);
+    const tracks = rawSongs.map((s) => parseUserPlaylistSong(s, cover)).filter(Boolean);
+    const artworkUrl = cover || tracks.find((t) => t.artworkUrl)?.artworkUrl || '';
+    return {
+      id: rawId,
+      kind: 'kg-playlist',
+      backend: 'kugou',
+      title,
+      subtitle: creator ? `by ${creator} · ${tracks.length} 首歌曲` : `酷狗精选歌单 · ${tracks.length} 首歌曲`,
+      description,
+      artworkUrl,
+      tracks,
+    };
+  }
+
   throw new Error(`暂不支持的酷狗详情类型: ${kind}`);
 }
 

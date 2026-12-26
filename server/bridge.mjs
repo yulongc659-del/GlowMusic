@@ -2122,7 +2122,9 @@ export async function startBridgeServer(options = {}) {
   }
   startSmtcWorker();
   setTimeout(() => {
-    void prewarmLyricsIndexes().catch(() => {});
+    try {
+      void Promise.resolve(prewarmLyricsIndexes()).catch(() => {});
+    } catch {}
   }, 1500);
 
   return {
@@ -2154,6 +2156,7 @@ if (isMainEntry) {
     port: runtimePort,
     host: runtimeHost,
     dataDir: process.env.GLOW_DATA_DIR || '',
+    staticDir: process.env.GLOW_STATIC_DIR || '',
     allowPortFallback: false,
   });
 

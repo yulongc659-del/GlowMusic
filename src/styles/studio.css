@@ -4768,3 +4768,1527 @@ body,
     opacity: 0.72;
   }
 }
+
+/* ==========================================================================
+   iPadOS 26 APPLE MUSIC LIGHT MODE SHELL (白底红字) + DEDICATED TUNING PAGE
+   Scoped strictly to .ipad-light-shell & .tp-* so fullscreen dark WebGL2
+   lyric stage (.studio-shell) stays 100% immersive dark untouched.
+   ========================================================================== */
+
+html.electron-frameless .ipad-light-shell .pl-sidebar {
+  padding-top: 42px;
+}
+
+html.electron-frameless .ipad-light-shell .pl-content-scroll,
+html.electron-frameless .ipad-light-shell .tp-page-scroll {
+  padding-top: 44px;
+}
+
+.player-shell.ipad-light-shell {
+  grid-template-columns: 236px 1fr;
+  background: #ffffff;
+  color: #1c1c1e;
+}
+
+.player-shell.ipad-light-shell.sidebar-collapsed {
+  grid-template-columns: 68px 1fr;
+}
+
+/* ---------- Soft Blush-White iPad Sidebar ---------- */
+.ipad-light-shell .pl-sidebar {
+  background: linear-gradient(180deg, #f5f0f2 0%, #f1ecf0 100%);
+  border-right: 1px solid rgba(0, 0, 0, 0.065);
+  backdrop-filter: blur(28px);
+  -webkit-backdrop-filter: blur(28px);
+  padding: 14px 12px 16px;
+}
+
+.ipad-light-shell .pl-sidebar-top {
+  padding: 2px 4px 14px 8px;
+}
+
+.ipad-light-shell.sidebar-collapsed .pl-sidebar-top {
+  justify-content: center;
+  padding: 2px 0 14px;
+}
+
+.ipad-light-shell .pl-brand-wordmark {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #1c1c1e;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ipad-light-shell .pl-collapse-btn {
+  width: 34px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: rgba(255, 255, 255, 0.72);
+  color: #1c1c1e;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
+}
+
+.ipad-light-shell .pl-collapse-btn:hover {
+  background: #ffffff;
+  color: #000000;
+}
+
+.ipad-light-shell .pl-nav-scroll {
+  gap: 14px;
+}
+
+.ipad-light-shell .pl-nav-scroll::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.14);
+}
+
+.ipad-light-shell .pl-nav-group {
+  gap: 2px;
+}
+
+.ipad-light-shell .pl-nav-group.section-group {
+  margin-top: 2px;
+}
+
+.ipad-light-shell .pl-section-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 12px 4px;
+  border: none;
+  background: transparent;
+  color: #8e8e93;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.ipad-light-shell .pl-section-toggle:hover {
+  color: #48484a;
+}
+
+.ipad-light-shell .pl-nav-item {
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 12px;
+  gap: 11px;
+  color: #1c1c1e;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.ipad-light-shell.sidebar-collapsed .pl-nav-item {
+  padding: 0;
+  justify-content: center;
+}
+
+.ipad-light-shell .pl-nav-icon {
+  color: #fa233b;
+  flex-shrink: 0;
+}
+
+.ipad-light-shell .pl-nav-item:hover {
+  background: rgba(0, 0, 0, 0.045);
+  color: #000000;
+}
+
+.ipad-light-shell .pl-nav-item.active {
+  background: rgba(0, 0, 0, 0.08);
+  color: #1c1c1e;
+  font-weight: 600;
+}
+
+.ipad-light-shell .pl-nav-count {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #8e8e93;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Right Canvas (Pure White for Browse/Search, Grouped Gray for Settings/Tuning) ---------- */
+.ipad-light-shell .pl-main-area {
+  background: #ffffff;
+  color: #1c1c1e;
+}
+
+.ipad-light-shell .pl-content-scroll {
+  background: #ffffff;
+  color: #1c1c1e;
+  padding: 22px clamp(20px, 3vw, 40px) 114px;
+  gap: 22px;
+}
+
+.ipad-light-shell .pl-content-scroll::-webkit-scrollbar-thumb,
+.ipad-light-shell .tp-page-scroll::-webkit-scrollbar-thumb,
+.ipad-light-shell .pl-hero-row::-webkit-scrollbar-thumb,
+.ipad-light-shell .pl-card-row::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.14);
+}
+
+.ipad-light-shell .pl-page-title,
+.ipad-light-shell .pl-shelf-head h2,
+.ipad-light-shell .pl-section-h2,
+.ipad-light-shell .pl-detail-title,
+.ipad-light-shell .pl-card-title,
+.ipad-light-shell .pl-track-name,
+.ipad-light-shell .pl-local-title,
+.ipad-light-shell .pl-top-hit-title,
+.ipad-light-shell .pl-callout-title,
+.ipad-light-shell .pl-smtc-title {
+  color: #1c1c1e;
+}
+
+.ipad-light-shell .pl-page-title {
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+}
+
+.ipad-light-shell .pl-shelf-head h2,
+.ipad-light-shell .pl-section-h2 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.ipad-light-shell .pl-page-sub,
+.ipad-light-shell .pl-shelf-head span,
+.ipad-light-shell .pl-card-sub,
+.ipad-light-shell .pl-track-sub,
+.ipad-light-shell .pl-track-album,
+.ipad-light-shell .pl-track-dur,
+.ipad-light-shell .pl-track-idx,
+.ipad-light-shell .pl-detail-sub,
+.ipad-light-shell .pl-detail-desc,
+.ipad-light-shell .pl-local-sub,
+.ipad-light-shell .pl-top-hit-sub,
+.ipad-light-shell .pl-top-hit-kicker,
+.ipad-light-shell .pl-callout-sub,
+.ipad-light-shell .pl-smtc-kicker,
+.ipad-light-shell .pl-smtc-sub,
+.ipad-light-shell .pl-empty-state {
+  color: #6e6e73;
+}
+
+.ipad-light-shell .pl-error-text {
+  color: #d91b32;
+}
+
+/* ---------- Top Elongated Search Capsule + Circular Settings Gear ---------- */
+.ipad-light-shell .pl-ipad-search-topbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+}
+
+.ipad-light-shell .pl-home-top-right {
+  flex: 1 1 360px;
+  justify-content: flex-end;
+}
+
+.ipad-light-shell .pl-top-search-pill {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 42px;
+  width: clamp(280px, 38vw, 560px);
+  max-width: 100%;
+  padding: 0 12px 0 16px;
+  border-radius: 999px;
+  background: #f5f5f7;
+  border: 1px solid rgba(0, 0, 0, 0.07);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.035);
+  transition: background 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.ipad-light-shell .pl-top-search-pill.is-expanded {
+  flex: 1;
+  width: auto;
+  height: 44px;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 3px 16px rgba(0, 0, 0, 0.055);
+}
+
+.ipad-light-shell .pl-top-search-pill:focus-within {
+  background: #ffffff;
+  border-color: rgba(250, 35, 59, 0.45);
+  box-shadow: 0 0 0 3px rgba(250, 35, 59, 0.11), 0 4px 16px rgba(0, 0, 0, 0.06);
+}
+
+.ipad-light-shell .pl-top-search-icon {
+  color: #8e8e93;
+  flex-shrink: 0;
+}
+
+.ipad-light-shell .pl-top-search-pill input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: #1c1c1e;
+  font-size: 14.5px;
+  font-family: inherit;
+  outline: none;
+}
+
+.ipad-light-shell .pl-top-search-pill input::placeholder {
+  color: #8e8e93;
+}
+
+.ipad-light-shell .pl-top-search-clear {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(0, 0, 0, 0.09);
+  color: #3a3a3c;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ipad-light-shell .pl-top-search-clear:hover {
+  background: rgba(0, 0, 0, 0.16);
+}
+
+.ipad-light-shell .pl-gear-circle-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.07);
+  background: #ffffff;
+  color: #1c1c1e;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.075);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 140ms ease, background 160ms ease, box-shadow 160ms ease;
+}
+
+.ipad-light-shell .pl-gear-circle-btn:hover {
+  background: #f5f5f7;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.11);
+}
+
+.ipad-light-shell .pl-gear-circle-btn:active {
+  transform: scale(0.93);
+}
+
+/* ---------- Recent Searches, Red Filter Pills & Official Charts ---------- */
+.ipad-light-shell .pl-text-red-btn {
+  border: none;
+  background: transparent;
+  color: #fa233b;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.ipad-light-shell .pl-text-red-btn:hover {
+  text-decoration: underline;
+}
+
+.ipad-light-shell .pl-history-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ipad-light-shell .pl-history-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding: 0 6px 0 11px;
+  border-radius: 999px;
+  background: #f2f2f7;
+  border: 1px solid rgba(0, 0, 0, 0.045);
+  transition: background 140ms ease;
+}
+
+.ipad-light-shell .pl-history-chip:hover {
+  background: #e5e5ea;
+}
+
+.ipad-light-shell .pl-history-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: #1c1c1e;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 0;
+}
+
+.ipad-light-shell .pl-history-chip-main svg {
+  color: #8e8e93;
+}
+
+.ipad-light-shell .pl-history-chip-del {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: #8e8e93;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ipad-light-shell .pl-history-chip-del:hover {
+  color: #1c1c1e;
+  background: rgba(0, 0, 0, 0.08);
+}
+
+.ipad-light-shell .pl-filter-pill-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ipad-light-shell .pl-red-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: none;
+  background: #f2f2f7;
+  color: #1c1c1e;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease, box-shadow 150ms ease, transform 120ms ease;
+}
+
+.ipad-light-shell .pl-red-filter-pill:hover {
+  background: #e5e5ea;
+}
+
+.ipad-light-shell .pl-red-filter-pill.active {
+  background: #fa233b;
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(250, 35, 59, 0.28);
+}
+
+.ipad-light-shell .pl-red-filter-pill:active {
+  transform: scale(0.96);
+}
+
+.ipad-light-shell .pl-red-filter-pill .pl-seg-count {
+  background: rgba(0, 0, 0, 0.08);
+  color: #3a3a3c;
+  margin-left: 2px;
+}
+
+.ipad-light-shell .pl-red-filter-pill.active .pl-seg-count {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.ipad-light-shell .pl-search-results-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ipad-light-shell .pl-home-rec-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* Official Charts 4-Col Vivid Gradient Grid */
+.ipad-light-shell .pl-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.ipad-light-shell .pl-chart-card {
+  position: relative;
+  overflow: hidden;
+  border: none;
+  border-radius: 16px;
+  aspect-ratio: 1.56 / 1;
+  min-height: 124px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.12);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms ease;
+}
+
+.ipad-light-shell .pl-chart-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 82% 16%, rgba(255, 255, 255, 0.22), transparent 56%);
+  pointer-events: none;
+}
+
+.ipad-light-shell .pl-chart-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.18);
+}
+
+.ipad-light-shell .pl-chart-watermark {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
+  font-size: clamp(22px, 2.3vw, 32px);
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.18);
+  text-align: center;
+  pointer-events: none;
+  user-select: none;
+}
+
+.ipad-light-shell .pl-chart-footer {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ipad-light-shell .pl-chart-kicker {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.84);
+}
+
+.ipad-light-shell .pl-chart-title {
+  font-size: 17px;
+  font-weight: 700;
+  color: #ffffff;
+  letter-spacing: -0.01em;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.2);
+}
+
+/* ---------- Light Mode Buttons, Banners, Cards, Rows & Badges ---------- */
+.ipad-light-shell .pl-accent-btn {
+  background: #fa233b;
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(250, 35, 59, 0.24);
+}
+
+.ipad-light-shell .pl-accent-btn.qq-btn {
+  background: linear-gradient(135deg, #22c55e, #16a34a);
+  box-shadow: 0 4px 14px rgba(34, 197, 94, 0.26);
+}
+
+.ipad-light-shell .pl-ghost-pill {
+  background: #f2f2f7;
+  border: 1px solid rgba(0, 0, 0, 0.07);
+  color: #1c1c1e;
+}
+
+.ipad-light-shell .pl-ghost-pill:hover {
+  background: #e5e5ea;
+  border-color: rgba(0, 0, 0, 0.11);
+}
+
+.ipad-light-shell .pl-ghost-pill.active-green {
+  background: rgba(52, 199, 89, 0.14);
+  border-color: rgba(52, 199, 89, 0.36);
+  color: #198737;
+}
+
+.ipad-light-shell .pl-ghost-pill.wx-btn {
+  background: rgba(22, 163, 74, 0.08);
+  border-color: rgba(22, 163, 74, 0.26);
+  color: #15803d;
+}
+
+.ipad-light-shell .pl-ghost-pill.wx-btn:hover {
+  background: rgba(22, 163, 74, 0.15);
+  color: #14532d;
+}
+
+.ipad-light-shell .pl-icon-pill {
+  width: 40px;
+  height: 40px;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.07);
+  color: #1c1c1e;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+}
+
+.ipad-light-shell .pl-icon-pill:hover {
+  background: #f5f5f7;
+  color: #000000;
+}
+
+.ipad-light-shell .pl-mini-chip {
+  background: #f2f2f7;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  color: #1c1c1e;
+}
+
+.ipad-light-shell .pl-mini-chip.active {
+  background: #fa233b;
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.ipad-light-shell .pl-toast-bar,
+.ipad-light-shell .pl-inline-toast,
+.ipad-light-shell .pl-search-tip-bar {
+  background: rgba(250, 35, 59, 0.08);
+  border: 1px solid rgba(250, 35, 59, 0.22);
+  color: #b81529;
+}
+
+.ipad-light-shell .pl-smtc-banner {
+  background: #f5f5f7;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.ipad-light-shell .pl-smtc-banner.live {
+  background: linear-gradient(135deg, rgba(52, 199, 89, 0.11), rgba(250, 35, 59, 0.05));
+  border-color: rgba(52, 199, 89, 0.3);
+}
+
+.ipad-light-shell .pl-smtc-icon-box {
+  background: rgba(250, 35, 59, 0.1);
+  color: #fa233b;
+}
+
+.ipad-light-shell .pl-card-cover-wrap {
+  background: #f2f2f7;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.09), inset 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+}
+
+.ipad-light-shell .pl-card-cover.placeholder {
+  background: linear-gradient(135deg, #f2f2f7 0%, #e5e5ea 100%);
+  color: #8e8e93;
+}
+
+.ipad-light-shell .pl-card-badge {
+  background: rgba(28, 28, 30, 0.68);
+  color: #ffffff;
+}
+
+.ipad-light-shell .pl-card-hover-play {
+  background: #fa233b;
+  box-shadow: 0 6px 16px rgba(250, 35, 59, 0.35);
+}
+
+.ipad-light-shell .pl-detail-cover {
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.18);
+}
+
+.ipad-light-shell .pl-detail-cover.placeholder {
+  background: #f2f2f7;
+  color: #aeaeb2;
+}
+
+.ipad-light-shell .pl-detail-tag {
+  background: rgba(250, 35, 59, 0.1);
+  color: #fa233b;
+}
+
+.ipad-light-shell .pl-top-hit-card {
+  background: #f5f5f7;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.05);
+}
+
+.ipad-light-shell .pl-top-hit-card:hover {
+  background: #efeff4;
+  border-color: rgba(250, 35, 59, 0.22);
+}
+
+.ipad-light-shell .pl-top-hit-cover-wrap {
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14);
+}
+
+.ipad-light-shell .pl-top-hit-cover.placeholder {
+  background: #e5e5ea;
+  color: #8e8e93;
+}
+
+.ipad-light-shell .pl-track-table-head {
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  color: #8e8e93;
+}
+
+.ipad-light-shell .pl-track-row:hover {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+.ipad-light-shell .pl-track-row.active {
+  background: rgba(250, 35, 59, 0.09);
+}
+
+.ipad-light-shell .pl-track-row.active .pl-track-idx,
+.ipad-light-shell .pl-track-row.active .pl-track-name {
+  color: #fa233b;
+}
+
+.ipad-light-shell .pl-track-thumb.placeholder {
+  background: #f2f2f7;
+  color: #8e8e93;
+}
+
+.ipad-light-shell .pl-row-btn {
+  color: #55555c;
+}
+
+.ipad-light-shell .pl-track-row:hover .pl-row-btn,
+.ipad-light-shell .pl-track-row.active .pl-row-btn {
+  color: #2c2c2e;
+}
+
+.ipad-light-shell .pl-row-btn:hover {
+  background: rgba(0, 0, 0, 0.09);
+  color: #000000 !important;
+}
+
+.ipad-light-shell .pl-row-btn.favorited,
+.ipad-light-shell .pl-row-btn.in-library {
+  color: #fa233b !important;
+  background: rgba(250, 35, 59, 0.1);
+}
+
+.ipad-light-shell .pl-trait-badge.hi-res {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+.ipad-light-shell .pl-trait-badge.lossless,
+.ipad-light-shell .pl-trait-badge.source {
+  background: rgba(0, 0, 0, 0.065);
+  color: #48484a;
+}
+
+.ipad-light-shell .pl-trait-badge.vip,
+.ipad-light-shell .pl-trait-badge.src-ne,
+.ipad-light-shell .pl-trait-badge.src-am {
+  background: rgba(250, 35, 59, 0.11);
+  color: #d91b32;
+  border: 1px solid rgba(250, 35, 59, 0.2);
+}
+
+.ipad-light-shell .pl-trait-badge.src-qq {
+  background: rgba(22, 163, 74, 0.11);
+  color: #15803d;
+  border: 1px solid rgba(22, 163, 74, 0.22);
+}
+
+.ipad-light-shell .pl-trait-badge.src-kg {
+  background: rgba(0, 122, 255, 0.1);
+  color: #0066d6;
+  border: 1px solid rgba(0, 122, 255, 0.2);
+}
+
+.ipad-light-shell .pl-trait-badge.preview {
+  background: rgba(88, 86, 214, 0.11);
+  color: #4f46e5;
+}
+
+.ipad-light-shell .pl-bind-callout,
+.ipad-light-shell .pl-local-card,
+.ipad-light-shell .pl-mini-empty {
+  background: #f5f5f7;
+  border: 1px solid rgba(0, 0, 0, 0.065);
+  color: #6e6e73;
+}
+
+.ipad-light-shell .pl-local-card:hover {
+  background: #efeff4;
+}
+
+.ipad-light-shell .pl-local-card.active {
+  background: rgba(250, 35, 59, 0.09);
+  border-color: rgba(250, 35, 59, 0.35);
+}
+
+/* ---------- Settings Page Light Inset-Grouped Styling ---------- */
+.ipad-light-shell .pl-content-scroll.pl-settings-page {
+  background: #f2f2f7;
+  max-width: none;
+}
+
+.ipad-light-shell .pl-settings-page > * {
+  max-width: 860px;
+}
+
+.ipad-light-shell .st-card {
+  background: #ffffff;
+  border: none;
+  border-radius: 16px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.045);
+}
+
+.ipad-light-shell .st-card-title,
+.ipad-light-shell .st-field-label,
+.ipad-light-shell .st-account-name,
+.ipad-light-shell .st-qr-title {
+  color: #1c1c1e;
+}
+
+.ipad-light-shell .st-card-title svg {
+  color: #fa233b;
+}
+
+.ipad-light-shell .st-hint,
+.ipad-light-shell .st-field-sub,
+.ipad-light-shell .st-account-msg,
+.ipad-light-shell .st-qr-note {
+  color: #6e6e73;
+}
+
+.ipad-light-shell .st-divider {
+  background: rgba(60, 60, 67, 0.1);
+}
+
+.ipad-light-shell .st-seg-row {
+  background: #f2f2f7;
+  border: 1px solid rgba(0, 0, 0, 0.04);
+}
+
+.ipad-light-shell .st-seg-btn {
+  color: #3a3a3c;
+}
+
+.ipad-light-shell .st-seg-btn:hover {
+  color: #000000;
+}
+
+.ipad-light-shell .st-seg-btn.active {
+  background: #fa233b;
+  color: #ffffff;
+  box-shadow: 0 3px 12px rgba(250, 35, 59, 0.28);
+}
+
+.ipad-light-shell .st-chip {
+  background: #f2f2f7;
+  border: 1px solid rgba(0, 0, 0, 0.05);
+  color: #1c1c1e;
+}
+
+.ipad-light-shell .st-chip:hover {
+  background: #e5e5ea;
+  color: #000000;
+}
+
+.ipad-light-shell .st-chip.active {
+  background: #fa233b;
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.ipad-light-shell .st-switch {
+  background: rgba(120, 120, 128, 0.22);
+}
+
+.ipad-light-shell .st-switch.on {
+  background: #34c759;
+}
+
+.ipad-light-shell .st-account-banner {
+  background: #f8f8fa;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.ipad-light-shell .st-account-banner.connected {
+  background: rgba(52, 199, 89, 0.08);
+  border-color: rgba(52, 199, 89, 0.28);
+}
+
+.ipad-light-shell .st-vip-tag {
+  background: rgba(0, 0, 0, 0.06);
+  color: #3a3a3c;
+}
+
+.ipad-light-shell .st-vip-tag.vip {
+  background: rgba(250, 35, 59, 0.12);
+  color: #d91b32;
+}
+
+.ipad-light-shell .st-vip-tag.qq {
+  background: rgba(22, 163, 74, 0.12);
+  color: #15803d;
+}
+
+.ipad-light-shell .st-qr-box {
+  background: #f5f5f7;
+  border: 1px solid rgba(0, 0, 0, 0.07);
+}
+
+.ipad-light-shell .st-qr-status {
+  color: #c27803;
+}
+
+.ipad-light-shell .st-qr-status.confirmed {
+  color: #198737;
+}
+
+.ipad-light-shell .st-input {
+  background: #f2f2f7;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  color: #1c1c1e;
+}
+
+.ipad-light-shell .st-input::placeholder {
+  color: #8e8e93;
+}
+
+.ipad-light-shell .st-input:focus {
+  background: #ffffff;
+  border-color: rgba(250, 35, 59, 0.45);
+}
+
+.ipad-light-shell .st-danger-btn {
+  background: rgba(250, 35, 59, 0.08);
+  border-color: rgba(250, 35, 59, 0.25);
+  color: #d91b32;
+}
+
+.ipad-light-shell .st-danger-btn:hover {
+  background: rgba(250, 35, 59, 0.16);
+}
+
+/* ---------- Dedicated iPad Tuning Page (.tp-*) ---------- */
+.tp-page-scroll {
+  flex: 1;
+  overflow-y: auto;
+  background: #f2f2f7;
+  color: #1c1c1e;
+  padding: 22px clamp(20px, 3vw, 40px) 120px;
+}
+
+.tp-page-scroll::-webkit-scrollbar {
+  width: 7px;
+}
+
+.tp-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: 820px;
+  margin: 0 auto 18px;
+}
+
+.tp-page-title {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  color: #1c1c1e;
+}
+
+.tp-container {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.tp-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tp-primary-cta {
+  flex: 1 1 280px;
+  height: 44px;
+  padding: 0 22px;
+  border-radius: 999px;
+  border: none;
+  background: #fa233b;
+  color: #ffffff;
+  font-size: 14.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(250, 35, 59, 0.28);
+  transition: transform 140ms ease, filter 160ms ease;
+}
+
+.tp-primary-cta:hover {
+  filter: brightness(1.05);
+}
+
+.tp-primary-cta:active {
+  transform: scale(0.98);
+}
+
+.tp-secondary-pill {
+  height: 44px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  background: #ffffff;
+  color: #1c1c1e;
+  font-size: 13.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+  transition: background 150ms ease, transform 130ms ease;
+}
+
+.tp-secondary-pill:hover {
+  background: #f8f8fa;
+}
+
+.tp-secondary-pill:active {
+  transform: scale(0.97);
+}
+
+.tp-feedback-banner {
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: rgba(250, 35, 59, 0.09);
+  border: 1px solid rgba(250, 35, 59, 0.22);
+  color: #b81529;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.tp-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.tp-section-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #6e6e73;
+  padding: 0 6px 8px;
+}
+
+.tp-card {
+  background: #ffffff;
+  border-radius: 16px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.045);
+  overflow: hidden;
+}
+
+.tp-card-item {
+  padding: 15px 18px;
+}
+
+.tp-card-divider {
+  height: 1px;
+  background: rgba(60, 60, 67, 0.1);
+  margin-left: 18px;
+}
+
+.tp-row-label {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: #1c1c1e;
+}
+
+.tp-row-sub {
+  margin-top: 3px;
+  font-size: 12px;
+  color: #8e8e93;
+}
+
+.tp-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.tp-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tp-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.tp-slider-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tp-slider-val {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #8e8e93;
+  font-variant-numeric: tabular-nums;
+}
+
+.tp-slider-val.accent {
+  color: #fa233b;
+  font-weight: 600;
+}
+
+/* iOS 26 Red Track + Oval White Thumb Slider */
+.tp-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    #fa233b 0%,
+    #fa233b var(--range-pct, 0%),
+    rgba(120, 120, 128, 0.2) var(--range-pct, 0%),
+    rgba(120, 120, 128, 0.2) 100%
+  );
+  outline: none;
+  cursor: pointer;
+}
+
+.tp-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 28px;
+  height: 18px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 0.5px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 2px 7px rgba(0, 0, 0, 0.22), 0 0.5px 1.5px rgba(0, 0, 0, 0.12);
+  cursor: grab;
+  transition: transform 140ms ease;
+}
+
+.tp-range::-webkit-slider-thumb:active {
+  transform: scale(1.08);
+  cursor: grabbing;
+}
+
+.tp-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.tp-card-item > .tp-chip-row:first-child {
+  margin-top: 0;
+}
+
+.tp-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: none;
+  background: #f2f2f7;
+  color: #1c1c1e;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+
+.tp-pill-btn:hover {
+  background: #e5e5ea;
+}
+
+.tp-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: none;
+  background: #f2f2f7;
+  color: #1c1c1e;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+
+.tp-filter-chip:hover {
+  background: #e5e5ea;
+}
+
+.tp-filter-chip.active {
+  background: #fa233b;
+  color: #ffffff;
+  box-shadow: 0 3px 10px rgba(250, 35, 59, 0.25);
+}
+
+.tp-filter-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* iOS 26 Green Toggle Switch */
+.tp-ios-switch {
+  width: 50px;
+  height: 28px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(120, 120, 128, 0.22);
+  padding: 2px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: background 180ms ease;
+}
+
+.tp-ios-switch.on {
+  background: #34c759;
+}
+
+.tp-ios-switch-thumb {
+  width: 28px;
+  height: 24px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.22);
+  transform: translateX(0);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tp-ios-switch.on .tp-ios-switch-thumb {
+  transform: translateX(18px);
+}
+
+/* Light-Mode Diagnostic Readout inside Tuning Page */
+.tp-diag-wrap .diag-box {
+  background: #f5f5f7;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.tp-diag-wrap .diag-title,
+.tp-diag-wrap .diag-sub,
+.tp-diag-wrap .diag-chip-meta {
+  color: #6e6e73;
+}
+
+.tp-diag-wrap .diag-chip {
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.05);
+}
+
+.tp-diag-wrap .diag-chip.triggered {
+  background: rgba(250, 35, 59, 0.07);
+  border-color: rgba(250, 35, 59, 0.22);
+}
+
+.tp-diag-wrap .diag-chip-text {
+  color: #1c1c1e;
+}
+
+.tp-diag-wrap .diag-badge.on {
+  background: #fa233b;
+  color: #ffffff;
+}
+
+.tp-diag-wrap .diag-badge.off {
+  background: rgba(0, 0, 0, 0.06);
+  color: #8e8e93;
+}
+
+/* Built-in Track Picker & Manual Glow Form in Tuning Page */
+.tp-track-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 10px;
+}
+
+.tp-track-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  background: #f5f5f7;
+  text-align: left;
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.tp-track-chip:hover {
+  background: #ebebf0;
+}
+
+.tp-track-chip.active {
+  background: rgba(250, 35, 59, 0.09);
+  border-color: rgba(250, 35, 59, 0.35);
+}
+
+.tp-track-art {
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.tp-track-meta {
+  min-width: 0;
+}
+
+.tp-track-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1c1c1e;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tp-track-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #8e8e93;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tp-manual-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tp-manual-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tp-input {
+  flex: 1;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: #f2f2f7;
+  color: #1c1c1e;
+  font-size: 13px;
+  outline: none;
+}
+
+.tp-input:focus {
+  background: #ffffff;
+  border-color: rgba(250, 35, 59, 0.45);
+}
+
+.tp-marks-list {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tp-mark-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: #f5f5f7;
+}
+
+.tp-danger-icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(250, 35, 59, 0.1);
+  color: #d91b32;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.tp-danger-icon-btn:hover {
+  background: rgba(250, 35, 59, 0.18);
+}
+
+/* ---------- Floating Frosted-White Liquid Glass Mini Player Pill ---------- */
+.ipad-light-shell .mini-pill-dock {
+  bottom: 16px;
+}
+
+.ipad-light-shell .mini-pill-glass {
+  width: min(716px, 100%);
+  height: 62px;
+  padding: 0 16px;
+  background: rgba(255, 255, 255, 0.84);
+  border: 1px solid rgba(0, 0, 0, 0.075);
+  backdrop-filter: blur(32px) saturate(185%);
+  -webkit-backdrop-filter: blur(32px) saturate(185%);
+  box-shadow:
+    0 12px 36px rgba(0, 0, 0, 0.14),
+    0 2px 8px rgba(0, 0, 0, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+.ipad-light-shell .mini-pill-glass:hover {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(0, 0, 0, 0.11);
+}
+
+.ipad-light-shell .mini-pill-play-btn,
+.ipad-light-shell .mini-pill-icon-btn {
+  color: #1c1c1e;
+  filter: none;
+}
+
+.ipad-light-shell .mini-pill-play-btn:hover,
+.ipad-light-shell .mini-pill-icon-btn:hover,
+.ipad-light-shell .mini-pill-sub-btn:hover {
+  background: rgba(0, 0, 0, 0.065);
+  color: #000000;
+}
+
+.ipad-light-shell .mini-pill-sub-btn {
+  color: #6e6e73;
+}
+
+.ipad-light-shell .mini-pill-sub-btn.active,
+.ipad-light-shell .mini-pill-icon-btn.active {
+  color: #fa233b;
+  background: rgba(250, 35, 59, 0.1);
+}
+
+.ipad-light-shell .mini-pill-icon-btn.favorited {
+  color: #fa233b;
+}
+
+.ipad-light-shell .mini-pill-track:hover {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+.ipad-light-shell .mini-pill-cover {
+  width: 40px;
+  height: 40px;
+  border-radius: 9px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.15);
+}
+
+.ipad-light-shell .mini-pill-title {
+  color: #1c1c1e;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-shadow: none;
+}
+
+.ipad-light-shell .mini-pill-artist {
+  color: #6e6e73;
+  text-shadow: none;
+}
+
+.ipad-light-shell .mini-pill-badge {
+  background: rgba(250, 35, 59, 0.1);
+  color: #fa233b;
+}
+
+.ipad-light-shell .mini-pill-progress-rail {
+  background: rgba(0, 0, 0, 0.09);
+}
+
+.ipad-light-shell .mini-pill-hairline-progress:hover .mini-pill-progress-rail {
+  background: rgba(0, 0, 0, 0.15);
+}
+
+.ipad-light-shell .mini-pill-progress-fill {
+  background: #fa233b;
+}
+
+.ipad-light-shell .mini-vol-popover {
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.16);
+}
+
+.ipad-light-shell .mini-vol-mute-btn {
+  background: rgba(0, 0, 0, 0.06);
+  color: #1c1c1e;
+}
+
+.ipad-light-shell .mini-vol-mute-btn:hover {
+  background: rgba(0, 0, 0, 0.11);
+}
+
+.ipad-light-shell .mini-vol-track {
+  background: rgba(0, 0, 0, 0.12);
+}
+
+.ipad-light-shell .mini-vol-fill {
+  background: #fa233b;
+}
+
+.ipad-light-shell .mini-vol-pct {
+  color: #6e6e73;
+}
+
+@media (max-width: 1100px) {
+  .ipad-light-shell .pl-chart-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 780px) {
+  .ipad-light-shell .pl-chart-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

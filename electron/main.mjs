@@ -138,13 +138,13 @@ function createMainWindow(startUrl) {
     minHeight: 620,
     title: 'Glow Music',
     icon: fs.existsSync(iconIco) ? iconIco : undefined,
-    backgroundColor: '#0b0b0f',
+    backgroundColor: '#ffffff',
     show: false,
     autoHideMenuBar: true,
     titleBarStyle: 'hidden',
     titleBarOverlay: {
       color: '#00000000',
-      symbolColor: '#eef1f7',
+      symbolColor: '#1c1c1e',
       height: 36,
     },
     webPreferences: {
@@ -203,6 +203,19 @@ ipcMain.handle('glow:set-always-on-top', (_ev, next) => {
 ipcMain.handle('glow:hide-to-tray', () => {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.hide();
+  }
+  return true;
+});
+ipcMain.handle('glow:set-titlebar-theme', (_ev, theme) => {
+  if (mainWindow && !mainWindow.isDestroyed() && typeof mainWindow.setTitleBarOverlay === 'function') {
+    const isDark = theme === 'dark';
+    try {
+      mainWindow.setTitleBarOverlay({
+        color: '#00000000',
+        symbolColor: isDark ? '#eef1f7' : '#1c1c1e',
+        height: 36,
+      });
+    } catch {}
   }
   return true;
 });

@@ -1,11 +1,13 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Check,
   Clock,
   Disc3,
   ExternalLink,
+  Headphones,
   Heart,
+  History,
   ListMusic,
   ListPlus,
   Loader2,
@@ -15,9 +17,11 @@ import {
   Radio,
   RefreshCw,
   Search,
+  Settings,
   Sparkles,
   Star,
   Upload,
+  X,
 } from 'lucide-react';
 import type { LiveSyncStatus } from '../core/liveSync';
 import type { LyricTrack } from '../core/lyrics/types';
@@ -36,7 +40,59 @@ import {
   type SyncPlatform,
 } from '../core/musicPlatformApi';
 
-export type ShellTab = 'home' | 'discover' | 'library' | 'search' | 'detail' | 'settings';
+export type ShellTab =
+  | 'search'
+  | 'home'
+  | 'tuning'
+  | 'recently-added'
+  | 'recently-played'
+  | 'favorites'
+  | 'platform-netease'
+  | 'platform-qq'
+  | 'platform-kugou'
+  | 'detail'
+  | 'settings'
+  | 'discover'
+  | 'library';
+
+const SEARCH_HISTORY_KEY = 'glow_search_history_v1';
+
+interface OfficialChartPreset {
+  id: string;
+  kind: string;
+  backend: 'netease' | 'qq' | 'kugou';
+  title: string;
+  kicker: string;
+  gradient: [string, string];
+}
+
+const OFFICIAL_CHARTS: OfficialChartPreset[] = [
+  { id: '19723756', kind: 'ne-playlist', backend: 'netease', title: '飙升榜', kicker: '网易云', gradient: ['#d4a100', '#9f7500'] },
+  { id: '62', kind: 'qq-toplist', backend: 'qq', title: '巅峰飙升榜', kicker: 'QQ 音乐', gradient: ['#df3a7c', '#9c174d'] },
+  { id: '8888', kind: 'kg-toplist', backend: 'kugou', title: '酷狗 TOP500', kicker: '酷狗榜', gradient: ['#0ea564', '#086c40'] },
+  { id: '3779629', kind: 'ne-playlist', backend: 'netease', title: '新歌榜', kicker: '网易云', gradient: ['#b93632', '#781f1c'] },
+  { id: '26', kind: 'qq-toplist', backend: 'qq', title: '巅峰热歌榜', kicker: 'QQ 音乐', gradient: ['#3d73dd', '#1e4299'] },
+  { id: '6666', kind: 'kg-toplist', backend: 'kugou', title: '酷狗 飙升榜', kicker: '酷狗榜', gradient: ['#d97719', '#994c09'] },
+  { id: '2884035', kind: 'ne-playlist', backend: 'netease', title: '原创榜', kicker: '网易云', gradient: ['#dc5430', '#992d14'] },
+  { id: '4', kind: 'qq-toplist', backend: 'qq', title: '流行指数榜', kicker: 'QQ 音乐', gradient: ['#7c58cc', '#4b2d92'] },
+];
+
+function loadSearchHistory(): string[] {
+  try {
+    const raw = window.localStorage.getItem(SEARCH_HISTORY_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.map(String).filter(Boolean).slice(0, 12) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSearchHistory(items: string[]): void {
+  try {
+    window.localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(items.slice(0, 12)));
+  } catch {}
+}
 
 interface CatalogBrowserProps {
   tab: ShellTab;
@@ -69,6 +125,7 @@ interface CatalogBrowserProps {
   isTrackInLocalLibrary?: (track: { id?: string; title?: string; artist?: string; backend?: string }) => boolean;
   onSelectBackend: (b: MusicBackend) => void;
   onSwitchBrowsePlatform: (p: 'netease' | 'qq') => void;
+  onSearchSubmit: (q: string) => void;
   onChangeSearchFilter: (filter: SearchSourceFilter) => void;
   onOpenInAppleMusic: (target: {
     appleMusicUrl?: string;
@@ -94,6 +151,7 @@ interface CatalogBrowserProps {
   onOpenLyricsView: () => void;
   onToggleLiveSync: () => void;
   onOpenSettings: () => void;
+  onOpenSearchTab?: () => void;
   onDropFiles: (files: FileList) => void;
 }
 
@@ -149,6 +207,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     isTrackInLocalLibrary,
     onSelectBackend,
     onSwitchBrowsePlatform,
+    onSearchSubmit,
     onChangeSearchFilter,
     onOpenInAppleMusic,
     onRefreshHome,
@@ -163,16 +222,105 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     onOpenLyricsView,
     onToggleLiveSync,
     onOpenSettings,
+    onOpenSearchTab,
     onDropFiles,
   }) => {
     const fileInputRef = React.useRef<HTMLInputElement | null>(null);
     const [activeSyncPlatform, setActiveSyncPlatform] = useState<SyncPlatform>('netease');
     const [expandedSyncList, setExpandedSyncList] = useState<boolean>(false);
     const [showAllSearchSongs, setShowAllSearchSongs] = React.useState(false);
+    const [searchInput, setSearchInput] = useState(searchQuery);
+    const [searchHistory, setSearchHistory] = useState<string[]>(() => loadSearchHistory());
+    const [browseFilter, setBrowseFilter] = useState<'all' | 'netease' | 'qq' | 'kugou'>('all');
+
+    useEffect(() => {
+      setSearchInput(searchQuery);
+    }, [searchQuery]);
 
     React.useEffect(() => {
       setShowAllSearchSongs(false);
     }, [searchQuery, searchFilter]);
+
+    const triggerSearchWithHistory = (raw: string) => {
+      const q = raw.trim();
+      setSearchInput(q);
+      if (q) {
+        setSearchHistory((prev) => {
+          const next = [q, ...prev.filter((item) => item !== q)].slice(0, 12);
+          saveSearchHistory(next);
+          return next;
+        });
+      }
+      onSearchSubmit(q);
+    };
+
+    const removeSearchHistoryItem = (item: string) => {
+      setSearchHistory((prev) => {
+        const next = prev.filter((x) => x !== item);
+        saveSearchHistory(next);
+        return next;
+      });
+    };
+
+    const clearSearchHistory = () => {
+      setSearchHistory([]);
+      saveSearchHistory([]);
+    };
+
+    const renderTopSearchCapsule = (placeholder = '艺人、歌曲、歌单以及更多内容', expanded = false) => (
+      <form
+        className={`pl-top-search-pill ${expanded ? 'is-expanded' : ''}`}
+        onSubmit={(e) => {
+          e.preventDefault();
+          triggerSearchWithHistory(searchInput);
+        }}
+      >
+        <Search size={16} className="pl-top-search-icon" />
+        <input
+          type="text"
+          value={searchInput}
+          onChange={(e) => {
+            const val = e.target.value;
+            setSearchInput(val);
+            if (!val.trim() && tab === 'search') {
+              onSearchSubmit('');
+            }
+          }}
+          onFocus={() => {
+            if (tab !== 'search' && onOpenSearchTab && !searchInput) {
+              // Keep inline typing smooth without forcing jump until submit
+            }
+          }}
+          placeholder={placeholder}
+          aria-label="搜索歌曲、艺人、歌单"
+        />
+        {searchInput && (
+          <button
+            type="button"
+            className="pl-top-search-clear"
+            onClick={() => {
+              setSearchInput('');
+              onSearchSubmit('');
+            }}
+            aria-label="清除搜索词"
+          >
+            <X size={13} />
+          </button>
+        )}
+      </form>
+    );
+
+    const renderSettingsGearBtn = () => (
+      <button
+        type="button"
+        className="pl-gear-circle-btn"
+        onClick={onOpenSettings}
+        title="账号与播放器设置"
+        aria-label="播放器设置"
+      >
+        <Settings size={18} />
+      </button>
+    );
 
     const renderTrackRow = (
       tr: CatalogTrack,
@@ -345,9 +493,11 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
           ? '网易云'
           : item.backend === 'qq'
             ? 'QQ音乐'
-            : item.backend === 'smtc'
-              ? 'Apple Music'
-              : '本地';
+            : item.backend === 'kugou'
+              ? '酷狗'
+              : item.backend === 'smtc'
+                ? 'Apple Music'
+                : '本地';
       return (
         <div
           key={`${item.id}-${idx}`}
@@ -478,12 +628,22 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                 )}
                 <div className="pl-detail-meta">
                   <span className="pl-detail-tag">
-                    {detail.backend === 'qq' ? 'QQ 音乐' : '网易云音乐'}
+                    {detail.backend === 'qq'
+                      ? 'QQ 音乐'
+                      : detail.backend === 'kugou'
+                        ? '酷狗音乐'
+                        : '网易云音乐'}
                   </span>
                   <h1 className="pl-detail-title">{detail.title}</h1>
                   <div className="pl-detail-sub">{detail.subtitle}</div>
                   {detail.description && (
-                    <p className="pl-detail-desc">{detail.description}</p>
+                    <p className="pl-detail-desc">
+                      {detail.description
+                        .replace(/<br\s*\/?>/gi, ' · ')
+                        .replace(/<[^>]+>/g, '')
+                        .replace(/\s{2,}/g, ' ')
+                        .trim()}
+                    </p>
                   )}
                   <div className="pl-detail-actions">
                     <button
@@ -547,78 +707,194 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
         itunes: 'Apple Music 曲库',
       };
 
+      const curatedBrowsePlaylists: CatalogCard[] = shelves
+        .flatMap((sh) => sh.items || [])
+        .filter((card) => browseFilter === 'all' || card.backend === browseFilter)
+        .slice(0, 12);
+
+      const visibleCharts = OFFICIAL_CHARTS.filter(
+        (c) => browseFilter === 'all' || c.backend === browseFilter
+      );
+
       return (
         <div className="pl-content-scroll">
-          <div className="pl-page-header">
-            <div>
-              <h1 className="pl-page-title">搜索结果</h1>
-              <div className="pl-page-sub">
-                {searchQuery
-                  ? `关键词 “${searchQuery}” · ${sourceLabelMap[searchFilter]}`
-                  : '在左侧搜索栏输入歌名、艺人或专辑，支持全平台聚合搜索'}
-              </div>
-            </div>
-
-            <div className="pl-header-actions">
-              <div className="pl-backend-switcher" role="tablist" aria-label="切换搜索平台">
-                {(
-                  [
-                    { id: 'all', label: '全部聚合', count: counts.all },
-                    { id: 'qq', label: 'QQ 音乐', count: counts.qq },
-                    { id: 'netease', label: '网易云', count: counts.netease },
-                    { id: 'itunes', label: 'Apple Music', count: counts.itunes },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`pl-seg-pill ${searchFilter === item.id ? 'active' : ''}`}
-                    onClick={() => onChangeSearchFilter(item.id)}
-                  >
-                    <span>{item.label}</span>
-                    {searchQuery && !searching && item.count > 0 && (
-                      <span className="pl-seg-count">{item.count}</span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            </div>
+          {/* 1:1 iPad Screenshot Top Bar: Elongated Capsule Search + Settings Gear */}
+          <div className="pl-ipad-search-topbar">
+            {renderTopSearchCapsule('艺人、歌曲、歌单以及更多内容', true)}
+            {renderSettingsGearBtn()}
           </div>
 
           {playbackHint && <div className="pl-toast-bar">{playbackHint}</div>}
 
-          {searchFilter === 'itunes' && searchQuery && !searching && (
-            <div className="pl-search-tip-bar">
-              <span>
-                点击 Apple Music 歌曲将直接通过本机 Apple Music 客户端无损点播并同步逐字歌词（请确保设置页「内容地区」与你的账号地区一致，如美区选 US）；行尾无线电图标可按需跨源播网易云/QQ。
-              </span>
-            </div>
-          )}
-
-          {searching ? (
-            <div className="pl-empty-state">
-              <Loader2 size={24} className="pl-spin" />
-              <div>正在全平台并行检索（QQ 音乐 · 网易云 · Apple Music）…</div>
-            </div>
-          ) : !searchQuery ? (
-            <div className="pl-empty-state">
-              <Search size={28} opacity={0.45} />
-              <div>输入任意歌曲、歌手或专辑名即可一次检索全平台并无缝播放</div>
-            </div>
-          ) : songs.length === 0 && playlists.length === 0 && albums.length === 0 ? (
-            <div className="pl-empty-state">
-              <div>未在当前平台找到与 “{searchQuery}” 匹配的结果</div>
-              {searchFilter !== 'all' && (
-                <button
-                  type="button"
-                  className="pl-ghost-pill"
-                  onClick={() => onChangeSearchFilter('all')}
-                >
-                  查看全平台聚合结果
-                </button>
+          {!searchQuery ? (
+            <div className="pl-shelves-stack">
+              {/* 最近搜索 */}
+              {searchHistory.length > 0 && (
+                <section className="pl-shelf">
+                  <div className="pl-shelf-head">
+                    <h2>最近搜索</h2>
+                    <button
+                      type="button"
+                      className="pl-text-red-btn"
+                      onClick={clearSearchHistory}
+                    >
+                      清除
+                    </button>
+                  </div>
+                  <div className="pl-history-chips">
+                    {searchHistory.map((item) => (
+                      <div key={item} className="pl-history-chip">
+                        <button
+                          type="button"
+                          className="pl-history-chip-main"
+                          onClick={() => triggerSearchWithHistory(item)}
+                        >
+                          <Clock size={12} />
+                          <span>{item}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="pl-history-chip-del"
+                          onClick={() => removeSearchHistoryItem(item)}
+                          aria-label={`移除 ${item}`}
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
               )}
+
+              {/* 平台筛选胶囊：全部 / 网易云 / QQ 音乐 / 酷狗 */}
+              <div className="pl-filter-pill-row">
+                {(
+                  [
+                    { id: 'all', label: '全部' },
+                    { id: 'netease', label: '网易云' },
+                    { id: 'qq', label: 'QQ 音乐' },
+                    { id: 'kugou', label: '酷狗' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    className={`pl-red-filter-pill ${browseFilter === f.id ? 'active' : ''}`}
+                    onClick={() => setBrowseFilter(f.id)}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* 精选歌单横栏 */}
+              {curatedBrowsePlaylists.length > 0 && (
+                <section className="pl-shelf">
+                  <div className="pl-shelf-head">
+                    <h2>精选歌单</h2>
+                    <span>网易云 · QQ · 酷狗</span>
+                  </div>
+                  <div className="pl-card-row">
+                    {curatedBrowsePlaylists.map((c) => renderCard(c, 'square'))}
+                  </div>
+                </section>
+              )}
+
+              {/* 官方排行榜彩色渐变网格 (1:1 iPad Screenshot 2) */}
+              <section className="pl-shelf">
+                <div className="pl-shelf-head">
+                  <h2>官方排行榜</h2>
+                  <span>点击直达实时榜单曲目</span>
+                </div>
+                <div className="pl-chart-grid">
+                  {visibleCharts.map((ch) => (
+                    <button
+                      key={`${ch.backend}-${ch.id}`}
+                      type="button"
+                      className="pl-chart-card"
+                      style={{
+                        background: `linear-gradient(135deg, ${ch.gradient[0]} 0%, ${ch.gradient[1]} 100%)`,
+                      }}
+                      onClick={() =>
+                        onOpenCard({
+                          id: ch.id,
+                          kind: ch.kind,
+                          backend: ch.backend,
+                          title: ch.title,
+                          subtitle: `${ch.kicker} · 每日更新`,
+                          artworkUrl: '',
+                        })
+                      }
+                    >
+                      <span className="pl-chart-watermark" aria-hidden="true">
+                        {ch.title}
+                      </span>
+                      <div className="pl-chart-footer">
+                        <span className="pl-chart-kicker">{ch.kicker}</span>
+                        <span className="pl-chart-title">{ch.title}</span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </section>
             </div>
           ) : (
+            <>
+              <div className="pl-search-results-head">
+                <div className="pl-page-sub">
+                  关键词 “{searchQuery}” · {sourceLabelMap[searchFilter]}
+                </div>
+                <div className="pl-filter-pill-row">
+                  {(
+                    [
+                      { id: 'all', label: '全部聚合', count: counts.all },
+                      { id: 'qq', label: 'QQ 音乐', count: counts.qq },
+                      { id: 'netease', label: '网易云', count: counts.netease },
+                      { id: 'itunes', label: 'Apple Music', count: counts.itunes },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`pl-red-filter-pill ${searchFilter === item.id ? 'active' : ''}`}
+                      onClick={() => onChangeSearchFilter(item.id)}
+                    >
+                      <span>{item.label}</span>
+                      {searchQuery && !searching && item.count > 0 && (
+                        <span className="pl-seg-count">{item.count}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {searchFilter === 'itunes' && searchQuery && !searching && (
+                <div className="pl-search-tip-bar">
+                  <span>
+                    点击 Apple Music 歌曲将直接通过本机 Apple Music 客户端无损点播并同步逐字歌词；行尾无线电图标可按需跨源播网易云/QQ。
+                  </span>
+                </div>
+              )}
+
+              {searching ? (
+                <div className="pl-empty-state">
+                  <Loader2 size={24} className="pl-spin" />
+                  <div>正在全平台并行检索（QQ 音乐 · 网易云 · Apple Music）…</div>
+                </div>
+              ) : songs.length === 0 && playlists.length === 0 && albums.length === 0 ? (
+                <div className="pl-empty-state">
+                  <div>未在当前平台找到与 “{searchQuery}” 匹配的结果</div>
+                  {searchFilter !== 'all' && (
+                    <button
+                      type="button"
+                      className="pl-ghost-pill"
+                      onClick={() => onChangeSearchFilter('all')}
+                    >
+                      查看全平台聚合结果
+                    </button>
+                  )}
+                </div>
+              ) : (
             <div className="pl-shelves-stack">
               {songs.length > 0 && (() => {
                 const topHit = songs[0];
@@ -788,6 +1064,393 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                   </div>
                   <div className="pl-card-row">
                     {artists.map((c) => renderCard(c, 'square'))}
+                  </div>
+                </section>
+              )}
+            </div>
+              )}
+            </>
+          )}
+        </div>
+      );
+    }
+
+    /* ================= iPad Sidebar: 最近添加 (Recently Added) ================= */
+    if (tab === 'recently-added') {
+      return (
+        <div className="pl-content-scroll">
+          <div className="pl-page-header">
+            <div>
+              <h1 className="pl-page-title">最近添加</h1>
+              <div className="pl-page-sub">已加入本地资料库的曲目与本地导入音频</div>
+            </div>
+            <div className="pl-header-actions">
+              <button
+                type="button"
+                className="pl-ghost-pill"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Upload size={14} />
+                <span>导入本地音频/歌词</span>
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept=".mp3,.m4a,.flac,.wav,.ogg,.ttml,.xml,.yrc,.lrc,audio/*"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    onDropFiles(e.target.files);
+                    e.target.value = '';
+                  }
+                }}
+              />
+              {renderSettingsGearBtn()}
+            </div>
+          </div>
+
+          {playbackHint && <div className="pl-toast-bar">{playbackHint}</div>}
+
+          <section className="pl-shelf">
+            <div className="pl-shelf-head">
+              <h2>已添加到资料库</h2>
+              <div className="pl-shelf-head-right">
+                <span>{favorites.length} 首</span>
+                {favorites.length > 0 && (
+                  <button
+                    type="button"
+                    className="pl-accent-btn"
+                    onClick={() => onPlayLibraryItem(favorites[0], favorites)}
+                  >
+                    <Play size={14} fill="currentColor" />
+                    <span>播放全部</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {favorites.length > 0 ? (
+              <div className="pl-card-grid">
+                {favorites.map((item) => {
+                  const art = getArtworkProxyUrl(item.artworkUrl);
+                  return (
+                    <button
+                      key={item.key || item.id}
+                      type="button"
+                      className="pl-card is-square"
+                      onClick={() => onPlayLibraryItem(item, favorites)}
+                    >
+                      <div className="pl-card-cover-wrap">
+                        {art ? (
+                          <img className="pl-card-cover" src={art} alt={item.title} loading="lazy" />
+                        ) : (
+                          <div className="pl-card-cover placeholder">
+                            <Disc3 size={28} />
+                          </div>
+                        )}
+                        <span className="pl-card-hover-play">
+                          <Play size={16} fill="currentColor" style={{ marginLeft: 2 }} />
+                        </span>
+                      </div>
+                      <div className="pl-card-title" title={item.title}>
+                        {item.title}
+                      </div>
+                      <div className="pl-card-sub" title={item.artist}>
+                        {item.artist}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="pl-mini-empty">
+                在任意歌曲列表点击 ＋ 即可添加到本地资料库（仅保存在本机，与 ★ 平台红心互相独立）。
+              </div>
+            )}
+          </section>
+
+          <section className="pl-shelf">
+            <div className="pl-shelf-head">
+              <h2>内置逐字歌词验收曲库</h2>
+              <span>离线可用 · 点击即播</span>
+            </div>
+            <div className="pl-local-grid">
+              {localTracks.map((t) => {
+                const active = !liveStatus.enabled && currentTrackId === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className={`pl-local-card ${active ? 'active' : ''}`}
+                    onClick={() => onSelectLocalTrack(t.id)}
+                  >
+                    <img className="pl-local-thumb" src={t.coverDataUrl} alt={t.title} />
+                    <div className="pl-local-meta">
+                      <div className="pl-local-title">{t.title}</div>
+                      <div className="pl-local-sub">
+                        {t.artist} · {t.badge}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        </div>
+      );
+    }
+
+    /* ================= iPad Sidebar: 最近播放 (Recently Played) ================= */
+    if (tab === 'recently-played') {
+      return (
+        <div className="pl-content-scroll">
+          <div className="pl-page-header">
+            <div>
+              <h1 className="pl-page-title">最近播放</h1>
+              <div className="pl-page-sub">最近播放过的 {recentTracks.length} 首歌曲记录</div>
+            </div>
+            <div className="pl-header-actions">
+              {recentTracks.length > 0 && (
+                <button
+                  type="button"
+                  className="pl-accent-btn"
+                  onClick={() => onPlayLibraryItem(recentTracks[0], recentTracks)}
+                >
+                  <Play size={14} fill="currentColor" />
+                  <span>播放全部</span>
+                </button>
+              )}
+              {renderSettingsGearBtn()}
+            </div>
+          </div>
+
+          {playbackHint && <div className="pl-toast-bar">{playbackHint}</div>}
+
+          {recentTracks.length > 0 ? (
+            <div className="pl-track-grid">
+              {recentTracks.map((item, idx) => renderLibraryRow(item, idx, recentTracks))}
+            </div>
+          ) : (
+            <div className="pl-empty-state">
+              <History size={28} opacity={0.45} />
+              <div>播放过的歌曲会自动记录在这里</div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    /* ================= iPad Sidebar: 喜爱歌曲 (Favorites) ================= */
+    if (tab === 'favorites') {
+      return (
+        <div className="pl-content-scroll">
+          <div className="pl-page-header">
+            <div>
+              <h1 className="pl-page-title">喜爱歌曲</h1>
+              <div className="pl-page-sub">本机资料库收藏与星标喜爱曲目（各平台云端喜欢请见左侧「平台歌单」）</div>
+            </div>
+            <div className="pl-header-actions">
+              {favorites.length > 0 && (
+                <button
+                  type="button"
+                  className="pl-accent-btn"
+                  onClick={() => onPlayLibraryItem(favorites[0], favorites)}
+                >
+                  <Play size={14} fill="currentColor" />
+                  <span>播放全部 ({favorites.length})</span>
+                </button>
+              )}
+              {renderSettingsGearBtn()}
+            </div>
+          </div>
+
+          {playbackHint && <div className="pl-toast-bar">{playbackHint}</div>}
+
+          {favorites.length > 0 ? (
+            <div className="pl-track-grid">
+              {favorites.map((item, idx) => renderLibraryRow(item, idx, favorites))}
+            </div>
+          ) : (
+            <div className="pl-empty-state">
+              <Star size={28} opacity={0.45} />
+              <div>还没有收藏曲目，点 ＋ 添加到资料库或点 ★ 同步到原平台</div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    /* ================= iPad Sidebar: 平台歌单 (网易云 / QQ 音乐 / 酷狗) ================= */
+    if (tab === 'platform-netease' || tab === 'platform-qq' || tab === 'platform-kugou') {
+      const platform: SyncPlatform =
+        tab === 'platform-netease' ? 'netease' : tab === 'platform-qq' ? 'qq' : 'kugou';
+      const meta =
+        platform === 'netease'
+          ? {
+              title: '网易云音乐',
+              likedTitle: '网易云 · 我喜欢的音乐',
+              loggedIn: accounts.netease.loggedIn,
+              nick: accounts.netease.nickname || '网易云账号',
+              vip: accounts.netease.vipLabel,
+              fallbackPlaylists: userPlaylists.netease || [],
+            }
+          : platform === 'qq'
+            ? {
+                title: 'QQ 音乐',
+                likedTitle: 'QQ 音乐 · 我喜欢',
+                loggedIn: accounts.qq.loggedIn,
+                nick: accounts.qq.nickname || accounts.qq.uin || 'QQ 音乐账号',
+                vip: accounts.qq.hasKey ? '已鉴权' : '',
+                fallbackPlaylists: userPlaylists.qq || [],
+              }
+            : {
+                title: '酷狗概念版',
+                likedTitle: '酷狗 · 我喜欢',
+                loggedIn: Boolean(accounts.kugou?.loggedIn),
+                nick: accounts.kugou?.nickname || accounts.kugou?.userid || '酷狗概念版账号',
+                vip: accounts.kugou?.vipLabel || '',
+                fallbackPlaylists: [] as CatalogCard[],
+              };
+
+      const entry = platformLibraries?.[platform];
+      const snap = entry?.snapshot;
+      const likedTracks = snap?.likedTracks || [];
+      const createdPlaylists = snap?.createdPlaylists || meta.fallbackPlaylists;
+      const collectedPlaylists = snap?.collectedPlaylists || [];
+      const visibleLiked = expandedSyncList ? likedTracks : likedTracks.slice(0, 40);
+
+      return (
+        <div className="pl-content-scroll">
+          <div className="pl-page-header">
+            <div>
+              <h1 className="pl-page-title">{meta.title}</h1>
+              <div className="pl-page-sub">
+                {meta.loggedIn
+                  ? `${meta.nick}${meta.vip ? ` · ${meta.vip}` : ''}${
+                      snap
+                        ? ` · 已同步 ${likedTracks.length} 首喜欢${
+                            snap.coverage === 'complete'
+                              ? '（完整）'
+                              : snap.coverage === 'capped'
+                                ? '（上限 5000）'
+                                : ''
+                          }`
+                        : ''
+                    }`
+                  : `登录 ${meta.title} 账号后自动同步「我喜欢」全量曲目与自建/收藏歌单`}
+              </div>
+            </div>
+            <div className="pl-header-actions">
+              {meta.loggedIn && onRefreshPlatformLibraries && (
+                <button
+                  type="button"
+                  className="pl-ghost-pill"
+                  disabled={refreshingPlatforms || Boolean(entry?.loading)}
+                  onClick={() => void onRefreshPlatformLibraries(platform, true)}
+                >
+                  <RefreshCw
+                    size={14}
+                    className={refreshingPlatforms || entry?.loading ? 'pl-spin' : ''}
+                  />
+                  <span>{refreshingPlatforms || entry?.loading ? '同步中…' : '刷新同步'}</span>
+                </button>
+              )}
+              {likedTracks.length > 0 && (
+                <button
+                  type="button"
+                  className="pl-accent-btn"
+                  onClick={() => onPlayCatalogTrack(likedTracks[0], likedTracks)}
+                >
+                  <Play size={14} fill="currentColor" />
+                  <span>播放全部 ({likedTracks.length})</span>
+                </button>
+              )}
+              {renderSettingsGearBtn()}
+            </div>
+          </div>
+
+          {playbackHint && <div className="pl-toast-bar">{playbackHint}</div>}
+
+          {!meta.loggedIn ? (
+            <div className="pl-bind-callout">
+              <div>
+                <div className="pl-callout-title">登录 {meta.title} 同步喜欢歌单</div>
+                <div className="pl-callout-sub">
+                  支持一键扫码登录与 Cookie/凭证绑定，登录后即可浏览并直接播放全部「我喜欢」曲目与个人歌单，点亮 ★ 实时写回原 App。
+                </div>
+              </div>
+              <button type="button" className="pl-accent-btn" onClick={onOpenSettings}>
+                前往设置登录
+              </button>
+            </div>
+          ) : (
+            <div className="pl-shelves-stack">
+              {/* 我喜欢全量同步曲目 */}
+              <section className="pl-shelf">
+                <div className="pl-shelf-head">
+                  <h2 className="pl-shelf-icon-title">
+                    {platform === 'kugou' ? (
+                      <Headphones size={17} style={{ color: '#fa233b' }} />
+                    ) : (
+                      <Heart size={17} fill="currentColor" style={{ color: '#fa233b' }} />
+                    )}
+                    <span>{meta.likedTitle}</span>
+                  </h2>
+                  <span>{likedTracks.length} 首曲目 · 支持 ★ 红心双向同步</span>
+                </div>
+
+                {entry?.error && likedTracks.length === 0 ? (
+                  <div className="pl-mini-empty">同步失败：{entry.error}</div>
+                ) : likedTracks.length === 0 ? (
+                  <div className="pl-mini-empty">
+                    {entry?.loading || refreshingPlatforms
+                      ? `正在拉取 ${meta.title} 喜欢列表…`
+                      : '暂无喜欢曲目，点击右上角「刷新同步」重新拉取'}
+                  </div>
+                ) : (
+                  <>
+                    <div className="pl-track-table">
+                      {visibleLiked.map((tr, idx) =>
+                        renderTrackRow(tr, idx, likedTracks, { showSourceBadge: false, layout: 'table' })
+                      )}
+                    </div>
+                    {likedTracks.length > 40 && (
+                      <div className="pl-expand-row">
+                        <button
+                          type="button"
+                          className="pl-ghost-pill"
+                          onClick={() => setExpandedSyncList((v) => !v)}
+                        >
+                          {expandedSyncList ? '收起列表' : `展开全部 ${likedTracks.length} 首`}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+
+              {/* 自建歌单 */}
+              {createdPlaylists.length > 0 && (
+                <section className="pl-shelf">
+                  <div className="pl-shelf-head">
+                    <h2>自建歌单</h2>
+                    <span>{createdPlaylists.length} 个歌单</span>
+                  </div>
+                  <div className="pl-card-grid">
+                    {createdPlaylists.map((c) => renderCard(c, 'square'))}
+                  </div>
+                </section>
+              )}
+
+              {/* 收藏歌单 */}
+              {collectedPlaylists.length > 0 && (
+                <section className="pl-shelf">
+                  <div className="pl-shelf-head">
+                    <h2>收藏歌单</h2>
+                    <span>{collectedPlaylists.length} 个歌单</span>
+                  </div>
+                  <div className="pl-card-grid">
+                    {collectedPlaylists.map((c) => renderCard(c, 'square'))}
                   </div>
                 </section>
               )}
@@ -1113,60 +1776,32 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
         <div className="pl-page-header">
           <div>
             <h1 className="pl-page-title">{tab === 'discover' ? '新发现与榜单' : '主页'}</h1>
-            <div className="pl-page-sub">
-              {activeBackend === 'smtc'
-                ? 'Apple Music 无损联动模式 · 同步官方客户端并畅享 WebGL2 逐字歌词'
-                : activeBackend === 'qq'
-                  ? 'QQ 音乐在线曲库 · 巅峰榜、推荐歌单与 QRC 逐字直连'
-                  : '网易云音乐在线曲库 · 每日推荐、官方榜单与 YRC 逐字直连'}
-            </div>
           </div>
 
-          <div className="pl-header-actions">
-            <div className="pl-backend-switcher" role="tablist" aria-label="切换音乐平台">
-              <button
-                type="button"
-                className={`pl-seg-pill ${activeBackend === 'smtc' ? 'active' : ''}`}
-                onClick={() => onSelectBackend('smtc')}
-              >
-                Apple Music 联动
-              </button>
-              <button
-                type="button"
-                className={`pl-seg-pill ${activeBackend === 'netease' ? 'active' : ''}`}
-                onClick={() => onSelectBackend('netease')}
-              >
-                网易云音乐
-              </button>
-              <button
-                type="button"
-                className={`pl-seg-pill ${activeBackend === 'qq' ? 'active' : ''}`}
-                onClick={() => onSelectBackend('qq')}
-              >
-                QQ 音乐
-              </button>
-            </div>
+          <div className="pl-header-actions pl-home-top-right">
+            {renderTopSearchCapsule('搜索艺人、歌曲、歌单…', false)}
             <button
               type="button"
               className="pl-icon-pill"
               onClick={onRefreshHome}
               title="刷新推荐内容"
             >
-              <RefreshCw size={14} className={loadingHome ? 'pl-spin' : ''} />
+              <RefreshCw size={15} className={loadingHome ? 'pl-spin' : ''} />
             </button>
+            {renderSettingsGearBtn()}
           </div>
         </div>
 
         {playbackHint && <div className="pl-toast-bar">{playbackHint}</div>}
 
-        {/* Apple Music Windows SMTC Live Hero Banner */}
+        {/* Apple Music Windows SMTC Live Compact Card (Light Mode) */}
         <div className={`pl-smtc-banner ${liveStatus.enabled && liveStatus.hasSession ? 'live' : ''}`}>
           <div className="pl-smtc-left">
             {liveStatus.enabled && liveStatus.hasSession && liveTrack?.coverDataUrl ? (
               <img className="pl-smtc-art" src={liveTrack.coverDataUrl} alt={liveTrack.title} />
             ) : (
               <div className="pl-smtc-icon-box">
-                <Radio size={22} />
+                <Radio size={20} />
               </div>
             )}
             <div className="pl-smtc-copy">
@@ -1184,21 +1819,14 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                   {liveStatus.enabled
                     ? liveStatus.hasSession
                       ? `正在联动 · ${liveStatus.appLabel} 无损音频`
-                      : 'SMTC 联动已开启 · 等待本机 Apple Music 播放'
-                    : 'Windows Apple Music 无损直连 (SMTC)'}
+                      : 'Apple Music 无损联动已开启 · 等待播放'
+                    : 'Windows Apple Music 无损联动 (SMTC)'}
                 </span>
               </div>
               <div className="pl-smtc-title">
                 {liveStatus.enabled && liveStatus.hasSession && liveTrack
                   ? `${liveTrack.title} — ${liveTrack.artist}`
-                  : '保留官方 Apple Music 无损音质，接管逐字动态歌词'}
-              </div>
-              <div className="pl-smtc-sub">
-                {liveStatus.enabled && liveStatus.hasSession
-                  ? liveStatus.lyricSource
-                    ? `当前词源：${liveStatus.lyricSource}`
-                    : '正在自动匹配多源逐字歌词与跨源中文翻译…'
-                  : '开启后自动读取 Windows Apple Music 正在播放曲目、封面流光与高精度进度'}
+                  : '保留官方客户端无损音质，实时同步 WebGL2 逐字歌词'}
               </div>
             </div>
           </div>
@@ -1219,28 +1847,82 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
           </div>
         </div>
 
-        {/* When in SMTC mode, let user browse NetEase or QQ editorial shelves right below */}
-        {activeBackend === 'smtc' && (
-          <div className="pl-browse-subbar">
-            <span className="pl-browse-sublabel">在线曲库探索</span>
-            <div className="pl-browse-subtabs">
-              <button
-                type="button"
-                className={`pl-mini-chip ${browsePlatform === 'netease' ? 'active' : ''}`}
-                onClick={() => onSwitchBrowsePlatform('netease')}
-              >
-                网易云精选
-              </button>
-              <button
-                type="button"
-                className={`pl-mini-chip ${browsePlatform === 'qq' ? 'active' : ''}`}
-                onClick={() => onSwitchBrowsePlatform('qq')}
-              >
-                QQ 音乐巅峰榜
-              </button>
+        {/* Recently Played Horizontal Strip (matches iPad HomeView) */}
+        {recentTracks.length > 0 && (
+          <section className="pl-shelf" style={{ marginBottom: 24 }}>
+            <div className="pl-shelf-head">
+              <h2>最近播放</h2>
+              <span>{recentTracks.length} 首记录</span>
             </div>
-          </div>
+            <div className="pl-card-row">
+              {recentTracks.slice(0, 12).map((item) => {
+                const art = getArtworkProxyUrl(item.artworkUrl);
+                return (
+                  <button
+                    key={item.key || item.id}
+                    type="button"
+                    className="pl-card is-square"
+                    onClick={() => onPlayLibraryItem(item, recentTracks)}
+                  >
+                    <div className="pl-card-cover-wrap">
+                      {art ? (
+                        <img className="pl-card-cover" src={art} alt={item.title} loading="lazy" />
+                      ) : (
+                        <div className="pl-card-cover placeholder">
+                          <Disc3 size={28} />
+                        </div>
+                      )}
+                      <span className="pl-card-hover-play">
+                        <Play size={16} fill="currentColor" style={{ marginLeft: 2 }} />
+                      </span>
+                    </div>
+                    <div className="pl-card-title" title={item.title}>
+                      {item.title}
+                    </div>
+                    <div className="pl-card-sub" title={item.artist}>
+                      {item.artist}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
         )}
+
+        {/* Curated Recommendations Platform Filter Pills (1:1 iPad HomeView — single active red pill) */}
+        <div className="pl-home-rec-header">
+          <h2 className="pl-section-h2">为你推荐</h2>
+          <div className="pl-filter-pill-row">
+            <button
+              type="button"
+              className={`pl-red-filter-pill ${
+                (activeBackend === 'smtc' ? browsePlatform === 'netease' : activeBackend === 'netease')
+                  ? 'active'
+                  : ''
+              }`}
+              onClick={() => {
+                if (activeBackend === 'smtc') onSwitchBrowsePlatform('netease');
+                else onSelectBackend('netease');
+              }}
+            >
+              网易云精选
+            </button>
+            <button
+              type="button"
+              className={`pl-red-filter-pill ${
+                (activeBackend === 'smtc' ? browsePlatform === 'qq' : activeBackend === 'qq')
+                  ? 'active'
+                  : ''
+              }`}
+              onClick={() => {
+                if (activeBackend === 'smtc') onSwitchBrowsePlatform('qq');
+                else onSelectBackend('qq');
+              }}
+            >
+              QQ 音乐巅峰榜
+            </button>
+          </div>
+        </div>
 
         {loadingHome && shelves.length === 0 ? (
           <div className="pl-empty-state">

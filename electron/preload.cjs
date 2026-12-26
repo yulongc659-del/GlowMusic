@@ -4,10 +4,11 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('glowDesktop', {
   isElectron: true,
   platform: process.platform,
-  version: '3.0.1',
+  version: '4.0.1',
   getAlwaysOnTop: () => ipcRenderer.invoke('glow:get-always-on-top'),
   setAlwaysOnTop: (enabled) => ipcRenderer.invoke('glow:set-always-on-top', Boolean(enabled)),
   hideToTray: () => ipcRenderer.invoke('glow:hide-to-tray'),
+  setTitlebarTheme: (theme) => ipcRenderer.invoke('glow:set-titlebar-theme', theme === 'dark' ? 'dark' : 'light'),
   openExternal: (url) => ipcRenderer.invoke('glow:open-external', url),
   onTrayAction: (callback) => {
     if (typeof callback !== 'function') return () => {};

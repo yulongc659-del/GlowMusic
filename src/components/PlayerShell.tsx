@@ -1,21 +1,24 @@
 import React, { useState } from 'react';
 import {
-  Compass,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Headphones,
+  Heart,
+  History,
   Home,
-  Library,
   ListMusic,
-  MessageSquareQuote,
   PanelLeftClose,
   PanelLeftOpen,
   Search,
-  Settings,
   SlidersHorizontal,
-  X,
+  Star,
 } from 'lucide-react';
+import type { EngineConfig } from '../core/config';
 import type { LiveSyncStatus, RepeatMode } from '../core/liveSync';
+import type { ManualGlowLine, ManualGlowMark } from '../core/lyrics/manualGlow';
 import type { LyricTrack } from '../core/lyrics/types';
 import {
-  getArtworkProxyUrl,
   type AccountsState,
   type AppSettings,
   type CatalogCard,
@@ -32,6 +35,7 @@ import {
 import { CatalogBrowser, type ShellTab } from './CatalogBrowser';
 import { MiniPlayerPill, type MiniPlayerPillHandle } from './MiniPlayerPill';
 import { SettingsView } from './SettingsView';
+import { TuningPage } from './TuningPage';
 
 interface PlayerShellProps {
   tab: ShellTab;
@@ -70,7 +74,20 @@ interface PlayerShellProps {
   repeatMode: RepeatMode;
   queueCount: number;
   queueOpen: boolean;
-  isTrackFavorited: (track: { id?: string; title?: string; artist?: string; backend?: string }) => boolean;
+  // Tuning page props (dedicated full page matching iPad v4.0.1)
+  engineConfig?: EngineConfig;
+  activeLocalTrackId?: string;
+  manualGlowTrackKey?: string;
+  manualGlowLines?: ReadonlyMap<string, ManualGlowLine>;
+  manualGlowMarks?: readonly ManualGlowMark[];
+  dropHint?: string | null;
+  diagnosticSlot?: React.ReactNode;
+  onChangeEngineConfig?: (patch: Partial<EngineConfig>) => void;
+  onResetEngineConfig?: () => void;
+  onChangeLyricOffset?: (offsetSec: number) => void;
+  onRefetchLiveLyrics?: () => void;
+  onManualGlowMark?: (mark: ManualGlowMark, enabled: boolean) => void;
+  isTrackFavorited: (track: { id?: string; rawId?: string; title?: string; artist?: string; backend?: string }) => boolean;
   isTrackInLocalLibrary?: (track: { id?: string; title?: string; artist?: string; backend?: string }) => boolean;
   onChangeTab: (tab: ShellTab) => void;
   onSearchSubmit: (q: string) => void;
@@ -157,6 +174,18 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   repeatMode,
   queueCount,
   queueOpen,
+  engineConfig,
+  activeLocalTrackId = '',
+  manualGlowTrackKey = '',
+  manualGlowLines,
+  manualGlowMarks = [],
+  dropHint = null,
+  diagnosticSlot = null,
+  onChangeEngineConfig,
+  onResetEngineConfig,
+  onChangeLyricOffset,
+  onRefetchLiveLyrics,
+  onManualGlowMark,
   isTrackFavorited,
   isTrackInLocalLibrary,
   onChangeTab,
@@ -196,198 +225,172 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   onDropFiles,
 }) => {
   const [collapsed, setCollapsed] = useState(false);
-  const [searchDraft, setSearchDraft] = useState(searchQuery);
-
-  const pinnedPlaylists = [
-    ...(userPlaylists.netease || []).slice(0, 6),
-    ...(userPlaylists.qq || []).slice(0, 4),
-  ];
-
-  const activeAccountLabel =
-    settings.activeBackend === 'netease'
-      ? accounts.netease.loggedIn
-        ? accounts.netease.nickname
-        : '网易云 · 游客'
-      : settings.activeBackend === 'qq'
-        ? accounts.qq.loggedIn
-          ? accounts.qq.nickname
-          : 'QQ 音乐 · 游客'
-        : `Apple Music (${settings.storefront.toUpperCase()})`;
-
-  const activeAvatar =
-    settings.activeBackend === 'netease'
-      ? accounts.netease.avatarUrl
-      : settings.activeBackend === 'qq'
-        ? accounts.qq.avatarUrl
-        : '';
+  const [librarySectionOpen, setLibrarySectionOpen] = useState(true);
+  const [platformsSectionOpen, setPlatformsSectionOpen] = useState(true);
 
   return (
-    <div className={`player-shell ${collapsed ? 'sidebar-collapsed' : ''}`}>
-      {/* Left Collapsible Navigation Rail (AM Light inspired) */}
+    <div className={`player-shell ipad-light-shell ${collapsed ? 'sidebar-collapsed' : ''}`}>
+      {/* 1:1 iPad Collapsible Light Sidebar */}
       <aside className="pl-sidebar">
         <div className="pl-sidebar-top">
-          {!collapsed && (
-            <div className="pl-brand">
-              <span className="pl-brand-dot" />
-              <span className="pl-brand-name">Glow Music</span>
-            </div>
-          )}
+          {!collapsed && <span className="pl-brand-wordmark">Glow Music</span>}
           <button
             type="button"
             className="pl-collapse-btn"
             onClick={() => setCollapsed((v) => !v)}
             title={collapsed ? '展开侧边栏' : '收起侧边栏'}
+            aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
           >
-            {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+            {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
           </button>
         </div>
 
-        {!collapsed && (
-          <form
-            className="pl-search-box"
-            onSubmit={(e) => {
-              e.preventDefault();
-              onSearchSubmit(searchDraft.trim());
-            }}
-          >
-            <Search size={14} className="pl-search-icon" />
-            <input
-              type="text"
-              className="pl-search-input"
-              placeholder="搜全平台歌曲 / 艺人…"
-              value={searchDraft}
-              onChange={(e) => setSearchDraft(e.target.value)}
-            />
-            {searchDraft && (
-              <button
-                type="button"
-                className="pl-search-clear"
-                onClick={() => {
-                  setSearchDraft('');
-                  if (tab === 'search') onChangeTab('home');
-                }}
-                aria-label="清空搜索"
-              >
-                <X size={12} />
-              </button>
-            )}
-          </form>
-        )}
-
-        <nav className="pl-nav-scroll">
+        <nav className="pl-nav-scroll" aria-label="主导航">
+          {/* Primary 3 iPad tabs: 搜索 / 主页 / 调参 */}
           <div className="pl-nav-group">
+            <button
+              type="button"
+              className={`pl-nav-item ${tab === 'search' ? 'active' : ''}`}
+              onClick={() => onChangeTab('search')}
+              title="搜索"
+            >
+              <Search size={18} className="pl-nav-icon" />
+              {!collapsed && <span>搜索</span>}
+            </button>
+
             <button
               type="button"
               className={`pl-nav-item ${tab === 'home' ? 'active' : ''}`}
               onClick={() => onChangeTab('home')}
               title="主页"
             >
-              <Home size={16} />
+              <Home size={18} className="pl-nav-icon" />
               {!collapsed && <span>主页</span>}
             </button>
+
             <button
               type="button"
-              className={`pl-nav-item ${tab === 'discover' ? 'active' : ''}`}
-              onClick={() => onChangeTab('discover')}
-              title="新发现与榜单"
+              className={`pl-nav-item ${tab === 'tuning' ? 'active' : ''}`}
+              onClick={() => onChangeTab('tuning')}
+              title="调参"
             >
-              <Compass size={16} />
-              {!collapsed && <span>新发现</span>}
-            </button>
-            <button
-              type="button"
-              className="pl-nav-item"
-              onClick={onOpenLyricsView}
-              title="进入沉浸双栏 WebGL2 歌词舞台"
-            >
-              <MessageSquareQuote size={16} />
-              {!collapsed && <span>逐字歌词舞台</span>}
-            </button>
-            <button
-              type="button"
-              className={`pl-nav-item ${tab === 'library' ? 'active' : ''}`}
-              onClick={() => onChangeTab('library')}
-              title="我的资料库与歌单"
-            >
-              <Library size={16} />
-              {!collapsed && <span>资料库</span>}
-            </button>
-            <button
-              type="button"
-              className="pl-nav-item"
-              onClick={onToggleLabDrawer}
-              title="打开歌词物理与视觉调参抽屉"
-            >
-              <SlidersHorizontal size={16} />
-              {!collapsed && <span>引擎调参</span>}
+              <SlidersHorizontal size={18} className="pl-nav-icon" />
+              {!collapsed && <span>调参</span>}
             </button>
           </div>
 
-          {!collapsed && pinnedPlaylists.length > 0 && (
-            <div className="pl-nav-group playlists">
-              <div className="pl-nav-section-label">播放列表</div>
-              {pinnedPlaylists.map((pl) => {
-                const isActive = tab === 'detail' && detail?.id === pl.id;
-                return (
-                  <button
-                    key={`${pl.backend}-${pl.id}`}
-                    type="button"
-                    className={`pl-sidebar-pl ${isActive ? 'active' : ''}`}
-                    onClick={() => onOpenCard(pl)}
-                    title={pl.title}
-                  >
-                    {pl.artworkUrl ? (
-                      <img
-                        className="pl-sidebar-pl-art"
-                        src={getArtworkProxyUrl(pl.artworkUrl)}
-                        alt={pl.title}
-                      />
-                    ) : (
-                      <span className="pl-sidebar-pl-art placeholder">
-                        <ListMusic size={12} />
-                      </span>
-                    )}
-                    <span className="pl-sidebar-pl-title">{pl.title}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </nav>
-
-        <div className="pl-sidebar-footer">
-          <button
-            type="button"
-            className={`pl-account-btn ${tab === 'settings' ? 'active' : ''}`}
-            onClick={() => onChangeTab('settings')}
-            title="账号与播放设置"
-          >
-            {activeAvatar ? (
-              <img
-                className="pl-account-avatar"
-                src={getArtworkProxyUrl(activeAvatar)}
-                alt={activeAccountLabel}
-              />
-            ) : (
-              <span className="pl-account-avatar placeholder">
-                {settings.activeBackend === 'netease'
-                  ? '网'
-                  : settings.activeBackend === 'qq'
-                    ? 'Q'
-                    : ''}
-              </span>
-            )}
+          {/* Collapsible Section: 资料库 */}
+          <div className="pl-nav-group section-group">
             {!collapsed && (
+              <button
+                type="button"
+                className="pl-section-toggle"
+                onClick={() => setLibrarySectionOpen((v) => !v)}
+                aria-expanded={librarySectionOpen}
+              >
+                <span>资料库</span>
+                {librarySectionOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              </button>
+            )}
+            {(collapsed || librarySectionOpen) && (
               <>
-                <span className="pl-account-label">{activeAccountLabel}</span>
-                <Settings size={14} className="pl-account-gear" />
+                <button
+                  type="button"
+                  className={`pl-nav-item ${tab === 'recently-added' || tab === 'library' ? 'active' : ''}`}
+                  onClick={() => onChangeTab('recently-added')}
+                  title="最近添加"
+                >
+                  <Clock size={18} className="pl-nav-icon" />
+                  {!collapsed && <span>最近添加</span>}
+                </button>
+                <button
+                  type="button"
+                  className={`pl-nav-item ${tab === 'recently-played' ? 'active' : ''}`}
+                  onClick={() => onChangeTab('recently-played')}
+                  title="最近播放"
+                >
+                  <History size={18} className="pl-nav-icon" />
+                  {!collapsed && <span>最近播放</span>}
+                </button>
+                <button
+                  type="button"
+                  className={`pl-nav-item ${tab === 'favorites' ? 'active' : ''}`}
+                  onClick={() => onChangeTab('favorites')}
+                  title="喜爱歌曲"
+                >
+                  <Star size={18} className="pl-nav-icon" fill="currentColor" />
+                  {!collapsed && <span>喜爱歌曲</span>}
+                </button>
               </>
             )}
-          </button>
-        </div>
+          </div>
+
+          {/* Collapsible Section: 平台歌单 */}
+          <div className="pl-nav-group section-group">
+            {!collapsed && (
+              <button
+                type="button"
+                className="pl-section-toggle"
+                onClick={() => setPlatformsSectionOpen((v) => !v)}
+                aria-expanded={platformsSectionOpen}
+              >
+                <span>平台歌单</span>
+                {platformsSectionOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              </button>
+            )}
+            {(collapsed || platformsSectionOpen) && (
+              <>
+                <button
+                  type="button"
+                  className={`pl-nav-item ${tab === 'platform-netease' ? 'active' : ''}`}
+                  onClick={() => onChangeTab('platform-netease')}
+                  title="网易云"
+                >
+                  <Heart size={18} className="pl-nav-icon" fill="currentColor" />
+                  {!collapsed && <span>网易云</span>}
+                  {!collapsed && accounts.netease.loggedIn && (
+                    <span className="pl-nav-count">
+                      {platformLibraries?.netease?.snapshot?.likedTracks?.length ?? ''}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  className={`pl-nav-item ${tab === 'platform-qq' ? 'active' : ''}`}
+                  onClick={() => onChangeTab('platform-qq')}
+                  title="QQ 音乐"
+                >
+                  <ListMusic size={18} className="pl-nav-icon" />
+                  {!collapsed && <span>QQ 音乐</span>}
+                  {!collapsed && accounts.qq.loggedIn && (
+                    <span className="pl-nav-count">
+                      {platformLibraries?.qq?.snapshot?.likedTracks?.length ?? ''}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  className={`pl-nav-item ${tab === 'platform-kugou' ? 'active' : ''}`}
+                  onClick={() => onChangeTab('platform-kugou')}
+                  title="酷狗"
+                >
+                  <Headphones size={18} className="pl-nav-icon" />
+                  {!collapsed && <span>酷狗</span>}
+                  {!collapsed && accounts.kugou?.loggedIn && (
+                    <span className="pl-nav-count">
+                      {platformLibraries?.kugou?.snapshot?.likedTracks?.length ?? ''}
+                    </span>
+                  )}
+                </button>
+              </>
+            )}
+          </div>
+        </nav>
       </aside>
 
-      {/* Main Content Area + Floating Mini Player Pill */}
+      {/* Main Content Area + Floating Light Frosted Mini Player Capsule */}
       <main className="pl-main-area">
         {tab === 'settings' ? (
           <SettingsView
@@ -396,14 +399,38 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             showTranslation={showTranslation}
             favoritesCount={favorites.length}
             recentCount={recentTracks.length}
+            platformLibraries={platformLibraries}
+            refreshingPlatforms={refreshingPlatforms}
             onUpdateSettings={onUpdateSettings}
             onToggleShowTranslation={onToggleShowTranslation}
             onRefreshAccounts={onRefreshAccounts}
             onRefreshLibrary={onRefreshLibrary}
-            platformLibraries={platformLibraries}
-            refreshingPlatforms={refreshingPlatforms}
             onRefreshPlatformLibraries={onRefreshPlatformLibraries}
             onOpenStageMode={onOpenStageMode}
+          />
+        ) : tab === 'tuning' && engineConfig && onChangeEngineConfig && onResetEngineConfig ? (
+          <TuningPage
+            config={engineConfig}
+            showTranslation={showTranslation}
+            liveStatus={liveStatus}
+            tracks={localTracks}
+            activeTrackId={activeLocalTrackId}
+            manualGlowTrackKey={manualGlowTrackKey}
+            manualGlowLines={manualGlowLines ?? new Map()}
+            manualGlowMarks={manualGlowMarks}
+            dropHint={dropHint}
+            diagnosticSlot={diagnosticSlot}
+            onChangeConfig={onChangeEngineConfig}
+            onResetConfig={onResetEngineConfig}
+            onToggleShowTranslation={onToggleShowTranslation}
+            onChangeLyricOffset={(sec) => onChangeLyricOffset?.(sec)}
+            onToggleLiveSync={onToggleLiveSync}
+            onRefetchLiveLyrics={() => onRefetchLiveLyrics?.()}
+            onSelectTrack={onSelectLocalTrack}
+            onDropFiles={onDropFiles}
+            onManualGlowMark={(m, en) => onManualGlowMark?.(m, en)}
+            onOpenLyricsPreview={onOpenLyricsView}
+            onOpenSettings={() => onChangeTab('settings')}
           />
         ) : (
           <CatalogBrowser
@@ -437,6 +464,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             isTrackInLocalLibrary={isTrackInLocalLibrary}
             onSelectBackend={onSelectBackend}
             onSwitchBrowsePlatform={onSwitchBrowsePlatform}
+            onSearchSubmit={onSearchSubmit}
             onChangeSearchFilter={onChangeSearchFilter}
             onOpenInAppleMusic={onOpenInAppleMusic}
             onRefreshHome={onRefreshHome}
@@ -451,6 +479,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             onOpenLyricsView={onOpenLyricsView}
             onToggleLiveSync={onToggleLiveSync}
             onOpenSettings={() => onChangeTab('settings')}
+            onOpenSearchTab={() => onChangeTab('search')}
             onDropFiles={onDropFiles}
           />
         )}
@@ -480,7 +509,11 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
           onCycleRepeat={onCycleRepeat}
           onToggleQueue={onToggleQueue}
           onOpenLyrics={onOpenLyricsView}
-          onToggleLabDrawer={onToggleLabDrawer}
+          onToggleLabDrawer={() => {
+            if (tab === 'tuning') onOpenLyricsView();
+            else onChangeTab('tuning');
+            void onToggleLabDrawer;
+          }}
         />
       </main>
     </div>
