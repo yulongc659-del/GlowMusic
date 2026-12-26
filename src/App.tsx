@@ -405,12 +405,7 @@ export const App: React.FC = () => {
     void loadAccountAndSettings(false);
   }, [loadAccountAndSettings]);
 
-  const effectiveHomeBackend: 'netease' | 'qq' =
-    appSettings.activeBackend === 'qq'
-      ? 'qq'
-      : appSettings.activeBackend === 'netease'
-        ? 'netease'
-        : browsePlatform;
+  const effectiveHomeBackend: 'netease' | 'qq' = browsePlatform;
 
   const loadHomeCatalog = useCallback(async (backend: 'netease' | 'qq') => {
     setLoadingHome(true);
@@ -669,6 +664,7 @@ export const App: React.FC = () => {
     }) => {
       showHintBriefly(`正在直连 Apple Music 客户端点播：${target.title}…`);
       // Stop any in-app catalog audio & enable SMTC sync right away so Apple Music takes over cleanly
+      liveEnabledRef.current = true;
       setCatalogTrack(null);
       setActiveCatalogSource(null);
       setStreamQualityLabel('');
@@ -822,7 +818,19 @@ export const App: React.FC = () => {
               ? 'Apple Music'
               : '网易云音乐';
 
+      // If Windows Apple Music was actively playing via SMTC, pause it cleanly so sources don't overlap
+      if (
+        liveEnabledRef.current &&
+        lastLiveSnapRef.current?.isAppleMusic &&
+        lastLiveSnapRef.current?.status === 'Playing'
+      ) {
+        const amKey = `${lastLiveSnapRef.current.title || ''}|${lastLiveSnapRef.current.artist || ''}`;
+        lastAutoAppleMusicRef.current = { playing: true, key: amKey };
+        void sendSmtcControl('pause');
+      }
+
       setLocalLyricOffsetSec(0);
+      liveEnabledRef.current = false;
       setLiveStatus((prev) =>
         prev.enabled || prev.lyricOffsetSec !== 0
           ? { ...prev, enabled: false, lyricOffsetSec: 0 }
@@ -868,6 +876,7 @@ export const App: React.FC = () => {
 
   /* ==================== Subscribe to Windows SMTC & Per-App Mixer Bridge SSE ==================== */
 
+  const lastAutoAppleMusicRef = useRef<{ playing: boolean; key: string }>({ playing: false, key: '' });
   liveEnabledRef.current = liveStatus.enabled;
 
   useEffect(() => {
@@ -882,18 +891,43 @@ export const App: React.FC = () => {
         const hasBrowserMixer = Boolean(snap.browserAudioFound);
         setBrowserMixerActive(hasBrowserMixer);
 
-        // 非 SMTC 直连模式：与当前浏览器的 Windows 音量混音器会话（ISimpleAudioVolume）双向实时同步，不影响系统其他应用
+        const isAppleMusicPlaying = Boolean(
+          snap.hasSession && snap.isAppleMusic && snap.status === 'Playing'
+        );
+        const amTrackKey = isAppleMusicPlaying ? `${snap.title || ''}|${snap.artist || ''}` : '';
+
+        // 非 SMTC 直连模式：若检测到本机 Apple Music 新开始播放，自动无缝切回无损联动；否则保持浏览器音量双向同步
         if (!liveEnabledRef.current) {
-          if (hasBrowserMixer && Date.now() > smtcVolLockUntilRef.current) {
-            if (typeof snap.browserVolume === 'number' && Number.isFinite(snap.browserVolume)) {
-              setVolume(snap.browserVolume);
+          const prevAm = lastAutoAppleMusicRef.current;
+          const appleMusicJustStarted =
+            isAppleMusicPlaying && (!prevAm.playing || prevAm.key !== amTrackKey);
+          lastAutoAppleMusicRef.current = { playing: isAppleMusicPlaying, key: amTrackKey };
+
+          if (appleMusicJustStarted) {
+            liveEnabledRef.current = true;
+            setCatalogTrack(null);
+            setActiveCatalogSource(null);
+            setStreamQualityLabel('');
+            setLiveStatus((prev) => ({
+              ...prev,
+              enabled: true,
+              bridgeOnline: true,
+              lyricOffsetSec: settingsRef.current.smtcLyricOffsetSec || 0,
+            }));
+          } else {
+            if (hasBrowserMixer && Date.now() > smtcVolLockUntilRef.current) {
+              if (typeof snap.browserVolume === 'number' && Number.isFinite(snap.browserVolume)) {
+                setVolume(snap.browserVolume);
+              }
+              if (typeof snap.browserMuted === 'boolean') {
+                setMuted(snap.browserMuted);
+              }
             }
-            if (typeof snap.browserMuted === 'boolean') {
-              setMuted(snap.browserMuted);
-            }
+            setLiveStatus((prev) => (prev.bridgeOnline ? prev : { ...prev, bridgeOnline: true }));
+            return;
           }
-          setLiveStatus((prev) => (prev.bridgeOnline ? prev : { ...prev, bridgeOnline: true }));
-          return;
+        } else {
+          lastAutoAppleMusicRef.current = { playing: isAppleMusicPlaying, key: amTrackKey };
         }
 
         if (!snap.hasSession) {
@@ -1125,7 +1159,17 @@ export const App: React.FC = () => {
   }, [localLyricOffsetSec]);
 
   const handleSelectTrack = useCallback((trackId: string) => {
+    if (
+      liveEnabledRef.current &&
+      lastLiveSnapRef.current?.isAppleMusic &&
+      lastLiveSnapRef.current?.status === 'Playing'
+    ) {
+      const amKey = `${lastLiveSnapRef.current.title || ''}|${lastLiveSnapRef.current.artist || ''}`;
+      lastAutoAppleMusicRef.current = { playing: true, key: amKey };
+      void sendSmtcControl('pause');
+    }
     setLocalLyricOffsetSec(0);
+    liveEnabledRef.current = false;
     setLiveStatus((prev) =>
       prev.enabled || prev.lyricOffsetSec !== 0
         ? { ...prev, enabled: false, lyricOffsetSec: 0 }
@@ -1840,7 +1884,19 @@ export const App: React.FC = () => {
         coverDataUrl,
       });
 
+      // If Windows Apple Music was actively playing via SMTC, pause it cleanly so sources don't overlap
+      if (
+        liveEnabledRef.current &&
+        lastLiveSnapRef.current?.isAppleMusic &&
+        lastLiveSnapRef.current?.status === 'Playing'
+      ) {
+        const amKey = `${lastLiveSnapRef.current.title || ''}|${lastLiveSnapRef.current.artist || ''}`;
+        lastAutoAppleMusicRef.current = { playing: true, key: amKey };
+        void sendSmtcControl('pause');
+      }
+
       setLocalLyricOffsetSec(0);
+      liveEnabledRef.current = false;
       setLiveStatus((prev) =>
         prev.enabled || prev.lyricOffsetSec !== 0
           ? { ...prev, enabled: false, lyricOffsetSec: 0 }

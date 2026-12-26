@@ -178,7 +178,6 @@ const TraitBadge: React.FC<{ trait: string }> = ({ trait }) => {
 export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
   ({
     tab,
-    activeBackend,
     browsePlatform,
     accounts,
     liveStatus,
@@ -205,7 +204,6 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     playbackHint,
     isTrackFavorited,
     isTrackInLocalLibrary,
-    onSelectBackend,
     onSwitchBrowsePlatform,
     onSearchSubmit,
     onChangeSearchFilter,
@@ -220,7 +218,6 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     onPlayLibraryItem,
     onSelectLocalTrack,
     onOpenLyricsView,
-    onToggleLiveSync,
     onOpenSettings,
     onOpenSearchTab,
     onDropFiles,
@@ -1794,58 +1791,36 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
 
         {playbackHint && <div className="pl-toast-bar">{playbackHint}</div>}
 
-        {/* Apple Music Windows SMTC Live Compact Card (Light Mode) */}
-        <div className={`pl-smtc-banner ${liveStatus.enabled && liveStatus.hasSession ? 'live' : ''}`}>
-          <div className="pl-smtc-left">
-            {liveStatus.enabled && liveStatus.hasSession && liveTrack?.coverDataUrl ? (
-              <img className="pl-smtc-art" src={liveTrack.coverDataUrl} alt={liveTrack.title} />
-            ) : (
-              <div className="pl-smtc-icon-box">
-                <Radio size={20} />
-              </div>
-            )}
-            <div className="pl-smtc-copy">
-              <div className="pl-smtc-kicker">
-                <span
-                  className={`live-dot ${
-                    liveStatus.enabled
-                      ? liveStatus.hasSession
-                        ? 'online'
-                        : 'waiting'
-                      : ''
-                  }`}
-                />
-                <span>
-                  {liveStatus.enabled
-                    ? liveStatus.hasSession
-                      ? `正在联动 · ${liveStatus.appLabel} 无损音频`
-                      : 'Apple Music 无损联动已开启 · 等待播放'
-                    : 'Windows Apple Music 无损联动 (SMTC)'}
-                </span>
-              </div>
-              <div className="pl-smtc-title">
-                {liveStatus.enabled && liveStatus.hasSession && liveTrack
-                  ? `${liveTrack.title} — ${liveTrack.artist}`
-                  : '保留官方客户端无损音质，实时同步 WebGL2 逐字歌词'}
+        {/* Live Apple Music Status Card — only shown when Apple Music is actively syncing */}
+        {liveStatus.enabled && liveStatus.hasSession && liveStatus.isAppleMusic && (
+          <div className="pl-smtc-banner live">
+            <div className="pl-smtc-left">
+              {liveTrack?.coverDataUrl ? (
+                <img className="pl-smtc-art" src={liveTrack.coverDataUrl} alt={liveTrack.title} />
+              ) : (
+                <div className="pl-smtc-icon-box">
+                  <Radio size={20} />
+                </div>
+              )}
+              <div className="pl-smtc-copy">
+                <div className="pl-smtc-kicker">
+                  <span className="live-dot online" />
+                  <span>正在联动 · {liveStatus.appLabel} 无损音频</span>
+                </div>
+                <div className="pl-smtc-title">
+                  {liveTrack ? `${liveTrack.title} — ${liveTrack.artist}` : '已自动接入 Apple Music 无损歌词'}
+                </div>
               </div>
             </div>
-          </div>
 
-          <div className="pl-smtc-actions">
-            <button
-              type="button"
-              className={`pl-ghost-pill ${liveStatus.enabled ? 'active-green' : ''}`}
-              onClick={onToggleLiveSync}
-            >
-              <Radio size={14} />
-              <span>{liveStatus.enabled ? '联动中' : '开启联动'}</span>
-            </button>
-            <button type="button" className="pl-accent-btn" onClick={onOpenLyricsView}>
-              <ExternalLink size={14} />
-              <span>展开双栏歌词</span>
-            </button>
+            <div className="pl-smtc-actions">
+              <button type="button" className="pl-accent-btn" onClick={onOpenLyricsView}>
+                <ExternalLink size={14} />
+                <span>展开双栏歌词</span>
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Recently Played Horizontal Strip (matches iPad HomeView) */}
         {recentTracks.length > 0 && (
@@ -1889,35 +1864,21 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
           </section>
         )}
 
-        {/* Curated Recommendations Platform Filter Pills (1:1 iPad HomeView — single active red pill) */}
+        {/* Curated Recommendations Platform Filter Pills (browse feed only — playback switches automatically per track) */}
         <div className="pl-home-rec-header">
           <h2 className="pl-section-h2">为你推荐</h2>
           <div className="pl-filter-pill-row">
             <button
               type="button"
-              className={`pl-red-filter-pill ${
-                (activeBackend === 'smtc' ? browsePlatform === 'netease' : activeBackend === 'netease')
-                  ? 'active'
-                  : ''
-              }`}
-              onClick={() => {
-                if (activeBackend === 'smtc') onSwitchBrowsePlatform('netease');
-                else onSelectBackend('netease');
-              }}
+              className={`pl-red-filter-pill ${browsePlatform === 'netease' ? 'active' : ''}`}
+              onClick={() => onSwitchBrowsePlatform('netease')}
             >
               网易云精选
             </button>
             <button
               type="button"
-              className={`pl-red-filter-pill ${
-                (activeBackend === 'smtc' ? browsePlatform === 'qq' : activeBackend === 'qq')
-                  ? 'active'
-                  : ''
-              }`}
-              onClick={() => {
-                if (activeBackend === 'smtc') onSwitchBrowsePlatform('qq');
-                else onSelectBackend('qq');
-              }}
+              className={`pl-red-filter-pill ${browsePlatform === 'qq' ? 'active' : ''}`}
+              onClick={() => onSwitchBrowsePlatform('qq')}
             >
               QQ 音乐巅峰榜
             </button>

@@ -8,7 +8,6 @@ import {
   KeyRound,
   LogOut,
   QrCode,
-  Radio,
   RefreshCw,
   SlidersHorizontal,
   Smartphone,
@@ -36,7 +35,6 @@ import {
   type AccountsState,
   type AppSettings,
   type KugouQuality,
-  type MusicBackend,
   type NetEaseQuality,
   type PlatformLibrariesMap,
   type QQQuality,
@@ -497,7 +495,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const setBackend = (activeBackend: MusicBackend) => void onUpdateSettings({ activeBackend });
   const setStorefront = (storefront: StorefrontCode) => void onUpdateSettings({ storefront });
   const setLyricPref = (lyricSourcePref: LyricSourcePref) =>
     void onUpdateSettings({ lyricSourcePref });
@@ -507,7 +504,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div className="pl-page-header">
         <div>
           <h1 className="pl-page-title">设置</h1>
-          <div className="pl-page-sub">播放后端、音乐平台账号绑定、内容地区与多源逐字歌词策略</div>
+          <div className="pl-page-sub">内容地区、音乐平台账号绑定与多源逐字歌词策略（音源随点播自动切换）</div>
         </div>
         <div className="pl-header-actions">
           <button type="button" className="pl-ghost-pill" onClick={() => onOpenStageMode('dual')}>
@@ -525,43 +522,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </div>
 
-      {/* 1. Playback Backend & Region */}
+      {/* 1. Content Region (Audio source switches automatically by clicked platform) */}
       <section className="st-card">
-        <div className="st-card-title">
-          <Radio size={15} />
-          <span>播放后端与音乐源</span>
-        </div>
-        <div className="st-seg-row">
-          {(
-            [
-              { id: 'smtc', label: 'Apple Music 联动 (SMTC)' },
-              { id: 'netease', label: '网易云音乐' },
-              { id: 'qq', label: 'QQ 音乐' },
-            ] as const
-          ).map((b) => (
-            <button
-              key={b.id}
-              type="button"
-              className={`st-seg-btn ${settings.activeBackend === b.id ? 'active' : ''}`}
-              onClick={() => setBackend(b.id)}
-            >
-              {b.label}
-            </button>
-          ))}
-        </div>
-        <div className="st-hint">
-          Apple Music 联动模式直接同步本机 Windows / macOS 官方客户端无损音频；网易云 / QQ 音乐模式可在本应用内直接浏览歌单、搜索并播放音频流，所有模式共用同一套 WebGL2 逐字歌词引擎。
-        </div>
-
-        <div className="st-divider" />
-
-        <div className="st-row-between">
+        <div className="st-row-between wrap">
           <div>
             <div className="st-field-label">
               <Globe size={14} />
               <span>内容地区 (Storefront)</span>
             </div>
-            <div className="st-field-sub">决定跨区英文/中文元数据本地化与 iTunes 检索优先地区</div>
+            <div className="st-field-sub">
+              决定跨区元数据本地化与 Apple Music 检索地区；点击任意平台歌曲会自动切换对应音源（网易云 / QQ / 酷狗站内直播，Apple Music 自动联动无损客户端）
+            </div>
           </div>
           <div className="st-chip-group">
             {STOREFRONT_OPTIONS.map((sf) => (
