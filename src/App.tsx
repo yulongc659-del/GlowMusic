@@ -930,7 +930,7 @@ export const App: React.FC = () => {
           lastAutoAppleMusicRef.current = { playing: isAppleMusicPlaying, key: amTrackKey };
         }
 
-        if (!snap.hasSession) {
+        if (!snap.hasSession || !snap.isAppleMusic) {
           lastLiveKeyRef.current = '';
           lastLiveSnapRef.current = null;
           setLiveStatus((prev) => ({
@@ -938,7 +938,7 @@ export const App: React.FC = () => {
             bridgeOnline: true,
             hasSession: false,
             isAppleMusic: false,
-            appLabel: '等待媒体播放',
+            appLabel: '等待 Apple Music',
             lyricStatus: 'idle',
           }));
           setLiveTrack({
@@ -1014,12 +1014,16 @@ export const App: React.FC = () => {
         if (trackKey !== lastLiveKeyRef.current) {
           lastLiveKeyRef.current = trackKey;
           liveCoverCacheRef.current = snap.coverDataUrl || '';
-          if (snap.cleanTitle || snap.title) {
+          const cleanLiveTitle = (snap.cleanTitle || snap.title || '').trim();
+          const isPlaceholderTitle =
+            !cleanLiveTitle ||
+            /^(正在连接|正在加载|connecting|loading|waiting)/i.test(cleanLiveTitle);
+          if (!isPlaceholderTitle) {
             void recordRecentTrackApi({
               id: `smtc:${trackKey}`,
               rawId: trackKey,
               backend: 'smtc',
-              title: snap.cleanTitle || snap.title || '',
+              title: cleanLiveTitle,
               artist: snap.cleanArtist || snap.artist || '',
               album: snap.cleanAlbum || snap.album || '',
               durationSec: Math.round(snap.durationSec || 0),

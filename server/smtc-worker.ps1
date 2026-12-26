@@ -1082,26 +1082,23 @@ function Select-BestSession($mgr) {
 
     $applePlaying = $null
     $appleAny = $null
-    $otherPlaying = $null
-    $otherAny = $null
 
     foreach ($s in $sessions) {
       $id = [string]$s.SourceAppUserModelId
+      $isApple = ($id -match 'AppleMusic|AppleInc\.AppleMusic|Music\.UI|iTunes')
+      if (-not $isApple) { continue }
+
       $pb = $s.GetPlaybackInfo()
       $isPlaying = ($pb -and $pb.PlaybackStatus.ToString() -eq 'Playing')
-      $isApple = ($id -match 'AppleMusic|AppleInc\.AppleMusic|Music\.UI|iTunes')
 
-      if ($isApple -and $isPlaying) { $applePlaying = $s; break }
-      if ($isApple -and $null -eq $appleAny) { $appleAny = $s }
-      if ($isPlaying -and $null -eq $otherPlaying) { $otherPlaying = $s }
-      if ($null -eq $otherAny) { $otherAny = $s }
+      if ($isPlaying) { $applePlaying = $s; break }
+      if ($null -eq $appleAny) { $appleAny = $s }
     }
 
+    # Strictly sync only Apple Music / iTunes so browser videos (Chrome/Edge/Bilibili/etc.) never hijack lyrics or history
     if ($applePlaying) { return $applePlaying }
     if ($appleAny) { return $appleAny }
-    if ($otherPlaying) { return $otherPlaying }
-    if ($otherAny) { return $otherAny }
-    return $mgr.GetCurrentSession()
+    return $null
   } catch {
     return $null
   }
