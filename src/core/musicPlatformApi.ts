@@ -109,6 +109,9 @@ export interface CatalogCard {
   artworkUrl: string;
   trackCount?: number;
   appleMusicUrl?: string;
+  releaseDate?: string;
+  releaseYear?: string;
+  artistId?: string;
 }
 
 export interface CatalogTrack {
@@ -124,13 +127,52 @@ export interface CatalogTrack {
   backend: 'netease' | 'qq' | 'kugou' | 'itunes';
   title: string;
   artist: string;
+  artistId?: string;
   album: string;
+  albumId?: string;
+  discNumber?: number;
+  trackNumber?: number;
   durationSec: number;
   artworkUrl: string;
   previewUrl?: string;
   appleMusicUrl?: string;
   trackViewUrl?: string;
   traits?: string[];
+}
+
+export interface ArtistProfile {
+  id: string;
+  backend: string;
+  name: string;
+  artworkUrl: string;
+  originPlace?: string | null;
+  birthDate?: string | null;
+  genre?: string | null;
+  biography?: string | null;
+  latestRelease?: CatalogCard | null;
+  topSongs: CatalogTrack[];
+  essentialAlbums: CatalogCard[];
+  albums: CatalogCard[];
+  singlesAndEPs: CatalogCard[];
+}
+
+export interface AlbumProfile {
+  id: string;
+  backend: string;
+  title: string;
+  artist: string;
+  artistId?: string | null;
+  artworkUrl: string;
+  genre?: string | null;
+  releaseYear?: string | null;
+  releaseDate?: string | null;
+  recordLabel?: string | null;
+  copyright?: string | null;
+  editorialNotes?: string | null;
+  isLossless: boolean;
+  isHiRes: boolean;
+  trackCount: number;
+  tracks: CatalogTrack[];
 }
 
 export interface CatalogShelf {
@@ -475,6 +517,51 @@ export async function fetchCatalogDetail(
 ): Promise<CatalogDetail> {
   const qs = new URLSearchParams({ backend, kind, id, title: titleHint });
   return reqJson(`/api/catalog/detail?${qs.toString()}`);
+}
+
+const artistProfileCache = new Map<string, { ts: number; data: ArtistProfile }>();
+const albumProfileCache = new Map<string, { ts: number; data: AlbumProfile }>();
+const PROFILE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export async function fetchArtistProfile(
+  opts: { backend: string; id?: string; name?: string; storefront?: string },
+  force = false
+): Promise<ArtistProfile> {
+  const key = `${opts.backend}|${opts.id || ''}|${(opts.name || '').toLowerCase()}|${opts.storefront || ''}`;
+  const cached = artistProfileCache.get(key);
+  if (!force && cached && Date.now() - cached.ts < PROFILE_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const qs = new URLSearchParams({
+    backend: opts.backend || 'netease',
+    ...(opts.id ? { id: opts.id } : {}),
+    ...(opts.name ? { name: opts.name } : {}),
+    ...(opts.storefront ? { storefront: opts.storefront } : {}),
+  });
+  const data = await reqJson<ArtistProfile>(`/api/catalog/artist?${qs.toString()}`);
+  artistProfileCache.set(key, { ts: Date.now(), data });
+  return data;
+}
+
+export async function fetchAlbumProfile(
+  opts: { backend: string; id?: string; title?: string; artist?: string; storefront?: string },
+  force = false
+): Promise<AlbumProfile> {
+  const key = `${opts.backend}|${opts.id || ''}|${(opts.title || '').toLowerCase()}|${(opts.artist || '').toLowerCase()}|${opts.storefront || ''}`;
+  const cached = albumProfileCache.get(key);
+  if (!force && cached && Date.now() - cached.ts < PROFILE_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const qs = new URLSearchParams({
+    backend: opts.backend || 'netease',
+    ...(opts.id ? { id: opts.id } : {}),
+    ...(opts.title ? { title: opts.title } : {}),
+    ...(opts.artist ? { artist: opts.artist } : {}),
+    ...(opts.storefront ? { storefront: opts.storefront } : {}),
+  });
+  const data = await reqJson<AlbumProfile>(`/api/catalog/album?${qs.toString()}`);
+  albumProfileCache.set(key, { ts: Date.now(), data });
+  return data;
 }
 
 export async function searchCatalog(

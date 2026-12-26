@@ -1,4 +1,10 @@
 import crypto from 'node:crypto';
+import {
+  classifyArtistReleases,
+  cleanEditorialText,
+  formatChineseDate,
+  normalizeMatchToken,
+} from './catalogProfileHelpers.mjs';
 import { loadSettings, saveSettings } from './settingsStore.mjs';
 
 const LITE_APPID = 3116;
@@ -393,13 +399,20 @@ function parseUserPlaylistSong(v, fallbackArt = '') {
   const rawName = stripHtmlTags(v?.name || v?.filename || '');
   let title = stripHtmlTags(v?.songname || v?.SongName || '');
   let artist = '';
+  let firstArtistId;
   if (Array.isArray(v?.singerinfo)) {
     artist = v.singerinfo
       .map((s) => stripHtmlTags(s?.name || ''))
       .filter(Boolean)
       .join(' / ');
+    if (v.singerinfo[0]?.id && String(v.singerinfo[0].id) !== '0') {
+      firstArtistId = String(v.singerinfo[0].id);
+    }
   } else if (v?.singername) {
     artist = stripHtmlTags(v.singername).replace(/、/g, ' / ');
+  }
+  if (!firstArtistId && v?.singerid && String(v.singerid) !== '0') {
+    firstArtistId = String(v.singerid);
   }
   if ((!title || !artist) && rawName.includes(' - ')) {
     const idx = rawName.indexOf(' - ');
@@ -447,7 +460,9 @@ function parseUserPlaylistSong(v, fallbackArt = '') {
     backend: 'kugou',
     title,
     artist: artist || '未知艺人',
+    artistId: firstArtistId,
     album,
+    albumId,
     durationSec,
     artworkUrl,
     traits,
@@ -1249,4 +1264,198 @@ export async function resolveKugouStream(rawHash, opts = {}, quality = 'flac', s
   });
   if (trial) return trial;
   throw new Error('该曲目在酷狗需要概念版 VIP 或暂不可播（可在设置中扫码登录酷狗概念版）');
+}
+
+/* ==================== Immersive Artist & Album Profiles (1:1 iOS v4.0.1) ==================== */
+
+async function searchKugouSongsPublic(query, limit = 15) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  try {
+    const url = `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(q)}&page=1&pagesize=${limit}&showtype=1`;
+    const resp = await fetch(url, {
+      headers: { 'User-Agent': DEFAULT_UA },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) return [];
+    const json = await resp.json();
+    const list = json?.data?.info;
+    return Array.isArray(list) ? list.map((v) => parseUserPlaylistSong(v)).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchKugouArtistProfile(id, nameHint = '') {
+  let resolvedId = String(id || '').trim().replace(/^kg-artist:|^kugou:/i, '');
+  const cleanName = String(nameHint || '').trim();
+  if ((!resolvedId || resolvedId === '0') && cleanName) {
+    const songs = await searchKugouSongsPublic(cleanName, 12);
+    const hit =
+      songs.find((s) => s.artistId && s.artist.toLowerCase().includes(cleanName.toLowerCase())) ||
+      songs.find((s) => s.artistId);
+    if (hit?.artistId) resolvedId = hit.artistId;
+  }
+
+  let topSongs = [];
+  let albums = [];
+  let heroArt = '';
+  let biography = null;
+  let resolvedName = cleanName || '酷狗艺人';
+
+  if (resolvedId && resolvedId !== '0') {
+    const [infoJson, songsJson, albumsJson] = await Promise.all([
+      requestMobileCdnGateway('/api/v3/singer/info', { singerid: resolvedId }),
+      requestMobileCdnGateway('/api/v3/singer/song', {
+        singerid: resolvedId,
+        page: '1',
+        pagesize: '50',
+        sorttype: '2',
+        plat: '0',
+        version: '9108',
+      }),
+      requestMobileCdnGateway('/api/v3/singer/album', {
+        singerid: resolvedId,
+        page: '1',
+        pagesize: '40',
+        plat: '0',
+        version: '9108',
+      }),
+    ]);
+
+    const infoData = infoJson?.data || {};
+    if (infoData.singername) resolvedName = stripHtmlTags(infoData.singername);
+    if (infoData.imgurl) heroArt = upgradeHttps(infoData.imgurl);
+    const intro = cleanEditorialText(infoData.intro || '');
+    if (intro) biography = intro;
+
+    topSongs = (songsJson?.data?.info || [])
+      .map((s) => parseUserPlaylistSong(s, heroArt))
+      .filter(Boolean);
+
+    albums = (albumsJson?.data?.info || [])
+      .map((item) => {
+        const aid = item?.albumid ? String(item.albumid) : '';
+        const title = stripHtmlTags(item?.albumname || '');
+        if (!aid || aid === '0' || !title) return null;
+        const pub = String(item?.publishtime || '').trim();
+        return {
+          id: aid,
+          kind: 'kg-album',
+          backend: 'kugou',
+          title,
+          subtitle: resolvedName,
+          description: cleanEditorialText(item?.intro || '') || undefined,
+          badge: '专辑',
+          artworkUrl: upgradeHttps(item?.imgurl || ''),
+          trackCount: Number(item?.songcount || 0) || undefined,
+          releaseDate: formatChineseDate(pub) || undefined,
+          releaseYear: pub.length >= 4 ? pub.slice(0, 4) : undefined,
+          artistId: resolvedId,
+        };
+      })
+      .filter(Boolean);
+  }
+
+  if (topSongs.length === 0 && cleanName) {
+    topSongs = await searchKugouSongsPublic(cleanName, 30);
+  }
+  if (topSongs.length === 0 && albums.length === 0 && !biography) {
+    throw new Error('加载酷狗艺人资料失败，请稍后重试');
+  }
+
+  const classified = classifyArtistReleases(albums);
+  const finalHero = heroArt || classified.latestRelease?.artworkUrl || topSongs[0]?.artworkUrl || '';
+
+  return {
+    id: resolvedId || cleanName,
+    backend: 'kugou',
+    name: resolvedName,
+    artworkUrl: finalHero,
+    originPlace: null,
+    birthDate: null,
+    genre: null,
+    biography,
+    latestRelease: classified.latestRelease,
+    topSongs,
+    essentialAlbums: classified.essentialAlbums,
+    albums: classified.albums,
+    singlesAndEPs: classified.singlesAndEPs,
+  };
+}
+
+export async function fetchKugouAlbumProfile(id, titleHint = '', artistHint = '') {
+  let resolvedId = String(id || '').trim().replace(/^kg-album:|^kugou:/i, '');
+  const cleanTitle = String(titleHint || '').trim();
+  const cleanArtist = String(artistHint || '').trim();
+  if (!resolvedId || resolvedId === '0') {
+    const q = `${cleanTitle} ${cleanArtist}`.trim();
+    if (q) {
+      const songs = await searchKugouSongsPublic(q, 12);
+      const normArtist = normalizeMatchToken(cleanArtist);
+      const normTitle = normalizeMatchToken(cleanTitle);
+      const hit =
+        songs.find((s) => {
+          const aid = s.kugouAlbumId || s.albumId;
+          if (!aid || aid === '0') return false;
+          const sa = normalizeMatchToken(s.artist);
+          const st = normalizeMatchToken(s.album);
+          const artistOk = !normArtist || sa.includes(normArtist) || normArtist.includes(sa);
+          const titleOk = !normTitle || !st || st.includes(normTitle) || normTitle.includes(st);
+          return artistOk && titleOk;
+        }) || songs.find((s) => (s.kugouAlbumId || s.albumId) && (s.kugouAlbumId || s.albumId) !== '0');
+      if (hit) resolvedId = String(hit.kugouAlbumId || hit.albumId);
+    }
+  }
+  if (!resolvedId || resolvedId === '0') {
+    throw new Error('未找到该酷狗专辑信息');
+  }
+
+  const [infoJson, songsJson] = await Promise.all([
+    requestMobileCdnGateway('/api/v3/album/info', { albumid: resolvedId }),
+    requestMobileCdnGateway('/api/v3/album/song', {
+      albumid: resolvedId,
+      page: '1',
+      pagesize: '100',
+      plat: '0',
+      version: '9108',
+    }),
+  ]);
+  if (!infoJson && !songsJson) {
+    throw new Error('加载酷狗专辑资料失败，请稍后重试');
+  }
+
+  const infoData = infoJson?.data || {};
+  const art = upgradeHttps(infoData.imgurl || '');
+  const tracks = (songsJson?.data?.info || [])
+    .map((s) => parseUserPlaylistSong(s, art))
+    .filter(Boolean);
+  const title = stripHtmlTags(infoData.albumname || '') || cleanTitle || '酷狗专辑';
+  const artist = stripHtmlTags(infoData.singername || '') || cleanArtist || '酷狗艺人';
+  const artistId = infoData.singerid ? String(infoData.singerid) : undefined;
+  const pub = String(infoData.publishtime || '').trim();
+  const releaseYear = pub.length >= 4 ? pub.slice(0, 4) : null;
+  const releaseDate = formatChineseDate(pub);
+  const editorialNotes = cleanEditorialText(infoData.intro || '') || null;
+  const company = stripHtmlTags(infoData.company || '') || null;
+  const isLossless = tracks.some((t) => (t.traits || []).includes('lossless'));
+
+  return {
+    id: resolvedId,
+    backend: 'kugou',
+    title,
+    artist,
+    artistId,
+    artworkUrl: art || tracks[0]?.artworkUrl || '',
+    genre: null,
+    releaseYear,
+    releaseDate,
+    recordLabel: company,
+    copyright: company ? `℗ ${releaseYear || ''} ${company}`.trim() : null,
+    editorialNotes,
+    isLossless,
+    isHiRes: false,
+    trackCount: Math.max(tracks.length, Number(infoData.songcount || 0)),
+    tracks,
+  };
 }

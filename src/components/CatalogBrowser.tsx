@@ -50,6 +50,8 @@ export type ShellTab =
   | 'platform-netease'
   | 'platform-qq'
   | 'platform-kugou'
+  | 'artist'
+  | 'album'
   | 'detail'
   | 'settings'
   | 'discover'
@@ -138,6 +140,14 @@ interface CatalogBrowserProps {
   onRefreshHome: () => void;
   onOpenCard: (card: CatalogCard) => void;
   onBackFromDetail: () => void;
+  onOpenArtist?: (target: { backend: string; id: string; name: string; artworkUrl?: string }) => void;
+  onOpenAlbum?: (target: {
+    backend: string;
+    id: string;
+    title: string;
+    artist: string;
+    artworkUrl?: string;
+  }) => void;
   onPlayCatalogTrack: (
     track: CatalogTrack,
     queue?: CatalogTrack[],
@@ -211,6 +221,8 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     onRefreshHome,
     onOpenCard,
     onBackFromDetail,
+    onOpenArtist,
+    onOpenAlbum,
     onPlayCatalogTrack,
     onPlayNext,
     onToggleFavoriteItem,
@@ -392,15 +404,81 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
               )}
               {layout === 'compact' && primaryTrait && <TraitBadge trait={primaryTrait} />}
               <span className="pl-track-sub-text">
-                {tr.artist}
-                {layout === 'compact' && tr.album ? ` · ${tr.album}` : ''}
+                {onOpenArtist && tr.artist ? (
+                  <button
+                    type="button"
+                    className="pl-inline-link"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const primary = tr.artistId
+                        ? tr.artist
+                        : tr.artist.split(/\s*[\/、]\s*/)[0]?.trim() || tr.artist;
+                      onOpenArtist({
+                        backend: tr.backend,
+                        id: tr.artistId || '',
+                        name: primary,
+                      });
+                    }}
+                    title={`前往艺人：${tr.artist}`}
+                  >
+                    {tr.artist}
+                  </button>
+                ) : (
+                  tr.artist
+                )}
+                {layout === 'compact' && tr.album && (
+                  <>
+                    {' · '}
+                    {onOpenAlbum ? (
+                      <button
+                        type="button"
+                        className="pl-inline-link"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenAlbum({
+                            backend: tr.backend,
+                            id: tr.albumId || '',
+                            title: tr.album,
+                            artist: tr.artist,
+                            artworkUrl: tr.artworkUrl,
+                          });
+                        }}
+                        title={`前往专辑：${tr.album}`}
+                      >
+                        {tr.album}
+                      </button>
+                    ) : (
+                      tr.album
+                    )}
+                  </>
+                )}
               </span>
             </div>
           </div>
 
           {layout === 'table' && (
             <div className="pl-track-album" title={tr.album || ''}>
-              {tr.album || '—'}
+              {tr.album && onOpenAlbum ? (
+                <button
+                  type="button"
+                  className="pl-inline-link"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenAlbum({
+                      backend: tr.backend,
+                      id: tr.albumId || '',
+                      title: tr.album,
+                      artist: tr.artist,
+                      artworkUrl: tr.artworkUrl,
+                    });
+                  }}
+                  title={`前往专辑：${tr.album}`}
+                >
+                  {tr.album}
+                </button>
+              ) : (
+                tr.album || '—'
+              )}
             </div>
           )}
 
@@ -942,8 +1020,54 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                             {topHit.title}
                           </div>
                           <div className="pl-top-hit-sub">
-                            {topHit.artist}
-                            {topHit.album ? ` · ${topHit.album}` : ''}
+                            {onOpenArtist && topHit.artist ? (
+                              <button
+                                type="button"
+                                className="pl-inline-link"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const primary = topHit.artistId
+                                    ? topHit.artist
+                                    : topHit.artist.split(/\s*[\/、]\s*/)[0]?.trim() || topHit.artist;
+                                  onOpenArtist({
+                                    backend: topHit.backend,
+                                    id: topHit.artistId || '',
+                                    name: primary,
+                                  });
+                                }}
+                              >
+                                {topHit.artist}
+                              </button>
+                            ) : (
+                              topHit.artist
+                            )}
+                            {topHit.album ? (
+                              <>
+                                {' · '}
+                                {onOpenAlbum ? (
+                                  <button
+                                    type="button"
+                                    className="pl-inline-link"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onOpenAlbum({
+                                        backend: topHit.backend,
+                                        id: topHit.albumId || '',
+                                        title: topHit.album,
+                                        artist: topHit.artist,
+                                        artworkUrl: topHit.artworkUrl,
+                                      });
+                                    }}
+                                  >
+                                    {topHit.album}
+                                  </button>
+                                ) : (
+                                  topHit.album
+                                )}
+                              </>
+                            ) : (
+                              ''
+                            )}
                             {topHit.durationSec ? ` · ${fmtDur(topHit.durationSec)}` : ''}
                           </div>
                         </div>

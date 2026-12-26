@@ -51,6 +51,7 @@ interface PhoneStageProps {
   muted: boolean;
   externalMixerActive?: boolean;
   isFavorited: boolean;
+  isInLocalLibrary?: boolean;
   shuffleEnabled: boolean;
   repeatMode: RepeatMode;
   queueCount: number;
@@ -62,6 +63,10 @@ interface PhoneStageProps {
   onChangeVolume: (vol: number) => void;
   onToggleMute: () => void;
   onToggleFavorite: () => void;
+  onToggleLocalLibrary?: () => void;
+  onGoToArtist?: () => void;
+  onGoToAlbum?: () => void;
+  onOpenTuning?: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleQueue: () => void;
@@ -158,6 +163,7 @@ export const PhoneStage = React.memo(
         muted,
         externalMixerActive = false,
         isFavorited,
+        isInLocalLibrary = false,
         shuffleEnabled,
         repeatMode,
         queueCount,
@@ -169,6 +175,10 @@ export const PhoneStage = React.memo(
         onChangeVolume,
         onToggleMute,
         onToggleFavorite,
+        onToggleLocalLibrary,
+        onGoToArtist,
+        onGoToAlbum,
+        onOpenTuning,
         onToggleShuffle,
         onCycleRepeat,
         onToggleQueue,
@@ -957,6 +967,7 @@ export const PhoneStage = React.memo(
               volume={volume}
               muted={muted}
               isFavorited={isFavorited}
+              isInLocalLibrary={isInLocalLibrary}
               shuffleEnabled={shuffleEnabled}
               repeatMode={repeatMode}
               queueCount={queueCount}
@@ -970,6 +981,10 @@ export const PhoneStage = React.memo(
               onChangeVolume={onChangeVolume}
               onToggleMute={onToggleMute}
               onToggleFavorite={onToggleFavorite}
+              onToggleLocalLibrary={onToggleLocalLibrary}
+              onGoToArtist={onGoToArtist}
+              onGoToAlbum={onGoToAlbum}
+              onOpenTuning={onOpenTuning}
               onToggleShuffle={onToggleShuffle}
               onCycleRepeat={onCycleRepeat}
               onToggleQueue={onToggleQueue}

@@ -1,0 +1,110 @@
+/**
+ * Pure formatting, normalization, and release classification helpers
+ * ported 1:1 from iOS AppleCatalogService.swift.
+ */
+
+export function normalizeMatchToken(text) {
+  return String(text || '')
+    .trim()
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\-_·•()[\]（）【】《》'".,!?:;]+/g, '');
+}
+
+export function cleanEditorialText(raw) {
+  return String(raw || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function formatChineseDate(isoPrefix) {
+  const datePart = String(isoPrefix || '').trim().slice(0, 10);
+  const m = datePart.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (y < 1900 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return `${y}年${mo}月${d}日`;
+}
+
+export function formatChineseDateFromMillis(millis) {
+  const num = Number(millis || 0);
+  if (!Number.isFinite(num) || num === 0) return { date: null, year: null };
+  const ms = Math.abs(num) > 10_000_000_000 ? num : num * 1000;
+  // Convert in UTC+8 to match Chinese release dates (same as iOS Calendar UTC+8)
+  const dt = new Date(ms + 8 * 3600 * 1000);
+  const y = dt.getUTCFullYear();
+  const m = dt.getUTCMonth() + 1;
+  const d = dt.getUTCDate();
+  if (!Number.isFinite(y) || y < 1900) return { date: null, year: null };
+  return { date: `${y}年${m}月${d}日`, year: String(y) };
+}
+
+export function releaseOrder(card) {
+  const parts = String(card?.releaseDate || '')
+    .split(/\D+/)
+    .filter(Boolean)
+    .slice(0, 3)
+    .map((x) => Number(x));
+  const year = parts[0] || Number(card?.releaseYear || 0) || 0;
+  if (year < 1 || year > 9999) return 0;
+  const month = parts[1] >= 1 && parts[1] <= 12 ? parts[1] : 0;
+  const day = parts[2] >= 1 && parts[2] <= 31 ? parts[2] : 0;
+  return year * 10000 + month * 100 + day;
+}
+
+/**
+ * Classifies an artist's releases into latestRelease, essentialAlbums, albums, and singlesAndEPs.
+ */
+export function classifyArtistReleases(all) {
+  const seen = new Set();
+  const sorted = (Array.isArray(all) ? all : [])
+    .map((card) => ({ card, ord: releaseOrder(card) }))
+    .sort((a, b) => b.ord - a.ord)
+    .map((x) => x.card)
+    .filter((card) => {
+      const key = `${String(card?.title || '').toLowerCase()}|${card?.releaseYear || ''}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
+  const albums = [];
+  const singlesAndEPs = [];
+  for (const card of sorted) {
+    const lower = String(card?.title || '').toLowerCase();
+    const count = Number(card?.trackCount || 0);
+    const desc = String(card?.description || card?.badge || '').toLowerCase();
+    const isSingleOrEP =
+      lower.includes(' - single') ||
+      lower.includes(' - ep') ||
+      desc.includes('single') ||
+      desc.includes('单曲') ||
+      (count > 0 && count <= 5);
+    if (isSingleOrEP) {
+      singlesAndEPs.push(card);
+    } else {
+      albums.push(card);
+    }
+  }
+
+  const latestRelease = sorted[0] || null;
+  let essentialAlbums;
+  if (albums.length >= 4) {
+    const studio = albums.filter((a) => Number(a?.trackCount ?? 8) >= 7);
+    essentialAlbums = (studio.length >= 3 ? studio : albums).slice(0, 3);
+  } else {
+    essentialAlbums = albums.slice(0, 3);
+  }
+
+  return { latestRelease, essentialAlbums, albums, singlesAndEPs };
+}

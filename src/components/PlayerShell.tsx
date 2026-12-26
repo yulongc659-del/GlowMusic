@@ -32,6 +32,8 @@ import {
   type SearchSourceFilter,
   type SyncPlatform,
 } from '../core/musicPlatformApi';
+import { AlbumDetailView, type AlbumRouteTarget } from './AlbumDetailView';
+import { ArtistDetailView, type ArtistRouteTarget } from './ArtistDetailView';
 import { CatalogBrowser, type ShellTab } from './CatalogBrowser';
 import { MiniPlayerPill, type MiniPlayerPillHandle } from './MiniPlayerPill';
 import { SettingsView } from './SettingsView';
@@ -60,6 +62,8 @@ interface PlayerShellProps {
   detail: CatalogDetail | null;
   loadingDetail: boolean;
   detailError: string;
+  artistTarget?: ArtistRouteTarget | null;
+  albumTarget?: AlbumRouteTarget | null;
   searchQuery: string;
   searchFilter: SearchSourceFilter;
   searchResult: CatalogSearchResult | null;
@@ -105,6 +109,10 @@ interface PlayerShellProps {
   onRefreshHome: () => void;
   onOpenCard: (card: CatalogCard) => void;
   onBackFromDetail: () => void;
+  onOpenArtist?: (target: ArtistRouteTarget) => void;
+  onOpenAlbum?: (target: AlbumRouteTarget) => void;
+  onBackFromProfile?: () => void;
+  onAddAlbumToQueue?: (tracks: CatalogTrack[], albumTitle: string) => void;
   onPlayCatalogTrack: (
     track: CatalogTrack,
     queue?: CatalogTrack[],
@@ -160,6 +168,8 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   detail,
   loadingDetail,
   detailError,
+  artistTarget = null,
+  albumTarget = null,
   searchQuery,
   searchFilter,
   searchResult,
@@ -197,6 +207,10 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   onRefreshHome,
   onOpenCard,
   onBackFromDetail,
+  onOpenArtist,
+  onOpenAlbum,
+  onBackFromProfile,
+  onAddAlbumToQueue,
   onPlayCatalogTrack,
   onPlayNext,
   onToggleFavoriteItem,
@@ -228,8 +242,15 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   const [librarySectionOpen, setLibrarySectionOpen] = useState(true);
   const [platformsSectionOpen, setPlatformsSectionOpen] = useState(true);
 
+  const isImmersiveProfileRoute =
+    (tab === 'artist' && Boolean(artistTarget)) || (tab === 'album' && Boolean(albumTarget));
+
   return (
-    <div className={`player-shell ipad-light-shell ${collapsed ? 'sidebar-collapsed' : ''}`}>
+    <div
+      className={`player-shell ipad-light-shell ${collapsed ? 'sidebar-collapsed' : ''} ${
+        isImmersiveProfileRoute ? 'is-immersive-route' : ''
+      }`}
+    >
       {/* 1:1 iPad Collapsible Light Sidebar */}
       <aside className="pl-sidebar">
         <div className="pl-sidebar-top">
@@ -392,7 +413,36 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
 
       {/* Main Content Area + Floating Light Frosted Mini Player Capsule */}
       <main className="pl-main-area">
-        {tab === 'settings' ? (
+        {tab === 'artist' && artistTarget ? (
+          <ArtistDetailView
+            target={artistTarget}
+            storefront={settings.storefront}
+            currentTrackId={displayedTrack.id}
+            isPlaying={isPlaying}
+            isTrackFavorited={isTrackFavorited}
+            onBack={() => (onBackFromProfile ? onBackFromProfile() : onBackFromDetail())}
+            onPlayTrack={(tr, q) => onPlayCatalogTrack(tr, q)}
+            onPlayNext={onPlayNext}
+            onToggleFavoriteItem={onToggleFavoriteItem}
+            onOpenAlbum={(alb) => onOpenAlbum?.(alb)}
+          />
+        ) : tab === 'album' && albumTarget ? (
+          <AlbumDetailView
+            target={albumTarget}
+            storefront={settings.storefront}
+            currentTrackId={displayedTrack.id}
+            isPlaying={isPlaying}
+            isTrackFavorited={isTrackFavorited}
+            isTrackInLocalLibrary={isTrackInLocalLibrary}
+            onBack={() => (onBackFromProfile ? onBackFromProfile() : onBackFromDetail())}
+            onPlayTrack={(tr, q) => onPlayCatalogTrack(tr, q)}
+            onPlayNext={onPlayNext}
+            onAddAlbumToQueue={(trs, title) => onAddAlbumToQueue?.(trs, title)}
+            onToggleFavoriteItem={onToggleFavoriteItem}
+            onToggleLocalLibraryItem={onToggleLocalLibraryItem}
+            onOpenArtist={(art) => onOpenArtist?.(art)}
+          />
+        ) : tab === 'settings' ? (
           <SettingsView
             settings={settings}
             accounts={accounts}
@@ -470,6 +520,8 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             onRefreshHome={onRefreshHome}
             onOpenCard={onOpenCard}
             onBackFromDetail={onBackFromDetail}
+            onOpenArtist={onOpenArtist}
+            onOpenAlbum={onOpenAlbum}
             onPlayCatalogTrack={onPlayCatalogTrack}
             onPlayNext={onPlayNext}
             onToggleFavoriteItem={onToggleFavoriteItem}

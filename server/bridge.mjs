@@ -66,6 +66,10 @@ import {
   verifyKugouAccount,
 } from './kugouService.mjs';
 import {
+  fetchUnifiedAlbumProfile,
+  fetchUnifiedArtistProfile,
+} from './catalogProfileService.mjs';
+import {
   createPlatformSyncCoordinator,
   normalizeStrictOrigin,
   setPlatformMirrorsDir,
@@ -1578,6 +1582,43 @@ const server = http.createServer(async (req, res) => {
             ? await fetchQqDetail(kind, id, titleHint, settings.qqCookie)
             : await fetchNeteaseDetail(kind, id, titleHint, settings.neteaseCookie);
       sendJson(res, 200, detail);
+      return;
+    }
+
+    if (pathname === '/api/catalog/artist') {
+      const settings = loadSettings();
+      const backend = url.searchParams.get('backend') || 'netease';
+      const id = url.searchParams.get('id') || '';
+      const name = url.searchParams.get('name') || '';
+      const storefront = url.searchParams.get('storefront') || settings.storefront || 'cn';
+      if (!id && !name) {
+        sendJson(res, 400, { error: 'Missing artist id or name' });
+        return;
+      }
+      const profile = await fetchUnifiedArtistProfile(
+        { backend, id, name, storefront },
+        settings
+      );
+      sendJson(res, 200, profile);
+      return;
+    }
+
+    if (pathname === '/api/catalog/album') {
+      const settings = loadSettings();
+      const backend = url.searchParams.get('backend') || 'netease';
+      const id = url.searchParams.get('id') || '';
+      const title = url.searchParams.get('title') || '';
+      const artist = url.searchParams.get('artist') || '';
+      const storefront = url.searchParams.get('storefront') || settings.storefront || 'cn';
+      if (!id && !title) {
+        sendJson(res, 400, { error: 'Missing album id or title' });
+        return;
+      }
+      const profile = await fetchUnifiedAlbumProfile(
+        { backend, id, title, artist, storefront },
+        settings
+      );
+      sendJson(res, 200, profile);
       return;
     }
 

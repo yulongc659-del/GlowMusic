@@ -1,15 +1,20 @@
 import React, { forwardRef, useImperativeHandle, useRef, useState } from 'react';
 import {
   ChevronDown,
+  ChevronRight,
+  Disc3,
   Languages,
   ListMusic,
   Maximize2,
   MessageSquareQuote,
+  Mic2,
   Minus,
+  MinusCircle,
   MoreHorizontal,
   Pause,
   Play,
   Plus,
+  PlusCircle,
   Radio,
   RefreshCw,
   Repeat,
@@ -19,7 +24,9 @@ import {
   SkipForward,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Star,
+  Type,
   Volume1,
   Volume2,
   VolumeX,
@@ -61,6 +68,7 @@ interface GlassControlsProps {
   volume: number;
   muted: boolean;
   isFavorited: boolean;
+  isInLocalLibrary?: boolean;
   shuffleEnabled: boolean;
   repeatMode: RepeatMode;
   queueCount: number;
@@ -74,6 +82,10 @@ interface GlassControlsProps {
   onChangeVolume: (vol: number) => void;
   onToggleMute: () => void;
   onToggleFavorite: () => void;
+  onToggleLocalLibrary?: () => void;
+  onGoToArtist?: () => void;
+  onGoToAlbum?: () => void;
+  onOpenTuning?: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleQueue: () => void;
@@ -138,6 +150,7 @@ export const GlassControls = React.memo(
         volume,
         muted,
         isFavorited,
+        isInLocalLibrary = false,
         shuffleEnabled,
         repeatMode,
         queueCount,
@@ -151,6 +164,10 @@ export const GlassControls = React.memo(
         onChangeVolume,
         onToggleMute,
         onToggleFavorite,
+        onToggleLocalLibrary,
+        onGoToArtist,
+        onGoToAlbum,
+        onOpenTuning,
         onToggleShuffle,
         onCycleRepeat,
         onToggleQueue,
@@ -173,6 +190,8 @@ export const GlassControls = React.memo(
     ) => {
       const [coverViewOpen, setCoverViewOpen] = useState(false);
       const [menuOpen, setMenuOpen] = useState(false);
+      const [jumpPopoverOpen, setJumpPopoverOpen] = useState(false);
+      const [sourceSubmenuOpen, setSourceSubmenuOpen] = useState(false);
       const [dragging, setDragging] = useState(false);
       const [volDragging, setVolDragging] = useState(false);
 
@@ -203,7 +222,7 @@ export const GlassControls = React.memo(
         const target = e.target as HTMLElement | null;
         if (
           !fromGrabber &&
-          target?.closest('button, input, .am-scrub-zone, .am-quick-popover, .dual-vol-zone, .dual-vol-track')
+          target?.closest('button, input, .am-scrub-zone, .am-quick-popover, .dual-ipad-menu, .dual-jump-popover, .dual-vol-zone, .dual-vol-track')
         ) {
           return;
         }
@@ -695,11 +714,43 @@ export const GlassControls = React.memo(
         ) : null;
 
       /* =====================================================================
-         DUAL-PANE WIDESCREEN PLAYER UI (Inspired by iPadOS 26 / AM++ Dual-Pane)
+         DUAL-PANE WIDESCREEN PLAYER UI (1:1 iPadOS 26 Now Playing Layout)
          ===================================================================== */
       if (stageMode === 'dual') {
+        const cleanAlbum = (track.album || '').trim();
+        const hasAlbumTarget =
+          Boolean(cleanAlbum) &&
+          cleanAlbum !== 'SMTC Live Sync' &&
+          cleanAlbum !== '等待媒体会话';
+        const activeSourceShort =
+          LYRIC_SOURCE_OPTIONS.find((o) => o.id === liveStatus.lyricSourcePref)?.shortLabel || '自动';
+        const scriptActionLabel =
+          chineseScriptMode === 'traditional'
+            ? '切换为简体'
+            : chineseScriptMode === 'simplified'
+              ? '恢复原样字体'
+              : '切换为繁体';
+        const outputLabel =
+          liveStatus.enabled && liveStatus.isAppleMusic
+            ? 'Apple Music 无损'
+            : '扬声器';
+        const lyricBadgeText =
+          liveStatus.lyricSource ||
+          (liveStatus.lyricStatus === 'loading'
+            ? '正在匹配歌词…'
+            : liveStatus.lyricStatus === 'instrumental'
+              ? '纯音乐'
+              : '');
+
         return (
-          <div className="dual-overlay" onClick={() => setMenuOpen(false)}>
+          <div
+            className="dual-overlay"
+            onClick={() => {
+              setMenuOpen(false);
+              setJumpPopoverOpen(false);
+              setSourceSubmenuOpen(false);
+            }}
+          >
             {playbackHint && <div className="stage-hint-toast">{playbackHint}</div>}
             <div
               className="dual-grabber-zone"
@@ -712,10 +763,30 @@ export const GlassControls = React.memo(
               <div className="dual-top-grabber" />
             </div>
 
+            {/* Top-Right Floating Circular Translation Button (1:1 iPad Screenshot 2 & 3) */}
+            <button
+              type="button"
+              className={`dual-top-translate-btn ${showTranslation ? 'active' : ''}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onUserActivity();
+                onToggleTranslation();
+              }}
+              title={showTranslation ? '隐藏双语翻译' : '显示双语翻译'}
+              aria-label="切换歌词翻译"
+            >
+              <Languages size={18} strokeWidth={2} />
+            </button>
+
             {/* Left Column: Hero Album Art + Frameless Apple Transport (pull down anywhere to dismiss!) */}
             <aside
               className="dual-left-column"
-              onClick={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setMenuOpen(false);
+                setJumpPopoverOpen(false);
+                setSourceSubmenuOpen(false);
+              }}
               onPointerDown={(e) => {
                 e.stopPropagation();
                 handleSheetPointerDown(e, false);
@@ -735,19 +806,76 @@ export const GlassControls = React.memo(
                 </div>
 
                 <div className="dual-meta-row">
-                  <div className="dual-meta-text">
-                    <div className="dual-track-title" title={track.title}>
-                      {track.title}
-                    </div>
-                    <div className="dual-track-artist" title={track.artist}>
-                      {track.artist}
-                    </div>
+                  {/* Clickable Title & Artist -> Floating Glass Jump Popover (前往艺人 / 前往专辑) */}
+                  <div className="dual-meta-anchor">
+                    <button
+                      type="button"
+                      className="dual-meta-trigger"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUserActivity();
+                        setMenuOpen(false);
+                        setJumpPopoverOpen((v) => !v);
+                      }}
+                      title="点击前往艺人主页或专辑页面"
+                    >
+                      <div className="dual-track-title" title={track.title}>
+                        {track.title}
+                      </div>
+                      <div className="dual-track-artist" title={track.artist}>
+                        {track.artist}
+                      </div>
+                    </button>
+
+                    {jumpPopoverOpen && (
+                      <div
+                        className="dual-jump-popover"
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          className="dual-jump-item"
+                          onClick={() => {
+                            setJumpPopoverOpen(false);
+                            onGoToArtist?.();
+                          }}
+                        >
+                          <Mic2 size={18} strokeWidth={1.85} className="dual-jump-icon" />
+                          <div className="dual-jump-copy">
+                            <span className="dual-jump-label">前往艺人</span>
+                            <span className="dual-jump-sub">{track.artist}</span>
+                          </div>
+                        </button>
+
+                        {hasAlbumTarget && (
+                          <>
+                            <div className="dual-jump-divider" />
+                            <button
+                              type="button"
+                              className="dual-jump-item"
+                              onClick={() => {
+                                setJumpPopoverOpen(false);
+                                onGoToAlbum?.();
+                              }}
+                            >
+                              <Disc3 size={18} strokeWidth={1.85} className="dual-jump-icon" />
+                              <div className="dual-jump-copy">
+                                <span className="dual-jump-label">前往专辑</span>
+                                <span className="dual-jump-sub">{cleanAlbum}</span>
+                              </div>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
 
+                  {/* Clean Frameless iPad Star & Ellipsis Buttons */}
                   <div className="dual-meta-actions">
                     <button
                       type="button"
-                      className={`am-circle-btn ${isFavorited ? 'favorited' : ''}`}
+                      className={`dual-clean-icon-btn ${isFavorited ? 'favorited' : ''}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         onUserActivity();
@@ -757,27 +885,228 @@ export const GlassControls = React.memo(
                       title={isFavorited ? '已喜欢（点击取消收藏）' : '喜欢 / 收藏'}
                     >
                       <Star
-                        size={16}
+                        size={19}
                         fill={isFavorited ? 'currentColor' : 'none'}
-                        strokeWidth={2}
+                        strokeWidth={1.9}
                       />
                     </button>
 
                     <div className="am-popover-anchor">
                       <button
                         type="button"
-                        className={`am-circle-btn ${menuOpen ? 'active' : ''}`}
+                        className={`dual-clean-icon-btn ${menuOpen ? 'active' : ''}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           onUserActivity();
+                          setJumpPopoverOpen(false);
                           setMenuOpen((v) => !v);
                         }}
-                        aria-label="更多歌词选项"
-                        title="词源与时轴微调"
+                        aria-label="更多选项"
+                        title="更多选项"
                       >
-                        <MoreHorizontal size={17} strokeWidth={2.2} />
+                        <MoreHorizontal size={20} strokeWidth={2.1} />
                       </button>
-                      {renderLyricPopover()}
+
+                      {/* 1:1 iPad Screenshot 3 Frosted Glass Ellipsis Menu */}
+                      {menuOpen && (
+                        <div
+                          className="dual-ipad-menu"
+                          onClick={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => e.stopPropagation()}
+                        >
+                          {onReturnToPlayer && (
+                            <>
+                              <button
+                                type="button"
+                                className="dual-menu-row"
+                                onClick={() => {
+                                  setMenuOpen(false);
+                                  onReturnToPlayer();
+                                }}
+                              >
+                                <ChevronDown size={16} strokeWidth={2} />
+                                <span>收起到主界面</span>
+                              </button>
+                              <div className="dual-menu-divider" />
+                            </>
+                          )}
+
+                          {hasAlbumTarget && onGoToAlbum && (
+                            <button
+                              type="button"
+                              className="dual-menu-row"
+                              onClick={() => {
+                                setMenuOpen(false);
+                                onGoToAlbum();
+                              }}
+                            >
+                              <Disc3 size={16} strokeWidth={1.9} />
+                              <span className="dual-menu-truncate">前往专辑 · {cleanAlbum}</span>
+                            </button>
+                          )}
+
+                          {onGoToArtist && (
+                            <button
+                              type="button"
+                              className="dual-menu-row"
+                              onClick={() => {
+                                setMenuOpen(false);
+                                onGoToArtist();
+                              }}
+                            >
+                              <Mic2 size={16} strokeWidth={1.9} />
+                              <span className="dual-menu-truncate">前往艺人 · {track.artist}</span>
+                            </button>
+                          )}
+
+                          <div className="dual-menu-divider" />
+
+                          <button
+                            type="button"
+                            className="dual-menu-row"
+                            onClick={() => {
+                              onUserActivity();
+                              onToggleTranslation();
+                              setMenuOpen(false);
+                            }}
+                          >
+                            <Languages size={16} strokeWidth={1.9} />
+                            <span>{showTranslation ? '隐藏歌词翻译' : '显示歌词翻译'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="dual-menu-row"
+                            onClick={() => {
+                              onUserActivity();
+                              onRefetchLiveLyrics();
+                              setMenuOpen(false);
+                            }}
+                          >
+                            <RefreshCw size={15} strokeWidth={1.9} />
+                            <span>重新强制匹配歌词</span>
+                          </button>
+
+                          {onChangeLyricSourcePref && (
+                            <>
+                              <button
+                                type="button"
+                                className="dual-menu-row"
+                                onClick={() => setSourceSubmenuOpen((v) => !v)}
+                              >
+                                <MessageSquareQuote size={16} strokeWidth={1.9} />
+                                <span>本曲词源（{activeSourceShort}）</span>
+                                <ChevronRight
+                                  size={14}
+                                  className={`dual-menu-chevron ${sourceSubmenuOpen ? 'open' : ''}`}
+                                />
+                              </button>
+                              {sourceSubmenuOpen && (
+                                <div className="dual-menu-sources">
+                                  {LYRIC_SOURCE_OPTIONS.map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      className={`dual-menu-src-chip ${
+                                        liveStatus.lyricSourcePref === opt.id ? 'active' : ''
+                                      }`}
+                                      onClick={() => {
+                                        onUserActivity();
+                                        onChangeLyricSourcePref(opt.id);
+                                      }}
+                                    >
+                                      {opt.shortLabel}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          )}
+
+                          <div className="dual-menu-divider" />
+
+                          {onCycleChineseScript && (
+                            <button
+                              type="button"
+                              className="dual-menu-row"
+                              onClick={() => {
+                                onUserActivity();
+                                onCycleChineseScript();
+                                setMenuOpen(false);
+                              }}
+                              title={scriptModeTooltip(chineseScriptMode)}
+                            >
+                              <Type size={16} strokeWidth={1.9} />
+                              <span>{scriptActionLabel}</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            className="dual-menu-row"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              if (onOpenTuning) onOpenTuning();
+                              else if (onToggleLabDrawer) onToggleLabDrawer();
+                            }}
+                          >
+                            <Sparkles size={16} strokeWidth={1.9} />
+                            <span>手动长音特效 / 调参…</span>
+                          </button>
+
+                          {onToggleLocalLibrary && (
+                            <button
+                              type="button"
+                              className="dual-menu-row"
+                              onClick={() => {
+                                onUserActivity();
+                                onToggleLocalLibrary();
+                                setMenuOpen(false);
+                              }}
+                            >
+                              {isInLocalLibrary ? (
+                                <MinusCircle size={16} strokeWidth={1.9} />
+                              ) : (
+                                <PlusCircle size={16} strokeWidth={1.9} />
+                              )}
+                              <span>{isInLocalLibrary ? '从资料库移除' : '添加到资料库'}</span>
+                            </button>
+                          )}
+
+                          <div className="dual-menu-divider" />
+
+                          <div className="dual-menu-offset-row">
+                            <span className="dual-menu-offset-label">时轴微调</span>
+                            <div className="am-offset-stepper">
+                              <button
+                                type="button"
+                                className="am-step-btn"
+                                onClick={() => stepOffset(-0.1)}
+                                title="歌词延后 0.1s"
+                              >
+                                <Minus size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="am-step-val"
+                                onClick={() => onChangeLyricOffset(0)}
+                                title="点击归零"
+                              >
+                                {liveStatus.lyricOffsetSec >= 0 ? '+' : ''}
+                                {liveStatus.lyricOffsetSec.toFixed(2)}s
+                              </button>
+                              <button
+                                type="button"
+                                className="am-step-btn"
+                                onClick={() => stepOffset(0.1)}
+                                title="歌词提前 0.1s"
+                              >
+                                <Plus size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -862,155 +1191,65 @@ export const GlassControls = React.memo(
                 </div>
 
                 {renderVolumeRow()}
+
+                {/* Subtle Audio Output Route Line (1:1 iPad Screenshot 2 & 3) */}
+                <div className="dual-output-line">
+                  <Radio size={15} strokeWidth={1.8} />
+                  <span>{outputLabel}</span>
+                </div>
               </div>
             </aside>
 
-            {/* Bottom Corner Utility Strip (iPadOS 26 / AM++ Floating Utility Icons) */}
+            {/* Bottom-Right Minimal iPad Utility Bar: Lyric Source Pill + Lyrics Bubble + Queue */}
             <div
-              className={`dual-bottom-bar ${controlsDimmed && isPlaying && !dragging && !menuOpen ? 'dimmed' : ''}`}
+              className={`dual-bottom-bar ${controlsDimmed && isPlaying && !dragging && !menuOpen && !jumpPopoverOpen ? 'dimmed' : ''}`}
               onClick={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
               onPointerEnter={onUserActivity}
             >
-              <div className="dual-bottom-left">
+              <div className="dual-bottom-left" />
+              <div className="dual-bottom-center" />
+              <div className="dual-bottom-right dual-ipad-bottom-right">
+                {lyricBadgeText && (
+                  <button
+                    type="button"
+                    className="dual-source-pill-tag"
+                    onClick={() => {
+                      onUserActivity();
+                      setMenuOpen(true);
+                      setSourceSubmenuOpen(true);
+                    }}
+                    title="点击切换当前曲目歌词源"
+                  >
+                    {lyricBadgeText}
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  className={`dual-corner-pill ${liveStatus.enabled ? 'live' : ''}`}
+                  className="dual-ipad-round-btn active"
                   onClick={() => {
                     onUserActivity();
-                    onToggleLiveSync();
+                    onSwitchStageMode('phone');
                   }}
-                  title="切换 Windows Apple Music SMTC 实时联动"
+                  title="切换沉浸竖屏歌词视图"
+                  aria-label="切换歌词视图"
                 >
-                  <span
-                    className={`live-dot ${
-                      liveStatus.enabled
-                        ? liveStatus.bridgeOnline && liveStatus.hasSession
-                          ? 'online'
-                          : 'waiting'
-                        : ''
-                    }`}
-                  />
-                  <span>
-                    {liveStatus.enabled
-                      ? liveStatus.hasSession
-                        ? liveStatus.lyricSource || liveStatus.appLabel
-                        : '等待 Apple Music 播放'
-                      : 'Apple Music 联动'}
-                  </span>
+                  <MessageSquareQuote size={18} strokeWidth={2} />
                 </button>
-              </div>
 
-              <div className="dual-bottom-center" />
-
-              <div className="dual-bottom-right">
-                <div className="dual-compact-pill">
-                  <button
-                    type="button"
-                    className={`dual-pill-chip ${showTranslation ? 'active' : ''}`}
-                    onClick={() => {
-                      onUserActivity();
-                      onToggleTranslation();
-                    }}
-                    title={showTranslation ? '隐藏中文翻译' : '显示中文翻译'}
-                  >
-                    <Languages size={14} strokeWidth={2.1} />
-                    <span>译</span>
-                  </button>
-
-                  {onCycleChineseScript && (
-                    <button
-                      type="button"
-                      className={`dual-pill-chip ${chineseScriptMode !== 'original' ? 'active' : ''}`}
-                      onClick={() => {
-                        onUserActivity();
-                        onCycleChineseScript();
-                      }}
-                      title={scriptModeTooltip(chineseScriptMode)}
-                    >
-                      <span>{scriptModeShortLabel(chineseScriptMode)}</span>
-                    </button>
-                  )}
-
-                  {onChangeLyricSourcePref && (
-                    <button
-                      type="button"
-                      className="dual-pill-chip source"
-                      onClick={() => {
-                        onUserActivity();
-                        const idx = LYRIC_SOURCE_OPTIONS.findIndex(
-                          (o) => o.id === liveStatus.lyricSourcePref
-                        );
-                        const next =
-                          LYRIC_SOURCE_OPTIONS[(idx + 1) % LYRIC_SOURCE_OPTIONS.length];
-                        onChangeLyricSourcePref(next.id);
-                      }}
-                      title="一键循环切换歌词源（自动 / TTML / QQ / 酷狗 / 网易云 / 汽水 / LRC）"
-                    >
-                      <span>
-                        {LYRIC_SOURCE_OPTIONS.find((o) => o.id === liveStatus.lyricSourcePref)
-                          ?.shortLabel || '自动'}
-                      </span>
-                    </button>
-                  )}
-
-                  <span className="dual-pill-sep" />
-
-                  <button
-                    type="button"
-                    className={`dual-corner-icon ${queueOpen ? 'active' : ''}`}
-                    onClick={() => {
-                      onUserActivity();
-                      onToggleQueue();
-                    }}
-                    title={queueCount > 0 ? `待播列表 (${queueCount} 首)` : '待播列表'}
-                    aria-label="待播列表"
-                  >
-                    <ListMusic size={16} strokeWidth={1.9} />
-                  </button>
-
-                  <button
-                    type="button"
-                    className="dual-corner-icon"
-                    onClick={() => {
-                      onUserActivity();
-                      onSwitchStageMode('phone');
-                    }}
-                    title="切换竖屏沉浸视图"
-                    aria-label="切换竖屏视图"
-                  >
-                    <Smartphone size={16} strokeWidth={1.9} />
-                  </button>
-
-                  <button
-                    type="button"
-                    className="dual-corner-icon"
-                    onClick={() => {
-                      onUserActivity();
-                      if (onToggleLabDrawer) onToggleLabDrawer();
-                      else onSwitchStageMode('lab');
-                    }}
-                    title={onToggleLabDrawer ? '打开歌词调参抽屉' : '返回调参实验室 (快捷键 F)'}
-                    aria-label="打开调参实验室"
-                  >
-                    <SlidersHorizontal size={16} strokeWidth={1.9} />
-                  </button>
-
-                  {onReturnToPlayer && (
-                    <button
-                      type="button"
-                      className="dual-corner-icon"
-                      onClick={() => {
-                        onUserActivity();
-                        onReturnToPlayer();
-                      }}
-                      title="收起歌词返回桌面播放器 (Esc)"
-                      aria-label="返回主界面"
-                    >
-                      <ChevronDown size={18} strokeWidth={2.1} />
-                    </button>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  className={`dual-ipad-round-btn ${queueOpen ? 'active' : ''}`}
+                  onClick={() => {
+                    onUserActivity();
+                    onToggleQueue();
+                  }}
+                  title={queueCount > 0 ? `待播列表 (${queueCount} 首)` : '待播列表'}
+                  aria-label="待播列表"
+                >
+                  <ListMusic size={19} strokeWidth={2} />
+                </button>
               </div>
             </div>
           </div>

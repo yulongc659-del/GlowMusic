@@ -1,4 +1,11 @@
 import crypto from 'node:crypto';
+import {
+  classifyArtistReleases,
+  cleanEditorialText,
+  formatChineseDate,
+  normalizeMatchToken,
+} from './catalogProfileHelpers.mjs';
+import { toSimplifiedChinese } from './providers/tcrrryMatch.mjs';
 
 const QQ_REFERER = 'https://y.qq.com/';
 const QQ_MUSICU_URL = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
@@ -90,9 +97,14 @@ function parseQqSong(v, fallbackArt = '') {
     .map((s) => decodeHtmlEntities(s?.name || s?.title || '').trim())
     .filter(Boolean)
     .join(' / ');
+  const firstArtistId = singers[0]?.mid ? String(singers[0].mid).trim() : undefined;
 
   const album = decodeHtmlEntities(v?.album?.name || v?.album?.title || v?.albumname || '').trim();
-  const albumMid = v?.album?.mid || v?.album?.pmid || v?.albummid || v?.albumpmid || '';
+  const albumMid = String(v?.album?.mid || v?.album?.pmid || v?.albummid || v?.albumpmid || '').trim();
+  const discRaw = Number(v?.index_cd ?? 0);
+  const discNumber = Number.isFinite(discRaw) && discRaw >= 0 && v?.index_cd != null ? discRaw + 1 : undefined;
+  const trackRaw = Number(v?.index_album ?? 0);
+  const trackNumber = Number.isFinite(trackRaw) && trackRaw > 0 ? Math.trunc(trackRaw) : undefined;
   const artworkUrl = qqAlbumCover(albumMid) || upgradeHttps(fallbackArt);
   const mediaMid = String(v?.file?.media_mid || v?.strMediaMid || mid).trim() || mid;
   const numericSongId = v?.id || v?.songid ? String(v.id || v.songid) : '';
@@ -111,28 +123,44 @@ function parseQqSong(v, fallbackArt = '') {
     backend: 'qq',
     title,
     artist: artist || '未知艺人',
+    artistId: firstArtistId || undefined,
     album,
+    albumId: albumMid && albumMid !== QQ_PLACEHOLDER_ALBUM_MID ? albumMid : undefined,
+    discNumber,
+    trackNumber,
     durationSec,
     artworkUrl,
     traits,
   };
 }
 
-async function qqMusicu(bodyObj, cookie = '', timeoutMs = 10000) {
+async function qqMusicu(bodyObj, cookie = '', timeoutMs = 10000, webMode = false) {
   const { uin, keyst, tmeLoginType } = parseQqCookieFields(cookie);
-  const comm = {
-    ct: 11,
-    cv: 13050008,
-    v: 13050008,
-    os_ver: '12',
-    phonetype: '0',
-    devicelevel: '31',
-    tmeAppID: 'qqmusic',
-    g_tk: keyst ? calcGtk(keyst) : 5381,
-    ...(uin ? { uin } : {}),
-    ...(keyst ? { authst: keyst } : {}),
-    ...(tmeLoginType ? { tmeLoginType } : {}),
-  };
+  const comm = webMode
+    ? {
+        ct: 24,
+        cv: 0,
+        format: 'json',
+        platform: 'yqq',
+        tmeAppID: 'qqmusic',
+        g_tk: keyst ? calcGtk(keyst) : 5381,
+        ...(uin ? { uin } : {}),
+        ...(keyst ? { authst: keyst } : {}),
+        ...(tmeLoginType ? { tmeLoginType } : {}),
+      }
+    : {
+        ct: 11,
+        cv: 13050008,
+        v: 13050008,
+        os_ver: '12',
+        phonetype: '0',
+        devicelevel: '31',
+        tmeAppID: 'qqmusic',
+        g_tk: keyst ? calcGtk(keyst) : 5381,
+        ...(uin ? { uin } : {}),
+        ...(keyst ? { authst: keyst } : {}),
+        ...(tmeLoginType ? { tmeLoginType } : {}),
+      };
   const headers = {
     'User-Agent': DEFAULT_UA,
     Referer: QQ_REFERER,
@@ -1041,7 +1069,9 @@ export async function fetchQqDetail(kind, id, titleHint = '', cookie = '') {
           param: { albumMid: String(id), begin: 0, num: 80 },
         },
       },
-      cookie
+      cookie,
+      10000,
+      true
     );
     const basic = json?.info?.data?.basicInfo || {};
     const artworkUrl = qqAlbumCover(id);
@@ -1629,4 +1659,239 @@ export async function setQqSongFavorite(track, like, rawCookie = '', likedDirId 
   const obj = decodeQqJsonBytes(Buffer.from(await resp.arrayBuffer()));
   if (obj?.code === 0) return { ok: true, method: 'web_cgi' };
   return { ok: false, message: obj?.msg || `QQ 音乐拒绝写入 (code ${obj?.code ?? -1})` };
+}
+
+/* ==================== Immersive Artist & Album Profiles (1:1 iOS v4.0.1) ==================== */
+
+function parseQqWikiXml(xml) {
+  const raw = String(xml || '');
+  if (!raw) return { desc: '', birthPlace: '', birthday: '' };
+  const descMatch = raw.match(/<desc>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/desc>/i);
+  const desc = cleanEditorialText(descMatch ? descMatch[1] : '');
+  const extractBasic = (label) => {
+    const re = new RegExp(
+      `<key>(?:<!\\[CDATA\\[)?${label}(?:\\]\\]>)?<\\/key>\\s*<value>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?<\\/value>`,
+      'i'
+    );
+    const m = raw.match(re);
+    return m ? cleanEditorialText(m[1]) : '';
+  };
+  const birthPlace = extractBasic('出生地') || extractBasic('国籍');
+  const birthday = extractBasic('出生日期') || extractBasic('生日');
+  return { desc, birthPlace, birthday };
+}
+
+export async function fetchQqArtistProfile(mid, nameHint = '', cookie = '') {
+  let resolvedMid = String(mid || '').trim().replace(/^qq-artist:|^qq:/i, '');
+  const cleanHint = String(nameHint || '').trim();
+  const simplifiedHint = toSimplifiedChinese(cleanHint) || cleanHint;
+  if (!resolvedMid && simplifiedHint) {
+    const sr = await searchQqCatalog(simplifiedHint, cookie);
+    const normQ = normalizeMatchToken(simplifiedHint);
+    const hit =
+      (sr.artists || []).find((a) => normalizeMatchToken(toSimplifiedChinese(a.title)) === normQ) ||
+      (sr.artists || [])[0];
+    if (hit?.id) resolvedMid = String(hit.id).trim();
+  }
+  if (!resolvedMid) {
+    throw new Error('未找到该 QQ 音乐艺人信息');
+  }
+
+  const json = await qqMusicu(
+    {
+      songs: {
+        module: 'musichall.song_list_server',
+        method: 'GetSingerSongList',
+        param: { singerMid: resolvedMid, begin: 0, num: 50, order: 1 },
+      },
+      albums: {
+        module: 'music.musichallAlbum.AlbumListServer',
+        method: 'GetAlbumList',
+        param: { singerMid: resolvedMid, begin: 0, num: 50, order: 0 },
+      },
+      detail: {
+        module: 'music.musichallSinger.SingerInfoInter',
+        method: 'GetSingerDetail',
+        param: {
+          singer_mids: [resolvedMid],
+          pic: 1,
+          group_singer: 1,
+          wiki_singer: 1,
+          ex_singer: 1,
+        },
+      },
+    },
+    cookie,
+    10000,
+    true
+  );
+
+  const songList = json?.songs?.data?.songList || [];
+  const topSongs = songList.map((v) => parseQqSong(v?.songInfo || v)).filter(Boolean);
+  const singerInfo = (json?.detail?.data?.singer_list || [])[0] || {};
+  const basicInfo = singerInfo.basic_info || {};
+  const exInfo = singerInfo.ex_info || {};
+  const picInfo = singerInfo.pic || {};
+  const wikiParsed = parseQqWikiXml(singerInfo.wiki);
+
+  const resolvedName =
+    decodeHtmlEntities(basicInfo.name || '').trim() ||
+    cleanHint ||
+    topSongs[0]?.artist ||
+    'QQ 音乐艺人';
+  const heroPic = upgradeHttps(picInfo.pic || '').replace(/T001R300x300/i, 'T001R800x800');
+  const pmid = String(basicInfo.singer_pmid || '').trim();
+  const finalHero =
+    heroPic ||
+    (pmid
+      ? `https://y.gtimg.cn/music/photo_new/T001R800x800M000${pmid}.jpg`
+      : `https://y.gtimg.cn/music/photo_new/T001R800x800M000${resolvedMid}.jpg`);
+  const exDesc = cleanEditorialText(exInfo.desc || '');
+  const biography = (wikiParsed.desc.length > exDesc.length ? wikiParsed.desc : exDesc) || null;
+  const originPlace =
+    decodeHtmlEntities(exInfo.birth_place || '').trim() || wikiParsed.birthPlace || null;
+  const rawBirth = decodeHtmlEntities(exInfo.birthday || '').trim() || wikiParsed.birthday;
+  const birthDate = formatChineseDate(rawBirth) || rawBirth || null;
+  const rawGenre = typeof exInfo.genre === 'string' ? decodeHtmlEntities(exInfo.genre).trim() : '';
+  const genre = rawGenre && !/^\d+$/.test(rawGenre) ? rawGenre : null;
+
+  const rawAlbums = json?.albums?.data?.albumList || [];
+  const allAlbumCards = rawAlbums
+    .map((item) => {
+      const amid = String(item?.albumMid || item?.album_mid || '').trim();
+      const title = decodeHtmlEntities(item?.albumName || item?.album_name || '').trim();
+      if (!amid || !title) return null;
+      const pub = String(item?.publishDate || item?.pub_time || '').trim();
+      const year = pub.length >= 4 ? pub.slice(0, 4) : undefined;
+      const dateStr = formatChineseDate(pub) || undefined;
+      const albumType = decodeHtmlEntities(item?.albumType || '').trim();
+      return {
+        id: amid,
+        kind: 'qq-album',
+        backend: 'qq',
+        title,
+        subtitle: resolvedName,
+        description: albumType || undefined,
+        badge: albumType || '专辑',
+        artworkUrl: `https://y.gtimg.cn/music/photo_new/T002R500x500M000${amid}.jpg`,
+        trackCount: Number(item?.totalNum || item?.song_count || 0) || undefined,
+        releaseDate: dateStr,
+        releaseYear: year,
+        artistId: resolvedMid,
+      };
+    })
+    .filter(Boolean);
+
+  const classified = classifyArtistReleases(allAlbumCards);
+
+  return {
+    id: resolvedMid,
+    backend: 'qq',
+    name: resolvedName,
+    artworkUrl: finalHero,
+    originPlace,
+    birthDate,
+    genre,
+    biography,
+    latestRelease: classified.latestRelease,
+    topSongs,
+    essentialAlbums: classified.essentialAlbums,
+    albums: classified.albums,
+    singlesAndEPs: classified.singlesAndEPs,
+  };
+}
+
+export async function fetchQqAlbumProfile(mid, titleHint = '', artistHint = '', cookie = '') {
+  let resolvedMid = String(mid || '').trim().replace(/^qq-album:|^qq:/i, '');
+  const cleanTitle = String(titleHint || '').trim();
+  const cleanArtist = String(artistHint || '').trim();
+  const simplifiedTitle = toSimplifiedChinese(cleanTitle) || cleanTitle;
+  const simplifiedArtist = toSimplifiedChinese(cleanArtist) || cleanArtist;
+  if (!resolvedMid) {
+    const q = `${simplifiedTitle} ${simplifiedArtist}`.trim();
+    if (q) {
+      const sr = await searchQqCatalog(q, cookie);
+      const normTitle = normalizeMatchToken(simplifiedTitle);
+      const normArtist = normalizeMatchToken(simplifiedArtist);
+      const hit =
+        (sr.albums || []).find((c) => {
+          const ct = normalizeMatchToken(toSimplifiedChinese(c.title));
+          const ca = normalizeMatchToken(toSimplifiedChinese(c.subtitle));
+          const titleOk = normTitle && (ct === normTitle || ct.includes(normTitle) || normTitle.includes(ct));
+          const artistOk = !normArtist || ca === normArtist || ca.includes(normArtist) || normArtist.includes(ca);
+          return titleOk && artistOk;
+        }) ||
+        (sr.albums || []).find((c) => normTitle && normalizeMatchToken(toSimplifiedChinese(c.title)).includes(normTitle)) ||
+        (sr.albums || [])[0];
+      if (hit?.id) resolvedMid = String(hit.id).trim();
+    }
+  }
+  if (!resolvedMid) {
+    throw new Error('未找到该 QQ 音乐专辑信息');
+  }
+
+  const json = await qqMusicu(
+    {
+      info: {
+        module: 'music.musichallAlbum.AlbumInfoServer',
+        method: 'GetAlbumDetail',
+        param: { albumMid: resolvedMid },
+      },
+      songs: {
+        module: 'music.musichallAlbum.AlbumSongList',
+        method: 'GetAlbumSongList',
+        param: { albumMid: resolvedMid, begin: 0, num: 100 },
+      },
+    },
+    cookie,
+    10000,
+    true
+  );
+
+  const infoData = json?.info?.data || {};
+  const basic = infoData.basicInfo || {};
+  const company = infoData.company || {};
+  const singerList = infoData?.singer?.singerList || [];
+  const singers = singerList.map((s) => decodeHtmlEntities(s?.name || '').trim()).filter(Boolean).join(' / ');
+  const primaryArtistId = singerList[0]?.mid ? String(singerList[0].mid).trim() : undefined;
+  const art = `https://y.gtimg.cn/music/photo_new/T002R800x800M000${resolvedMid}.jpg`;
+  const tracks = (json?.songs?.data?.songList || [])
+    .map((v) => parseQqSong(v?.songInfo || v, art))
+    .filter(Boolean)
+    .sort((a, b) => {
+      const da = a.discNumber || 1;
+      const db = b.discNumber || 1;
+      if (da !== db) return da - db;
+      const ta = a.trackNumber || 9999;
+      const tb = b.trackNumber || 9999;
+      return ta - tb;
+    });
+
+  const pubDateRaw = String(basic.publishDate || '').trim();
+  const releaseYear = pubDateRaw.length >= 4 ? pubDateRaw.slice(0, 4) : null;
+  const releaseDate = formatChineseDate(pubDateRaw);
+  const genre = decodeHtmlEntities(basic.genre || '').trim() || null;
+  const label = decodeHtmlEntities(company.name || '').trim() || null;
+  const editorialNotes = cleanEditorialText(basic.desc || '') || null;
+  const isHiRes = tracks.some((t) => (t.traits || []).includes('hi-res'));
+  const isLossless = isHiRes || tracks.some((t) => (t.traits || []).includes('lossless'));
+
+  return {
+    id: resolvedMid,
+    backend: 'qq',
+    title: decodeHtmlEntities(basic.albumName || '').trim() || cleanTitle || 'QQ 音乐专辑',
+    artist: singers || cleanArtist || 'QQ 音乐艺人',
+    artistId: primaryArtistId,
+    artworkUrl: art,
+    genre,
+    releaseYear,
+    releaseDate,
+    recordLabel: label,
+    copyright: label ? `℗ ${releaseYear || ''} ${label}`.trim() : null,
+    editorialNotes,
+    isLossless,
+    isHiRes,
+    trackCount: Math.max(tracks.length, Number(basic.totalNum || 0)),
+    tracks,
+  };
 }

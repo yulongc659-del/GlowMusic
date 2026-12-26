@@ -6292,3 +6292,1458 @@ html.electron-frameless .ipad-light-shell .tp-page-scroll {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ==========================================================================
+   iPadOS 26 NOW PLAYING OVERHAUL + IMMERSIVE ARTIST & ALBUM PAGES
+   ========================================================================== */
+
+/* Eliminate harsh browser yellow/orange focus ring on transport controls */
+.dual-overlay button:focus,
+.am-overlay button:focus,
+.imm-page-scroll button:focus {
+  outline: none;
+}
+
+.dual-overlay button:focus-visible,
+.am-overlay button:focus-visible,
+.imm-page-scroll button:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.42);
+}
+
+/* Top-Right Floating Circular Translation Button (1:1 iPad Screenshots 2 & 3) */
+.dual-top-translate-btn {
+  position: fixed;
+  top: 26px;
+  right: 28px;
+  z-index: 32;
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background 180ms ease, color 180ms ease, transform 140ms ease, box-shadow 180ms ease;
+}
+
+html.electron-frameless .dual-top-translate-btn {
+  top: 48px;
+}
+
+.dual-top-translate-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.dual-top-translate-btn.active {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: transparent;
+  color: #141418;
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.28);
+}
+
+.dual-top-translate-btn:active {
+  transform: scale(0.92);
+}
+
+/* Clickable Track Title / Artist + Floating Glass Jump Popover */
+.dual-meta-anchor {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.dual-meta-trigger {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  padding: 5px 8px;
+  margin: -5px -8px;
+  border: none;
+  border-radius: 11px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background 150ms ease;
+}
+
+.dual-meta-trigger:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.dual-clean-icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.86);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease, transform 120ms ease;
+}
+
+.dual-clean-icon-btn:hover,
+.dual-clean-icon-btn.active {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.dual-clean-icon-btn.favorited {
+  color: #ffffff;
+}
+
+.dual-clean-icon-btn:active {
+  transform: scale(0.88);
+}
+
+.dual-jump-popover {
+  position: absolute;
+  bottom: calc(100% + 12px);
+  left: 0;
+  width: 248px;
+  border-radius: 22px;
+  background: rgba(34, 34, 42, 0.8);
+  backdrop-filter: blur(36px) saturate(185%);
+  -webkit-backdrop-filter: blur(36px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+  z-index: 65;
+  animation: fadeInSoft 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dual-jump-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 18px;
+  border: none;
+  background: transparent;
+  color: #ffffff;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+
+.dual-jump-item:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.dual-jump-icon {
+  color: rgba(255, 255, 255, 0.9);
+  flex-shrink: 0;
+}
+
+.dual-jump-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dual-jump-label {
+  font-size: 15px;
+  font-weight: 500;
+  color: #ffffff;
+}
+
+.dual-jump-sub {
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.62);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dual-jump-divider {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.14);
+  margin-left: 50px;
+}
+
+/* 1:1 iPad Screenshot 3 Frosted Glass Ellipsis Menu */
+.dual-ipad-menu {
+  position: absolute;
+  bottom: calc(100% + 12px);
+  right: 0;
+  width: 256px;
+  padding: 6px;
+  border-radius: 22px;
+  background: rgba(34, 36, 42, 0.84);
+  backdrop-filter: blur(36px) saturate(185%);
+  -webkit-backdrop-filter: blur(36px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 22px 58px rgba(0, 0, 0, 0.54), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 70;
+  animation: fadeInSoft 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dual-menu-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 12px;
+  border-radius: 13px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 130ms ease;
+}
+
+.dual-menu-row:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.dual-menu-row svg {
+  flex-shrink: 0;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.dual-menu-truncate {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dual-menu-chevron {
+  margin-left: auto;
+  color: rgba(255, 255, 255, 0.55) !important;
+  transition: transform 160ms ease;
+}
+
+.dual-menu-chevron.open {
+  transform: rotate(90deg);
+}
+
+.dual-menu-divider {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.12);
+  margin: 4px 10px;
+}
+
+.dual-menu-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 4px 10px 8px;
+}
+
+.dual-menu-src-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dual-menu-src-chip:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.dual-menu-src-chip.active {
+  background: #ffffff;
+  border-color: transparent;
+  color: #141418;
+}
+
+.dual-menu-offset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px 6px;
+}
+
+.dual-menu-offset-label {
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.dual-output-line {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: rgba(255, 255, 255, 0.62);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+/* Bottom-Right Minimal iPad Utility Bar */
+.dual-ipad-bottom-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.dual-source-pill-tag {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.11);
+  backdrop-filter: blur(18px);
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+
+.dual-source-pill-tag:hover {
+  background: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
+
+.dual-ipad-round-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.86);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease, transform 120ms ease;
+}
+
+.dual-ipad-round-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.dual-ipad-round-btn.active {
+  background: rgba(255, 255, 255, 0.94);
+  color: #141418;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.dual-ipad-round-btn:active {
+  transform: scale(0.92);
+}
+
+/* ==========================================================================
+   IMMERSIVE ARTIST & ALBUM PAGES (1:1 iPad Screenshots 4, 5 & 6)
+   ========================================================================== */
+
+/* Dark Frosted MiniPlayer Pill over Immersive Ambient Artist / Album Routes */
+.ipad-light-shell.is-immersive-route .mini-pill-glass {
+  background: rgba(34, 38, 46, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow:
+    0 14px 40px rgba(0, 0, 0, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.ipad-light-shell.is-immersive-route .mini-pill-play-btn,
+.ipad-light-shell.is-immersive-route .mini-pill-icon-btn,
+.ipad-light-shell.is-immersive-route .mini-pill-title {
+  color: #ffffff;
+}
+
+.ipad-light-shell.is-immersive-route .mini-pill-sub-btn,
+.ipad-light-shell.is-immersive-route .mini-pill-artist {
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.ipad-light-shell.is-immersive-route .mini-pill-play-btn:hover,
+.ipad-light-shell.is-immersive-route .mini-pill-icon-btn:hover,
+.ipad-light-shell.is-immersive-route .mini-pill-sub-btn:hover,
+.ipad-light-shell.is-immersive-route .mini-pill-track:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.ipad-light-shell.is-immersive-route .mini-pill-progress-rail {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.ipad-light-shell.is-immersive-route .mini-pill-progress-fill {
+  background: #ffffff;
+}
+
+.imm-page-scroll {
+  position: relative;
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  color: #ffffff;
+  background: linear-gradient(
+    180deg,
+    rgb(var(--imm-theme-rgb, 78, 102, 118)) 0%,
+    rgba(var(--imm-theme-rgb, 78, 102, 118), 0.92) 54%,
+    rgba(var(--imm-theme-rgb, 78, 102, 118), 0.78) 84%,
+    rgba(16, 18, 24, 0.94) 100%
+  );
+  padding-bottom: 126px;
+}
+
+.imm-page-scroll::-webkit-scrollbar {
+  width: 7px;
+}
+
+.imm-page-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+}
+
+.imm-floating-nav {
+  position: sticky;
+  top: 18px;
+  z-index: 25;
+  height: 0;
+  padding: 0 24px;
+  pointer-events: none;
+}
+
+html.electron-frameless .imm-floating-nav {
+  top: 44px;
+}
+
+.imm-back-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(28, 30, 36, 0.34);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  transition: background 150ms ease, transform 120ms ease;
+}
+
+.imm-back-btn:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+.imm-back-btn:active {
+  transform: scale(0.92);
+}
+
+.imm-content-container {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 0 clamp(22px, 3.2vw, 38px);
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.imm-state-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 56px 20px;
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 14px;
+}
+
+.imm-error-msg {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.imm-glass-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.imm-glass-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.imm-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.imm-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.imm-section-head h2,
+.imm-section-head-btn h2 {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 700;
+  color: #ffffff;
+  letter-spacing: -0.02em;
+}
+
+.imm-section-head-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.65);
+  padding: 0;
+  cursor: pointer;
+  width: fit-content;
+}
+
+.imm-section-head-btn:hover {
+  color: #ffffff;
+}
+
+.imm-section-count {
+  margin-left: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+/* ---------- Artist Hero Banner (Full-Bleed Alpha Melt) ---------- */
+.artist-hero-header {
+  position: relative;
+  width: 100%;
+  height: clamp(390px, 50vh, 490px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  margin-bottom: 20px;
+}
+
+.artist-hero-media {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.artist-hero-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+  display: block;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000000 0%,
+    #000000 50%,
+    rgba(0, 0, 0, 0.74) 68%,
+    rgba(0, 0, 0, 0.24) 84%,
+    transparent 98%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000000 0%,
+    #000000 50%,
+    rgba(0, 0, 0, 0.74) 68%,
+    rgba(0, 0, 0, 0.24) 84%,
+    transparent 98%
+  );
+}
+
+.artist-hero-fallback {
+  width: 100%;
+  height: 100%;
+  background: radial-gradient(circle at 50% 30%, rgba(255, 255, 255, 0.14), transparent 70%);
+}
+
+.artist-hero-overlay {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+  padding: 0 24px 10px;
+}
+
+.artist-hero-name {
+  margin: 0;
+  font-size: clamp(34px, 4vw, 44px);
+  font-weight: 800;
+  color: #ffffff;
+  letter-spacing: -0.025em;
+  text-align: center;
+  text-shadow: 0 4px 18px rgba(0, 0, 0, 0.34);
+}
+
+.artist-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+
+.artist-circle-btn {
+  width: 46px;
+  height: 46px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 150ms ease, transform 120ms ease;
+}
+
+.artist-circle-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.artist-circle-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.artist-circle-btn.starred {
+  color: #ffd60a;
+}
+
+.artist-play-hero-btn {
+  width: 66px;
+  height: 66px;
+  border-radius: 999px;
+  border: none;
+  background: #ffffff;
+  color: rgb(var(--imm-theme-rgb, 40, 56, 70));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.3);
+  transition: transform 140ms ease, filter 150ms ease;
+}
+
+.artist-play-hero-btn:hover:not(:disabled) {
+  transform: scale(1.04);
+}
+
+.artist-play-hero-btn:active {
+  transform: scale(0.95);
+}
+
+.artist-play-hero-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Latest Release Glass Spotlight Card */
+.artist-latest-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+  border-radius: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+  text-align: left;
+  cursor: pointer;
+  transition: background 160ms ease, border-color 160ms ease;
+}
+
+.artist-latest-card:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.26);
+}
+
+.artist-latest-cover {
+  width: 86px;
+  height: 86px;
+  border-radius: 12px;
+  object-fit: cover;
+  flex-shrink: 0;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+}
+
+.artist-latest-cover.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.artist-latest-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.artist-latest-date {
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.artist-latest-title {
+  margin-top: 4px;
+  font-size: 17px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.artist-latest-sub {
+  margin-top: 3px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.artist-latest-chevron {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.84);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* Artist Top Songs */
+.artist-songs-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.artist-song-row {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  cursor: pointer;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  transition: background 140ms ease;
+}
+
+.artist-song-row:last-child {
+  border-bottom: none;
+}
+
+.artist-song-row:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.artist-song-row.active .artist-song-title {
+  color: #ff6b81;
+  font-weight: 700;
+}
+
+.artist-song-cover-wrap {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.artist-song-cover {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.artist-song-cover.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.artist-song-play-mask {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.42);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.artist-song-row:hover .artist-song-play-mask {
+  opacity: 1;
+}
+
+.artist-song-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.artist-song-title {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: #ffffff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.artist-song-sub {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.64);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.artist-song-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.imm-row-icon-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.72);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.imm-row-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.15);
+  color: #ffffff;
+}
+
+.imm-row-icon-btn.favorited {
+  color: #ff6b81;
+}
+
+.artist-song-dur {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.54);
+  font-variant-numeric: tabular-nums;
+  width: 40px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+/* Artist Essential Albums */
+.artist-essential-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.artist-essential-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 11px 8px;
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  background: transparent;
+  color: #ffffff;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 12px;
+  transition: background 140ms ease;
+}
+
+.artist-essential-row:last-child {
+  border-bottom: none;
+}
+
+.artist-essential-row:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.artist-essential-cover {
+  width: 82px;
+  height: 82px;
+  border-radius: 12px;
+  object-fit: cover;
+  flex-shrink: 0;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+}
+
+.artist-essential-cover.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.artist-essential-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.artist-essential-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.artist-essential-sub {
+  margin-top: 4px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.64);
+}
+
+.artist-essential-arrow {
+  color: rgba(255, 255, 255, 0.45);
+  flex-shrink: 0;
+}
+
+/* Artist Album Shelves & Expanded Grid */
+.artist-album-row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 178px;
+  gap: 16px;
+  overflow-x: auto;
+  padding-bottom: 8px;
+}
+
+.artist-album-row::-webkit-scrollbar {
+  height: 5px;
+}
+
+.artist-album-row::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+}
+
+.artist-album-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+  gap: 18px;
+}
+
+.artist-album-card {
+  display: flex;
+  flex-direction: column;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.artist-album-cover-wrap {
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
+  margin-bottom: 8px;
+}
+
+.artist-album-cover {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.artist-album-cover.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.45);
+}
+
+.artist-album-card:hover .artist-album-cover {
+  transform: scale(1.04);
+}
+
+.artist-album-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #ffffff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.artist-album-year {
+  margin-top: 2px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.64);
+}
+
+/* ---------- Immersive Album Detail Page (1:1 Screenshot 6) ---------- */
+.album-imm-container {
+  padding-top: 72px;
+}
+
+html.electron-frameless .album-imm-container {
+  padding-top: 96px;
+}
+
+.album-hero-header {
+  display: flex;
+  align-items: flex-end;
+  gap: 30px;
+  flex-wrap: wrap;
+}
+
+.album-hero-cover-wrap {
+  width: 238px;
+  height: 238px;
+  border-radius: 16px;
+  overflow: hidden;
+  flex-shrink: 0;
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.44);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.album-hero-cover {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.album-hero-cover.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.album-hero-info {
+  flex: 1;
+  min-width: 260px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding-bottom: 4px;
+}
+
+.album-hero-title {
+  margin: 0;
+  font-size: clamp(26px, 3vw, 34px);
+  font-weight: 800;
+  color: #ffffff;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+
+.album-hero-artist-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 19px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.88);
+  cursor: pointer;
+}
+
+.album-hero-artist-btn:hover {
+  color: #ffffff;
+  text-decoration: underline;
+}
+
+.album-meta-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.64);
+}
+
+.album-lossless-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.album-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 10px;
+}
+
+.album-circle-btn {
+  width: 46px;
+  height: 46px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 150ms ease, transform 120ms ease;
+}
+
+.album-circle-btn:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.album-circle-btn:active {
+  transform: scale(0.93);
+}
+
+.album-play-pill-btn {
+  width: 176px;
+  height: 46px;
+  border-radius: 999px;
+  border: none;
+  background: #ffffff;
+  color: #141418;
+  font-size: 15.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.24);
+  transition: transform 130ms ease, filter 150ms ease;
+}
+
+.album-play-pill-btn:hover {
+  filter: brightness(0.96);
+}
+
+.album-play-pill-btn:active {
+  transform: scale(0.96);
+}
+
+/* Album Editorial Notes 2-Line Preview */
+.album-notes-preview {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+.album-notes-text {
+  flex: 1;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: rgba(255, 255, 255, 0.78);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.album-notes-more {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+/* Album Numbered Hairline Tracklist */
+.album-tracklist {
+  display: flex;
+  flex-direction: column;
+}
+
+.album-disc-header {
+  font-size: 13px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.65);
+  padding: 14px 0 8px 46px;
+}
+
+.album-track-divider.first {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.14);
+  margin-left: 46px;
+}
+
+.album-track-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 6px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+
+.album-track-row::after {
+  content: '';
+  position: absolute;
+  left: 46px;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.album-track-row:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.album-track-num-col {
+  width: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.album-active-dot {
+  font-size: 14px;
+  line-height: 1;
+  color: #ffffff;
+  opacity: 0;
+}
+
+.album-active-dot.visible {
+  opacity: 1;
+}
+
+.album-track-num {
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.56);
+  font-variant-numeric: tabular-nums;
+  min-width: 18px;
+  text-align: right;
+}
+
+.album-track-row.active .album-track-num {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.album-track-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.album-track-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 500;
+  color: #ffffff;
+}
+
+.album-track-row.active .album-track-title {
+  font-weight: 700;
+}
+
+.album-playing-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.album-track-artist {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.album-track-dur {
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.54);
+  font-variant-numeric: tabular-nums;
+}
+
+.album-track-menu-anchor {
+  position: relative;
+}
+
+.album-row-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  width: 186px;
+  padding: 5px;
+  border-radius: 16px;
+  background: rgba(30, 32, 38, 0.92);
+  backdrop-filter: blur(28px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  z-index: 40;
+}
+
+.album-footer-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.56);
+  padding-top: 6px;
+}
+
+.album-copyright {
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.44);
+}
+
+/* Bio & Editorial Notes Glass Modal */
+.imm-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(0, 0, 0, 0.52);
+  backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  animation: fadeInSoft 160ms ease;
+}
+
+.imm-modal-card {
+  width: min(560px, 100%);
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 22px;
+  background: rgba(28, 30, 36, 0.92);
+  backdrop-filter: blur(36px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.58);
+  overflow: hidden;
+  color: #ffffff;
+}
+
+.imm-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.imm-modal-head h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.imm-modal-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.imm-modal-close:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.imm-bio-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  padding: 14px 20px 0;
+}
+
+.imm-bio-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.imm-bio-fact span {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.54);
+}
+
+.imm-bio-fact strong {
+  font-size: 13.5px;
+  color: #ffffff;
+}
+
+.imm-modal-body {
+  padding: 16px 20px 22px;
+  overflow-y: auto;
+  font-size: 14px;
+  line-height: 1.72;
+  color: rgba(255, 255, 255, 0.84);
+  white-space: pre-wrap;
+}
+
+.pl-inline-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  display: inline;
+  text-align: left;
+  transition: color 130ms ease;
+}
+
+.pl-inline-link:hover {
+  color: #fa233b;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

@@ -5,6 +5,8 @@ import type { StageMode } from './components/GlassControls';
 import type { MiniPlayerPillHandle } from './components/MiniPlayerPill';
 import { PhoneStage, type PhoneStageHandle } from './components/PhoneStage';
 import { PlayerShell } from './components/PlayerShell';
+import type { AlbumRouteTarget } from './components/AlbumDetailView';
+import type { ArtistRouteTarget } from './components/ArtistDetailView';
 import { QueueDrawer } from './components/QueueDrawer';
 import type { ShellTab } from './components/CatalogBrowser';
 import { DEFAULT_ENGINE_CONFIG, type EngineConfig } from './core/config';
@@ -236,6 +238,15 @@ export const App: React.FC = () => {
   const [detail, setDetail] = useState<CatalogDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState('');
+  const [artistTarget, setArtistTarget] = useState<ArtistRouteTarget | null>(null);
+  const [albumTarget, setAlbumTarget] = useState<AlbumRouteTarget | null>(null);
+  const [profileNavStack, setProfileNavStack] = useState<
+    Array<{
+      tab: ShellTab;
+      artistTarget: ArtistRouteTarget | null;
+      albumTarget: AlbumRouteTarget | null;
+    }>
+  >([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFilter, setSearchFilter] = useState<SearchSourceFilter>('all');
   const [searchResult, setSearchResult] = useState<CatalogSearchResult | null>(null);
@@ -1053,8 +1064,91 @@ export const App: React.FC = () => {
 
   /* ==================== Catalog Navigation Handlers ==================== */
 
+  const pushProfileBackSnapshot = useCallback(() => {
+    setProfileNavStack((prev) => [
+      ...prev.slice(-14),
+      { tab: shellTab, artistTarget, albumTarget },
+    ]);
+  }, [albumTarget, artistTarget, shellTab]);
+
+  const handleOpenArtist = useCallback(
+    (target: ArtistRouteTarget) => {
+      const cleanName = String(target.name || '').trim();
+      const cleanId = String(target.id || '').trim();
+      if (!cleanName && !cleanId) {
+        showHintBriefly('当前曲目缺少艺人信息');
+        return;
+      }
+      pushProfileBackSnapshot();
+      setArtistTarget({
+        backend: target.backend || browsePlatform,
+        id: cleanId,
+        name: cleanName || '艺人',
+        artworkUrl: target.artworkUrl,
+      });
+      setShellTab('artist');
+    },
+    [browsePlatform, pushProfileBackSnapshot, showHintBriefly]
+  );
+
+  const handleOpenAlbum = useCallback(
+    (target: AlbumRouteTarget) => {
+      const cleanTitle = String(target.title || '').trim();
+      const cleanId = String(target.id || '').trim();
+      if (!cleanTitle && !cleanId) {
+        showHintBriefly('当前曲目缺少专辑信息');
+        return;
+      }
+      pushProfileBackSnapshot();
+      setAlbumTarget({
+        backend: target.backend || browsePlatform,
+        id: cleanId,
+        title: cleanTitle || '专辑',
+        artist: String(target.artist || '').trim(),
+        artworkUrl: target.artworkUrl,
+      });
+      setShellTab('album');
+    },
+    [browsePlatform, pushProfileBackSnapshot, showHintBriefly]
+  );
+
+  const handleBackFromProfile = useCallback(() => {
+    setProfileNavStack((prev) => {
+      if (prev.length === 0) {
+        setShellTab(prevTabBeforeDetail || 'home');
+        return prev;
+      }
+      const nextStack = prev.slice(0, -1);
+      const last = prev[prev.length - 1];
+      setArtistTarget(last.artistTarget);
+      setAlbumTarget(last.albumTarget);
+      setShellTab(last.tab);
+      return nextStack;
+    });
+  }, [prevTabBeforeDetail]);
+
   const handleOpenCard = useCallback(
     async (card: CatalogCard) => {
+      const kindLower = String(card.kind || '').toLowerCase();
+      if (kindLower.includes('artist')) {
+        handleOpenArtist({
+          backend: card.backend,
+          id: card.id,
+          name: card.title,
+          artworkUrl: card.artworkUrl,
+        });
+        return;
+      }
+      if (kindLower.includes('album')) {
+        handleOpenAlbum({
+          backend: card.backend,
+          id: card.id,
+          title: card.title,
+          artist: card.subtitle || '',
+          artworkUrl: card.artworkUrl,
+        });
+        return;
+      }
       if (card.backend === 'itunes') {
         await handleOpenInAppleMusic({
           appleMusicUrl: card.appleMusicUrl,
@@ -1078,7 +1172,7 @@ export const App: React.FC = () => {
         setLoadingDetail(false);
       }
     },
-    [handleOpenInAppleMusic, prevTabBeforeDetail, shellTab]
+    [handleOpenAlbum, handleOpenArtist, handleOpenInAppleMusic, prevTabBeforeDetail, shellTab]
   );
 
   const handleSearchSubmit = useCallback(
@@ -1436,6 +1530,11 @@ export const App: React.FC = () => {
     [currentLibraryTrack, isTrackFavorited]
   );
 
+  const currentTrackInLocalLibrary = useMemo(
+    () => isTrackInLocalLibrary(currentLibraryTrack),
+    [currentLibraryTrack, isTrackInLocalLibrary]
+  );
+
   /** 仅增删本机资料库（`+` / `✓`），绝不改写星标或远端平台红心 */
   const handleToggleLocalLibraryItem = useCallback(
     async (item: LibraryTrackItem) => {
@@ -1521,6 +1620,39 @@ export const App: React.FC = () => {
     }
     void handleToggleFavoriteItem(currentLibraryTrack);
   }, [currentLibraryTrack, handleToggleFavoriteItem, liveStatus.enabled, liveStatus.hasSession, showHintBriefly]);
+
+  const handleToggleCurrentLocalLibrary = useCallback(() => {
+    if (liveStatus.enabled && !liveStatus.hasSession) {
+      showHintBriefly('请先在 Apple Music 中播放歌曲');
+      return;
+    }
+    void handleToggleLocalLibraryItem(currentLibraryTrack);
+  }, [
+    currentLibraryTrack,
+    handleToggleLocalLibraryItem,
+    liveStatus.enabled,
+    liveStatus.hasSession,
+    showHintBriefly,
+  ]);
+
+  const handleAddAlbumToQueue = useCallback(
+    (albumTracks: CatalogTrack[], albumTitle: string) => {
+      if (!albumTracks || albumTracks.length === 0) return;
+      setCatalogQueue((prev) => {
+        const existingIds = new Set(prev.map((t) => t.id));
+        const additions = albumTracks.filter((t) => !existingIds.has(t.id));
+        if (additions.length === 0) return prev;
+        if (!activeCatalogSource) return [...prev, ...additions];
+        const curIdx = prev.findIndex((t) => t.id === activeCatalogSource.id);
+        if (curIdx < 0) return [...prev, ...additions];
+        const copy = [...prev];
+        copy.splice(curIdx + 1, 0, ...additions);
+        return copy;
+      });
+      showHintBriefly(`已将专辑《${albumTitle}》共 ${albumTracks.length} 首加入待播清单`);
+    },
+    [activeCatalogSource, showHintBriefly]
+  );
 
   const handleToggleShuffle = useCallback(() => {
     const next = !shuffleEnabled;
@@ -2141,9 +2273,82 @@ export const App: React.FC = () => {
     if (!desktop?.isElectron) return;
     const isDarkSurface =
       surfaceMode === 'lab' ||
-      ((surfaceMode === 'dual' || surfaceMode === 'phone') && sheetPhase !== 'closed');
+      ((surfaceMode === 'dual' || surfaceMode === 'phone') && sheetPhase !== 'closed') ||
+      (surfaceMode === 'player' && (shellTab === 'artist' || shellTab === 'album'));
     void desktop.setTitlebarTheme?.(isDarkSurface ? 'dark' : 'light');
-  }, [sheetPhase, surfaceMode]);
+  }, [sheetPhase, shellTab, surfaceMode]);
+
+  const handleGoToCurrentArtist = useCallback(() => {
+    const rawArtist = String(displayedTrack.artist || '').trim();
+    const artistId = !liveStatus.enabled && activeCatalogSource?.artistId ? activeCatalogSource.artistId : '';
+    const primaryArtist = artistId
+      ? rawArtist
+      : rawArtist.split(/\s*[\/、]\s*/)[0]?.trim() || rawArtist;
+    if (!primaryArtist && !artistId) {
+      showHintBriefly('当前曲目缺少艺人信息');
+      return;
+    }
+    const backend =
+      !liveStatus.enabled && activeCatalogSource?.backend
+        ? activeCatalogSource.backend
+        : liveStatus.enabled
+          ? 'smtc'
+          : 'local';
+    handleOpenArtist({
+      backend,
+      id: artistId,
+      name: primaryArtist,
+    });
+    dismissNowPlayingSheet();
+  }, [
+    activeCatalogSource,
+    dismissNowPlayingSheet,
+    displayedTrack.artist,
+    handleOpenArtist,
+    liveStatus.enabled,
+    showHintBriefly,
+  ]);
+
+  const handleGoToCurrentAlbum = useCallback(() => {
+    const rawAlbum = String(displayedTrack.album || '').trim();
+    const albumId = !liveStatus.enabled && activeCatalogSource?.albumId ? activeCatalogSource.albumId : '';
+    const isGenericPlatformLabel = /^(网易云音乐|QQ\s*音乐|酷狗概念版|Apple\s*Music|Windows\s*SMTC)$/i.test(rawAlbum);
+    const effectiveAlbum = isGenericPlatformLabel && !albumId ? displayedTrack.title : rawAlbum;
+    if (!effectiveAlbum && !albumId) {
+      showHintBriefly('当前曲目缺少专辑信息');
+      return;
+    }
+    const backend =
+      !liveStatus.enabled && activeCatalogSource?.backend
+        ? activeCatalogSource.backend
+        : liveStatus.enabled
+          ? 'smtc'
+          : 'local';
+    handleOpenAlbum({
+      backend,
+      id: albumId,
+      title: effectiveAlbum,
+      artist: String(displayedTrack.artist || '').trim(),
+      artworkUrl:
+        (!liveStatus.enabled && activeCatalogSource?.artworkUrl) || displayedTrack.coverDataUrl || '',
+    });
+    dismissNowPlayingSheet();
+  }, [
+    activeCatalogSource,
+    dismissNowPlayingSheet,
+    displayedTrack.album,
+    displayedTrack.artist,
+    displayedTrack.coverDataUrl,
+    displayedTrack.title,
+    handleOpenAlbum,
+    liveStatus.enabled,
+    showHintBriefly,
+  ]);
+
+  const handleOpenTuningFromStage = useCallback(() => {
+    setShellTab('tuning');
+    dismissNowPlayingSheet();
+  }, [dismissNowPlayingSheet]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -2162,12 +2367,22 @@ export const App: React.FC = () => {
           setLabDrawerOpen(false);
         } else if (surfaceMode === 'dual' || surfaceMode === 'phone') {
           dismissNowPlayingSheet();
+        } else if (surfaceMode === 'player' && (shellTab === 'artist' || shellTab === 'album')) {
+          handleBackFromProfile();
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [dismissNowPlayingSheet, labDrawerOpen, openNowPlayingSheet, queueOpen, surfaceMode]);
+  }, [
+    dismissNowPlayingSheet,
+    handleBackFromProfile,
+    labDrawerOpen,
+    openNowPlayingSheet,
+    queueOpen,
+    shellTab,
+    surfaceMode,
+  ]);
 
   const diagnosticNode = useMemo(() => <DiagnosticSlotView bus={telemetryBus} />, [telemetryBus]);
 
@@ -2214,6 +2429,8 @@ export const App: React.FC = () => {
             detail={detail}
             loadingDetail={loadingDetail}
             detailError={detailError}
+            artistTarget={artistTarget}
+            albumTarget={albumTarget}
             searchQuery={searchQuery}
             searchFilter={searchFilter}
             searchResult={searchResult}
@@ -2242,7 +2459,12 @@ export const App: React.FC = () => {
             onManualGlowMark={handleManualGlowMark}
             isTrackFavorited={isTrackFavorited}
             isTrackInLocalLibrary={isTrackInLocalLibrary}
-            onChangeTab={setShellTab}
+            onChangeTab={(nextTab) => {
+              if (nextTab !== 'artist' && nextTab !== 'album') {
+                setProfileNavStack([]);
+              }
+              setShellTab(nextTab);
+            }}
             onSearchSubmit={(q) => void handleSearchSubmit(q)}
             onChangeSearchFilter={handleChangeSearchFilter}
             onOpenInAppleMusic={(t) => void handleOpenInAppleMusic(t)}
@@ -2251,6 +2473,10 @@ export const App: React.FC = () => {
             onRefreshHome={() => void loadHomeCatalog(effectiveHomeBackend)}
             onOpenCard={(c) => void handleOpenCard(c)}
             onBackFromDetail={() => setShellTab(prevTabBeforeDetail)}
+            onOpenArtist={handleOpenArtist}
+            onOpenAlbum={handleOpenAlbum}
+            onBackFromProfile={handleBackFromProfile}
+            onAddAlbumToQueue={handleAddAlbumToQueue}
             onPlayCatalogTrack={(tr, q, opts) => void handlePlayCatalogTrack(tr, q, opts)}
             onPlayNext={handlePlayNext}
             onToggleFavoriteItem={(it) => void handleToggleFavoriteItem(it)}
@@ -2411,6 +2637,7 @@ export const App: React.FC = () => {
             muted={muted}
             externalMixerActive={!liveStatus.enabled && browserMixerActive}
             isFavorited={currentTrackFavorited}
+            isInLocalLibrary={currentTrackInLocalLibrary}
             shuffleEnabled={shuffleEnabled}
             repeatMode={repeatMode}
             queueCount={catalogQueue.length}
@@ -2422,6 +2649,10 @@ export const App: React.FC = () => {
             onChangeVolume={handleChangeVolume}
             onToggleMute={handleToggleMute}
             onToggleFavorite={handleToggleCurrentFavorite}
+            onToggleLocalLibrary={handleToggleCurrentLocalLibrary}
+            onGoToArtist={handleGoToCurrentArtist}
+            onGoToAlbum={handleGoToCurrentAlbum}
+            onOpenTuning={handleOpenTuningFromStage}
             onToggleShuffle={handleToggleShuffle}
             onCycleRepeat={handleCycleRepeat}
             onToggleQueue={() => setQueueOpen((v) => !v)}

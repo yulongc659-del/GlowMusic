@@ -1,4 +1,10 @@
 import QRCode from 'qrcode';
+import {
+  classifyArtistReleases,
+  cleanEditorialText,
+  formatChineseDateFromMillis,
+  normalizeMatchToken,
+} from './catalogProfileHelpers.mjs';
 
 const NE_REFERER = 'https://music.163.com/';
 const NE_BASE_COOKIE = 'os=pc; appver=3.0.18.203152; channel=netease';
@@ -136,9 +142,15 @@ function parseNeSong(v, fallbackArt = '') {
     .map((a) => String(a?.name || '').trim())
     .filter(Boolean)
     .join(' / ');
+  const firstArtistId = artistsArr[0]?.id ? String(artistsArr[0].id) : undefined;
 
   const al = v?.al || v?.album || {};
   const album = String(al?.name || '').trim();
+  const albumId = al?.id ? String(al.id) : undefined;
+  const discRaw = Number(v?.cd || 0);
+  const discNumber = Number.isFinite(discRaw) && discRaw > 0 ? Math.trunc(discRaw) : undefined;
+  const noRaw = Number(v?.no || 0);
+  const trackNumber = Number.isFinite(noRaw) && noRaw > 0 ? Math.trunc(noRaw) : undefined;
   const artworkUrl =
     upgradeCover(al?.picUrl, 480) ||
     upgradeCover(al?.blurPicUrl, 480) ||
@@ -159,7 +171,11 @@ function parseNeSong(v, fallbackArt = '') {
     backend: 'netease',
     title: name,
     artist: artist || '未知艺人',
+    artistId: firstArtistId,
     album,
+    albumId,
+    discNumber,
+    trackNumber,
     durationSec: Math.round(durationSec),
     artworkUrl,
     traits,
@@ -1018,4 +1034,163 @@ export async function setNeteaseTrackLiked(rawSongId, like, uid, cookie = '', li
   }
 
   return { ok: true, method: playlistOpSucceeded ? 'playlist_tracks' : 'radio_like', verified: false };
+}
+
+/* ==================== Immersive Artist & Album Profiles (1:1 iOS v4.0.1) ==================== */
+
+export async function fetchNeteaseArtistProfile(id, nameHint = '', cookie = '') {
+  let resolvedId = String(id || '').trim().replace(/^ne-artist:|^ne:/i, '');
+  const cleanHint = String(nameHint || '').trim();
+  if (!/^\d+$/.test(resolvedId) && cleanHint) {
+    const sr = await searchNeteaseCatalog(cleanHint, cookie);
+    const normQ = normalizeMatchToken(cleanHint);
+    const hit =
+      (sr.artists || []).find((a) => normalizeMatchToken(a.title) === normQ) ||
+      (sr.artists || [])[0];
+    if (hit?.id && /^\d+$/.test(String(hit.id))) {
+      resolvedId = String(hit.id);
+    }
+  }
+  if (!/^\d+$/.test(resolvedId)) {
+    throw new Error('未找到该网易云艺人信息');
+  }
+
+  const encId = encodeURIComponent(resolvedId);
+  const [baseRes, albumsRes, descRes] = await Promise.allSettled([
+    neFetchJson(`https://music.163.com/api/v1/artist/${encId}`, { cookie, timeoutMs: 10000 }),
+    neFetchJson(`https://music.163.com/api/artist/albums/${encId}?limit=50&offset=0`, { cookie, timeoutMs: 10000 }),
+    neFetchJson(`https://music.163.com/api/artist/desc?id=${encId}`, { cookie, timeoutMs: 8000 }),
+  ]);
+
+  const baseJson = baseRes.status === 'fulfilled' ? baseRes.value : null;
+  const albumsJson = albumsRes.status === 'fulfilled' ? albumsRes.value : null;
+  const descJson = descRes.status === 'fulfilled' ? descRes.value : null;
+  if (!baseJson && !albumsJson && !descJson) {
+    throw new Error('加载网易云艺人资料失败，请稍后重试');
+  }
+
+  const artistObj = baseJson?.artist || {};
+  const name = String(artistObj.name || '').trim() || cleanHint || '网易云艺人';
+  const heroArt = upgradeCover(artistObj.picUrl || artistObj.img1v1Url || '', 900);
+  const topSongs = (baseJson?.hotSongs || []).map((s) => parseNeSong(s)).filter(Boolean);
+
+  const bioParts = [];
+  const brief = cleanEditorialText(descJson?.briefDesc || artistObj.briefDesc || '');
+  if (brief) bioParts.push(brief);
+  if (Array.isArray(descJson?.introduction)) {
+    for (const item of descJson.introduction.slice(0, 4)) {
+      const ti = cleanEditorialText(item?.ti || '');
+      const txt = cleanEditorialText(item?.txt || '');
+      if (txt) bioParts.push(ti ? `${ti}\n${txt}` : txt);
+    }
+  }
+  const biography = bioParts.join('\n\n') || null;
+
+  const allAlbumCards = (albumsJson?.hotAlbums || [])
+    .map((item) => {
+      const aid = item?.id ? String(item.id) : '';
+      const title = String(item?.name || '').trim();
+      if (!aid || !title) return null;
+      const formatted = formatChineseDateFromMillis(item?.publishTime);
+      const subType = String(item?.type || item?.subType || '').trim();
+      return {
+        id: aid,
+        kind: 'ne-album',
+        backend: 'netease',
+        title,
+        subtitle: name,
+        description: subType || undefined,
+        badge: subType || '专辑',
+        artworkUrl: upgradeCover(item?.picUrl || item?.blurPicUrl || '', 600),
+        trackCount: Number(item?.size || 0) || undefined,
+        releaseDate: formatted.date || undefined,
+        releaseYear: formatted.year || undefined,
+        artistId: resolvedId,
+      };
+    })
+    .filter(Boolean);
+
+  const classified = classifyArtistReleases(allAlbumCards);
+  const finalHero =
+    heroArt || classified.latestRelease?.artworkUrl || topSongs[0]?.artworkUrl || '';
+
+  return {
+    id: resolvedId,
+    backend: 'netease',
+    name,
+    artworkUrl: finalHero,
+    originPlace: null,
+    birthDate: null,
+    genre: null,
+    biography,
+    latestRelease: classified.latestRelease,
+    topSongs,
+    essentialAlbums: classified.essentialAlbums,
+    albums: classified.albums,
+    singlesAndEPs: classified.singlesAndEPs,
+  };
+}
+
+export async function fetchNeteaseAlbumProfile(id, titleHint = '', artistHint = '', cookie = '') {
+  let resolvedId = String(id || '').trim().replace(/^ne-album:|^ne:/i, '');
+  const cleanTitle = String(titleHint || '').trim();
+  const cleanArtist = String(artistHint || '').trim();
+  if (!/^\d+$/.test(resolvedId)) {
+    const q = `${cleanTitle} ${cleanArtist}`.trim();
+    if (q) {
+      const sr = await searchNeteaseCatalog(q, cookie);
+      const normTitle = normalizeMatchToken(cleanTitle);
+      const normArtist = normalizeMatchToken(cleanArtist);
+      const hit =
+        (sr.albums || []).find((c) => {
+          const ct = normalizeMatchToken(c.title);
+          const ca = normalizeMatchToken(c.subtitle);
+          const titleOk = normTitle && (ct === normTitle || ct.includes(normTitle) || normTitle.includes(ct));
+          const artistOk = !normArtist || ca === normArtist || ca.includes(normArtist) || normArtist.includes(ca);
+          return titleOk && artistOk;
+        }) ||
+        (sr.albums || []).find((c) => normTitle && normalizeMatchToken(c.title).includes(normTitle)) ||
+        (sr.albums || [])[0];
+      if (hit?.id && /^\d+$/.test(String(hit.id))) {
+        resolvedId = String(hit.id);
+      }
+    }
+  }
+  if (!/^\d+$/.test(resolvedId)) {
+    throw new Error('未找到该网易云专辑信息');
+  }
+
+  const json = await neFetchJson(`https://music.163.com/api/v1/album/${encodeURIComponent(resolvedId)}`, {
+    cookie,
+    timeoutMs: 10000,
+  });
+  const alb = json?.album || {};
+  const art = upgradeCover(alb.picUrl || alb.blurPicUrl || '', 800);
+  const tracks = (json?.songs || []).map((s) => parseNeSong(s, art)).filter(Boolean);
+  const artistName = String(alb?.artist?.name || '').trim() || cleanArtist || '网易云艺人';
+  const artistId = alb?.artist?.id ? String(alb.artist.id) : undefined;
+  const formatted = formatChineseDateFromMillis(alb.publishTime);
+  const company = String(alb.company || '').trim();
+  const desc = cleanEditorialText(alb.description || '');
+  const isHiRes = tracks.some((t) => (t.traits || []).includes('hi-res'));
+  const isLossless = isHiRes || tracks.some((t) => (t.traits || []).includes('lossless'));
+
+  return {
+    id: resolvedId,
+    backend: 'netease',
+    title: String(alb.name || '').trim() || cleanTitle || '网易云专辑',
+    artist: artistName,
+    artistId,
+    artworkUrl: art || tracks[0]?.artworkUrl || '',
+    genre: null,
+    releaseYear: formatted.year,
+    releaseDate: formatted.date,
+    recordLabel: company || null,
+    copyright: company ? `℗ ${formatted.year || ''} ${company}`.trim() : null,
+    editorialNotes: desc || null,
+    isLossless,
+    isHiRes,
+    trackCount: Math.max(Number(alb.size || 0), tracks.length),
+    tracks,
+  };
 }
