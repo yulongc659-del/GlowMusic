@@ -220,7 +220,15 @@ export const App: React.FC = () => {
   const smtcVolSendTimerRef = useRef<number | null>(null);
   const smtcVolPendingRef = useRef<number | null>(null);
   const smtcVolLockUntilRef = useRef<number>(0);
+  const latestAudioVolRef = useRef<{ volume: number; muted: boolean }>({
+    volume: DEFAULT_APP_SETTINGS.playbackVolume,
+    muted: false,
+  });
   const liveEnabledRef = useRef<boolean>(false);
+  const homeRequestSeqRef = useRef<number>(0);
+  const detailRequestSeqRef = useRef<number>(0);
+  const accountEpochRef = useRef<number>(0);
+  const isElectronApp = Boolean(window.glowDesktop?.isElectron);
 
   // Desktop Player Shell & Platform Accounts State
   const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
@@ -320,8 +328,10 @@ export const App: React.FC = () => {
 
   /* ==================== Account & Catalog Loaders ==================== */
 
-  const loadLibrary = useCallback(async () => {
+  const loadLibrary = useCallback(async (expectedEpoch?: number) => {
+    const epoch = expectedEpoch ?? accountEpochRef.current;
     const [lib, plat] = await Promise.all([fetchLibraryState(), fetchPlatformLibraries()]);
+    if (epoch !== accountEpochRef.current) return;
     if (lib.ok) {
       setFavorites(lib.favorites || []);
       setStarredKeys(lib.starredKeys || []);
@@ -335,9 +345,11 @@ export const App: React.FC = () => {
 
   const handleRefreshPlatformLibraries = useCallback(
     async (platform?: SyncPlatform, force = true) => {
+      const epoch = accountEpochRef.current;
       setRefreshingPlatforms(true);
       try {
         const res = await refreshPlatformLibraries({ platform, force });
+        if (epoch !== accountEpochRef.current) return;
         if (res.ok && res.platforms) {
           setPlatformLibraries(res.platforms);
         }
@@ -350,18 +362,33 @@ export const App: React.FC = () => {
                 : platform === 'kugou'
                   ? '酷狗概念版'
                   : '三端平台';
-          showHintBriefly(`已完成${label}喜欢歌单同步`);
+          const failedPlatforms = (['netease', 'qq', 'kugou'] as const).filter((p) => {
+            if (platform && platform !== p) return false;
+            const entry = res.platforms?.[p];
+            return Boolean(entry?.loggedIn && entry.error);
+          });
+          if (!res.ok) {
+            showHintBriefly(`${label}喜欢歌单同步失败`);
+          } else if (failedPlatforms.length > 0) {
+            showHintBriefly(`${label}部分同步失败：${res.platforms?.[failedPlatforms[0]]?.error || '请稍后重试'}`);
+          } else {
+            showHintBriefly(`已完成${label}喜欢歌单同步`);
+          }
         }
       } finally {
-        setRefreshingPlatforms(false);
+        if (epoch === accountEpochRef.current) {
+          setRefreshingPlatforms(false);
+        }
       }
     },
     [showHintBriefly]
   );
 
   const loadAccountAndSettings = useCallback(async (force = false) => {
+    const epoch = force ? ++accountEpochRef.current : accountEpochRef.current;
     try {
       const { settings, accounts: accs } = await fetchAccountStatus(force);
+      if (epoch !== accountEpochRef.current) return;
       setAppSettings(settings);
       setAccounts({
         ...EMPTY_ACCOUNTS,
@@ -370,9 +397,11 @@ export const App: React.FC = () => {
       });
       if (typeof settings.playbackVolume === 'number') {
         setVolume(settings.playbackVolume);
+        latestAudioVolRef.current.volume = settings.playbackVolume;
       }
       if (typeof settings.playbackMuted === 'boolean') {
         setMuted(settings.playbackMuted);
+        latestAudioVolRef.current.muted = settings.playbackMuted;
       }
       setLiveStatus((prev) => ({
         ...prev,
@@ -393,13 +422,15 @@ export const App: React.FC = () => {
 
       if (accs.netease.loggedIn || accs.qq.loggedIn) {
         const pls = await fetchUserPlaylists('all');
+        if (epoch !== accountEpochRef.current) return;
         setUserPlaylists(pls);
       } else {
         setUserPlaylists({ netease: [], qq: [] });
       }
-      void loadLibrary();
+      void loadLibrary(epoch);
       if (accs.netease.loggedIn || accs.qq.loggedIn || accs.kugou?.loggedIn) {
         void refreshPlatformLibraries({ force }).then((res) => {
+          if (epoch !== accountEpochRef.current) return;
           if (res.ok && res.platforms) {
             setPlatformLibraries(res.platforms);
           }
@@ -419,15 +450,20 @@ export const App: React.FC = () => {
   const effectiveHomeBackend: 'netease' | 'qq' = browsePlatform;
 
   const loadHomeCatalog = useCallback(async (backend: 'netease' | 'qq') => {
+    const reqSeq = ++homeRequestSeqRef.current;
     setLoadingHome(true);
     setHomeError('');
     try {
       const data = await fetchCatalogHome(backend);
+      if (reqSeq !== homeRequestSeqRef.current) return;
       setHomeShelves(data.shelves || []);
     } catch (err) {
+      if (reqSeq !== homeRequestSeqRef.current) return;
       setHomeError((err as Error).message || '加载精选内容失败');
     } finally {
-      setLoadingHome(false);
+      if (reqSeq === homeRequestSeqRef.current) {
+        setLoadingHome(false);
+      }
     }
   }, []);
 
@@ -899,7 +935,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     const unsubscribe = subscribeSmtc(
       (snap) => {
-        const hasBrowserMixer = Boolean(snap.browserAudioFound);
+        // Electron desktop manages its own Web Audio GainNode directly; never bind to external Chrome/Edge system mixer
+        const hasBrowserMixer = !isElectronApp && Boolean(snap.browserAudioFound);
         setBrowserMixerActive(hasBrowserMixer);
 
         const isAppleMusicPlaying = Boolean(
@@ -1159,17 +1196,22 @@ export const App: React.FC = () => {
         });
         return;
       }
+      const reqSeq = ++detailRequestSeqRef.current;
       setPrevTabBeforeDetail(shellTab === 'detail' ? prevTabBeforeDetail : shellTab);
       setShellTab('detail');
       setLoadingDetail(true);
       setDetailError('');
       try {
         const d = await fetchCatalogDetail(card.backend, card.kind, card.id, card.title);
+        if (reqSeq !== detailRequestSeqRef.current) return;
         setDetail(d);
       } catch (err) {
+        if (reqSeq !== detailRequestSeqRef.current) return;
         setDetailError((err as Error).message || '加载详情失败');
       } finally {
-        setLoadingDetail(false);
+        if (reqSeq === detailRequestSeqRef.current) {
+          setLoadingDetail(false);
+        }
       }
     },
     [handleOpenAlbum, handleOpenArtist, handleOpenInAppleMusic, prevTabBeforeDetail, shellTab]
@@ -1345,11 +1387,14 @@ export const App: React.FC = () => {
   const handleChangeVolume = useCallback(
     (vol: number) => {
       const clamped = Math.max(0, Math.min(1, Math.round(vol * 100) / 100));
+      const nextMuted = clamped > 0.001 ? false : latestAudioVolRef.current.muted;
+      latestAudioVolRef.current = { volume: clamped, muted: nextMuted };
       setVolume(clamped);
       if (clamped > 0.001 && muted) {
         setMuted(false);
       }
-      if (liveStatus.enabled || browserMixerActive) {
+      const useExternalBrowserMixer = !isElectronApp && browserMixerActive;
+      if (liveStatus.enabled || useExternalBrowserMixer) {
         const mixerAction = liveStatus.enabled ? 'volume' : 'browser_volume';
         smtcVolLockUntilRef.current = Date.now() + 380;
         smtcVolPendingRef.current = clamped;
@@ -1373,31 +1418,49 @@ export const App: React.FC = () => {
         if (volPersistTimerRef.current !== null) window.clearTimeout(volPersistTimerRef.current);
         volPersistTimerRef.current = window.setTimeout(() => {
           volPersistTimerRef.current = null;
+          const latest = latestAudioVolRef.current;
           void updateAppSettings({
-            playbackVolume: clamped,
-            ...(clamped > 0.001 ? { playbackMuted: false } : {}),
+            playbackVolume: latest.volume,
+            playbackMuted: latest.muted,
           }).catch(() => {});
         }, 320);
       }
     },
-    [browserMixerActive, liveStatus.enabled, muted]
+    [browserMixerActive, isElectronApp, liveStatus.enabled, muted]
   );
 
   const handleToggleMute = useCallback(() => {
-    const nextMuted = !muted;
+    const nextMuted = !latestAudioVolRef.current.muted;
+    latestAudioVolRef.current = { ...latestAudioVolRef.current, muted: nextMuted };
     setMuted(nextMuted);
+
+    // Cancel any queued debounced volume write / mixer command so it cannot overwrite the newer mute state
+    if (volPersistTimerRef.current !== null) {
+      window.clearTimeout(volPersistTimerRef.current);
+      volPersistTimerRef.current = null;
+    }
+    if (smtcVolSendTimerRef.current !== null) {
+      window.clearTimeout(smtcVolSendTimerRef.current);
+      smtcVolSendTimerRef.current = null;
+      smtcVolPendingRef.current = null;
+    }
+
+    const useExternalBrowserMixer = !isElectronApp && browserMixerActive;
     if (liveStatus.enabled) {
       smtcVolLockUntilRef.current = Date.now() + 380;
       void sendSmtcControl({ action: 'mute', muted: nextMuted });
     } else {
-      if (browserMixerActive) {
+      if (useExternalBrowserMixer) {
         smtcVolLockUntilRef.current = Date.now() + 380;
         void sendSmtcControl({ action: 'browser_mute', muted: nextMuted });
       }
       setAppSettings((s) => ({ ...s, playbackMuted: nextMuted }));
-      void updateAppSettings({ playbackMuted: nextMuted }).catch(() => {});
+      void updateAppSettings({
+        playbackVolume: latestAudioVolRef.current.volume,
+        playbackMuted: nextMuted,
+      }).catch(() => {});
     }
-  }, [browserMixerActive, liveStatus.enabled, muted]);
+  }, [browserMixerActive, isElectronApp, liveStatus.enabled]);
 
   const normFavKey = useCallback((title?: string, artist?: string) => {
     const t = String(title || '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -1472,6 +1535,29 @@ export const App: React.FC = () => {
       const key = buildCanonicalTrackKey(tr);
       if (key && starredKeys.includes(key)) return true;
       if (tr.id && starredKeys.includes(tr.id)) return true;
+      // Compatibility with iOS 4-segment strictKey (e.g. qq:song_mid::MID, netease:song_id::ID, itunes:catalog_id:cn:ID)
+      const strippedRaw = raw.replace(/^(?:qq-song:|ne-song:|ne:|netease:|qq:|kugou:|kg:|itunes:|am:|apple_music:)/i, '');
+      if (strippedRaw) {
+        const altKeys = [
+          backend ? `${backend}:${strippedRaw}` : '',
+          backend === 'qq' ? `qq:song_mid::${strippedRaw}` : '',
+          backend === 'netease' ? `netease:song_id::${strippedRaw}` : '',
+          backend === 'kugou' ? `kugou:hash::${strippedRaw.toLowerCase()}` : '',
+          backend === 'itunes' || backend === 'apple_music' ? `itunes:${strippedRaw}` : '',
+          backend === 'itunes' || backend === 'apple_music' ? `itunes:am:${strippedRaw}` : '',
+        ].filter(Boolean);
+        if (altKeys.some((k) => starredKeys.includes(k))) return true;
+        if (
+          (backend === 'itunes' || backend === 'apple_music') &&
+          starredKeys.some(
+            (k) =>
+              (k.startsWith('itunes:catalog_id:') || k.startsWith('apple_music:catalog_id:')) &&
+              k.endsWith(`:${strippedRaw}`)
+          )
+        ) {
+          return true;
+        }
+      }
       return false;
     },
     [appSettings.favoriteSync, buildCanonicalTrackKey, neteaseLikedIds, platformLibraries, starredKeys]
@@ -2635,7 +2721,7 @@ export const App: React.FC = () => {
             streamQualityLabel={streamQualityLabel}
             volume={volume}
             muted={muted}
-            externalMixerActive={!liveStatus.enabled && browserMixerActive}
+            externalMixerActive={!isElectronApp && !liveStatus.enabled && browserMixerActive}
             isFavorited={currentTrackFavorited}
             isInLocalLibrary={currentTrackInLocalLibrary}
             shuffleEnabled={shuffleEnabled}

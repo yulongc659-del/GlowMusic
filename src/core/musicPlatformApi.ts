@@ -325,6 +325,27 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+async function reqJsonStrict<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  let data: unknown = null;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`接口返回了无效的 JSON 响应 (HTTP ${res.status})`);
+  }
+  const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+  if (!res.ok || obj?.ok === false) {
+    const msg =
+      (typeof obj?.error === 'string' && obj.error.trim()) ||
+      `请求失败 (HTTP ${res.status})`;
+    throw new Error(msg);
+  }
+  if (!obj) {
+    throw new Error(`接口返回了空响应 (HTTP ${res.status})`);
+  }
+  return data as T;
+}
+
 export async function fetchAppSettings(): Promise<AppSettings> {
   try {
     const data = await reqJson<{ settings?: AppSettings }>('/api/settings');
@@ -500,14 +521,26 @@ export async function fetchCatalogHome(backend: 'netease' | 'qq'): Promise<{
   backend: 'netease' | 'qq';
   shelves: CatalogShelf[];
 }> {
-  return reqJson(`/api/catalog/home?backend=${encodeURIComponent(backend)}`);
+  const data = await reqJsonStrict<{ backend: 'netease' | 'qq'; shelves?: CatalogShelf[] }>(
+    `/api/catalog/home?backend=${encodeURIComponent(backend)}`
+  );
+  if (!Array.isArray(data.shelves)) {
+    throw new Error('主页目录响应缺少 shelves 数据');
+  }
+  return { backend: data.backend || backend, shelves: data.shelves };
 }
 
 export async function fetchUserPlaylists(backend: 'all' | 'netease' | 'qq' = 'all'): Promise<{
   netease: CatalogCard[];
   qq: CatalogCard[];
 }> {
-  return reqJson(`/api/catalog/playlists?backend=${encodeURIComponent(backend)}`);
+  const data = await reqJsonStrict<{ netease?: CatalogCard[]; qq?: CatalogCard[] }>(
+    `/api/catalog/playlists?backend=${encodeURIComponent(backend)}`
+  );
+  return {
+    netease: Array.isArray(data.netease) ? data.netease : [],
+    qq: Array.isArray(data.qq) ? data.qq : [],
+  };
 }
 
 export async function fetchCatalogDetail(
@@ -517,21 +550,64 @@ export async function fetchCatalogDetail(
   titleHint = ''
 ): Promise<CatalogDetail> {
   const qs = new URLSearchParams({ backend, kind, id, title: titleHint });
-  return reqJson(`/api/catalog/detail?${qs.toString()}`);
+  const data = await reqJsonStrict<CatalogDetail>(`/api/catalog/detail?${qs.toString()}`);
+  if (!Array.isArray(data.tracks)) {
+    throw new Error('歌单/榜单详情响应缺少曲目列表');
+  }
+  return data;
 }
 
 const artistProfileCache = new Map<string, { ts: number; data: ArtistProfile }>();
 const albumProfileCache = new Map<string, { ts: number; data: AlbumProfile }>();
+const artistProfileInFlight = new Map<string, Promise<ArtistProfile>>();
+const albumProfileInFlight = new Map<string, Promise<AlbumProfile>>();
 const PROFILE_CACHE_TTL_MS = 5 * 60 * 1000;
+const PROFILE_CACHE_MAX_ENTRIES = 60;
+
+function readLruCache<T>(cache: Map<string, { ts: number; data: T }>, key: string): T | null {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts >= PROFILE_CACHE_TTL_MS) {
+    cache.delete(key);
+    return null;
+  }
+  // Touch entry to maintain LRU recency order
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry.data;
+}
+
+function writeLruCache<T>(cache: Map<string, { ts: number; data: T }>, key: string, data: T): void {
+  const now = Date.now();
+  for (const [k, v] of cache) {
+    if (now - v.ts >= PROFILE_CACHE_TTL_MS) cache.delete(k);
+  }
+  cache.delete(key);
+  cache.set(key, { ts: now, data });
+  while (cache.size > PROFILE_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
+
+export function clearProfileCaches(): void {
+  artistProfileCache.clear();
+  albumProfileCache.clear();
+  artistProfileInFlight.clear();
+  albumProfileInFlight.clear();
+}
 
 export async function fetchArtistProfile(
   opts: { backend: string; id?: string; name?: string; storefront?: string },
   force = false
 ): Promise<ArtistProfile> {
   const key = `${opts.backend}|${opts.id || ''}|${(opts.name || '').toLowerCase()}|${opts.storefront || ''}`;
-  const cached = artistProfileCache.get(key);
-  if (!force && cached && Date.now() - cached.ts < PROFILE_CACHE_TTL_MS) {
-    return cached.data;
+  if (!force) {
+    const cached = readLruCache(artistProfileCache, key);
+    if (cached) return cached;
+    const inflight = artistProfileInFlight.get(key);
+    if (inflight) return inflight;
   }
   const qs = new URLSearchParams({
     backend: opts.backend || 'netease',
@@ -539,9 +615,28 @@ export async function fetchArtistProfile(
     ...(opts.name ? { name: opts.name } : {}),
     ...(opts.storefront ? { storefront: opts.storefront } : {}),
   });
-  const data = await reqJson<ArtistProfile>(`/api/catalog/artist?${qs.toString()}`);
-  artistProfileCache.set(key, { ts: Date.now(), data });
-  return data;
+  const req = reqJsonStrict<ArtistProfile>(`/api/catalog/artist?${qs.toString()}`)
+    .then((raw) => {
+      if (!raw || typeof raw.name !== 'string' || !Array.isArray(raw.topSongs)) {
+        throw new Error('艺人主页返回数据不完整');
+      }
+      const normalized: ArtistProfile = {
+        ...raw,
+        topSongs: Array.isArray(raw.topSongs) ? raw.topSongs : [],
+        essentialAlbums: Array.isArray(raw.essentialAlbums) ? raw.essentialAlbums : [],
+        albums: Array.isArray(raw.albums) ? raw.albums : [],
+        singlesAndEPs: Array.isArray(raw.singlesAndEPs) ? raw.singlesAndEPs : [],
+      };
+      writeLruCache(artistProfileCache, key, normalized);
+      return normalized;
+    })
+    .finally(() => {
+      if (artistProfileInFlight.get(key) === req) {
+        artistProfileInFlight.delete(key);
+      }
+    });
+  artistProfileInFlight.set(key, req);
+  return req;
 }
 
 export async function fetchAlbumProfile(
@@ -549,9 +644,11 @@ export async function fetchAlbumProfile(
   force = false
 ): Promise<AlbumProfile> {
   const key = `${opts.backend}|${opts.id || ''}|${(opts.title || '').toLowerCase()}|${(opts.artist || '').toLowerCase()}|${opts.storefront || ''}`;
-  const cached = albumProfileCache.get(key);
-  if (!force && cached && Date.now() - cached.ts < PROFILE_CACHE_TTL_MS) {
-    return cached.data;
+  if (!force) {
+    const cached = readLruCache(albumProfileCache, key);
+    if (cached) return cached;
+    const inflight = albumProfileInFlight.get(key);
+    if (inflight) return inflight;
   }
   const qs = new URLSearchParams({
     backend: opts.backend || 'netease',
@@ -560,9 +657,21 @@ export async function fetchAlbumProfile(
     ...(opts.artist ? { artist: opts.artist } : {}),
     ...(opts.storefront ? { storefront: opts.storefront } : {}),
   });
-  const data = await reqJson<AlbumProfile>(`/api/catalog/album?${qs.toString()}`);
-  albumProfileCache.set(key, { ts: Date.now(), data });
-  return data;
+  const req = reqJsonStrict<AlbumProfile>(`/api/catalog/album?${qs.toString()}`)
+    .then((raw) => {
+      if (!raw || typeof raw.title !== 'string' || !Array.isArray(raw.tracks)) {
+        throw new Error('专辑详情返回数据不完整');
+      }
+      writeLruCache(albumProfileCache, key, raw);
+      return raw;
+    })
+    .finally(() => {
+      if (albumProfileInFlight.get(key) === req) {
+        albumProfileInFlight.delete(key);
+      }
+    });
+  albumProfileInFlight.set(key, req);
+  return req;
 }
 
 export async function searchCatalog(
@@ -572,7 +681,17 @@ export async function searchCatalog(
   signal?: AbortSignal
 ): Promise<CatalogSearchResult> {
   const qs = new URLSearchParams({ backend, q, ...(storefront ? { storefront } : {}) });
-  return reqJson(`/api/catalog/search?${qs.toString()}`, signal ? { signal } : undefined);
+  const data = await reqJsonStrict<CatalogSearchResult>(
+    `/api/catalog/search?${qs.toString()}`,
+    signal ? { signal } : undefined
+  );
+  return {
+    ...data,
+    songs: Array.isArray(data.songs) ? data.songs : [],
+    playlists: Array.isArray(data.playlists) ? data.playlists : [],
+    albums: Array.isArray(data.albums) ? data.albums : [],
+    artists: Array.isArray(data.artists) ? data.artists : [],
+  };
 }
 
 export async function openInAppleMusic(opts: {

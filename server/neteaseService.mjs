@@ -922,7 +922,8 @@ export async function fetchNeteaseUserLibraryOverview(uid, cookie = '', maxCount
   const batch = await fetchNeteaseSongsDetailBatchFull(targetIds, cookie);
   const byId = new Map(batch.tracks.map((t) => [String(t.rawId), t]));
   const likedTracks = targetIds.map((id) => byId.get(id)).filter(Boolean);
-  const clean = batch.failedChunks === 0 && likedTracks.length === targetIds.length;
+  // 网易云 /api/v3/song/detail 会自然跳过已下架灰歌；仅当分片 HTTP 请求失败时降级为 partial
+  const clean = batch.failedChunks === 0;
   const coverage = clean && !truncated ? 'complete' : clean && truncated ? 'capped' : 'partial';
 
   return {

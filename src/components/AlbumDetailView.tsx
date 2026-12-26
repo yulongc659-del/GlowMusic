@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -105,8 +105,10 @@ export const AlbumDetailView: React.FC<AlbumDetailViewProps> = ({
   const [themeRgb, setThemeRgb] = useState<string>('92, 74, 62');
   const [showNotesModal, setShowNotesModal] = useState(false);
   const [openMenuIdx, setOpenMenuIdx] = useState<number | null>(null);
+  const reqSeqRef = useRef(0);
 
   const loadData = async (force = false) => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError('');
     try {
@@ -120,11 +122,15 @@ export const AlbumDetailView: React.FC<AlbumDetailViewProps> = ({
         },
         force
       );
+      if (seq !== reqSeqRef.current) return;
       setProfile(data);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setError((err as Error).message || '加载专辑详情失败');
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -132,6 +138,9 @@ export const AlbumDetailView: React.FC<AlbumDetailViewProps> = ({
     setProfile(null);
     setOpenMenuIdx(null);
     void loadData(false);
+    return () => {
+      reqSeqRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target.backend, target.id, target.title, target.artist, storefront]);
 

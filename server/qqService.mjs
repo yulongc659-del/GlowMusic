@@ -1342,9 +1342,26 @@ async function fetchQqPlaylistTracksPaginated(disstid, cookie, maxTracks = 5000)
       const parsed = parseQqSong(v);
       if (parsed) all.push(parsed);
     }
+    if (rawSongs.length === 0) {
+      if (totalExpected != null && totalExpected > 0 && begin < totalExpected) {
+        completedCleanly = false;
+      } else {
+        exhausted = true;
+      }
+      break;
+    }
     begin += rawSongs.length;
-    if (rawSongs.length < pageSize || (totalExpected != null && begin >= totalExpected)) {
+    if (totalExpected != null && begin >= totalExpected) {
       exhausted = true;
+      break;
+    }
+    if (rawSongs.length < pageSize) {
+      // Allow a small discrepancy for removed/unavailable songs, but reject large contradictory short pages (e.g. 0/200 or 10/200)
+      if (totalExpected != null && totalExpected - begin > Math.max(5, Math.floor(totalExpected * 0.1))) {
+        completedCleanly = false;
+      } else {
+        exhausted = true;
+      }
       break;
     }
   }

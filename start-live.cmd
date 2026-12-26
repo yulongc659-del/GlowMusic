@@ -10,4 +10,4 @@ start "AM Lyric Bridge" /min node server\bridge.mjs
 timeout /t 2 /nobreak >nul
 echo [2/2] Starting Vite WebGL2 Studio (http://localhost:5173)...
 start "" http://localhost:5173/
-npx vite --host --port 5173 --strictPort
+npx vite --host 127.0.0.1 --port 5173 --strictPort

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeFileAtomicSync } from './atomicFs.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const SYNC_PLATFORMS = ['netease', 'qq', 'kugou'];
@@ -87,11 +88,8 @@ export function createPlatformSyncCoordinator(adapters = {}) {
   function persistSnapshotAtomic(platform, snap) {
     if (!snap?.accountKey) return;
     try {
-      fs.mkdirSync(activeMirrorsDir, { recursive: true });
       const target = mirrorFilePath(platform, snap.accountKey);
-      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(snap), 'utf8');
-      fs.renameSync(tmp, target);
+      writeFileAtomicSync(target, JSON.stringify(snap), 'utf8');
     } catch (err) {
       console.warn(`[platformSync] Failed to persist ${platform} mirror:`, err.message);
     }

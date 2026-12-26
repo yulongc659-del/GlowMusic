@@ -2,6 +2,41 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const RETRYABLE_WIN_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+function writeFileAtomicSync(targetPath, content, encoding = 'utf8') {
+  const resolved = path.resolve(targetPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  try {
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      const err = new Error(`EISDIR: illegal operation on a directory, open '${resolved}'`);
+      err.code = 'EISDIR';
+      throw err;
+    }
+  } catch (err) {
+    if (err?.code === 'EISDIR') throw err;
+  }
+  const tmpPath = `${resolved}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, encoding);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, resolved);
+        return;
+      } catch (err) {
+        if (!RETRYABLE_WIN_CODES.has(err?.code) || attempt === 4) throw err;
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
+        } catch {}
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+  }
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let activeDataDir = process.env.GLOW_DATA_DIR ? path.resolve(process.env.GLOW_DATA_DIR) : __dirname;
 
@@ -157,8 +192,7 @@ export function saveSettings(patch = {}) {
     throw err;
   }
   try {
-    fs.mkdirSync(activeDataDir, { recursive: true });
-    fs.writeFileSync(getSettingsPath(), JSON.stringify(next, null, 2), 'utf8');
+    writeFileAtomicSync(getSettingsPath(), JSON.stringify(next, null, 2), 'utf8');
     cachedSettings = next;
   } catch (err) {
     console.warn('[settingsStore] Failed to persist settings:', err.message);

@@ -126,7 +126,8 @@ function tryServeStaticAsset(req, res, pathname) {
   }
   const cleanRel = decodedPath.replace(/^\/+/, '').replace(/\\/g, '/');
   let targetPath = path.resolve(rootResolved, cleanRel || 'index.html');
-  if (!targetPath.startsWith(rootResolved)) return false;
+  const relFromRoot = path.relative(rootResolved, targetPath);
+  if (relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) return false;
 
   if (!fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
     if (cleanRel.includes('.')) return false;
@@ -151,7 +152,18 @@ function tryServeStaticAsset(req, res, pathname) {
     res.end();
     return true;
   }
-  fs.createReadStream(targetPath).pipe(res);
+  const stream = fs.createReadStream(targetPath);
+  stream.on('error', () => {
+    try {
+      if (!res.headersSent) {
+        res.writeHead(500);
+        res.end();
+      } else {
+        res.destroy();
+      }
+    } catch {}
+  });
+  stream.pipe(res);
   return true;
 }
 
@@ -202,6 +214,7 @@ const sseClients = new Set();
 
 // Short-lived cache for resolved audio stream URLs (key -> { stream, expiresAt })
 const streamUrlCache = new Map();
+const platformSessionEpoch = { netease: 0, qq: 0, kugou: 0 };
 // Short-lived verified account cache
 let accountStatusCache = {
   netease: null,
@@ -497,28 +510,51 @@ function sendControlAsync(payload = {}) {
   });
 }
 
+function invalidatePlatformSession(platform) {
+  if (!platform) return;
+  if (Object.prototype.hasOwnProperty.call(platformSessionEpoch, platform)) {
+    platformSessionEpoch[platform] += 1;
+  }
+  if (SYNC_PLATFORMS.includes(platform)) {
+    platformSync.updateAccount(platform, '');
+  }
+  // Clear stream cache across platforms because cross-source fallbacks can also depend on account state
+  streamUrlCache.clear();
+}
+
 function readJsonBody(req, maxBytes = 262144) {
   return new Promise((resolve, reject) => {
-    let data = '';
+    const chunks = [];
+    let totalBytes = 0;
     let settled = false;
-    req.on('data', (c) => {
+    req.on('data', (chunk) => {
       if (settled) return;
-      data += c;
-      if (Buffer.byteLength(data, 'utf8') > maxBytes) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
         settled = true;
         const err = new Error('Payload too large');
         err.statusCode = 413;
-        req.destroy();
+        req.pause();
         reject(err);
+        return;
       }
+      chunks.push(buf);
     });
     req.on('end', () => {
       if (settled) return;
       settled = true;
-      try {
-        resolve(JSON.parse(data || '{}'));
-      } catch {
+      const rawText = Buffer.concat(chunks).toString('utf8').trim();
+      if (!rawText) {
         resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(rawText));
+      } catch {
+        const err = new Error('Invalid JSON payload');
+        err.statusCode = 400;
+        reject(err);
       }
     });
     req.on('error', (err) => {
@@ -618,13 +654,14 @@ async function getAccountStatuses(forceRefresh = false) {
 
 async function resolveCachedStream(backend, id, mediaMid = '', forceRefresh = false, extraOpts = {}) {
   const settings = loadSettings();
+  const epochAtStart = platformSessionEpoch[backend] || 0;
   const quality =
     backend === 'qq'
       ? settings.qqQuality
       : backend === 'kugou'
         ? settings.kugouQuality || 'flac'
         : settings.neteaseQuality;
-  const key = `${backend}|${id}|${mediaMid}|${extraOpts.hqHash || ''}|${extraOpts.sqHash || ''}|${quality}`;
+  const key = `${backend}|ep:${epochAtStart}|${id}|${mediaMid}|${extraOpts.hqHash || ''}|${extraOpts.sqHash || ''}|${quality}`;
   if (!forceRefresh) {
     const cached = streamUrlCache.get(key);
     if (cached && cached.expiresAt > Date.now()) {
@@ -641,10 +678,13 @@ async function resolveCachedStream(backend, id, mediaMid = '', forceRefresh = fa
         ? await resolveKugouStream(id, extraOpts, quality, getKugouSessionFromSettings(settings))
         : await resolveNeteaseStream(id, quality, settings.neteaseCookie);
 
-  streamUrlCache.set(key, { stream, expiresAt: Date.now() + 8 * 60 * 1000 });
-  if (streamUrlCache.size > 60) {
-    const oldest = streamUrlCache.keys().next().value;
-    if (oldest) streamUrlCache.delete(oldest);
+  // Only populate cache if the platform account session has not changed while resolving
+  if ((platformSessionEpoch[backend] || 0) === epochAtStart) {
+    streamUrlCache.set(key, { stream, expiresAt: Date.now() + 8 * 60 * 1000 });
+    if (streamUrlCache.size > 60) {
+      const oldest = streamUrlCache.keys().next().value;
+      if (oldest) streamUrlCache.delete(oldest);
+    }
   }
   return stream;
 }
@@ -986,7 +1026,7 @@ function isAllowedCorsOrigin(origin) {
     const u = new URL(origin);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
     const h = u.hostname.toLowerCase();
-    if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
     if (LAN_ENABLED && (/^192\.168\.\d+\.\d+$/.test(h) || /^10\.\d+\.\d+\.\d+$/.test(h) || /^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(h))) {
       return true;
     }
@@ -997,8 +1037,9 @@ function isAllowedCorsOrigin(origin) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const reqOrigin = req.headers.origin || '';
-  if (isAllowedCorsOrigin(reqOrigin)) {
+  const reqOrigin = String(req.headers.origin || '').trim();
+  const originAllowed = isAllowedCorsOrigin(reqOrigin);
+  if (originAllowed) {
     res.setHeader('Access-Control-Allow-Origin', reqOrigin);
     res.setHeader('Vary', 'Origin');
   }
@@ -1009,6 +1050,17 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
+    return;
+  }
+
+  // Block cross-site CSRF writes (simple POSTs from arbitrary third-party web pages)
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (
+    req.method !== 'GET' &&
+    req.method !== 'HEAD' &&
+    ((reqOrigin && !originAllowed) || secFetchSite === 'cross-site')
+  ) {
+    sendJson(res, 403, { ok: false, error: 'Forbidden cross-site request' });
     return;
   }
 
@@ -1235,7 +1287,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/library/recent' && req.method === 'POST') {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, 1024 * 1024);
       const state = recordRecentTrack(body.track);
       sendJson(res, 200, {
         ok: true,
@@ -1260,7 +1312,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/library/import' && req.method === 'POST') {
-      const body = await readJsonBody(req, 4 * 1024 * 1024);
+      const body = await readJsonBody(req, 16 * 1024 * 1024);
       const bundle = body?.bundle && typeof body.bundle === 'object' ? body.bundle : body;
       const mode = body?.mode === 'replace' ? 'replace' : 'merge';
       const result = importLibraryBundle(bundle, mode);
@@ -1327,6 +1379,7 @@ const server = http.createServer(async (req, res) => {
       const poll = await pollNeteaseQrLogin(key);
       let account = null;
       if (poll.code === 803 && poll.cookie) {
+        invalidatePlatformSession('netease');
         saveSettings({ neteaseCookie: poll.cookie });
         const statuses = await getAccountStatuses(true);
         account = statuses.netease;
@@ -1350,15 +1403,22 @@ const server = http.createServer(async (req, res) => {
       }
       const account = await verifyNeteaseAccount(normalized);
       if (account.loggedIn) {
+        invalidatePlatformSession('netease');
         saveSettings({ neteaseCookie: normalized });
         accountStatusCache.netease = account;
         accountStatusCache.neteaseCookieRef = normalized;
+        syncAccountScopesFromStatuses({
+          netease: accountStatusCache.netease,
+          qq: accountStatusCache.qq,
+          kugou: accountStatusCache.kugou,
+        });
       }
       sendJson(res, 200, { ok: account.loggedIn, account, settings: getPublicSettings() });
       return;
     }
 
     if (pathname === '/api/account/netease/logout' && req.method === 'POST') {
+      invalidatePlatformSession('netease');
       saveSettings({ neteaseCookie: '' });
       const statuses = await getAccountStatuses(true);
       sendJson(res, 200, { ok: true, account: statuses.netease, settings: getPublicSettings() });
@@ -1382,6 +1442,7 @@ const server = http.createServer(async (req, res) => {
       const poll = await pollQqQrLogin(key);
       let account = null;
       if (poll.code === 803 && poll.cookie) {
+        invalidatePlatformSession('qq');
         saveSettings({ qqCookie: poll.cookie });
         const statuses = await getAccountStatuses(true);
         account = statuses.qq;
@@ -1405,15 +1466,22 @@ const server = http.createServer(async (req, res) => {
       }
       const account = await verifyQqAccount(rawCookie);
       if (account.loggedIn) {
+        invalidatePlatformSession('qq');
         saveSettings({ qqCookie: rawCookie });
         accountStatusCache.qq = account;
         accountStatusCache.qqCookieRef = rawCookie;
+        syncAccountScopesFromStatuses({
+          netease: accountStatusCache.netease,
+          qq: accountStatusCache.qq,
+          kugou: accountStatusCache.kugou,
+        });
       }
       sendJson(res, 200, { ok: account.loggedIn, account, settings: getPublicSettings() });
       return;
     }
 
     if (pathname === '/api/account/qq/logout' && req.method === 'POST') {
+      invalidatePlatformSession('qq');
       saveSettings({ qqCookie: '' });
       const statuses = await getAccountStatuses(true);
       sendJson(res, 200, { ok: true, account: statuses.qq, settings: getPublicSettings() });
@@ -1437,6 +1505,7 @@ const server = http.createServer(async (req, res) => {
       const poll = await pollKugouQrLogin(key);
       let account = null;
       if (poll.code === 803 && poll.session) {
+        invalidatePlatformSession('kugou');
         saveSettings({
           kugouToken: poll.session.token,
           kugouUserId: poll.session.userid,
@@ -1464,19 +1533,33 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { ok: false, error: '未检测到有效的酷狗概念版凭证（需包含 token 与 userid）' });
         return;
       }
+      const verified = await verifyKugouAccount(parsed, { strict: true });
+      if (!verified.loggedIn) {
+        sendJson(res, 200, { ok: false, account: verified, settings: getPublicSettings() });
+        return;
+      }
+      invalidatePlatformSession('kugou');
       saveSettings({
         kugouToken: parsed.token,
         kugouUserId: parsed.userid,
-        kugouNickname: parsed.nickname,
-        kugouAvatarUrl: parsed.avatarUrl,
+        kugouNickname: verified.nickname || parsed.nickname,
+        kugouAvatarUrl: verified.avatarUrl || parsed.avatarUrl,
         ...(parsed.dfid && parsed.dfid !== '-' ? { kugouDfid: parsed.dfid } : {}),
       });
-      const statuses = await getAccountStatuses(true);
-      sendJson(res, 200, { ok: Boolean(statuses.kugou?.loggedIn), account: statuses.kugou, settings: getPublicSettings() });
+      accountStatusCache.kugou = verified;
+      const latestSettings = loadSettings();
+      accountStatusCache.kugouCredRef = `${latestSettings.kugouUserId || ''}|${latestSettings.kugouToken || ''}|${latestSettings.kugouDfid || ''}`;
+      syncAccountScopesFromStatuses({
+        netease: accountStatusCache.netease,
+        qq: accountStatusCache.qq,
+        kugou: accountStatusCache.kugou,
+      });
+      sendJson(res, 200, { ok: true, account: verified, settings: getPublicSettings() });
       return;
     }
 
     if (pathname === '/api/account/kugou/logout' && req.method === 'POST') {
+      invalidatePlatformSession('kugou');
       saveSettings({
         kugouToken: '',
         kugouUserId: '',
@@ -2071,9 +2154,14 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 404, { error: 'Not found' });
   } catch (err) {
-    const status = Number(err?.statusCode) || 500;
+    const rawStatus = Number(err?.statusCode);
+    const status =
+      Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
     console.error(`[bridge] ${req.method} ${pathname} error:`, err?.message || err);
     if (!res.headersSent) {
+      if (status === 413) {
+        res.setHeader('Connection', 'close');
+      }
       sendJson(res, status, { ok: false, error: err?.message || 'Internal server error' });
     } else {
       try {
@@ -2133,7 +2221,10 @@ export async function startBridgeServer(options = {}) {
     runtimeStaticDir = path.resolve(options.staticDir);
   }
   runtimeHost = options.host || runtimeHost;
-  const preferredPort = Number(options.port || runtimePort || 5174);
+  const preferredPort =
+    options.port !== undefined && options.port !== null && options.port !== ''
+      ? Number(options.port)
+      : Number(runtimePort || 5174);
   const allowPortFallback = Boolean(options.allowPortFallback);
 
   const tryListen = (portToUse) =>
@@ -2171,12 +2262,14 @@ export async function startBridgeServer(options = {}) {
   if (lanUrls.length > 0) {
     console.log(`[bridge] LAN (iPhone Wi-Fi): ${lanUrls.join(' , ')}`);
   }
-  startSmtcWorker();
-  setTimeout(() => {
-    try {
-      void Promise.resolve(prewarmLyricsIndexes()).catch(() => {});
-    } catch {}
-  }, 1500);
+  if (!options.disableSmtcWorker) {
+    startSmtcWorker();
+    setTimeout(() => {
+      try {
+        void Promise.resolve(prewarmLyricsIndexes()).catch(() => {});
+      } catch {}
+    }, 1500);
+  }
 
   return {
     port: boundPort,

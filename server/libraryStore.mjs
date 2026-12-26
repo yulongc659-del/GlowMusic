@@ -2,6 +2,53 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const RETRYABLE_WIN_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+function writeFileAtomicSync(targetPath, content, encoding = 'utf8') {
+  const resolved = path.resolve(targetPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  try {
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      const err = new Error(`EISDIR: illegal operation on a directory, open '${resolved}'`);
+      err.code = 'EISDIR';
+      throw err;
+    }
+  } catch (err) {
+    if (err?.code === 'EISDIR') throw err;
+  }
+  const tmpPath = `${resolved}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, encoding);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, resolved);
+        return;
+      } catch (err) {
+        if (!RETRYABLE_WIN_CODES.has(err?.code) || attempt === 4) throw err;
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
+        } catch {}
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+  }
+}
+
+function backupCorruptFileSync(targetPath) {
+  const resolved = path.resolve(targetPath);
+  if (!fs.existsSync(resolved)) return null;
+  const backupPath = `${resolved}.corrupt.${Date.now()}.bak`;
+  try {
+    fs.copyFileSync(resolved, backupPath);
+    return backupPath;
+  } catch {
+    return null;
+  }
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let activeDataDir = process.env.GLOW_DATA_DIR ? path.resolve(process.env.GLOW_DATA_DIR) : __dirname;
 
@@ -28,8 +75,9 @@ export function setLibraryDataDir(dir) {
   }
 }
 
-const MAX_FAVORITES = 500;
+const MAX_FAVORITES = 20000;
 const MAX_RECENT = 120;
+const MAX_EXPORT_BYTES = 12 * 1024 * 1024;
 const VALID_BACKENDS = new Set(['netease', 'qq', 'kugou', 'apple_music', 'itunes', 'smtc', 'local']);
 
 let cachedLibrary = null;
@@ -60,7 +108,27 @@ export function buildLibraryTrackKey(track) {
   return '';
 }
 
-function sanitizeTrack(raw) {
+/**
+ * Normalizes Windows canonical keys and iOS 4-segment strictKeys
+ * (e.g. "qq:song_mid::001abc" -> "qq:001abc", "netease:song_id::123" -> "netease:ne:123",
+ *  "kugou:hash::abc" -> "kugou:abc", "itunes:catalog_id:cn:123" -> "itunes:123")
+ * so backups round-trip seamlessly across iOS and Windows.
+ */
+export function normalizeStarredKey(rawKey) {
+  const s = String(rawKey || '').trim();
+  if (!s) return '';
+  const mQq = s.match(/^qq:song_mid:[^:]*:(.+)$/i);
+  if (mQq?.[1]) return `qq:${mQq[1].trim()}`;
+  const mNe = s.match(/^netease:song_id:[^:]*:(.+)$/i);
+  if (mNe?.[1]) return `netease:ne:${mNe[1].trim()}`;
+  const mKg = s.match(/^kugou:hash:[^:]*:(.+)$/i);
+  if (mKg?.[1]) return `kugou:${mKg[1].trim().toLowerCase()}`;
+  const mAm = s.match(/^(?:itunes|apple_music):catalog_id:[^:]*:(.+)$/i);
+  if (mAm?.[1]) return `itunes:${mAm[1].trim()}`;
+  return s;
+}
+
+function sanitizeTrack(raw, { maxInlineArtLen = 180000 } = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const title = String(raw.title || '').trim();
   if (!title) return null;
@@ -68,8 +136,8 @@ function sanitizeTrack(raw) {
   const backend = VALID_BACKENDS.has(rawBackend) ? rawBackend : 'local';
   const id = String(raw.id || buildLibraryTrackKey({ ...raw, backend, title }) || `trk:${Date.now()}`).trim();
   const artworkUrl = String(raw.artworkUrl || '').trim();
-  // Avoid bloating JSON with giant base64 SMTC thumbnails (> 180KB)
-  const safeArtwork = artworkUrl.startsWith('data:') && artworkUrl.length > 180000 ? '' : artworkUrl;
+  // Avoid bloating JSON with giant base64 SMTC thumbnails
+  const safeArtwork = artworkUrl.startsWith('data:') && artworkUrl.length > maxInlineArtLen ? '' : artworkUrl;
   return {
     ...raw,
     id,
@@ -116,15 +184,19 @@ export function loadLibraryState() {
   return cachedLibrary;
 }
 
-function persistLibrary(state) {
+function persistLibrary(state, { allowCorruptRecovery = false } = {}) {
   if (corruptOnDisk) {
-    const err = new Error('[libraryStore] Refusing to overwrite corrupt library state JSON on disk');
-    console.warn(err.message);
-    throw err;
+    if (allowCorruptRecovery) {
+      backupCorruptFileSync(getLibraryPath());
+      corruptOnDisk = false;
+    } else {
+      const err = new Error('[libraryStore] Refusing to overwrite corrupt library state JSON on disk');
+      console.warn(err.message);
+      throw err;
+    }
   }
   try {
-    fs.mkdirSync(activeDataDir, { recursive: true });
-    fs.writeFileSync(getLibraryPath(), JSON.stringify(state, null, 2), 'utf8');
+    writeFileAtomicSync(getLibraryPath(), JSON.stringify(state, null, 2), 'utf8');
     cachedLibrary = state;
   } catch (err) {
     console.warn('[libraryStore] Failed to persist library state:', err.message);
@@ -156,9 +228,12 @@ export function setLocalLibraryTrack(rawTrack, inLibrary) {
   };
 
   const filtered = state.favorites.filter((item) => !matches(item));
-  const nextFavorites = inLibrary
-    ? [{ ...clean, addedAt: Date.now() }, ...filtered].slice(0, MAX_FAVORITES)
-    : filtered;
+  if (inLibrary && filtered.length + 1 > MAX_FAVORITES) {
+    const err = new Error(`本地资料库已达上限 ${MAX_FAVORITES} 首，已拒绝写入以避免静默丢失旧曲目`);
+    err.statusCode = 400;
+    throw err;
+  }
+  const nextFavorites = inLibrary ? [{ ...clean, addedAt: Date.now() }, ...filtered] : filtered;
 
   const nextState = { ...state, favorites: nextFavorites };
   persistLibrary(nextState);
@@ -198,7 +273,7 @@ export function setFavoriteTrack(rawTrack, liked) {
 
 export function recordRecentTrack(rawTrack) {
   const state = loadLibraryState();
-  const clean = sanitizeTrack(rawTrack);
+  const clean = sanitizeTrack(rawTrack, { maxInlineArtLen: 65536 });
   if (!clean) return state;
 
   const key = clean.key;
@@ -218,7 +293,7 @@ function getTrackMetaKey(track) {
   return `meta:${normalizeText(track?.backend)}:${title}|${normalizeText(track?.artist)}`;
 }
 
-function mergeTrackLists(existingList, incomingList, timeField, maxItems, mode) {
+function mergeTrackLists(existingList, incomingList, timeField, maxItems, mode, { rejectOnOverflow = false } = {}) {
   const base = mode === 'replace' ? [] : existingList.map((item) => ({ ...item }));
   const result = [];
   const seenKeys = new Set();
@@ -262,6 +337,12 @@ function mergeTrackLists(existingList, incomingList, timeField, maxItems, mode) 
     register(entry, hasExplicitId);
   }
 
+  if (rejectOnOverflow && result.length > maxItems) {
+    const err = new Error(`曲目数量（${result.length}）超过上限 ${maxItems}，已拒绝操作以避免静默丢失已有曲目`);
+    err.statusCode = 400;
+    throw err;
+  }
+
   result.sort((a, b) => (Number(b[timeField]) || 0) - (Number(a[timeField]) || 0));
   const sliced = result.slice(0, maxItems).map((item) => {
     if (item.__incoming) {
@@ -279,14 +360,31 @@ function mergeTrackLists(existingList, incomingList, timeField, maxItems, mode) 
 
 export function exportLibraryBundle() {
   const state = loadLibraryState();
-  return {
-    version: 1,
-    app: 'apple-music-lyric-lab',
-    exportedAt: new Date().toISOString(),
-    favorites: state.favorites,
-    recent: state.recent,
-    starredKeys: Array.isArray(state.starredKeys) ? state.starredKeys : [],
+  const buildBundle = (stripInlineArt) => {
+    const cleanList = (list) =>
+      stripInlineArt
+        ? list.map((item) =>
+            item && typeof item.artworkUrl === 'string' && item.artworkUrl.startsWith('data:')
+              ? { ...item, artworkUrl: '' }
+              : item
+          )
+        : list;
+    return {
+      version: 1,
+      app: 'apple-music-lyric-lab',
+      exportedAt: new Date().toISOString(),
+      favorites: cleanList(state.favorites),
+      recent: cleanList(state.recent),
+      starredKeys: Array.isArray(state.starredKeys) ? state.starredKeys : [],
+      ...(stripInlineArt ? { inlineArtworkStripped: true } : {}),
+    };
   };
+
+  const full = buildBundle(false);
+  if (Buffer.byteLength(JSON.stringify(full), 'utf8') > MAX_EXPORT_BYTES) {
+    return buildBundle(true);
+  }
+  return full;
 }
 
 export function importLibraryBundle(bundle, mode = 'merge') {
@@ -304,26 +402,42 @@ export function importLibraryBundle(bundle, mode = 'merge') {
   }
 
   const current = loadLibraryState();
-  const favMerged = rawFavs
-    ? mergeTrackLists(current.favorites, rawFavs, 'addedAt', MAX_FAVORITES, safeMode)
-    : { items: current.favorites, addedCount: 0 };
+  let favMerged;
+  try {
+    favMerged = rawFavs
+      ? mergeTrackLists(current.favorites, rawFavs, 'addedAt', MAX_FAVORITES, safeMode, {
+          rejectOnOverflow: true,
+        })
+      : { items: current.favorites, addedCount: 0 };
+  } catch (err) {
+    return { ok: false, error: err?.message || '曲目数量超出资料库上限' };
+  }
   const recMerged = rawRecent
     ? mergeTrackLists(current.recent, rawRecent, 'playedAt', MAX_RECENT, safeMode)
     : { items: current.recent, addedCount: 0 };
 
+  // L02: For legacy backups lacking starredKeys, derive stars ONLY from validated incoming rawFavs,
+  // never from already-existing library-only tracks! Also normalize iOS 4-segment strictKeys (L10).
   const incomingStars = rawStarred
-    ? rawStarred.map((k) => String(k || '').trim()).filter(Boolean)
-    : (rawFavs ? favMerged.items.map((item) => item?.key || buildLibraryTrackKey(item)).filter(Boolean) : []);
-  const nextStarSet = safeMode === 'replace'
-    ? new Set(incomingStars)
-    : new Set([...(current.starredKeys || []), ...incomingStars]);
+    ? rawStarred.map((k) => normalizeStarredKey(k)).filter(Boolean)
+    : rawFavs
+      ? rawFavs
+          .map((raw) => sanitizeTrack(raw))
+          .filter(Boolean)
+          .map((clean) => normalizeStarredKey(clean.key || buildLibraryTrackKey(clean)))
+          .filter(Boolean)
+      : [];
+  const nextStarSet =
+    safeMode === 'replace'
+      ? new Set(incomingStars)
+      : new Set([...(current.starredKeys || []).map((k) => normalizeStarredKey(k)).filter(Boolean), ...incomingStars]);
 
   const nextState = {
     favorites: favMerged.items,
     recent: recMerged.items,
     starredKeys: Array.from(nextStarSet),
   };
-  persistLibrary(nextState);
+  persistLibrary(nextState, { allowCorruptRecovery: true });
 
   return {
     ok: true,

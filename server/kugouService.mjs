@@ -325,7 +325,7 @@ export async function pollKugouQrLogin(key) {
 
 /* ==================== Account Verify ==================== */
 
-export async function verifyKugouAccount(sess = getKugouSessionFromSettings()) {
+export async function verifyKugouAccount(sess = getKugouSessionFromSettings(), { strict = false } = {}) {
   if (!sess?.token || !sess?.userid) {
     return {
       loggedIn: false,
@@ -357,6 +357,7 @@ export async function verifyKugouAccount(sess = getKugouSessionFromSettings()) {
   let isVip = false;
   let vipLabel = '概念版普通账号';
   let message = `已连接：${sess.nickname} (UID ${sess.userid})`;
+  let verifiedOk = false;
 
   try {
     const resp = await fetch(buildUrl('https://kugouvip.kugou.com/v1/get_union_vip', params), {
@@ -365,6 +366,27 @@ export async function verifyKugouAccount(sess = getKugouSessionFromSettings()) {
     });
     if (resp.ok) {
       const json = await resp.json();
+      const status = Number(json?.status ?? -1);
+      const errCode = Number(json?.error_code ?? json?.errcode ?? 0);
+      const isAuthFailure =
+        errCode === 20018 ||
+        errCode === 20001 ||
+        errCode === 401 ||
+        status === 0;
+      if (isAuthFailure) {
+        return {
+          loggedIn: false,
+          userid: '',
+          nickname: '',
+          avatarUrl: '',
+          isVip: false,
+          vipLabel: '登录失效',
+          message: json?.error || json?.errmsg || '酷狗概念版登录凭证无效或已过期，请重新扫码登录',
+        };
+      }
+      if (status === 1) {
+        verifiedOk = true;
+      }
       const d = json?.data || {};
       const busiList = Array.isArray(d.busi_vip) ? d.busi_vip : [];
       const activeConcept = busiList.find((x) => Number(x?.is_vip) === 1);
@@ -376,8 +398,42 @@ export async function verifyKugouAccount(sess = getKugouSessionFromSettings()) {
         vipLabel = endTime ? `概念版 VIP（至 ${endTime}）` : '概念版 VIP 生效中';
         message = `已连接：${sess.nickname} · ${vipLabel}`;
       }
+    } else if (strict) {
+      return {
+        loggedIn: false,
+        userid: '',
+        nickname: '',
+        avatarUrl: '',
+        isVip: false,
+        vipLabel: '校验失败',
+        message: `酷狗凭证校验失败 (HTTP ${resp.status})`,
+      };
     }
-  } catch {}
+  } catch (err) {
+    if (strict) {
+      return {
+        loggedIn: false,
+        userid: '',
+        nickname: '',
+        avatarUrl: '',
+        isVip: false,
+        vipLabel: '校验失败',
+        message: `无法连接酷狗校验凭证：${err?.message || '网络异常'}`,
+      };
+    }
+  }
+
+  if (strict && !verifiedOk) {
+    return {
+      loggedIn: false,
+      userid: '',
+      nickname: '',
+      avatarUrl: '',
+      isVip: false,
+      vipLabel: '校验失败',
+      message: '酷狗概念版凭证未通过校验，请核对 token 与 userid',
+    };
+  }
 
   return {
     loggedIn: true,

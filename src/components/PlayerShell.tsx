@@ -35,6 +35,7 @@ import {
 import { AlbumDetailView, type AlbumRouteTarget } from './AlbumDetailView';
 import { ArtistDetailView, type ArtistRouteTarget } from './ArtistDetailView';
 import { CatalogBrowser, type ShellTab } from './CatalogBrowser';
+import { ErrorBoundary } from './ErrorBoundary';
 import { MiniPlayerPill, type MiniPlayerPillHandle } from './MiniPlayerPill';
 import { SettingsView } from './SettingsView';
 import { TuningPage } from './TuningPage';
@@ -413,6 +414,13 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
 
       {/* Main Content Area + Floating Light Frosted Mini Player Capsule */}
       <main className="pl-main-area">
+        <ErrorBoundary
+          compact
+          resetKey={`${tab}|${artistTarget?.backend || ''}:${artistTarget?.id || artistTarget?.name || ''}|${albumTarget?.backend || ''}:${albumTarget?.id || albumTarget?.title || ''}|${detail?.id || ''}`}
+          title="该页面暂时无法显示"
+          description="接口返回了异常数据结构或渲染失败，音频播放与侧边栏不受影响。"
+          onRetry={tab === 'home' ? onRefreshHome : undefined}
+        >
         {tab === 'artist' && artistTarget ? (
           <ArtistDetailView
             target={artistTarget}
@@ -535,6 +543,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             onDropFiles={onDropFiles}
           />
         )}
+        </ErrorBoundary>
 
         <MiniPlayerPill
           ref={miniPillRef}

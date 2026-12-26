@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -89,6 +89,7 @@ export const ArtistDetailView: React.FC<ArtistDetailViewProps> = ({
   const [expandedGridTitle, setExpandedGridTitle] = useState<'albums' | 'singles' | null>(null);
   const [artistStarred, setArtistStarred] = useState(false);
   const [heroImgIdx, setHeroImgIdx] = useState(0);
+  const reqSeqRef = useRef(0);
 
   const storageKey = `glow_starred_artist_${target.backend}_${(target.id || target.name).toLowerCase()}`;
 
@@ -101,6 +102,7 @@ export const ArtistDetailView: React.FC<ArtistDetailViewProps> = ({
   }, [storageKey]);
 
   const loadData = async (force = false) => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError('');
     try {
@@ -113,11 +115,15 @@ export const ArtistDetailView: React.FC<ArtistDetailViewProps> = ({
         },
         force
       );
+      if (seq !== reqSeqRef.current) return;
       setProfile(data);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setError((err as Error).message || '加载艺人主页失败');
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -127,6 +133,9 @@ export const ArtistDetailView: React.FC<ArtistDetailViewProps> = ({
     setExpandedGridTitle(null);
     setHeroImgIdx(0);
     void loadData(false);
+    return () => {
+      reqSeqRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target.backend, target.id, target.name, storefront]);
 

@@ -225,6 +225,7 @@ export const PhoneStage = React.memo(
       const [scriptConverterReady, setScriptConverterReady] = useState<boolean>(() =>
         isChineseScriptLoaded()
       );
+      const [stageRenderError, setStageRenderError] = useState<string | null>(null);
 
       useEffect(() => {
         if (currentScriptMode === 'original' || scriptConverterReady) return;
@@ -464,7 +465,15 @@ export const PhoneStage = React.memo(
         clockRef.current = clock;
 
         if (glCanvasRef.current) {
-          glEngineRef.current = new LyricEngineGL(glCanvasRef.current);
+          try {
+            glEngineRef.current = new LyricEngineGL(glCanvasRef.current);
+            setStageRenderError(null);
+          } catch (err) {
+            glEngineRef.current = null;
+            const msg = err instanceof Error ? err.message : 'WebGL2 不可用';
+            console.warn('[PhoneStage] Failed to initialize LyricEngineGL:', msg);
+            setStageRenderError(`歌词图形引擎初始化失败（${msg}），音乐播放与控件仍可正常使用`);
+          }
         }
 
         const ro = new ResizeObserver(syncEngineGeometry);
@@ -605,13 +614,19 @@ export const PhoneStage = React.memo(
           }
           if (cancelled || !glEngineRef.current) return;
           const engine = glEngineRef.current;
-          engine.rebuildAtlasForFonts(configRef.current);
-          const h = Math.max(320, frameRef.current?.clientHeight || window.innerHeight);
-          scrollEngineRef.current.updateLayoutMetrics(
-            engine.getLineDocYs(),
-            h,
-            engine.getTotalContentHeight()
-          );
+          try {
+            engine.rebuildAtlasForFonts(configRef.current);
+            const h = Math.max(320, frameRef.current?.clientHeight || window.innerHeight);
+            scrollEngineRef.current.updateLayoutMetrics(
+              engine.getLineDocYs(),
+              h,
+              engine.getTotalContentHeight()
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : '字形图集重建失败';
+            console.warn('[PhoneStage] Font atlas rebuild failed:', msg);
+            setStageRenderError(`歌词渲染受限（${msg}），音乐播放与控件不受影响`);
+          }
         };
         void loadBundledFonts();
         return () => {
@@ -689,9 +704,42 @@ export const PhoneStage = React.memo(
           el.style.setProperty('--dual-art-size', `${artPx}px`);
         }
         scrollEngineRef.current.setAnchorYRatio(layout.widescreen ? 0.34 : 0.25);
-        engine.resize(w, h, configRef.current);
-        engine.setStageLayout(layout, configRef.current);
-        engine.setLines(convertedStageData.lines, configRef.current);
+        try {
+          engine.resize(w, h, configRef.current);
+          engine.setStageLayout(layout, configRef.current);
+          engine.setLines(convertedStageData.lines, configRef.current);
+          setStageRenderError(null);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '歌词字形超出图集上限';
+          console.warn('[PhoneStage] setLines/atlas failed safely:', msg);
+          setStageRenderError(`当前歌词字形超出显存图集上限（${msg}），音频与控件仍可正常操作`);
+          try {
+            engine.setLines(
+              [
+                {
+                  id: 'atlas-fallback',
+                  index: 0,
+                  startTime: 0,
+                  endTime: Math.max(10, track.duration || 180),
+                  role: 'lead',
+                  alignment: 'left',
+                  translation: '当前歌词字符量过大，已保护音频与播放控件正常运作',
+                  syllables: [
+                    {
+                      id: 'atlas-fallback-0',
+                      text: track.title || '歌词渲染受限',
+                      startTime: 0,
+                      endTime: Math.max(10, track.duration || 180),
+                      lang: 'zh',
+                      hasTrailingSpace: false,
+                    },
+                  ],
+                },
+              ],
+              configRef.current
+            );
+          } catch {}
+        }
         scrollEngineRef.current.reset(
           engine.getLineDocYs(),
           h,
@@ -946,6 +994,76 @@ export const PhoneStage = React.memo(
           >
             {/* Single Unified WebGL2 Canvas: Seamless Aurora Fluid + Right-Column Lyrics + GPU DOF + Bloom */}
             <canvas ref={glCanvasRef} className="stage-canvas-layer" />
+
+            {stageRenderError && (
+              <div
+                role="status"
+                style={{
+                  position: 'absolute',
+                  top: 68,
+                  right: 28,
+                  zIndex: 45,
+                  maxWidth: 360,
+                  padding: '12px 14px',
+                  borderRadius: 14,
+                  background: 'rgba(18, 18, 22, 0.78)',
+                  backdropFilter: 'blur(18px)',
+                  border: '1px solid rgba(255,255,255,0.16)',
+                  color: '#ffffff',
+                  fontSize: 12.5,
+                  lineHeight: 1.5,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div>{stageRenderError}</div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!glCanvasRef.current) return;
+                    try {
+                      if (!glEngineRef.current) {
+                        glEngineRef.current = new LyricEngineGL(glCanvasRef.current);
+                      }
+                      const engine = glEngineRef.current;
+                      const el = frameRef.current;
+                      const w = Math.max(240, el?.clientWidth || window.innerWidth);
+                      const h = Math.max(320, el?.clientHeight || window.innerHeight);
+                      const { layout } = computeStageMetrics(
+                        stageModeRef.current,
+                        w,
+                        h,
+                        showTranslationRef.current
+                      );
+                      engine.resize(w, h, configRef.current);
+                      engine.setStageLayout(layout, configRef.current);
+                      engine.setLines(convertedStageData.lines, configRef.current);
+                      if (trackRef.current.coverDataUrl) {
+                        engine.setArtworkUrl(trackRef.current.coverDataUrl);
+                      }
+                      setStageRenderError(null);
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message : '重试失败';
+                      setStageRenderError(`图形引擎重试失败（${msg}），音乐播放不受影响`);
+                    }
+                  }}
+                  style={{
+                    alignSelf: 'flex-start',
+                    padding: '5px 12px',
+                    borderRadius: 999,
+                    border: 'none',
+                    background: 'rgba(255,255,255,0.9)',
+                    color: '#111113',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  重试歌词渲染
+                </button>
+              </div>
+            )}
 
             {/* Dual-Pane Left Column / Portrait Liquid Glass Player UI */}
             <GlassControls
