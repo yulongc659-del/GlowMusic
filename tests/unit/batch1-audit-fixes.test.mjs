@@ -343,4 +343,55 @@ describe('Batch 1 Audit Fixes — Storage, Security, UTF-8 & Tri-Platform Sync',
     );
     expect(res.loggedIn).toBe(false);
   });
+
+  it('QQ 64-bit WeChat wxuin preserves exact 19-digit integer in GetPlaylistBase without float64 rounding', async () => {
+    const exactWxUin = '1152921504772346391';
+    let capturedBody = '';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url, init) => {
+        const s = String(url);
+        const bodyText = String(init?.body || '');
+        if (s.includes('musicu.fcg') && bodyText.includes('GetPlaylistBase')) {
+          capturedBody = bodyText;
+          return new Response(
+            '{"req":{"code":0,"data":{"map_playlist":{"201":{"tid":8888777766665555123}}}}}',
+            { status: 200 }
+          );
+        }
+        if (s.includes('musicu.fcg') && bodyText.includes('uniform_get_Dissinfo')) {
+          expect(bodyText).toContain('"disstid":8888777766665555123');
+          return new Response(
+            JSON.stringify({
+              pl: {
+                code: 0,
+                data: {
+                  total_song_num: 1,
+                  songlist: [
+                    {
+                      mid: '001TestMid',
+                      name: '晴天',
+                      singer: [{ name: '周杰伦', mid: '0025NhlN2yWrP4' }],
+                      album: { name: '叶惠美', mid: '000MkMni19ClKG' },
+                      interval: 269,
+                    },
+                  ],
+                },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+      })
+    );
+
+    const overview = await fetchQqUserLibraryOverview(
+      `uin=${exactWxUin}; musicid=${exactWxUin}; qm_keyst=W_X_testkey123; tmeLoginType=1`
+    );
+    expect(capturedBody).toContain(`"uin":${exactWxUin}`);
+    expect(overview.likedContainerId).toBe('8888777766665555123');
+    expect(overview.likedTracks).toHaveLength(1);
+    expect(overview.coverage).toBe('complete');
+  });
 });
