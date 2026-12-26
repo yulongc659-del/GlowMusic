@@ -1297,33 +1297,35 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
             )}
           </section>
 
-          <section className="pl-shelf">
-            <div className="pl-shelf-head">
-              <h2>内置逐字歌词验收曲库</h2>
-              <span>离线可用 · 点击即播</span>
-            </div>
-            <div className="pl-local-grid">
-              {localTracks.map((t) => {
-                const active = !liveStatus.enabled && currentTrackId === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    className={`pl-local-card ${active ? 'active' : ''}`}
-                    onClick={() => onSelectLocalTrack(t.id)}
-                  >
-                    <img className="pl-local-thumb" src={t.coverDataUrl} alt={t.title} />
-                    <div className="pl-local-meta">
-                      <div className="pl-local-title">{t.title}</div>
-                      <div className="pl-local-sub">
-                        {t.artist} · {t.badge}
+          {localTracks.length > 0 && (
+            <section className="pl-shelf">
+              <div className="pl-shelf-head">
+                <h2>已导入本地曲目</h2>
+                <span>离线可用 · 点击即播</span>
+              </div>
+              <div className="pl-local-grid">
+                {localTracks.map((t) => {
+                  const active = !liveStatus.enabled && currentTrackId === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={`pl-local-card ${active ? 'active' : ''}`}
+                      onClick={() => onSelectLocalTrack(t.id)}
+                    >
+                      <img className="pl-local-thumb" src={t.coverDataUrl} alt={t.title} />
+                      <div className="pl-local-meta">
+                        <div className="pl-local-title">{t.title}</div>
+                        <div className="pl-local-sub">
+                          {t.artist} · {t.badge}
+                        </div>
                       </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
         </div>
       );
     }
@@ -1864,33 +1866,35 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
             </section>
           )}
 
-          <section className="pl-shelf">
-            <div className="pl-shelf-head">
-              <h2>内置逐字引擎测试曲库 & 本地曲目</h2>
-              <span>支持拖放 .mp3/.flac 与 .ttml/.yrc/.lrc</span>
-            </div>
-            <div className="pl-local-grid">
-              {localTracks.map((t) => {
-                const active = !liveStatus.enabled && currentTrackId === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    className={`pl-local-card ${active ? 'active' : ''}`}
-                    onClick={() => onSelectLocalTrack(t.id)}
-                  >
-                    <img className="pl-local-thumb" src={t.coverDataUrl} alt={t.title} />
-                    <div className="pl-local-meta">
-                      <div className="pl-local-title">{t.title}</div>
-                      <div className="pl-local-sub">
-                        {t.artist} · {t.badge}
+          {localTracks.length > 0 && (
+            <section className="pl-shelf">
+              <div className="pl-shelf-head">
+                <h2>已导入本地曲目</h2>
+                <span>支持拖放 .mp3/.flac 与 .ttml/.yrc/.lrc</span>
+              </div>
+              <div className="pl-local-grid">
+                {localTracks.map((t) => {
+                  const active = !liveStatus.enabled && currentTrackId === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={`pl-local-card ${active ? 'active' : ''}`}
+                      onClick={() => onSelectLocalTrack(t.id)}
+                    >
+                      <img className="pl-local-thumb" src={t.coverDataUrl} alt={t.title} />
+                      <div className="pl-local-meta">
+                        <div className="pl-local-title">{t.title}</div>
+                        <div className="pl-local-sub">
+                          {t.artist} · {t.badge}
+                        </div>
                       </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
         </div>
       );
     }

@@ -274,7 +274,7 @@ export const TuningPage: React.FC<TuningPageProps> = ({
                     ? liveStatus.hasSession
                       ? `已联动 ${liveStatus.appLabel} · ${liveStatus.lyricSource || '自动搜词中'}`
                       : '联动已开启，等待本机 Apple Music 播放'
-                    : '关闭后使用内置播放或离线验收曲测试'}
+                    : '关闭后使用应用内在线曲库或本地音频播放'}
                 </div>
               </div>
               <div className="tp-inline-actions">
@@ -650,35 +650,39 @@ export const TuningPage: React.FC<TuningPageProps> = ({
           </div>
         </section>
 
-        {/* Section 6: Built-in Boundary Test Tracks & Local Import */}
+        {/* Section 6: Local Audio & Lyric Import */}
         <section className="tp-section">
-          <div className="tp-section-title">边界测试曲库 & 本地导入</div>
+          <div className="tp-section-title">本地音频与歌词导入</div>
           <div className="tp-card">
-            <div className="tp-card-item">
-              <div className="tp-track-grid">
-                {tracks.map((tr) => {
-                  const isActive = !liveStatus.enabled && activeTrackId === tr.id;
-                  return (
-                    <button
-                      key={tr.id}
-                      type="button"
-                      className={`tp-track-chip ${isActive ? 'active' : ''}`}
-                      onClick={() => {
-                        onSelectTrack(tr.id);
-                        onOpenLyricsPreview();
-                      }}
-                    >
-                      <img className="tp-track-art" src={tr.coverDataUrl} alt={tr.title} />
-                      <div className="tp-track-meta">
-                        <div className="tp-track-name">{tr.title}</div>
-                        <div className="tp-track-sub">{tr.badge || tr.artist}</div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <div className="tp-card-divider" />
+            {tracks.length > 0 && (
+              <>
+                <div className="tp-card-item">
+                  <div className="tp-track-grid">
+                    {tracks.map((tr) => {
+                      const isActive = !liveStatus.enabled && activeTrackId === tr.id;
+                      return (
+                        <button
+                          key={tr.id}
+                          type="button"
+                          className={`tp-track-chip ${isActive ? 'active' : ''}`}
+                          onClick={() => {
+                            onSelectTrack(tr.id);
+                            onOpenLyricsPreview();
+                          }}
+                        >
+                          <img className="tp-track-art" src={tr.coverDataUrl} alt={tr.title} />
+                          <div className="tp-track-meta">
+                            <div className="tp-track-name">{tr.title}</div>
+                            <div className="tp-track-sub">{tr.badge || tr.artist}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="tp-card-divider" />
+              </>
+            )}
             <div className="tp-card-item tp-toggle-row">
               <div>
                 <div className="tp-row-label">导入本地音频 + 逐字歌词测试</div>

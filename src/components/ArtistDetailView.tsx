@@ -35,6 +35,7 @@ interface ArtistDetailViewProps {
   storefront: StorefrontCode;
   currentTrackId: string;
   isPlaying: boolean;
+  playbackHint?: string;
   isTrackFavorited: (track: { id?: string; rawId?: string; title?: string; artist?: string; backend?: string }) => boolean;
   onBack: () => void;
   onPlayTrack: (track: CatalogTrack, queue?: CatalogTrack[]) => void;
@@ -73,6 +74,7 @@ export const ArtistDetailView: React.FC<ArtistDetailViewProps> = ({
   storefront,
   currentTrackId,
   isPlaying,
+  playbackHint,
   isTrackFavorited,
   onBack,
   onPlayTrack,
@@ -238,6 +240,11 @@ export const ArtistDetailView: React.FC<ArtistDetailViewProps> = ({
         >
           <ChevronLeft size={21} strokeWidth={2.2} />
         </button>
+        {playbackHint && (
+          <div className="imm-toast-pill" role="status">
+            {playbackHint}
+          </div>
+        )}
       </div>
 
       {/* Full-Bleed Edge-to-Edge Hero Portrait Melting into Theme Backdrop */}

@@ -2,6 +2,7 @@ import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } f
 import {
   ListMusic,
   MessageSquareQuote,
+  Music2,
   Pause,
   Play,
   Repeat,
@@ -255,7 +256,22 @@ export const MiniPlayerPill = React.memo(
               onClick={onOpenLyrics}
               title="点击展开全屏逐字歌词（播放页可下滑收起）"
             >
-              <img className="mini-pill-cover" src={track.coverDataUrl} alt={track.title} />
+              {track.coverDataUrl ? (
+                <img className="mini-pill-cover" src={track.coverDataUrl} alt={track.title} />
+              ) : (
+                <div
+                  className="mini-pill-cover"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    background: 'rgba(128, 128, 140, 0.16)',
+                    color: 'rgba(128, 128, 140, 0.85)',
+                  }}
+                >
+                  <Music2 size={18} />
+                </div>
+              )}
               <div className="mini-pill-meta">
                 <div className="mini-pill-title-row">
                   <span className="mini-pill-title">{track.title}</span>

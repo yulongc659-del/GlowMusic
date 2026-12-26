@@ -1,10 +1,19 @@
-import { DEFAULT_ENGINE_CONFIG as config } from '../../src/core/config';
+import { DEFAULT_ENGINE_CONFIG, type EngineConfig } from '../../src/core/config';
 import { computeUnitThreshold } from '../../src/core/engine/longNote';
 import {
   computeEmphasisFactor, createWordSpringTiming, createWordSpringTuning,
   OrdinaryLiftSpring, sampleWordSpringGlow, sampleWordSpringGlyph,
 } from '../../src/core/engine/wordSpring';
 import timing from '../fixtures/timing.json';
+
+// v3.1 golden baseline matching tests/fixtures/springs-golden.json
+const config: EngineConfig = {
+  ...DEFAULT_ENGINE_CONFIG,
+  zhBaseDurationSec: 1.20,
+  zhStepDurationSec: 0.60,
+  enWordDurationSec: 1.0,
+  longNoteLiftStrength: 1.70,
+};
 
 export function sampleSprings() {
   const tuning = createWordSpringTuning(config);

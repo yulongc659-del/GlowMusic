@@ -427,6 +427,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             storefront={settings.storefront}
             currentTrackId={displayedTrack.id}
             isPlaying={isPlaying}
+            playbackHint={playbackHint}
             isTrackFavorited={isTrackFavorited}
             onBack={() => (onBackFromProfile ? onBackFromProfile() : onBackFromDetail())}
             onPlayTrack={(tr, q) => onPlayCatalogTrack(tr, q)}
@@ -440,6 +441,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             storefront={settings.storefront}
             currentTrackId={displayedTrack.id}
             isPlaying={isPlaying}
+            playbackHint={playbackHint}
             isTrackFavorited={isTrackFavorited}
             isTrackInLocalLibrary={isTrackInLocalLibrary}
             onBack={() => (onBackFromProfile ? onBackFromProfile() : onBackFromDetail())}

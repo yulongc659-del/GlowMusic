@@ -37,6 +37,7 @@ interface AlbumDetailViewProps {
   storefront: StorefrontCode;
   currentTrackId: string;
   isPlaying: boolean;
+  playbackHint?: string;
   isTrackFavorited: (track: { id?: string; rawId?: string; title?: string; artist?: string; backend?: string }) => boolean;
   isTrackInLocalLibrary?: (track: { id?: string; title?: string; artist?: string; backend?: string }) => boolean;
   onBack: () => void;
@@ -89,6 +90,7 @@ export const AlbumDetailView: React.FC<AlbumDetailViewProps> = ({
   storefront,
   currentTrackId,
   isPlaying,
+  playbackHint,
   isTrackFavorited,
   isTrackInLocalLibrary,
   onBack,
@@ -243,6 +245,11 @@ export const AlbumDetailView: React.FC<AlbumDetailViewProps> = ({
         >
           <ChevronLeft size={21} strokeWidth={2.2} />
         </button>
+        {playbackHint && (
+          <div className="imm-toast-pill" role="status">
+            {playbackHint}
+          </div>
+        )}
       </div>
 
       <div className="imm-content-container album-imm-container">

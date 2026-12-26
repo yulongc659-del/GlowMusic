@@ -52,7 +52,7 @@ import {
   type SearchSourceFilter,
   type SyncPlatform,
 } from './core/musicPlatformApi';
-import { buildMockTracks, createArtworkDataUrl } from './core/lyrics/mockTracks';
+import { createArtworkDataUrl } from './core/lyrics/mockTracks';
 import {
   EMPTY_MANUAL_GLOW_MARKS,
   getManualGlowLines,
@@ -169,8 +169,98 @@ const EMPTY_ACCOUNTS: AccountsState = {
   },
 };
 
+const ENGINE_CONFIG_STORAGE_KEY = 'glow_engine_config_v2';
+const LAST_PLAYED_STORAGE_KEY = 'glow_last_played_track_v1';
+
+function readPersistedEngineConfig(): EngineConfig {
+  try {
+    const raw = window.localStorage.getItem(ENGINE_CONFIG_STORAGE_KEY);
+    if (!raw) return DEFAULT_ENGINE_CONFIG;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return { ...DEFAULT_ENGINE_CONFIG, ...parsed };
+    }
+  } catch {}
+  return DEFAULT_ENGINE_CONFIG;
+}
+
+function savePersistedEngineConfig(cfg: EngineConfig): void {
+  try {
+    window.localStorage.setItem(ENGINE_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {}
+}
+
+function readLastPlayedTrack(): LibraryTrackItem | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_PLAYED_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && typeof parsed.title === 'string' && parsed.title.trim()) {
+      return parsed as LibraryTrackItem;
+    }
+  } catch {}
+  return null;
+}
+
+function saveLastPlayedTrack(item: LibraryTrackItem): void {
+  try {
+    const artwork =
+      typeof item.artworkUrl === 'string' && item.artworkUrl.startsWith('data:') && item.artworkUrl.length > 90000
+        ? ''
+        : item.artworkUrl || '';
+    const compact: LibraryTrackItem = {
+      id: item.id,
+      rawId: item.rawId,
+      mediaMid: item.mediaMid,
+      qqSongId: item.qqSongId,
+      kugouFileId: item.kugouFileId,
+      kugouHqHash: item.kugouHqHash,
+      kugouSqHash: item.kugouSqHash,
+      kugouAlbumId: item.kugouAlbumId,
+      kugouAlbumAudioId: item.kugouAlbumAudioId,
+      backend: item.backend,
+      title: item.title,
+      artist: item.artist,
+      album: item.album,
+      durationSec: item.durationSec,
+      artworkUrl: artwork,
+      previewUrl: item.previewUrl,
+      traits: item.traits,
+    };
+    window.localStorage.setItem(LAST_PLAYED_STORAGE_KEY, JSON.stringify(compact));
+  } catch {}
+}
+
+function buildRestoredLyricTrack(item: LibraryTrackItem): LyricTrack {
+  const cover = getArtworkProxyUrl(item.artworkUrl);
+  return {
+    id: item.id || `restored:${item.title}`,
+    title: item.title,
+    artist: item.artist || '未知艺人',
+    album: item.album || '',
+    badge: '',
+    description: '上次播放',
+    duration: Math.max(15, item.durationSec || 210),
+    coverDataUrl: cover,
+    lines: makePlaceholderLines(item.title, '点击播放继续欣赏上次听的歌曲'),
+    isMock: false,
+  };
+}
+
+const EMPTY_IDLE_TRACK: LyricTrack = {
+  id: 'idle-empty',
+  title: '未在播放',
+  artist: '从搜索、主页或资料库点播歌曲',
+  album: '',
+  badge: '',
+  description: '',
+  duration: 0,
+  coverDataUrl: '',
+  lines: makePlaceholderLines('未在播放', '点播任意歌曲或打开 Apple Music 即可开始同步逐字歌词'),
+  isMock: true,
+};
+
 export const App: React.FC = () => {
-  const initialTracks = useMemo(() => buildMockTracks(), []);
   const telemetryBus = useMemo(() => new TelemetryBus(), []);
   const stageRef = useRef<PhoneStageHandle | null>(null);
   const miniPillRef = useRef<MiniPlayerPillHandle | null>(null);
@@ -178,9 +268,12 @@ export const App: React.FC = () => {
   const playerBackdropRef = useRef<HTMLDivElement | null>(null);
   const sheetTimerRef = useRef<number | null>(null);
 
-  const [tracks, setTracks] = useState<LyricTrack[]>(initialTracks);
-  const [activeTrackId, setActiveTrackId] = useState<string>(initialTracks[0].id);
-  const [config, setConfig] = useState<EngineConfig>(DEFAULT_ENGINE_CONFIG);
+  const [tracks, setTracks] = useState<LyricTrack[]>([]);
+  const [activeTrackId, setActiveTrackId] = useState<string>('');
+  const [restoredLastTrack, setRestoredLastTrack] = useState<LibraryTrackItem | null>(() =>
+    readLastPlayedTrack()
+  );
+  const [config, setConfig] = useState<EngineConfig>(() => readPersistedEngineConfig());
   const [manualGlowByTrack, setManualGlowByTrack] = useState(readManualGlowMarks);
 
   const [surfaceMode, setSurfaceMode] = useState<SurfaceMode>(() => {
@@ -293,14 +386,20 @@ export const App: React.FC = () => {
   const stagedAudioRef = useRef<{ url: string; name: string } | null>(null);
   const stagedLyricsRef = useRef<{ lines: LyricLine[]; name: string } | null>(null);
 
-  const activeTrackIndex = Math.max(
-    0,
-    tracks.findIndex((t) => t.id === activeTrackId)
+  const activeLocalTrack = useMemo(() => {
+    if (!tracks.length) return null;
+    return tracks.find((t) => t.id === activeTrackId) ?? tracks[0] ?? null;
+  }, [activeTrackId, tracks]);
+
+  const restoredLyricTrack = useMemo(
+    () => (restoredLastTrack ? buildRestoredLyricTrack(restoredLastTrack) : null),
+    [restoredLastTrack]
   );
-  const activeMockOrLocalTrack = tracks[activeTrackIndex] ?? tracks[0];
-  const displayedTrack = liveStatus.enabled && liveTrack
-    ? liveTrack
-    : catalogTrack || activeMockOrLocalTrack;
+
+  const displayedTrack =
+    liveStatus.enabled && liveTrack
+      ? liveTrack
+      : catalogTrack || activeLocalTrack || restoredLyricTrack || EMPTY_IDLE_TRACK;
   const manualGlowTrackKey = displayedTrack.id.startsWith('local-')
     ? JSON.stringify(['local', displayedTrack.title, displayedTrack.artist])
     : displayedTrack === catalogTrack && activeCatalogSource
@@ -335,8 +434,16 @@ export const App: React.FC = () => {
     if (lib.ok) {
       setFavorites(lib.favorites || []);
       setStarredKeys(lib.starredKeys || []);
-      setRecentTracks(lib.recent || []);
+      const recents = lib.recent || [];
+      setRecentTracks(recents);
       setNeteaseLikedIds(lib.neteaseLikedIds || []);
+      if (recents.length > 0) {
+        setRestoredLastTrack((cur) => {
+          if (cur) return cur;
+          saveLastPlayedTrack(recents[0]);
+          return recents[0];
+        });
+      }
     }
     if (plat.ok && plat.platforms) {
       setPlatformLibraries(plat.platforms);
@@ -900,11 +1007,16 @@ export const App: React.FC = () => {
       });
 
       showHintBriefly(fallbackNote || `正在播放：${src.title} (${qualityLabel})`);
-      void recordRecentTrackApi({
+      const recentItem: LibraryTrackItem = {
         id: src.id,
         rawId: src.rawId,
         mediaMid: src.mediaMid,
         qqSongId: src.qqSongId,
+        kugouFileId: src.kugouFileId,
+        kugouHqHash: src.kugouHqHash,
+        kugouSqHash: src.kugouSqHash,
+        kugouAlbumId: src.kugouAlbumId,
+        kugouAlbumAudioId: src.kugouAlbumAudioId,
         backend: src.backend,
         title: src.title,
         artist: src.artist,
@@ -913,7 +1025,10 @@ export const App: React.FC = () => {
         artworkUrl: src.artworkUrl,
         previewUrl: src.previewUrl,
         traits: src.traits,
-      }).then((res) => {
+      };
+      setRestoredLastTrack(recentItem);
+      saveLastPlayedTrack(recentItem);
+      void recordRecentTrackApi(recentItem).then((res) => {
         if (res.ok && res.recent) setRecentTracks(res.recent);
       });
       void loadLyricsForCatalogTrack(src, false);
@@ -1067,7 +1182,7 @@ export const App: React.FC = () => {
             !cleanLiveTitle ||
             /^(正在连接|正在加载|connecting|loading|waiting)/i.test(cleanLiveTitle);
           if (!isPlaceholderTitle) {
-            void recordRecentTrackApi({
+            const liveRecentItem: LibraryTrackItem = {
               id: `smtc:${trackKey}`,
               rawId: trackKey,
               backend: 'smtc',
@@ -1076,7 +1191,10 @@ export const App: React.FC = () => {
               album: snap.cleanAlbum || snap.album || '',
               durationSec: Math.round(snap.durationSec || 0),
               artworkUrl: snap.coverDataUrl || '',
-            }).then((res) => {
+            };
+            setRestoredLastTrack(liveRecentItem);
+            saveLastPlayedTrack(liveRecentItem);
+            void recordRecentTrackApi(liveRecentItem).then((res) => {
               if (res.ok && res.recent) setRecentTracks(res.recent);
             });
           }
@@ -1358,11 +1476,18 @@ export const App: React.FC = () => {
   }, [activeCatalogSource, liveStatus.enabled, loadLyricsForCatalogTrack, loadLyricsForLiveSnap]);
 
   const handleChangeConfig = useCallback((patch: Partial<EngineConfig>) => {
-    setConfig((prev) => ({ ...prev, ...patch }));
+    setConfig((prev) => {
+      const next = { ...prev, ...patch };
+      savePersistedEngineConfig(next);
+      return next;
+    });
   }, []);
 
   const handleResetConfig = useCallback(() => {
     setConfig(DEFAULT_ENGINE_CONFIG);
+    try {
+      window.localStorage.removeItem(ENGINE_CONFIG_STORAGE_KEY);
+    } catch {}
   }, []);
 
   const handleExternalControl = useCallback(
@@ -1599,6 +1724,9 @@ export const App: React.FC = () => {
         traits: activeCatalogSource.traits,
       };
     }
+    if (!activeLocalTrack && restoredLastTrack) {
+      return restoredLastTrack;
+    }
     return {
       id: displayedTrack.id,
       rawId: displayedTrack.id,
@@ -1609,7 +1737,7 @@ export const App: React.FC = () => {
       durationSec: Math.round(displayedTrack.duration || 0),
       artworkUrl: displayedTrack.coverDataUrl || '',
     };
-  }, [activeCatalogSource, displayedTrack, liveStatus.enabled]);
+  }, [activeCatalogSource, activeLocalTrack, displayedTrack, liveStatus.enabled, restoredLastTrack]);
 
   const currentTrackFavorited = useMemo(
     () => isTrackFavorited(currentLibraryTrack),
@@ -1927,6 +2055,7 @@ export const App: React.FC = () => {
         return;
       }
     }
+    if (tracks.length === 0) return;
     const idx = tracks.findIndex((t) => t.id === activeTrackId);
     const nextIdx = (idx - 1 + tracks.length) % tracks.length;
     handleSelectTrack(tracks[nextIdx].id);
@@ -1977,6 +2106,7 @@ export const App: React.FC = () => {
           return;
         }
       }
+      if (tracks.length === 0) return;
       const idx = tracks.findIndex((t) => t.id === activeTrackId);
       const nextIdx = (idx + 1) % tracks.length;
       handleSelectTrack(tracks[nextIdx].id);
@@ -2011,9 +2141,18 @@ export const App: React.FC = () => {
     setConfig((prev) => ({ ...prev, synthAudioEnabled: !prev.synthAudioEnabled }));
   }, []);
 
+  const handleRequestResumeLastTrack = useCallback((): boolean => {
+    if (!liveStatus.enabled && !catalogTrack && !activeLocalTrack && restoredLastTrack) {
+      void handlePlayLibraryItem(restoredLastTrack, recentTracks.length ? recentTracks : [restoredLastTrack]);
+      return true;
+    }
+    return false;
+  }, [activeLocalTrack, catalogTrack, handlePlayLibraryItem, liveStatus.enabled, recentTracks, restoredLastTrack]);
+
   const handleTogglePlayGlobal = useCallback(() => {
+    if (handleRequestResumeLastTrack()) return;
     stageRef.current?.togglePlay();
-  }, []);
+  }, [handleRequestResumeLastTrack]);
 
   const handleClockTick = useCallback((nowSec: number, duration: number) => {
     miniPillRef.current?.syncProgressDOM(nowSec, duration);
@@ -2086,7 +2225,7 @@ export const App: React.FC = () => {
 
       const title =
         stagedAudioRef.current?.name || stagedLyricsRef.current?.name || '本地测试曲目';
-      const lines = stagedLyricsRef.current?.lines || activeMockOrLocalTrack.lines;
+      const lines = stagedLyricsRef.current?.lines || activeLocalTrack?.lines || EMPTY_IDLE_TRACK.lines;
       const coverDataUrl = createArtworkDataUrl(
         ['#152238', '#41295a', '#1c1b29', '#70a1ff'],
         title.slice(0, 1).toUpperCase(),
@@ -2135,7 +2274,7 @@ export const App: React.FC = () => {
       setDropHint(`已加载：${title}`);
       showHintBriefly(`已加载本地曲目：${title}`);
     },
-    [activeMockOrLocalTrack.lines, catalogTrack, liveStatus.enabled, liveTrack, showHintBriefly]
+    [activeLocalTrack?.lines, catalogTrack, liveStatus.enabled, liveTrack, showHintBriefly]
   );
 
   const handleToggleTranslation = useCallback(() => {
@@ -2532,7 +2671,7 @@ export const App: React.FC = () => {
             queueCount={catalogQueue.length}
             queueOpen={queueOpen}
             engineConfig={config}
-            activeLocalTrackId={liveStatus.enabled || catalogTrack ? '' : activeMockOrLocalTrack.id}
+            activeLocalTrackId={liveStatus.enabled || catalogTrack ? '' : (activeLocalTrack?.id || '')}
             manualGlowTrackKey={manualGlowTrackKey}
             manualGlowLines={manualGlowLines}
             manualGlowMarks={manualGlowMarks}
@@ -2765,6 +2904,7 @@ export const App: React.FC = () => {
             onPlaybackStateChange={setIsPlaying}
             onClockTick={handleClockTick}
             onTrackEnded={handleTrackEnded}
+            onRequestResumeTrack={handleRequestResumeLastTrack}
             onDropFiles={handleDropFiles}
             onTelemetry={telemetryBus.publish}
           />
@@ -2778,7 +2918,7 @@ export const App: React.FC = () => {
             manualGlowMarks={manualGlowMarks}
             onManualGlowMark={handleManualGlowMark}
             tracks={tracks}
-            activeTrackId={liveStatus.enabled || catalogTrack ? '' : activeMockOrLocalTrack.id}
+            activeTrackId={liveStatus.enabled || catalogTrack ? '' : (activeLocalTrack?.id || '')}
             liveStatus={liveStatus}
             onToggleLiveSync={handleToggleLiveSync}
             onChangeLyricOffset={handleChangeLyricOffset}
@@ -2843,7 +2983,7 @@ export const App: React.FC = () => {
               manualGlowMarks={manualGlowMarks}
               onManualGlowMark={handleManualGlowMark}
               tracks={tracks}
-              activeTrackId={liveStatus.enabled || catalogTrack ? '' : activeMockOrLocalTrack.id}
+              activeTrackId={liveStatus.enabled || catalogTrack ? '' : (activeLocalTrack?.id || '')}
               liveStatus={liveStatus}
               onToggleLiveSync={handleToggleLiveSync}
               onChangeLyricOffset={handleChangeLyricOffset}

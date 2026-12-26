@@ -102,16 +102,16 @@ export const FLUID_VELVET_PRESETS: readonly FluidVelvetPreset[] = [
 ];
 
 export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
-  zhBaseDurationSec: 1.20,
-  zhStepDurationSec: 0.60,
-  enWordDurationSec: 1.0,
+  zhBaseDurationSec: 1.45,
+  zhStepDurationSec: 0.70,
+  enWordDurationSec: 1.20,
 
   zhTriggerMode: 'unit',
   longNoteScale: 1.14,
   longNoteRiseSec: 3.00,
   longNoteRecoverySec: 1.00,
   longNoteExpansionStrength: 1.00,
-  longNoteLiftStrength: 1.70,
+  longNoteLiftStrength: 1.80,
   longNoteShiftStrength: 1.00,
   lensSigma: 1.00,
   releaseTailSec: 2.00,

@@ -88,6 +88,7 @@ interface PhoneStageProps {
   onPlaybackStateChange?: (playing: boolean) => void;
   onClockTick?: (nowSec: number, duration: number) => void;
   onTrackEnded?: () => void;
+  onRequestResumeTrack?: () => boolean;
   onDropFiles: (files: FileList) => void;
   onTelemetry: (t: RenderTelemetry) => void;
 }
@@ -197,6 +198,7 @@ export const PhoneStage = React.memo(
         onPlaybackStateChange,
         onClockTick,
         onTrackEnded,
+        onRequestResumeTrack,
         onDropFiles,
         onTelemetry,
       },
@@ -299,6 +301,9 @@ export const PhoneStage = React.memo(
       const onTrackEndedRef = useRef(onTrackEnded);
       onTrackEndedRef.current = onTrackEnded;
 
+      const onRequestResumeTrackRef = useRef(onRequestResumeTrack);
+      onRequestResumeTrackRef.current = onRequestResumeTrack;
+
       const onTelemetryRef = useRef(onTelemetry);
       onTelemetryRef.current = onTelemetry;
 
@@ -354,6 +359,9 @@ export const PhoneStage = React.memo(
       }, []);
 
       const dispatchTogglePlay = useCallback(() => {
+        if (!liveModeRef.current && !trackRef.current.audioUrl && onRequestResumeTrackRef.current?.()) {
+          return true;
+        }
         const clock = clockRef.current;
         if (!clock) return false;
         const wasPlaying = clock.isPlaying();

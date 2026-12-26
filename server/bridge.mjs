@@ -712,7 +712,7 @@ function scoreTrackCandidate(cand, refTitle, refArtist, refAlbum, refDurSec) {
   const candT = normalizeMatchKey(cand?.title || '');
   if (!refT || !candT) return -1e9;
 
-  if (hasMismatchedEditionTag(refTitle, refAlbum, { title: cand.title, album: cand.album })) {
+  if (hasMismatchedEditionTag(refTitle, refAlbum, `${cand?.title || ''} ${cand?.album || ''}`)) {
     return -200;
   }
 
@@ -790,21 +790,19 @@ async function resolveCrossPlatformFallback({ title, artist, album = '', duratio
   if (!cleanTitle) return null;
 
   const settings = loadSettings();
+  const kgSess = getKugouSessionFromSettings(settings);
   const query = cleanArtist ? `${cleanTitle} ${cleanArtist.split(/[/,&、，]/)[0].trim()}` : cleanTitle;
 
-  const targetBackends =
-    excludeBackend === 'netease'
-      ? ['qq']
-      : excludeBackend === 'qq'
-        ? ['netease']
-        : ['qq', 'netease'];
+  const targetBackends = ['qq', 'kugou', 'netease'].filter((b) => b !== excludeBackend);
 
   const searchResults = await Promise.allSettled(
     targetBackends.map(async (target) => {
       const searched =
         target === 'qq'
           ? await searchQqCatalog(query, settings.qqCookie)
-          : await searchNeteaseCatalog(query, settings.neteaseCookie);
+          : target === 'kugou'
+            ? await searchKugouCatalog(query, kgSess, 12)
+            : await searchNeteaseCatalog(query, settings.neteaseCookie);
       return (searched?.songs || []).map((song) => ({
         target,
         song,
@@ -818,18 +816,31 @@ async function resolveCrossPlatformFallback({ title, artist, album = '', duratio
     .flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
     .filter((x) => x.score >= 120)
     .sort((a, b) => b.score - a.score)
-    .slice(0, 6);
+    .slice(0, 8);
 
   let bestTrialFallback = null;
 
   for (const { target, song } of ranked) {
     try {
-      const stream = await resolveCachedStream(target, song.rawId, song.mediaMid || '', false);
+      const extraOpts =
+        target === 'kugou'
+          ? {
+              hqHash: song.kugouHqHash || '',
+              sqHash: song.kugouSqHash || '',
+              albumId: song.kugouAlbumId || song.albumId || '',
+              albumAudioId: song.kugouAlbumAudioId || '',
+            }
+          : {};
+      const stream = await resolveCachedStream(target, song.rawId, song.mediaMid || '', false, extraOpts);
       if (stream?.url) {
         const payload = {
           backend: target,
           id: song.rawId,
           mediaMid: song.mediaMid || '',
+          hqHash: extraOpts.hqHash || '',
+          sqHash: extraOpts.sqHash || '',
+          albumId: extraOpts.albumId || '',
+          albumAudioId: extraOpts.albumAudioId || '',
           matchedTitle: song.title,
           matchedArtist: song.artist,
           stream,
@@ -1893,8 +1904,13 @@ const server = http.createServer(async (req, res) => {
             backend: fb.backend,
             id: fb.id,
             ...(fb.mediaMid ? { mediaMid: fb.mediaMid } : {}),
+            ...(fb.hqHash ? { hqHash: fb.hqHash } : {}),
+            ...(fb.sqHash ? { sqHash: fb.sqHash } : {}),
+            ...(fb.albumId ? { albumId: fb.albumId } : {}),
+            ...(fb.albumAudioId ? { albumAudioId: fb.albumAudioId } : {}),
           });
-          const srcName = fb.backend === 'qq' ? 'QQ 音乐' : '网易云音乐';
+          const srcName =
+            fb.backend === 'qq' ? 'QQ 音乐' : fb.backend === 'kugou' ? '酷狗概念版' : '网易云音乐';
           const extSuffix = fb.stream.ext ? `.${String(fb.stream.ext).toLowerCase()}` : '';
           sendJson(res, 200, {
             ok: true,
@@ -1910,7 +1926,7 @@ const server = http.createServer(async (req, res) => {
           });
           return;
         }
-        sendJson(res, 404, { ok: false, error: '未在网易云/QQ音乐找到可播同名音源，请点击在 Apple Music 中播放' });
+        sendJson(res, 404, { ok: false, error: '未在网易云/QQ/酷狗找到可播同名音源，请点击在 Apple Music 中播放' });
         return;
       }
 
@@ -1936,9 +1952,15 @@ const server = http.createServer(async (req, res) => {
             backend: fb.backend,
             id: fb.id,
             ...(fb.mediaMid ? { mediaMid: fb.mediaMid } : {}),
+            ...(fb.hqHash ? { hqHash: fb.hqHash } : {}),
+            ...(fb.sqHash ? { sqHash: fb.sqHash } : {}),
+            ...(fb.albumId ? { albumId: fb.albumId } : {}),
+            ...(fb.albumAudioId ? { albumAudioId: fb.albumAudioId } : {}),
           });
-          const fromName = backend === 'qq' ? 'QQ 音乐' : '网易云';
-          const toName = fb.backend === 'qq' ? 'QQ 音乐' : '网易云音乐';
+          const fromName =
+            backend === 'qq' ? 'QQ 音乐' : backend === 'kugou' ? '酷狗' : '网易云';
+          const toName =
+            fb.backend === 'qq' ? 'QQ 音乐' : fb.backend === 'kugou' ? '酷狗概念版' : '网易云音乐';
           const extSuffix = fb.stream.ext ? `.${String(fb.stream.ext).toLowerCase()}` : '';
           sendJson(res, 200, {
             ok: true,

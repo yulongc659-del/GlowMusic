@@ -22,14 +22,18 @@ test.each(fixtures.samples)('parses $file with stable timing and density', ({ fi
   }
 });
 
-test('threshold sample uses v3.1 defaults and the expected long-note units', () => {
-  expect([config.zhBaseDurationSec, config.zhStepDurationSec, config.enWordDurationSec])
-    .toEqual([fixtures.thresholds.hanBaseSec, fixtures.thresholds.hanStepSec, fixtures.thresholds.englishSec]);
+test('threshold sample uses v3.1 baseline and expected long-note units', () => {
+  const v31Config = {
+    ...config,
+    zhBaseDurationSec: fixtures.thresholds.hanBaseSec,
+    zhStepDurationSec: fixtures.thresholds.hanStepSec,
+    enWordDurationSec: fixtures.thresholds.englishSec,
+  };
   const lines = parseTTML(readTtml(fixtures.samples[0].file));
-  const resolve = (opts = config) => lines.flatMap((line) => resolveLineLongNoteUnits(line, opts).list)
+  const resolve = (opts = v31Config) => lines.flatMap((line) => resolveLineLongNoteUnits(line, opts).list)
     .filter((unit) => unit.isLongNote);
   expect(resolve().map(({ text }) => text)).toEqual(fixtures.thresholds.unit);
-  expect(resolve({ ...config, zhTriggerMode: 'char' }).filter(({ lang }) => lang === 'zh').map(({ text }) => text))
+  expect(resolve({ ...v31Config, zhTriggerMode: 'char' }).filter(({ lang }) => lang === 'zh').map(({ text }) => text))
     .toEqual(fixtures.thresholds.charHan);
 });
 

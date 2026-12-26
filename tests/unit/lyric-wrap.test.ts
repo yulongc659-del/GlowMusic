@@ -101,8 +101,8 @@ test('manual effect phrase wraps as an atomic unit instead of splitting across r
 });
 
 test('automatic long-note phrase wraps as an atomic unit instead of splitting across rows', () => {
-  // Make "而我在等你" (indices 6..10) trigger an automatic 5-char long-note unit (5 * 0.8s = 4.0s >= 3.60s)
-  const durations = [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.8, 0.8, 0.8, 0.8, 0.8];
+  // Make "而我在等你" (indices 6..10) trigger an automatic 5-char long-note unit (5 * 0.9s = 4.5s >= 4.25s)
+  const durations = [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.9, 0.9, 0.9, 0.9, 0.9];
   const { line, groups } = buildChineseLineGroups('天青色等烟雨 而我在等你', durations);
   const resolved = resolveLineLongNoteUnits(line, { ...DEFAULT_ENGINE_CONFIG, zhTriggerMode: 'unit' });
   const qualified = resolved.list.filter((u) => u.isLongNote);
