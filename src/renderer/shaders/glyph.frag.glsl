@@ -32,6 +32,21 @@ float sampleGlyphMask(vec2 uv, float dof) {
 
 void main() {
   float flags = vSweepParams.y;
+  if (flags > 2.5) {
+    // Analytic rounded-rectangle SDF: matches Apple Music / iOS v3.0 tap-feedback pill (16pt radius, 8% white)
+    vec2 halfSize = max(vContourUv, vec2(1.0));
+    float r = min(vSweepParams.x, min(halfSize.x, halfSize.y));
+    vec2 q = abs(vUv) - (halfSize - vec2(r));
+    float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    float aa = max(0.5, fwidth(dist));
+    float pillMask = 1.0 - smoothstep(-aa, aa, dist);
+    if (pillMask <= 0.001) discard;
+    float topFade = smoothstep(uEdgeMask.x, uEdgeMask.y, vScreenNorm.y);
+    float botFade = 1.0 - smoothstep(uEdgeMask.z, uEdgeMask.w, vScreenNorm.y);
+    float a = clamp(pillMask * vAnim.y * topFade * botFade, 0.0, 1.0);
+    fragColor = vec4(a, a, a, a);
+    return;
+  }
   bool emissive = flags > 0.5 && flags < 1.5;
   float glowStrength = clamp(vAnim.x - 1.0, 0.0, 1.0);
   float mask = sampleGlyphMask(vUv, vAnim.w);

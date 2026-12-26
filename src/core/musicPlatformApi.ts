@@ -1,10 +1,12 @@
 import type { LyricSourcePref } from './liveSync';
 
 export type MusicBackend = 'smtc' | 'netease' | 'qq';
+export type SyncPlatform = 'netease' | 'qq' | 'kugou';
 export type SearchSourceFilter = 'all' | 'netease' | 'qq' | 'itunes';
 export type StorefrontCode = 'cn' | 'hk' | 'tw' | 'jp' | 'kr' | 'us' | 'gb' | 'sg';
 export type NetEaseQuality = 'standard' | 'exhigh' | 'lossless' | 'hires';
 export type QQQuality = 'm4a' | 'mp3_128' | 'mp3_320' | 'flac';
+export type KugouQuality = 'mp3_128' | 'mp3_320' | 'flac';
 
 export const STOREFRONT_OPTIONS: { code: StorefrontCode; label: string }[] = [
   { code: 'cn', label: 'CN' },
@@ -17,6 +19,12 @@ export const STOREFRONT_OPTIONS: { code: StorefrontCode; label: string }[] = [
   { code: 'sg', label: 'SG' },
 ];
 
+export interface FavoriteSyncPrefs {
+  netease: boolean;
+  qq: boolean;
+  kugou: boolean;
+}
+
 export interface AppSettings {
   activeBackend: MusicBackend;
   storefront: StorefrontCode;
@@ -27,8 +35,14 @@ export interface AppSettings {
   playbackMuted: boolean;
   neteaseQuality: NetEaseQuality;
   qqQuality: QQQuality;
+  kugouQuality?: KugouQuality;
   hasNeteaseCookie: boolean;
   hasQqCookie: boolean;
+  hasKugouAuth?: boolean;
+  favoriteSync?: FavoriteSyncPrefs;
+  favoriteSyncNetease?: boolean;
+  favoriteSyncQq?: boolean;
+  favoriteSyncKugou?: boolean;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -41,8 +55,11 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   playbackMuted: false,
   neteaseQuality: 'lossless',
   qqQuality: 'mp3_320',
+  kugouQuality: 'flac',
   hasNeteaseCookie: false,
   hasQqCookie: false,
+  hasKugouAuth: false,
+  favoriteSync: { netease: true, qq: true, kugou: true },
 };
 
 export interface NetEaseAccountInfo {
@@ -65,15 +82,26 @@ export interface QQAccountInfo {
   message: string;
 }
 
+export interface KugouAccountInfo {
+  loggedIn: boolean;
+  userid: string;
+  nickname: string;
+  avatarUrl: string;
+  isVip: boolean;
+  vipLabel: string;
+  message: string;
+}
+
 export interface AccountsState {
   netease: NetEaseAccountInfo;
   qq: QQAccountInfo;
+  kugou?: KugouAccountInfo;
 }
 
 export interface CatalogCard {
   id: string;
   kind: string;
-  backend: 'netease' | 'qq' | 'itunes';
+  backend: 'netease' | 'qq' | 'kugou' | 'itunes';
   title: string;
   subtitle: string;
   description?: string;
@@ -84,11 +112,16 @@ export interface CatalogCard {
 }
 
 export interface CatalogTrack {
-  id: string; // e.g. ne:12345 or qq:001abc or am:999
+  id: string; // e.g. ne:12345 or qq:001abc or kugou:hash or am:999
   rawId: string;
   mediaMid?: string;
   qqSongId?: string;
-  backend: 'netease' | 'qq' | 'itunes';
+  kugouFileId?: string;
+  kugouHqHash?: string;
+  kugouSqHash?: string;
+  kugouAlbumId?: string;
+  kugouAlbumAudioId?: string;
+  backend: 'netease' | 'qq' | 'kugou' | 'itunes';
   title: string;
   artist: string;
   album: string;
@@ -112,13 +145,41 @@ export interface CatalogShelf {
 export interface CatalogDetail {
   id: string;
   kind: string;
-  backend: 'netease' | 'qq';
+  backend: 'netease' | 'qq' | 'kugou';
   title: string;
   subtitle: string;
   description: string;
   artworkUrl: string;
   tracks: CatalogTrack[];
 }
+
+export interface PlatformLibrarySnapshot {
+  provider: SyncPlatform;
+  accountKey: string;
+  generation: number;
+  snapshotVersion: number;
+  likedContainerId: string | null;
+  likedDirId: number | null;
+  likedListVer: number | null;
+  likedTracks: CatalogTrack[];
+  createdPlaylists: CatalogCard[];
+  collectedPlaylists: CatalogCard[];
+  likedSongKeys: string[];
+  kugouFileIdByHash?: Record<string, string>;
+  coverage: 'complete' | 'partial' | 'capped' | 'unknown' | 'unsupported';
+  lastSyncedAt: number;
+}
+
+export interface PlatformSyncEntry {
+  platform: SyncPlatform;
+  loggedIn: boolean;
+  accountKey: string;
+  loading: boolean;
+  error: string;
+  snapshot: PlatformLibrarySnapshot | null;
+}
+
+export type PlatformLibrariesMap = Partial<Record<SyncPlatform, PlatformSyncEntry>>;
 
 export interface CatalogSearchResult {
   backend: SearchSourceFilter;
@@ -141,9 +202,29 @@ export interface ResolvedStreamInfo {
   ext?: string;
   isTrial?: boolean;
   fallbackUsed?: boolean;
-  resolvedBackend?: 'netease' | 'qq';
+  resolvedBackend?: 'netease' | 'qq' | 'kugou';
   resolvedId?: string;
   fallbackReason?: string;
+  error?: string;
+}
+
+export interface KugouQrStartResponse {
+  ok: boolean;
+  key?: string;
+  unikey?: string;
+  mode?: string;
+  qrUrl?: string;
+  qrDataUrl?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface KugouQrPollResponse {
+  ok: boolean;
+  code: number;
+  message: string;
+  loggedIn?: boolean;
+  account?: KugouAccountInfo | null;
   error?: string;
 }
 
@@ -312,6 +393,66 @@ export async function logoutQq(): Promise<{
   return reqJson('/api/account/qq/logout', { method: 'POST' });
 }
 
+export async function startKugouQr(): Promise<KugouQrStartResponse> {
+  return reqJson<KugouQrStartResponse>('/api/account/kugou/qr/start', { method: 'POST' });
+}
+
+export async function pollKugouQr(key: string): Promise<KugouQrPollResponse> {
+  return reqJson<KugouQrPollResponse>(`/api/account/kugou/qr/poll?key=${encodeURIComponent(key)}`);
+}
+
+export async function saveKugouCredentials(cookie: string): Promise<{
+  ok: boolean;
+  account?: KugouAccountInfo;
+  settings?: AppSettings;
+  error?: string;
+}> {
+  return reqJson('/api/account/kugou/cookie', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cookie }),
+  });
+}
+
+export async function logoutKugou(): Promise<{
+  ok: boolean;
+  account?: KugouAccountInfo;
+  settings?: AppSettings;
+}> {
+  return reqJson('/api/account/kugou/logout', { method: 'POST' });
+}
+
+export async function fetchPlatformLibraries(): Promise<{
+  ok: boolean;
+  platforms: PlatformLibrariesMap;
+  favoriteSync?: FavoriteSyncPrefs;
+}> {
+  try {
+    return await reqJson('/api/library/platforms');
+  } catch {
+    return { ok: false, platforms: {}, favoriteSync: { netease: true, qq: true, kugou: true } };
+  }
+}
+
+export async function refreshPlatformLibraries(opts?: {
+  platform?: SyncPlatform;
+  force?: boolean;
+}): Promise<{
+  ok: boolean;
+  platforms: PlatformLibrariesMap;
+  favoriteSync?: FavoriteSyncPrefs;
+}> {
+  try {
+    return await reqJson('/api/library/platforms/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts || {}),
+    });
+  } catch {
+    return { ok: false, platforms: {}, favoriteSync: { netease: true, qq: true, kugou: true } };
+  }
+}
+
 export async function fetchCatalogHome(backend: 'netease' | 'qq'): Promise<{
   backend: 'netease' | 'qq';
   shelves: CatalogShelf[];
@@ -327,7 +468,7 @@ export async function fetchUserPlaylists(backend: 'all' | 'netease' | 'qq' = 'al
 }
 
 export async function fetchCatalogDetail(
-  backend: 'netease' | 'qq',
+  backend: 'netease' | 'qq' | 'kugou',
   kind: string,
   id: string,
   titleHint = ''
@@ -372,12 +513,16 @@ export async function openInAppleMusic(opts: {
 }
 
 export async function resolveTrackStream(
-  backend: 'netease' | 'qq' | 'itunes',
+  backend: 'netease' | 'qq' | 'kugou' | 'itunes',
   rawId: string,
   opts?:
     | string
     | {
         mediaMid?: string;
+        hqHash?: string;
+        sqHash?: string;
+        albumId?: string;
+        albumAudioId?: string;
         title?: string;
         artist?: string;
         album?: string;
@@ -390,6 +535,10 @@ export async function resolveTrackStream(
     backend,
     id: rawId,
     ...(normalized.mediaMid ? { mediaMid: normalized.mediaMid } : {}),
+    ...(normalized.hqHash ? { hqHash: normalized.hqHash } : {}),
+    ...(normalized.sqHash ? { sqHash: normalized.sqHash } : {}),
+    ...(normalized.albumId ? { albumId: normalized.albumId } : {}),
+    ...(normalized.albumAudioId ? { albumAudioId: normalized.albumAudioId } : {}),
     ...(normalized.title ? { title: normalized.title } : {}),
     ...(normalized.artist ? { artist: normalized.artist } : {}),
     ...(normalized.album ? { album: normalized.album } : {}),
@@ -404,7 +553,12 @@ export interface LibraryTrackItem {
   rawId: string;
   mediaMid?: string;
   qqSongId?: string;
-  backend: 'netease' | 'qq' | 'itunes' | 'smtc' | 'local';
+  kugouFileId?: string;
+  kugouHqHash?: string;
+  kugouSqHash?: string;
+  kugouAlbumId?: string;
+  kugouAlbumAudioId?: string;
+  backend: 'netease' | 'qq' | 'kugou' | 'itunes' | 'smtc' | 'local';
   title: string;
   artist: string;
   album: string;
@@ -421,6 +575,7 @@ export interface LibraryStateResponse {
   ok: boolean;
   favorites: LibraryTrackItem[];
   recent: LibraryTrackItem[];
+  starredKeys?: string[];
   neteaseLikedIds: string[];
 }
 
@@ -428,8 +583,44 @@ export async function fetchLibraryState(): Promise<LibraryStateResponse> {
   try {
     return await reqJson<LibraryStateResponse>('/api/library/state');
   } catch {
-    return { ok: false, favorites: [], recent: [], neteaseLikedIds: [] };
+    return { ok: false, favorites: [], recent: [], starredKeys: [], neteaseLikedIds: [] };
   }
+}
+
+/** 仅操作本机资料库归属（+ / ✓），不改写远端平台红心 */
+export async function setLocalLibraryMembershipApi(
+  track: LibraryTrackItem,
+  inLibrary: boolean
+): Promise<{
+  ok: boolean;
+  inLibrary: boolean;
+  favorites?: LibraryTrackItem[];
+  starredKeys?: string[];
+}> {
+  return reqJson('/api/library/membership', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ track, inLibrary }),
+  });
+}
+
+/** 仅操作星标喜欢（★）并按来源平台同步远端红心，不强行增删本机资料库 */
+export async function setStarredTrackApi(
+  track: LibraryTrackItem,
+  liked: boolean
+): Promise<{
+  ok: boolean;
+  liked: boolean;
+  cloudSynced?: boolean;
+  cloudMessage?: string;
+  starredKeys?: string[];
+  platforms?: PlatformLibrariesMap;
+}> {
+  return reqJson('/api/library/star', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ track, liked }),
+  });
 }
 
 export async function setFavoriteTrackApi(
@@ -470,6 +661,7 @@ export interface LibraryBackupBundle {
   exportedAt: string;
   favorites: LibraryTrackItem[];
   recent: LibraryTrackItem[];
+  starredKeys?: string[];
 }
 
 export async function exportLibraryBackup(): Promise<LibraryBackupBundle> {

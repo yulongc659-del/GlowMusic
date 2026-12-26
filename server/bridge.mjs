@@ -5,19 +5,29 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { LYRIC_SOURCE_PREFS, normalizeTrackQuery, resolveAutoLyrics } from './lyricsFetcher.mjs';
+import {
+  LYRIC_SOURCE_PREFS,
+  normalizeTrackQuery,
+  prewarmLyricsIndexes,
+  resolveAutoLyrics,
+  setLyricsCacheDir,
+} from './lyricsFetcher.mjs';
 import {
   exportLibraryBundle,
   importLibraryBundle,
   loadLibraryState,
   recordRecentTrack,
   setFavoriteTrack,
+  setLibraryDataDir,
+  setLocalLibraryTrack,
+  setStarredTrack,
 } from './libraryStore.mjs';
 import { createMacOsMusicWorker } from './macosMusicWorker.mjs';
 import {
   fetchNeteaseDetail,
   fetchNeteaseHome,
   fetchNeteaseLikedIds,
+  fetchNeteaseUserLibraryOverview,
   fetchNeteaseUserPlaylists,
   normalizeNeteaseCookie,
   pollNeteaseQrLogin,
@@ -35,21 +45,110 @@ import {
 import {
   fetchQqDetail,
   fetchQqHome,
+  fetchQqUserLibraryOverview,
   fetchQqUserPlaylists,
   pollQqQrLogin,
   resolveQqStream,
   searchQqCatalog,
+  setQqSongFavorite,
   startQqQrLogin,
   verifyQqAccount,
 } from './qqService.mjs';
-import { getPublicSettings, loadSettings, saveSettings, VALID_STOREFRONTS } from './settingsStore.mjs';
+import {
+  fetchKugouDetail,
+  fetchKugouUserLibraryOverview,
+  getKugouSessionFromSettings,
+  parseManualKugouCredentials,
+  pollKugouQrLogin,
+  resolveKugouStream,
+  setKugouSongFavorite,
+  startKugouQrLogin,
+  verifyKugouAccount,
+} from './kugouService.mjs';
+import {
+  createPlatformSyncCoordinator,
+  normalizeStrictOrigin,
+  setPlatformMirrorsDir,
+  SYNC_PLATFORMS,
+} from './platformSyncStore.mjs';
+import {
+  getPublicSettings,
+  loadSettings,
+  saveSettings,
+  setSettingsDataDir,
+  VALID_STOREFRONTS,
+} from './settingsStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const WORKER_SCRIPT = path.join(__dirname, 'smtc-worker.ps1');
-const CMD_FILE = path.join(__dirname, '.smtc-cmd.txt');
-const PORT = Number(process.env.BRIDGE_PORT || 5174);
+let runtimeDataDir = process.env.GLOW_DATA_DIR ? path.resolve(process.env.GLOW_DATA_DIR) : __dirname;
+let runtimeWorkerScript = path.join(__dirname, 'smtc-worker.ps1');
+let runtimeCmdFile = path.join(runtimeDataDir, '.smtc-cmd.txt');
+let runtimeStaticDir = '';
+let runtimePort = Number(process.env.BRIDGE_PORT || 5174);
 const LAN_ENABLED = process.argv.includes('--lan') || process.env.BRIDGE_LAN === '1';
-const HOST = process.env.BRIDGE_HOST || (LAN_ENABLED ? '0.0.0.0' : '127.0.0.1');
+let runtimeHost = process.env.BRIDGE_HOST || (LAN_ENABLED ? '0.0.0.0' : '127.0.0.1');
+let isShuttingDown = false;
+let workerRestartTimer = null;
+
+const STATIC_MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+};
+
+function tryServeStaticAsset(req, res, pathname) {
+  if (!runtimeStaticDir || (req.method !== 'GET' && req.method !== 'HEAD')) return false;
+  if (pathname.startsWith('/api/')) return false;
+
+  const rootResolved = path.resolve(runtimeStaticDir);
+  let decodedPath = pathname;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  const cleanRel = decodedPath.replace(/^\/+/, '').replace(/\\/g, '/');
+  let targetPath = path.resolve(rootResolved, cleanRel || 'index.html');
+  if (!targetPath.startsWith(rootResolved)) return false;
+
+  if (!fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+    if (cleanRel.includes('.')) return false;
+    targetPath = path.join(rootResolved, 'index.html');
+    if (!fs.existsSync(targetPath)) return false;
+  }
+
+  const ext = path.extname(targetPath).toLowerCase();
+  const contentType = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
+  const stat = fs.statSync(targetPath);
+  const cacheControl =
+    cleanRel.startsWith('assets/') || cleanRel.startsWith('fonts/')
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache';
+
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': String(stat.size),
+    'Cache-Control': cacheControl,
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return true;
+  }
+  fs.createReadStream(targetPath).pipe(res);
+  return true;
+}
 
 function getLanUrls(port) {
   const urls = [];
@@ -76,6 +175,10 @@ const ALLOWED_ARTWORK_HOSTS = [
   '.qpic.cn',
   '.mzstatic.com',
   '.apple.com',
+  '.kugou.com',
+  'kugou.com',
+  '.kgimg.com',
+  'kgimg.com',
 ];
 
 let workerProc = null;
@@ -98,9 +201,90 @@ const streamUrlCache = new Map();
 let accountStatusCache = {
   netease: null,
   qq: null,
+  kugou: null,
   neteaseCookieRef: null,
   qqCookieRef: null,
+  kugouCredRef: null,
 };
+
+const platformSync = createPlatformSyncCoordinator({
+  netease: {
+    fetchSnapshot: async (scope) => {
+      const settings = loadSettings();
+      return fetchNeteaseUserLibraryOverview(scope.accountKey, settings.neteaseCookie, 5000);
+    },
+    setFavorite: async ({ desired, origin, scope, snapshot }) => {
+      const settings = loadSettings();
+      return setNeteaseTrackLiked(
+        origin.songId,
+        desired,
+        scope.accountKey,
+        settings.neteaseCookie,
+        snapshot?.likedContainerId || ''
+      );
+    },
+  },
+  qq: {
+    fetchSnapshot: async () => {
+      const settings = loadSettings();
+      return fetchQqUserLibraryOverview(settings.qqCookie, 5000);
+    },
+    setFavorite: async ({ track, desired, snapshot }) => {
+      const settings = loadSettings();
+      return setQqSongFavorite(track, desired, settings.qqCookie, snapshot?.likedDirId || 201);
+    },
+  },
+  kugou: {
+    fetchSnapshot: async () => {
+      const sess = getKugouSessionFromSettings();
+      const payload = await fetchKugouUserLibraryOverview(sess);
+      return {
+        likedContainerId: payload.likedGlobalCollectionId || null,
+        likedDirId: payload.likedListId,
+        likedListVer: payload.likedListVer,
+        likedTracks: payload.likedTracks,
+        createdPlaylists: payload.createdPlaylists,
+        collectedPlaylists: payload.collectedPlaylists,
+        likedSongKeys: payload.likedTracks.map((t) => `kugou:hash:${String(t.rawId || '').toLowerCase()}`),
+        kugouFileIdByHash: payload.kugouFileIdByHash,
+        coverage: payload.coverage,
+      };
+    },
+    setFavorite: async ({ track, desired, origin, snapshot }) => {
+      const sess = getKugouSessionFromSettings();
+      let resolvedListId = snapshot?.likedDirId || 2;
+      let resolvedFileId = snapshot?.kugouFileIdByHash?.[origin.songId.toLowerCase()] || track?.kugouFileId || '';
+      if (!desired && !(Number(resolvedFileId) > 0)) {
+        try {
+          const fresh = await fetchKugouUserLibraryOverview(sess);
+          if (fresh.likedListId > 0) resolvedListId = fresh.likedListId;
+          resolvedFileId = fresh.kugouFileIdByHash?.[origin.songId.toLowerCase()] || resolvedFileId;
+        } catch {}
+      }
+      return setKugouSongFavorite(sess, {
+        track,
+        like: desired,
+        likedListId: resolvedListId,
+        likedFileIdHint: resolvedFileId,
+      });
+    },
+  },
+});
+
+function syncAccountScopesFromStatuses(statuses) {
+  platformSync.updateAccount(
+    'netease',
+    statuses?.netease?.loggedIn && statuses.netease.uid ? String(statuses.netease.uid) : ''
+  );
+  platformSync.updateAccount(
+    'qq',
+    statuses?.qq?.loggedIn && statuses.qq.uin ? String(statuses.qq.uin) : ''
+  );
+  platformSync.updateAccount(
+    'kugou',
+    statuses?.kugou?.loggedIn && statuses.kugou.userid ? String(statuses.kugou.userid) : ''
+  );
+}
 
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -183,12 +367,22 @@ function startSmtcWorker() {
     return;
   }
 
-  if (workerProc) return;
+  if (workerProc || isShuttingDown) return;
 
   console.log('[bridge] Spawning Windows WinRT SMTC worker...');
   const proc = spawn(
     'powershell.exe',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WORKER_SCRIPT, '-CmdFile', CMD_FILE],
+    [
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      runtimeWorkerScript,
+      '-CmdFile',
+      runtimeCmdFile,
+      '-CacheDir',
+      runtimeDataDir,
+    ],
     {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -237,14 +431,15 @@ function startSmtcWorker() {
   });
 
   proc.on('exit', (code) => {
-    console.warn(`[bridge] SMTC worker exited (code=${code}), restarting in 2s...`);
     for (const [id, waiter] of pendingCmdAcks.entries()) {
       clearTimeout(waiter.timer);
       waiter.resolve({ ok: false, method: 'none', reason: 'WORKER_EXITED' });
       pendingCmdAcks.delete(id);
     }
     workerProc = null;
-    setTimeout(startSmtcWorker, 2000);
+    if (isShuttingDown) return;
+    console.warn(`[bridge] SMTC worker exited (code=${code}), restarting in 2s...`);
+    workerRestartTimer = setTimeout(startSmtcWorker, 2000);
   });
 }
 
@@ -287,7 +482,7 @@ function sendControlAsync(payload = {}) {
       if (workerProc.stdin && !workerProc.stdin.destroyed) {
         workerProc.stdin.write(`${JSON.stringify(msg)}\n`);
       } else {
-        fs.appendFileSync(CMD_FILE, `${JSON.stringify(msg)}\n`, 'utf8');
+        fs.appendFileSync(runtimeCmdFile, `${JSON.stringify(msg)}\n`, 'utf8');
       }
     } catch (err) {
       clearTimeout(timer);
@@ -332,11 +527,14 @@ function readJsonBody(req, maxBytes = 262144) {
 async function getAccountStatuses(forceRefresh = false) {
   const settings = loadSettings();
   const tasks = [];
+  const kugouCredRef = `${settings.kugouUserId || ''}|${settings.kugouToken || ''}|${settings.kugouDfid || ''}`;
 
   const needNe =
     forceRefresh || !accountStatusCache.netease || accountStatusCache.neteaseCookieRef !== settings.neteaseCookie;
   const needQq =
     forceRefresh || !accountStatusCache.qq || accountStatusCache.qqCookieRef !== settings.qqCookie;
+  const needKg =
+    forceRefresh || !accountStatusCache.kugou || accountStatusCache.kugouCredRef !== kugouCredRef;
 
   if (needNe) {
     tasks.push(
@@ -381,17 +579,47 @@ async function getAccountStatuses(forceRefresh = false) {
     );
   }
 
+  if (needKg) {
+    tasks.push(
+      verifyKugouAccount(getKugouSessionFromSettings(settings))
+        .then((info) => {
+          accountStatusCache.kugou = info;
+          accountStatusCache.kugouCredRef = kugouCredRef;
+        })
+        .catch((err) => {
+          accountStatusCache.kugou = {
+            loggedIn: false,
+            userid: '',
+            nickname: '',
+            avatarUrl: '',
+            isVip: false,
+            vipLabel: '未登录',
+            message: err.message || '酷狗概念版账号验证失败',
+          };
+          accountStatusCache.kugouCredRef = kugouCredRef;
+        })
+    );
+  }
+
   if (tasks.length) await Promise.all(tasks);
-  return {
+  const statuses = {
     netease: accountStatusCache.netease,
     qq: accountStatusCache.qq,
+    kugou: accountStatusCache.kugou,
   };
+  syncAccountScopesFromStatuses(statuses);
+  return statuses;
 }
 
-async function resolveCachedStream(backend, id, mediaMid = '', forceRefresh = false) {
+async function resolveCachedStream(backend, id, mediaMid = '', forceRefresh = false, extraOpts = {}) {
   const settings = loadSettings();
-  const quality = backend === 'qq' ? settings.qqQuality : settings.neteaseQuality;
-  const key = `${backend}|${id}|${mediaMid}|${quality}`;
+  const quality =
+    backend === 'qq'
+      ? settings.qqQuality
+      : backend === 'kugou'
+        ? settings.kugouQuality || 'flac'
+        : settings.neteaseQuality;
+  const key = `${backend}|${id}|${mediaMid}|${extraOpts.hqHash || ''}|${extraOpts.sqHash || ''}|${quality}`;
   if (!forceRefresh) {
     const cached = streamUrlCache.get(key);
     if (cached && cached.expiresAt > Date.now()) {
@@ -404,7 +632,9 @@ async function resolveCachedStream(backend, id, mediaMid = '', forceRefresh = fa
   const stream =
     backend === 'qq'
       ? await resolveQqStream(id, mediaMid, quality, settings.qqCookie)
-      : await resolveNeteaseStream(id, quality, settings.neteaseCookie);
+      : backend === 'kugou'
+        ? await resolveKugouStream(id, extraOpts, quality, getKugouSessionFromSettings(settings))
+        : await resolveNeteaseStream(id, quality, settings.neteaseCookie);
 
   streamUrlCache.set(key, { stream, expiresAt: Date.now() + 8 * 60 * 1000 });
   if (streamUrlCache.size > 60) {
@@ -777,7 +1007,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
+  const url = new URL(req.url || '/', `http://127.0.0.1:${runtimePort}`);
   const pathname = url.pathname;
 
   try {
@@ -790,7 +1020,7 @@ const server = http.createServer(async (req, res) => {
         smtcRunning: Boolean(workerProc || macWorker),
         hasSession: Boolean(latestState.hasSession),
         isAppleMusic: Boolean(latestState.isAppleMusic),
-        lanUrls: getLanUrls(PORT),
+        lanUrls: getLanUrls(runtimePort),
       });
       return;
     }
@@ -842,7 +1072,80 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         favorites: lib.favorites,
         recent: lib.recent,
+        starredKeys: lib.starredKeys || [],
         neteaseLikedIds,
+      });
+      return;
+    }
+
+    // 仅改变本机资料库归属（+ / ✓），绝不改动平台红心或星标
+    if (pathname === '/api/library/membership' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const inLibrary = Boolean(body.inLibrary);
+      const { state, track } = setLocalLibraryTrack(body.track, inLibrary);
+      if (!track) {
+        sendJson(res, 400, { ok: false, error: 'Missing track metadata' });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        inLibrary,
+        favorites: state.favorites,
+        starredKeys: state.starredKeys || [],
+      });
+      return;
+    }
+
+    // 仅改变星标喜欢（★）并按来源平台同步远端红心（网易云 / QQ / 酷狗三端统一协调器），绝不强行增删本机资料库
+    if (pathname === '/api/library/star' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const liked = Boolean(body.liked);
+      const { state, track } = setStarredTrack(body.track, liked);
+      if (!track) {
+        sendJson(res, 400, { ok: false, error: 'Missing track metadata' });
+        return;
+      }
+
+      let cloudSynced = false;
+      let cloudMessage = '';
+      const settings = loadSettings();
+      const origin = normalizeStrictOrigin(track);
+
+      if (origin && SYNC_PLATFORMS.includes(origin.platform)) {
+        const syncEnabled =
+          origin.platform === 'netease'
+            ? settings.favoriteSyncNetease !== false
+            : origin.platform === 'qq'
+              ? settings.favoriteSyncQq !== false
+              : settings.favoriteSyncKugou !== false;
+
+        if (syncEnabled) {
+          await getAccountStatuses(false);
+          const syncRes = await platformSync.syncFavorite(track, liked).catch((err) => ({
+            ok: false,
+            synced: false,
+            message: err?.message || '同步失败',
+          }));
+          cloudSynced = Boolean(syncRes?.synced);
+          cloudMessage = syncRes?.message || '';
+        } else {
+          cloudMessage = liked ? '已在本机标记星标（已关闭该平台自动同步）' : '已在本机取消星标';
+        }
+      } else if (track.backend === 'smtc') {
+        const smtcRes = await sendControlAsync({ action: 'favorite' }).catch(() => ({ ok: false }));
+        if (smtcRes?.ok) {
+          cloudSynced = true;
+          cloudMessage = liked ? '已点亮星标并同步至 Apple Music' : '已取消星标';
+        }
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        liked,
+        cloudSynced,
+        cloudMessage,
+        starredKeys: state.starredKeys || [],
+        platforms: platformSync.getStateSummary(),
       });
       return;
     }
@@ -859,24 +1162,26 @@ const server = http.createServer(async (req, res) => {
       let cloudSynced = false;
       let cloudMessage = '';
       const settings = loadSettings();
-      if (track.backend === 'netease' && track.rawId) {
-        const accounts = await getAccountStatuses(false);
-        if (accounts.netease?.loggedIn && accounts.netease.uid) {
-          const neRes = await setNeteaseTrackLiked(
-            track.rawId,
-            liked,
-            accounts.netease.uid,
-            settings.neteaseCookie
-          );
-          cloudSynced = Boolean(neRes.ok);
-          cloudMessage = cloudSynced
-            ? liked
-              ? '已同步至网易云「我喜欢的音乐」'
-              : '已从网易云「我喜欢的音乐」移除'
-            : '';
+      const origin = normalizeStrictOrigin(track);
+
+      if (origin && SYNC_PLATFORMS.includes(origin.platform)) {
+        const syncEnabled =
+          origin.platform === 'netease'
+            ? settings.favoriteSyncNetease !== false
+            : origin.platform === 'qq'
+              ? settings.favoriteSyncQq !== false
+              : settings.favoriteSyncKugou !== false;
+        if (syncEnabled) {
+          await getAccountStatuses(false);
+          const syncRes = await platformSync.syncFavorite(track, liked).catch((err) => ({
+            ok: false,
+            synced: false,
+            message: err?.message || '同步失败',
+          }));
+          cloudSynced = Boolean(syncRes?.synced);
+          cloudMessage = syncRes?.message || '';
         }
       } else if (track.backend === 'smtc') {
-        // Also attempt gentle UIA favorite toggle in Apple Music if window is open (never fails local favorite)
         const smtcRes = await sendControlAsync({ action: 'favorite' }).catch(() => ({ ok: false }));
         if (smtcRes?.ok) {
           cloudSynced = true;
@@ -890,6 +1195,36 @@ const server = http.createServer(async (req, res) => {
         cloudSynced,
         cloudMessage,
         favorites: state.favorites,
+        starredKeys: state.starredKeys || [],
+        platforms: platformSync.getStateSummary(),
+      });
+      return;
+    }
+
+    if (pathname === '/api/library/platforms' && req.method === 'GET') {
+      await getAccountStatuses(false);
+      sendJson(res, 200, {
+        ok: true,
+        platforms: platformSync.getStateSummary(),
+        favoriteSync: getPublicSettings().favoriteSync,
+      });
+      return;
+    }
+
+    if (pathname === '/api/library/platforms/refresh' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const platform = String(body?.platform || '').trim().toLowerCase();
+      const force = Boolean(body?.force);
+      await getAccountStatuses(false);
+      if (platform && SYNC_PLATFORMS.includes(platform)) {
+        await platformSync.refreshPlatform(platform, { force });
+      } else {
+        await platformSync.refreshAllLoggedIn({ force });
+      }
+      sendJson(res, 200, {
+        ok: true,
+        platforms: platformSync.getStateSummary(),
+        favoriteSync: getPublicSettings().favoriteSync,
       });
       return;
     }
@@ -1080,6 +1415,74 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    /* ==================== Kugou Concept Account Auth ==================== */
+
+    if (pathname === '/api/account/kugou/qr/start' && req.method === 'POST') {
+      const qr = await startKugouQrLogin();
+      sendJson(res, 200, qr);
+      return;
+    }
+
+    if (pathname === '/api/account/kugou/qr/poll' && req.method === 'GET') {
+      const key = url.searchParams.get('key') || '';
+      if (!key) {
+        sendJson(res, 400, { ok: false, error: 'Missing key' });
+        return;
+      }
+      const poll = await pollKugouQrLogin(key);
+      let account = null;
+      if (poll.code === 803 && poll.session) {
+        saveSettings({
+          kugouToken: poll.session.token,
+          kugouUserId: poll.session.userid,
+          kugouNickname: poll.session.nickname,
+          kugouAvatarUrl: poll.session.avatarUrl,
+          ...(poll.session.dfid && poll.session.dfid !== '-' ? { kugouDfid: poll.session.dfid } : {}),
+        });
+        const statuses = await getAccountStatuses(true);
+        account = statuses.kugou;
+      }
+      sendJson(res, 200, {
+        ok: Boolean(poll.ok),
+        code: poll.code,
+        message: poll.message,
+        loggedIn: Boolean(account?.loggedIn),
+        account,
+      });
+      return;
+    }
+
+    if (pathname === '/api/account/kugou/cookie' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const parsed = parseManualKugouCredentials(body.cookie || body.credentials || '');
+      if (!parsed) {
+        sendJson(res, 400, { ok: false, error: '未检测到有效的酷狗概念版凭证（需包含 token 与 userid）' });
+        return;
+      }
+      saveSettings({
+        kugouToken: parsed.token,
+        kugouUserId: parsed.userid,
+        kugouNickname: parsed.nickname,
+        kugouAvatarUrl: parsed.avatarUrl,
+        ...(parsed.dfid && parsed.dfid !== '-' ? { kugouDfid: parsed.dfid } : {}),
+      });
+      const statuses = await getAccountStatuses(true);
+      sendJson(res, 200, { ok: Boolean(statuses.kugou?.loggedIn), account: statuses.kugou, settings: getPublicSettings() });
+      return;
+    }
+
+    if (pathname === '/api/account/kugou/logout' && req.method === 'POST') {
+      saveSettings({
+        kugouToken: '',
+        kugouUserId: '',
+        kugouNickname: '',
+        kugouAvatarUrl: '',
+      });
+      const statuses = await getAccountStatuses(true);
+      sendJson(res, 200, { ok: true, account: statuses.kugou, settings: getPublicSettings() });
+      return;
+    }
+
     /* ==================== Multi-Source Lyrics (v5) ==================== */
 
     if (pathname === '/api/lyrics') {
@@ -1169,9 +1572,11 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const detail =
-        backend === 'qq' || kind.startsWith('qq-')
-          ? await fetchQqDetail(kind, id, titleHint, settings.qqCookie)
-          : await fetchNeteaseDetail(kind, id, titleHint, settings.neteaseCookie);
+        backend === 'kugou' || kind.startsWith('kg-')
+          ? await fetchKugouDetail(kind, id, titleHint, getKugouSessionFromSettings(settings))
+          : backend === 'qq' || kind.startsWith('qq-')
+            ? await fetchQqDetail(kind, id, titleHint, settings.qqCookie)
+            : await fetchNeteaseDetail(kind, id, titleHint, settings.neteaseCookie);
       sendJson(res, 200, detail);
       return;
     }
@@ -1324,6 +1729,11 @@ const server = http.createServer(async (req, res) => {
       const backend = url.searchParams.get('backend') || 'netease';
       const id = url.searchParams.get('id') || '';
       const mediaMid = url.searchParams.get('mediaMid') || '';
+      const hqHash = url.searchParams.get('hqHash') || '';
+      const sqHash = url.searchParams.get('sqHash') || '';
+      const albumId = url.searchParams.get('albumId') || '';
+      const albumAudioId = url.searchParams.get('albumAudioId') || '';
+      const extraOpts = { hqHash, sqHash, albumId, albumAudioId };
       const title = url.searchParams.get('title') || '';
       const artist = url.searchParams.get('artist') || '';
       const album = url.searchParams.get('album') || '';
@@ -1373,7 +1783,7 @@ const server = http.createServer(async (req, res) => {
       let primaryStream = null;
       let primaryErr = null;
       try {
-        primaryStream = await resolveCachedStream(backend, id, mediaMid);
+        primaryStream = await resolveCachedStream(backend, id, mediaMid, false, extraOpts);
       } catch (err) {
         primaryErr = err;
       }
@@ -1418,7 +1828,15 @@ const server = http.createServer(async (req, res) => {
         throw primaryErr || new Error('无法解析音频流');
       }
 
-      const proxyParams = new URLSearchParams({ backend, id, ...(mediaMid ? { mediaMid } : {}) });
+      const proxyParams = new URLSearchParams({
+        backend,
+        id,
+        ...(mediaMid ? { mediaMid } : {}),
+        ...(hqHash ? { hqHash } : {}),
+        ...(sqHash ? { sqHash } : {}),
+        ...(albumId ? { albumId } : {}),
+        ...(albumAudioId ? { albumAudioId } : {}),
+      });
       const extSuffix = primaryStream.ext ? `.${String(primaryStream.ext).toLowerCase()}` : '';
       sendJson(res, 200, {
         ok: true,
@@ -1438,6 +1856,12 @@ const server = http.createServer(async (req, res) => {
       const backend = url.searchParams.get('backend') || 'netease';
       const id = url.searchParams.get('id') || '';
       const mediaMid = url.searchParams.get('mediaMid') || '';
+      const extraOpts = {
+        hqHash: url.searchParams.get('hqHash') || '',
+        sqHash: url.searchParams.get('sqHash') || '',
+        albumId: url.searchParams.get('albumId') || '',
+        albumAudioId: url.searchParams.get('albumAudioId') || '',
+      };
       if (!id) {
         sendJson(res, 400, { error: 'Missing track id' });
         return;
@@ -1467,7 +1891,7 @@ const server = http.createServer(async (req, res) => {
         }
       };
 
-      let stream = await resolveCachedStream(backend, id, mediaMid, false);
+      let stream = await resolveCachedStream(backend, id, mediaMid, false, extraOpts);
       let fetched = await fetchUpstream(stream);
 
       // If cached signed CDN URL expired (403/410), refresh stream URL once cleanly
@@ -1476,7 +1900,7 @@ const server = http.createServer(async (req, res) => {
           await fetched.resp.body?.cancel();
         } catch {}
         req.off('close', fetched.onClientClose);
-        stream = await resolveCachedStream(backend, id, mediaMid, true);
+        stream = await resolveCachedStream(backend, id, mediaMid, true, extraOpts);
         fetched = await fetchUpstream(stream);
       }
 
@@ -1590,6 +2014,10 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (tryServeStaticAsset(req, res, pathname)) {
+      return;
+    }
+
     sendJson(res, 404, { error: 'Not found' });
   } catch (err) {
     const status = Number(err?.statusCode) || 500;
@@ -1604,23 +2032,137 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  const lanUrls = getLanUrls(PORT);
-  console.log(`[bridge] Live SMTC, Accounts, Catalog & Multi-Source Lyrics Bridge listening on ${HOST}:${PORT}`);
-  console.log(`[bridge] Local: http://127.0.0.1:${PORT}`);
+function stopWorkers() {
+  isShuttingDown = true;
+  if (workerRestartTimer) {
+    clearTimeout(workerRestartTimer);
+    workerRestartTimer = null;
+  }
+  for (const res of sseClients) {
+    try {
+      res.end();
+    } catch {}
+  }
+  sseClients.clear();
+  if (workerProc) {
+    const pid = workerProc.pid;
+    try {
+      workerProc.kill();
+    } catch {}
+    if (process.platform === 'win32' && pid) {
+      try {
+        execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
+      } catch {}
+    }
+    workerProc = null;
+  }
+  if (macWorker) {
+    try {
+      macWorker.stop();
+    } catch {}
+    macWorker = null;
+  }
+}
+
+export async function startBridgeServer(options = {}) {
+  isShuttingDown = false;
+  if (options.dataDir) {
+    runtimeDataDir = path.resolve(options.dataDir);
+    fs.mkdirSync(runtimeDataDir, { recursive: true });
+    runtimeCmdFile = path.join(runtimeDataDir, '.smtc-cmd.txt');
+    setSettingsDataDir(runtimeDataDir);
+    setLibraryDataDir(runtimeDataDir);
+    setLyricsCacheDir(runtimeDataDir);
+    setPlatformMirrorsDir(runtimeDataDir);
+  }
+  if (options.workerScriptPath) {
+    runtimeWorkerScript = path.resolve(options.workerScriptPath);
+  }
+  if (options.staticDir) {
+    runtimeStaticDir = path.resolve(options.staticDir);
+  }
+  runtimeHost = options.host || runtimeHost;
+  const preferredPort = Number(options.port || runtimePort || 5174);
+  const allowPortFallback = Boolean(options.allowPortFallback);
+
+  const tryListen = (portToUse) =>
+    new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        const addr = server.address();
+        const boundPort = typeof addr === 'object' && addr ? addr.port : portToUse;
+        resolve(boundPort);
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(portToUse, runtimeHost);
+    });
+
+  let boundPort;
+  try {
+    boundPort = await tryListen(preferredPort);
+  } catch (err) {
+    if (allowPortFallback && err?.code === 'EADDRINUSE') {
+      boundPort = await tryListen(0);
+    } else {
+      throw err;
+    }
+  }
+
+  runtimePort = boundPort;
+  const lanUrls = getLanUrls(boundPort);
+  console.log(`[bridge] Glow Music Bridge listening on ${runtimeHost}:${boundPort}`);
+  console.log(`[bridge] Local: http://127.0.0.1:${boundPort}`);
   if (lanUrls.length > 0) {
     console.log(`[bridge] LAN (iPhone Wi-Fi): ${lanUrls.join(' , ')}`);
   }
   startSmtcWorker();
-});
+  setTimeout(() => {
+    void prewarmLyricsIndexes().catch(() => {});
+  }, 1500);
 
-process.on('SIGINT', () => {
-  if (workerProc) workerProc.kill();
-  if (macWorker) macWorker.stop();
-  process.exit(0);
-});
-process.on('SIGTERM', () => {
-  if (workerProc) workerProc.kill();
-  if (macWorker) macWorker.stop();
-  process.exit(0);
-});
+  return {
+    port: boundPort,
+    host: runtimeHost,
+    url: `http://127.0.0.1:${boundPort}`,
+    close: () =>
+      new Promise((resolve) => {
+        stopWorkers();
+        try {
+          server.closeIdleConnections?.();
+          server.closeAllConnections?.();
+        } catch {}
+        const fallback = setTimeout(resolve, 400);
+        server.close(() => {
+          clearTimeout(fallback);
+          resolve();
+        });
+      }),
+  };
+}
+
+const isMainEntry =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainEntry) {
+  void startBridgeServer({
+    port: runtimePort,
+    host: runtimeHost,
+    dataDir: process.env.GLOW_DATA_DIR || '',
+    allowPortFallback: false,
+  });
+
+  process.on('SIGINT', () => {
+    stopWorkers();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    stopWorkers();
+    process.exit(0);
+  });
+}

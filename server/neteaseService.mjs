@@ -735,14 +735,19 @@ export async function resolveNeteaseStream(rawSongId, quality = 'lossless', cook
   throw new Error('该曲目在网易云需要黑胶 VIP 或受版权限制（可在设置中扫码登录解锁）');
 }
 
-/* ==================== Cloud Favorites / Like Sync ==================== */
+/* ==================== Cloud Favorites / Like Sync (v4.0.1 iOS Parity) ==================== */
+
+function extractNeteaseCsrf(cookie = '') {
+  const m = String(cookie || '').match(/(?:^|;\s*)__csrf=([^;]+)/i);
+  return m ? m[1].trim() : '';
+}
 
 export async function fetchNeteaseLikedIds(uid, cookie = '') {
   if (!uid || !hasMusicUCookie(cookie)) return [];
   try {
     const json = await neFetchJson(
-      `https://music.163.com/api/song/like/get?uid=${encodeURIComponent(uid)}`,
-      { cookie, timeoutMs: 8000 }
+      `https://music.163.com/api/song/like/get?uid=${encodeURIComponent(uid)}&timestamp=${Date.now()}`,
+      { method: 'POST', form: { uid: String(uid) }, cookie, timeoutMs: 8000 }
     );
     const ids = Array.isArray(json?.ids) ? json.ids : [];
     return ids.map((id) => `ne:${id}`);
@@ -751,54 +756,266 @@ export async function fetchNeteaseLikedIds(uid, cookie = '') {
   }
 }
 
-export async function setNeteaseTrackLiked(rawSongId, like, uid, cookie = '') {
-  const sid = stripNeId(rawSongId);
-  if (!/^\d+$/.test(sid) || !hasMusicUCookie(cookie)) {
-    return { ok: false, reason: 'NOT_LOGGED_IN' };
+export async function fetchNeteaseLikedPlaylistTrackIds(playlistId, cookie = '') {
+  const pid = String(playlistId || '').trim();
+  if (!pid || !hasMusicUCookie(cookie)) {
+    const err = new Error('请先登录网易云音乐账号');
+    err.statusCode = 401;
+    throw err;
   }
+  const json = await neFetchJson(
+    `https://music.163.com/api/v6/playlist/detail?id=${encodeURIComponent(pid)}&n=1000&s=0&timestamp=${Date.now()}`,
+    { cookie, timeoutMs: 12000 }
+  );
+  const code = Number(json?.code ?? 200);
+  if (code === 301 || code === 401) {
+    const err = new Error('网易云登录态已过期，请重新登录');
+    err.statusCode = 401;
+    throw err;
+  }
+  const pl = json?.playlist;
+  const trackIds = pl?.trackIds;
+  if (!pl || !Array.isArray(trackIds)) {
+    throw new Error('网易云喜欢歌单未返回曲目列表');
+  }
+  const ids = trackIds
+    .map((item) => (item?.id != null ? String(item.id).trim() : ''))
+    .filter((s) => /^\d+$/.test(s));
+  const expectedCount = Number(pl.trackCount ?? ids.length);
+  if (ids.length !== trackIds.length || expectedCount > ids.length) {
+    throw new Error('网易云喜欢歌单曲目列表不完整');
+  }
+  return ids;
+}
 
-  // Method 1: Find user's "我喜欢的音乐" playlist (specialType === 5) and add/del via /api/playlist/tracks
-  if (uid) {
+async function fetchNeteaseSongsDetailBatchFull(ids, cookie) {
+  const unique = [...new Set(ids.map((id) => String(id)).filter((s) => /^\d+$/.test(s)))];
+  if (!unique.length) return { tracks: [], failedChunks: 0 };
+  const tracks = [];
+  let failedChunks = 0;
+  for (let i = 0; i < unique.length; i += 200) {
+    const chunk = unique.slice(i, i + 200);
+    const cParam = JSON.stringify(chunk.map((id) => ({ id: Number(id) })));
     try {
-      const plJson = await neFetchJson(
-        `https://music.163.com/api/user/playlist?uid=${encodeURIComponent(uid)}&limit=20&offset=0`,
-        { cookie, timeoutMs: 7000 }
-      );
-      const likedPl = (plJson?.playlist || []).find((p) => Number(p?.specialType) === 5);
-      if (likedPl?.id) {
-        const res = await neFetchJson('https://music.163.com/api/playlist/tracks', {
-          method: 'POST',
-          form: {
-            op: like ? 'add' : 'del',
-            pid: String(likedPl.id),
-            trackIds: `[${sid}]`,
-            imme: 'true',
-          },
-          cookie,
-          timeoutMs: 8000,
-        });
-        const code = Number(res?.code ?? res?.body?.code ?? -1);
-        if (code === 200 || code === 502) {
-          return { ok: true, method: 'playlist_tracks' };
-        }
+      const json = await neFetchJson('https://music.163.com/api/v3/song/detail', {
+        method: 'POST',
+        form: { c: cParam },
+        cookie,
+        timeoutMs: 12000,
+      });
+      for (const s of json?.songs || []) {
+        const parsed = parseNeSong(s);
+        if (parsed) tracks.push(parsed);
       }
     } catch {
-      // fall through to /api/radio/like
+      failedChunks += 1;
+    }
+  }
+  return { tracks, failedChunks };
+}
+
+export async function fetchNeteaseUserLibraryOverview(uid, cookie = '', maxCount = 5000) {
+  const uidNum = Number(uid);
+  if (!Number.isFinite(uidNum) || uidNum <= 0 || !hasMusicUCookie(cookie)) {
+    const err = new Error('请先登录网易云音乐账号');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  const plJson = await neFetchJson(
+    `https://music.163.com/api/user/playlist?uid=${encodeURIComponent(uidNum)}&limit=100&offset=0`,
+    { cookie, timeoutMs: 10000 }
+  );
+  const plCode = Number(plJson?.code ?? 200);
+  if (plCode === 301 || plCode === 401) {
+    const err = new Error('网易云登录态已过期，请重新登录');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  let likedPlaylistId = '';
+  const createdPlaylists = [];
+  const collectedPlaylists = [];
+  for (const item of plJson?.playlist || []) {
+    if (!item?.id) continue;
+    const pid = String(item.id);
+    const specialType = Number(item.specialType || 0);
+    const creatorUid = Number(item.creator?.userId || 0);
+    const creatorNick = String(item.creator?.nickname || '网易云歌单');
+    const trackCount = Number(item.trackCount || 0);
+    const name = String(item.name || '').trim();
+    if (specialType === 5 && creatorUid === uidNum) {
+      likedPlaylistId = pid;
+      continue;
+    }
+    if (!name) continue;
+    const card = {
+      id: pid,
+      kind: 'ne-playlist',
+      backend: 'netease',
+      title: name,
+      subtitle: creatorUid === uidNum ? `${trackCount} 首 · 自建歌单` : `by ${creatorNick} · ${trackCount} 首`,
+      description: String(item.description || ''),
+      badge: creatorUid === uidNum ? '自建' : '收藏',
+      artworkUrl: upgradeCover(item.coverImgUrl, 480),
+      trackCount,
+    };
+    if (creatorUid === uidNum) createdPlaylists.push(card);
+    else collectedPlaylists.push(card);
+  }
+
+  let orderedIds = [];
+  if (likedPlaylistId) {
+    try {
+      orderedIds = await fetchNeteaseLikedPlaylistTrackIds(likedPlaylistId, cookie);
+    } catch {
+      orderedIds = [];
+    }
+  }
+  if (!orderedIds.length) {
+    const likeJson = await neFetchJson(
+      `https://music.163.com/api/song/like/get?uid=${encodeURIComponent(uidNum)}&timestamp=${Date.now()}`,
+      { method: 'POST', form: { uid: String(uidNum) }, cookie, timeoutMs: 10000 }
+    );
+    const code = Number(likeJson?.code ?? 200);
+    if (code === 301 || code === 401) {
+      const err = new Error('网易云登录态已过期，请重新登录');
+      err.statusCode = 401;
+      throw err;
+    }
+    if (!Array.isArray(likeJson?.ids)) {
+      throw new Error('网易云喜欢列表返回缺少 ids 字段');
+    }
+    orderedIds = likeJson.ids.map((id) => String(id)).filter((s) => /^\d+$/.test(s));
+  }
+
+  if (!orderedIds.length) {
+    return {
+      likedContainerId: likedPlaylistId || null,
+      likedDirId: null,
+      likedTracks: [],
+      createdPlaylists,
+      collectedPlaylists,
+      likedSongKeys: [],
+      coverage: 'complete',
+    };
+  }
+
+  const truncated = orderedIds.length > maxCount;
+  const targetIds = truncated ? orderedIds.slice(0, maxCount) : orderedIds;
+  const batch = await fetchNeteaseSongsDetailBatchFull(targetIds, cookie);
+  const byId = new Map(batch.tracks.map((t) => [String(t.rawId), t]));
+  const likedTracks = targetIds.map((id) => byId.get(id)).filter(Boolean);
+  const clean = batch.failedChunks === 0 && likedTracks.length === targetIds.length;
+  const coverage = clean && !truncated ? 'complete' : clean && truncated ? 'capped' : 'partial';
+
+  return {
+    likedContainerId: likedPlaylistId || null,
+    likedDirId: null,
+    likedTracks,
+    createdPlaylists,
+    collectedPlaylists,
+    likedSongKeys: orderedIds.map((sid) => `netease:song_id:${sid}`),
+    coverage,
+  };
+}
+
+export async function setNeteaseTrackLiked(rawSongId, like, uid, cookie = '', likedPlaylistId = '') {
+  const sid = stripNeId(rawSongId);
+  if (!/^\d+$/.test(sid) || !hasMusicUCookie(cookie)) {
+    return { ok: false, reason: 'NOT_LOGGED_IN', message: '请先登录网易云音乐账号' };
+  }
+
+  let resolvedPid = String(likedPlaylistId || '').trim();
+  if (!resolvedPid && uid) {
+    try {
+      const plJson = await neFetchJson(
+        `https://music.163.com/api/user/playlist?uid=${encodeURIComponent(uid)}&limit=50&offset=0`,
+        { cookie, timeoutMs: 7000 }
+      );
+      const likedPl = (plJson?.playlist || []).find(
+        (p) => Number(p?.specialType) === 5 && Number(p?.creator?.userId) === Number(uid)
+      ) || (plJson?.playlist || []).find((p) => Number(p?.specialType) === 5);
+      if (likedPl?.id) resolvedPid = String(likedPl.id);
+    } catch {}
+  }
+
+  const csrf = extractNeteaseCsrf(cookie);
+  const ts = Date.now();
+  let playlistOpSucceeded = false;
+  let radioSucceeded = false;
+  let lastErrorMsg = '';
+
+  // 1) 首选 /api/playlist/tracks 直接写入/移除「我喜欢的音乐」歌单（实时生效，无缓存延迟）
+  if (resolvedPid) {
+    try {
+      const plUrl = `https://music.163.com/api/playlist/tracks?timestamp=${ts}${csrf ? `&csrf_token=${encodeURIComponent(csrf)}` : ''}`;
+      const res = await neFetchJson(plUrl, {
+        method: 'POST',
+        form: {
+          op: like ? 'add' : 'del',
+          pid: resolvedPid,
+          trackIds: `[${sid}]`,
+          tracks: `[${sid}]`,
+        },
+        cookie,
+        timeoutMs: 10000,
+      });
+      const code = Number(res?.code ?? res?.body?.code ?? -1);
+      if (code === 301 || code === 401) {
+        return { ok: false, reason: 'EXPIRED', message: '网易云登录态失效，请重新登录' };
+      }
+      if (code === 200 || (like && code === 502)) {
+        playlistOpSucceeded = true;
+      } else {
+        lastErrorMsg = res?.message || res?.msg || `歌单写入失败 (code ${code})`;
+      }
+    } catch (err) {
+      lastErrorMsg = err?.message || '歌单写入失败';
     }
   }
 
-  // Method 2: Fallback to /api/radio/like
+  // 2) 同步调用 /api/radio/like
   try {
-    const res = await neFetchJson(
-      `https://music.163.com/api/radio/like?alg=itembased&trackId=${encodeURIComponent(sid)}&like=${like ? 'true' : 'false'}&time=3`,
-      { method: 'POST', form: {}, cookie, timeoutMs: 8000 }
-    );
+    const radioUrl = `https://music.163.com/api/radio/like?alg=itembased&trackId=${encodeURIComponent(sid)}&like=${like ? 'true' : 'false'}&time=25&timestamp=${ts}${csrf ? `&csrf_token=${encodeURIComponent(csrf)}` : ''}`;
+    const res = await neFetchJson(radioUrl, {
+      method: 'POST',
+      form: {
+        trackId: sid,
+        like: like ? 'true' : 'false',
+        alg: 'itembased',
+        time: '25',
+      },
+      cookie,
+      timeoutMs: 10000,
+    });
     const code = Number(res?.code ?? -1);
-    if (code === 200) {
-      return { ok: true, method: 'radio_like' };
+    if (code === 301 || code === 401) {
+      return { ok: false, reason: 'EXPIRED', message: '网易云登录态失效，请重新登录' };
     }
-    return { ok: false, reason: `NE_CODE_${code}` };
+    if (code === 200) {
+      radioSucceeded = true;
+    } else if (!lastErrorMsg) {
+      lastErrorMsg = res?.message || res?.msg || `网易云同步喜欢失败 (code ${code})`;
+    }
   } catch (err) {
-    return { ok: false, reason: err?.message || 'NETEASE_LIKE_FAILED' };
+    if (!lastErrorMsg) lastErrorMsg = err?.message || 'NETEASE_LIKE_FAILED';
   }
+
+  if (!playlistOpSucceeded && !radioSucceeded) {
+    return { ok: false, reason: 'NETEASE_LIKE_FAILED', message: lastErrorMsg || '网易云同步喜欢未生效' };
+  }
+
+  // 3) 实时歌单 detail 回查确认
+  if (resolvedPid) {
+    try {
+      const liveIds = await fetchNeteaseLikedPlaylistTrackIds(resolvedPid, cookie);
+      const present = liveIds.includes(sid);
+      if (Boolean(like) === present) {
+        return { ok: true, method: playlistOpSucceeded ? 'playlist_tracks' : 'radio_like', verified: true };
+      }
+    } catch {}
+  }
+
+  return { ok: true, method: playlistOpSucceeded ? 'playlist_tracks' : 'radio_like', verified: false };
 }

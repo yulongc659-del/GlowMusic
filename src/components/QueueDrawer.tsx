@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  GripVertical,
   ListMusic,
   Music2,
   Play,
@@ -32,6 +33,7 @@ interface QueueDrawerProps {
   onCycleRepeat: () => void;
   onPlayQueueTrack: (track: CatalogTrack) => void;
   onRemoveQueueTrack: (trackId: string) => void;
+  onReorderQueue?: (fromUpNextIndex: number, toUpNextIndex: number) => void;
   onClearQueue: () => void;
   onPlayLibraryItem: (item: LibraryTrackItem) => void;
 }
@@ -60,9 +62,13 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = React.memo(
     onCycleRepeat,
     onPlayQueueTrack,
     onRemoveQueueTrack,
+    onReorderQueue,
     onClearQueue,
     onPlayLibraryItem,
   }) => {
+    const [dragIndex, setDragIndex] = useState<number | null>(null);
+    const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+
     if (!open) return null;
 
     const currentIdx = queue.findIndex((t) => t.id === activeCatalogId);
@@ -157,19 +163,57 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = React.memo(
               </span>
             </div>
 
-            {/* Up Next Queue List */}
+            {/* Up Next Queue List (Supports Drag-to-Reorder) */}
             {!liveStatus.enabled && upNext.length > 0 ? (
               <>
-                <div className="queue-section-label">接下来播放 ({upNext.length})</div>
+                <div className="queue-section-label">接下来播放 ({upNext.length}) · 可拖拽排序</div>
                 <div className="queue-list">
                   {upNext.map((tr, i) => {
                     const art = getArtworkProxyUrl(tr.artworkUrl);
+                    const isDragging = dragIndex === i;
+                    const isDragOver = dragOverIndex === i && dragIndex !== null && dragIndex !== i;
                     return (
                       <div
                         key={`${tr.id}-${i}`}
-                        className="queue-item-row"
+                        className={`queue-item-row ${isDragging ? 'is-dragging' : ''} ${isDragOver ? 'is-drag-over' : ''}`}
+                        draggable={Boolean(onReorderQueue)}
+                        onDragStart={(e) => {
+                          setDragIndex(i);
+                          setDragOverIndex(i);
+                          e.dataTransfer.effectAllowed = 'move';
+                          try {
+                            e.dataTransfer.setData('text/plain', String(i));
+                          } catch {}
+                        }}
+                        onDragOver={(e) => {
+                          if (dragIndex === null) return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragOverIndex !== i) setDragOverIndex(i);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          if (dragIndex !== null && dragIndex !== i) {
+                            onReorderQueue?.(dragIndex, i);
+                          }
+                          setDragIndex(null);
+                          setDragOverIndex(null);
+                        }}
+                        onDragEnd={() => {
+                          setDragIndex(null);
+                          setDragOverIndex(null);
+                        }}
                         onClick={() => onPlayQueueTrack(tr)}
                       >
+                        {onReorderQueue && (
+                          <span
+                            className="queue-drag-handle"
+                            title="按住拖动调整顺序"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <GripVertical size={14} />
+                          </span>
+                        )}
                         <div className="queue-item-thumb-wrap">
                           {art ? (
                             <img className="queue-item-thumb" src={art} alt={tr.title} loading="lazy" />

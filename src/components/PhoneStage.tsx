@@ -49,6 +49,7 @@ interface PhoneStageProps {
   streamQualityLabel?: string;
   volume: number;
   muted: boolean;
+  externalMixerActive?: boolean;
   isFavorited: boolean;
   shuffleEnabled: boolean;
   repeatMode: RepeatMode;
@@ -155,6 +156,7 @@ export const PhoneStage = React.memo(
         streamQualityLabel,
         volume,
         muted,
+        externalMixerActive = false,
         isFavorited,
         shuffleEnabled,
         repeatMode,
@@ -478,8 +480,9 @@ export const PhoneStage = React.memo(
           lastPerfMs = nowMs;
           const elapsedSec = (nowMs - startPerfMs) * 0.001;
 
-          // F29: 视觉暂停态避免反复双采样时钟，仅按 4Hz 节流同步底层播放进度供外部小控件使用
+          // F29: 视觉暂停态避免反复双采样时钟，仅按 4Hz 节流同步底层播放进度供外部小控件使用；同时跳过音频频谱 FFT
           if (pausedVisualRef.current) {
+            clock.sampleAudioSpectrum(dtSec, false);
             if (nowMs - lastPausedTickMs >= 250) {
               lastPausedTickMs = nowMs;
               const rawPausedSec = clock.getRawTime(nowMs);
@@ -492,6 +495,7 @@ export const PhoneStage = React.memo(
           const cfg = configRef.current;
           const rawSec = clock.getRawTime(nowMs);
           const lyricSec = clock.getTime(nowMs);
+          const audioBands = clock.sampleAudioSpectrum(dtSec, true);
           const engine = glEngineRef.current;
           const scrollEngine = scrollEngineRef.current;
 
@@ -531,6 +535,7 @@ export const PhoneStage = React.memo(
               scrollEngine,
               config: cfg,
               manualGlowGlyphs: manualGlowGlyphsRef.current,
+              audioBands,
             });
           }
 
@@ -571,6 +576,39 @@ export const PhoneStage = React.memo(
         };
       }, [markUserActivity, syncEngineGeometry]);
 
+      // Explicitly load bundled Latin + CJK lyric font weights, then rebuild the WebGL2 glyph atlas
+      useEffect(() => {
+        if (typeof document === 'undefined' || !document.fonts?.ready) return;
+        let cancelled = false;
+        const loadBundledFonts = async () => {
+          try {
+            await Promise.allSettled([
+              document.fonts.load('750 44px "GlowSans Latin"', 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"\'?!,.-'),
+              document.fonts.load('700 44px "GlowSans Latin"', 'Ag'),
+              document.fonts.load('600 20px "GlowSans Latin"', 'Ag'),
+              document.fonts.load('750 44px "GlowSans SC"', '微光歌词'),
+              document.fonts.load('600 20px "GlowSans SC"', '微光歌词'),
+            ]);
+            await document.fonts.ready;
+          } catch {
+            // Fallback gracefully to system fonts if FontFaceSet API rejects
+          }
+          if (cancelled || !glEngineRef.current) return;
+          const engine = glEngineRef.current;
+          engine.rebuildAtlasForFonts(configRef.current);
+          const h = Math.max(320, frameRef.current?.clientHeight || window.innerHeight);
+          scrollEngineRef.current.updateLayoutMetrics(
+            engine.getLineDocYs(),
+            h,
+            engine.getTotalContentHeight()
+          );
+        };
+        void loadBundledFonts();
+        return () => {
+          cancelled = true;
+        };
+      }, []);
+
       // Re-sync layout when switching between lab / dual / phone, showing lyrics, or toggling translations
       useEffect(() => {
         if (pausedVisual) return;
@@ -589,6 +627,10 @@ export const PhoneStage = React.memo(
       useEffect(() => {
         clockRef.current?.setMuted(muted);
       }, [muted]);
+
+      useEffect(() => {
+        clockRef.current?.setExternalMixerActive(externalMixerActive);
+      }, [externalMixerActive]);
 
       useEffect(() => {
         clockRef.current?.setTimeOffset(liveStatus.lyricOffsetSec);
@@ -758,6 +800,23 @@ export const PhoneStage = React.memo(
         touchStartYRef.current = e.clientY;
         touchLastYRef.current = e.clientY;
         touchMovedRef.current = false;
+        const el = frameRef.current;
+        const engine = glEngineRef.current;
+        if (el && engine) {
+          const rect = el.getBoundingClientRect();
+          const localX = e.clientX - rect.left;
+          const localY = e.clientY - rect.top;
+          const inHitZone =
+            stageModeRef.current === 'dual'
+              ? localY >= 28 && localY <= rect.height - 68
+              : localY >= 96 && localY <= rect.height - 132;
+          if (inHitZone) {
+            const hitIdx = engine.hitTestLine(localY, scrollEngineRef.current.getStates(), localX);
+            engine.setPressedLine(hitIdx);
+          } else {
+            engine.setPressedLine(-1);
+          }
+        }
       };
 
       const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -765,6 +824,7 @@ export const PhoneStage = React.memo(
         const dy = touchLastYRef.current - e.clientY;
         if (Math.abs(e.clientY - touchStartYRef.current) > 8) {
           touchMovedRef.current = true;
+          glEngineRef.current?.setPressedLine(-1);
         }
         if (touchMovedRef.current) {
           const elapsedSec = (performance.now() - startPerfMsRef.current) * 0.001;
@@ -778,6 +838,7 @@ export const PhoneStage = React.memo(
         touchStartYRef.current = null;
         touchLastYRef.current = null;
         touchMovedRef.current = false;
+        glEngineRef.current?.setPressedLine(-1);
 
         if (!wasTap) return;
         const el = frameRef.current;
@@ -852,6 +913,13 @@ export const PhoneStage = React.memo(
             onPointerCancel={() => {
               touchStartYRef.current = null;
               touchLastYRef.current = null;
+              touchMovedRef.current = false;
+              glEngineRef.current?.setPressedLine(-1);
+            }}
+            onPointerLeave={() => {
+              if (touchStartYRef.current !== null) {
+                glEngineRef.current?.setPressedLine(-1);
+              }
             }}
             onDragOver={(e) => {
               e.preventDefault();

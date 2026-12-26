@@ -37,6 +37,9 @@ export interface SmtcSnapshot {
   isWholeSecond?: boolean;
   volume?: number | null;
   muted?: boolean;
+  browserAudioFound?: boolean;
+  browserVolume?: number | null;
+  browserMuted?: boolean;
   shuffleActive?: boolean | null;
   repeatMode?: RepeatMode;
   canSmtcSeek?: boolean;
@@ -53,6 +56,8 @@ export type SmtcControlAction =
   | 'seek'
   | 'volume'
   | 'mute'
+  | 'browser_volume'
+  | 'browser_mute'
   | 'shuffle'
   | 'repeat'
   | 'favorite';
@@ -116,6 +121,10 @@ export function subscribeSmtc(
   onSnapshot: (snap: SmtcSnapshot) => void,
   onConnectionChange: (online: boolean) => void
 ): () => void {
+  if (typeof EventSource === 'undefined') {
+    onConnectionChange(false);
+    return () => {};
+  }
   let closed = false;
   let es: EventSource | null = null;
   let retryTimer: number | null = null;

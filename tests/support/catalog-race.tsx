@@ -37,6 +37,8 @@ vi.mock('../../src/core/musicPlatformApi', async (load) => {
     }),
     fetchCatalogHome: async () => ({ shelves: [] }),
     fetchLibraryState: async () => ({ ok: true, favorites: [], recent: [] }),
+    fetchPlatformLibraries: async () => ({ ok: true, platforms: {} }),
+    refreshPlatformLibraries: async () => ({ ok: true, platforms: {} }),
   };
 });
 vi.mock('../../src/core/liveSync', async (load) => ({

@@ -26,13 +26,16 @@ import {
   fetchCatalogDetail,
   fetchCatalogHome,
   fetchLibraryState,
+  fetchPlatformLibraries,
   fetchUserPlaylists,
   getArtworkProxyUrl,
   openInAppleMusic,
   recordRecentTrackApi,
+  refreshPlatformLibraries,
   resolveTrackStream,
   searchCatalog,
-  setFavoriteTrackApi,
+  setLocalLibraryMembershipApi,
+  setStarredTrackApi,
   updateAppSettings,
   type AccountsState,
   type AppSettings,
@@ -43,7 +46,9 @@ import {
   type CatalogTrack,
   type LibraryTrackItem,
   type MusicBackend,
+  type PlatformLibrariesMap,
   type SearchSourceFilter,
+  type SyncPlatform,
 } from './core/musicPlatformApi';
 import { buildMockTracks, createArtworkDataUrl } from './core/lyrics/mockTracks';
 import {
@@ -151,6 +156,15 @@ const EMPTY_ACCOUNTS: AccountsState = {
     hasKey: false,
     message: '未配置 QQ 音乐 Cookie',
   },
+  kugou: {
+    loggedIn: false,
+    userid: '',
+    nickname: '',
+    avatarUrl: '',
+    isVip: false,
+    vipLabel: '未登录',
+    message: '未登录酷狗概念版账号',
+  },
 };
 
 export const App: React.FC = () => {
@@ -192,14 +206,19 @@ export const App: React.FC = () => {
   const [shuffleEnabled, setShuffleEnabled] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('all');
   const [favorites, setFavorites] = useState<LibraryTrackItem[]>([]);
+  const [starredKeys, setStarredKeys] = useState<string[]>([]);
   const [recentTracks, setRecentTracks] = useState<LibraryTrackItem[]>([]);
   const [neteaseLikedIds, setNeteaseLikedIds] = useState<string[]>([]);
+  const [platformLibraries, setPlatformLibraries] = useState<PlatformLibrariesMap>({});
+  const [refreshingPlatforms, setRefreshingPlatforms] = useState<boolean>(false);
+  const [browserMixerActive, setBrowserMixerActive] = useState<boolean>(false);
 
   const shuffleHistoryRef = useRef<string[]>([]);
   const volPersistTimerRef = useRef<number | null>(null);
   const smtcVolSendTimerRef = useRef<number | null>(null);
   const smtcVolPendingRef = useRef<number | null>(null);
   const smtcVolLockUntilRef = useRef<number>(0);
+  const liveEnabledRef = useRef<boolean>(false);
 
   // Desktop Player Shell & Platform Accounts State
   const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
@@ -291,19 +310,53 @@ export const App: React.FC = () => {
   /* ==================== Account & Catalog Loaders ==================== */
 
   const loadLibrary = useCallback(async () => {
-    const lib = await fetchLibraryState();
+    const [lib, plat] = await Promise.all([fetchLibraryState(), fetchPlatformLibraries()]);
     if (lib.ok) {
       setFavorites(lib.favorites || []);
+      setStarredKeys(lib.starredKeys || []);
       setRecentTracks(lib.recent || []);
       setNeteaseLikedIds(lib.neteaseLikedIds || []);
     }
+    if (plat.ok && plat.platforms) {
+      setPlatformLibraries(plat.platforms);
+    }
   }, []);
+
+  const handleRefreshPlatformLibraries = useCallback(
+    async (platform?: SyncPlatform, force = true) => {
+      setRefreshingPlatforms(true);
+      try {
+        const res = await refreshPlatformLibraries({ platform, force });
+        if (res.ok && res.platforms) {
+          setPlatformLibraries(res.platforms);
+        }
+        if (force) {
+          const label =
+            platform === 'netease'
+              ? '网易云音乐'
+              : platform === 'qq'
+                ? 'QQ 音乐'
+                : platform === 'kugou'
+                  ? '酷狗概念版'
+                  : '三端平台';
+          showHintBriefly(`已完成${label}喜欢歌单同步`);
+        }
+      } finally {
+        setRefreshingPlatforms(false);
+      }
+    },
+    [showHintBriefly]
+  );
 
   const loadAccountAndSettings = useCallback(async (force = false) => {
     try {
       const { settings, accounts: accs } = await fetchAccountStatus(force);
       setAppSettings(settings);
-      setAccounts(accs);
+      setAccounts({
+        ...EMPTY_ACCOUNTS,
+        ...accs,
+        kugou: accs.kugou ?? EMPTY_ACCOUNTS.kugou,
+      });
       if (typeof settings.playbackVolume === 'number') {
         setVolume(settings.playbackVolume);
       }
@@ -334,6 +387,15 @@ export const App: React.FC = () => {
         setUserPlaylists({ netease: [], qq: [] });
       }
       void loadLibrary();
+      if (accs.netease.loggedIn || accs.qq.loggedIn || accs.kugou?.loggedIn) {
+        void refreshPlatformLibraries({ force }).then((res) => {
+          if (res.ok && res.platforms) {
+            setPlatformLibraries(res.platforms);
+          }
+        });
+      } else {
+        setPlatformLibraries({});
+      }
     } catch {
       // bridge might still be booting
     }
@@ -681,6 +743,10 @@ export const App: React.FC = () => {
       try {
         const stream = await resolveTrackStream(src.backend, src.rawId, {
           mediaMid: src.mediaMid,
+          hqHash: src.kugouHqHash,
+          sqHash: src.kugouSqHash,
+          albumId: src.kugouAlbumId,
+          albumAudioId: src.kugouAlbumAudioId,
           title: src.title,
           artist: src.artist,
           album: src.album,
@@ -693,7 +759,13 @@ export const App: React.FC = () => {
           audioUrl = stream.audioUrl;
           qualityLabel =
             stream.qualityLabel ||
-            (src.backend === 'qq' ? 'QQ 音频' : src.backend === 'itunes' ? '跨源音频' : '网易云音频');
+            (src.backend === 'qq'
+              ? 'QQ 音频'
+              : src.backend === 'kugou'
+                ? '酷狗音频'
+                : src.backend === 'itunes'
+                  ? '跨源音频'
+                  : '网易云音频');
           if (stream.fallbackUsed && stream.fallbackReason) {
             fallbackNote = stream.fallbackReason;
           }
@@ -732,11 +804,23 @@ export const App: React.FC = () => {
         createArtworkDataUrl(
           ['#1c162b', '#3a1a2c', '#101422', '#ff6482'],
           src.title.slice(0, 1).toUpperCase(),
-          src.backend === 'qq' ? 'QQ MUSIC' : src.backend === 'itunes' ? 'APPLE MUSIC' : 'NETEASE'
+          src.backend === 'qq'
+            ? 'QQ MUSIC'
+            : src.backend === 'kugou'
+              ? 'KUGOU'
+              : src.backend === 'itunes'
+                ? 'APPLE MUSIC'
+                : 'NETEASE'
         );
 
       const platformLabel =
-        src.backend === 'qq' ? 'QQ 音乐' : src.backend === 'itunes' ? 'Apple Music' : '网易云音乐';
+        src.backend === 'qq'
+          ? 'QQ 音乐'
+          : src.backend === 'kugou'
+            ? '酷狗概念版'
+            : src.backend === 'itunes'
+              ? 'Apple Music'
+              : '网易云音乐';
 
       setLocalLyricOffsetSec(0);
       setLiveStatus((prev) =>
@@ -782,16 +866,36 @@ export const App: React.FC = () => {
     [handleOpenInAppleMusic, loadLyricsForCatalogTrack, showHintBriefly]
   );
 
-  /* ==================== Subscribe to Windows SMTC Bridge SSE ==================== */
+  /* ==================== Subscribe to Windows SMTC & Per-App Mixer Bridge SSE ==================== */
+
+  liveEnabledRef.current = liveStatus.enabled;
 
   useEffect(() => {
     if (!liveStatus.enabled) {
       lastLiveKeyRef.current = '';
-      return;
     }
+  }, [liveStatus.enabled]);
 
+  useEffect(() => {
     const unsubscribe = subscribeSmtc(
       (snap) => {
+        const hasBrowserMixer = Boolean(snap.browserAudioFound);
+        setBrowserMixerActive(hasBrowserMixer);
+
+        // 非 SMTC 直连模式：与当前浏览器的 Windows 音量混音器会话（ISimpleAudioVolume）双向实时同步，不影响系统其他应用
+        if (!liveEnabledRef.current) {
+          if (hasBrowserMixer && Date.now() > smtcVolLockUntilRef.current) {
+            if (typeof snap.browserVolume === 'number' && Number.isFinite(snap.browserVolume)) {
+              setVolume(snap.browserVolume);
+            }
+            if (typeof snap.browserMuted === 'boolean') {
+              setMuted(snap.browserMuted);
+            }
+          }
+          setLiveStatus((prev) => (prev.bridgeOnline ? prev : { ...prev, bridgeOnline: true }));
+          return;
+        }
+
         if (!snap.hasSession) {
           lastLiveKeyRef.current = '';
           lastLiveSnapRef.current = null;
@@ -856,7 +960,7 @@ export const App: React.FC = () => {
           trackKey: snap.trackKey,
         });
 
-        // Sync live Apple Music Core Audio volume & shuffle/repeat back into player UI
+        // Sync live Apple Music Core Audio per-app mixer volume & shuffle/repeat back into player UI
         if (Date.now() > smtcVolLockUntilRef.current) {
           if (typeof snap.volume === 'number' && Number.isFinite(snap.volume)) {
             setVolume(snap.volume);
@@ -901,12 +1005,13 @@ export const App: React.FC = () => {
         }
       },
       (online) => {
+        if (!online) setBrowserMixerActive(false);
         setLiveStatus((prev) => (prev.bridgeOnline === online ? prev : { ...prev, bridgeOnline: online }));
       }
     );
 
     return unsubscribe;
-  }, [liveStatus.enabled, loadLyricsForLiveSnap]);
+  }, [loadLyricsForLiveSnap]);
 
   /* ==================== Catalog Navigation Handlers ==================== */
 
@@ -1102,8 +1207,9 @@ export const App: React.FC = () => {
       if (clamped > 0.001 && muted) {
         setMuted(false);
       }
-      if (liveStatus.enabled) {
-        smtcVolLockUntilRef.current = Date.now() + 900;
+      if (liveStatus.enabled || browserMixerActive) {
+        const mixerAction = liveStatus.enabled ? 'volume' : 'browser_volume';
+        smtcVolLockUntilRef.current = Date.now() + 380;
         smtcVolPendingRef.current = clamped;
         if (smtcVolSendTimerRef.current === null) {
           smtcVolSendTimerRef.current = window.setTimeout(() => {
@@ -1111,11 +1217,12 @@ export const App: React.FC = () => {
             const target = smtcVolPendingRef.current;
             smtcVolPendingRef.current = null;
             if (typeof target === 'number') {
-              void sendSmtcControl({ action: 'volume', volume: target });
+              void sendSmtcControl({ action: mixerAction, volume: target });
             }
-          }, 55);
+          }, 36);
         }
-      } else {
+      }
+      if (!liveStatus.enabled) {
         setAppSettings((s) => ({
           ...s,
           playbackVolume: clamped,
@@ -1131,20 +1238,24 @@ export const App: React.FC = () => {
         }, 320);
       }
     },
-    [liveStatus.enabled, muted]
+    [browserMixerActive, liveStatus.enabled, muted]
   );
 
   const handleToggleMute = useCallback(() => {
     const nextMuted = !muted;
     setMuted(nextMuted);
     if (liveStatus.enabled) {
-      smtcVolLockUntilRef.current = Date.now() + 900;
+      smtcVolLockUntilRef.current = Date.now() + 380;
       void sendSmtcControl({ action: 'mute', muted: nextMuted });
     } else {
+      if (browserMixerActive) {
+        smtcVolLockUntilRef.current = Date.now() + 380;
+        void sendSmtcControl({ action: 'browser_mute', muted: nextMuted });
+      }
       setAppSettings((s) => ({ ...s, playbackMuted: nextMuted }));
       void updateAppSettings({ playbackMuted: nextMuted }).catch(() => {});
     }
-  }, [liveStatus.enabled, muted]);
+  }, [browserMixerActive, liveStatus.enabled, muted]);
 
   const normFavKey = useCallback((title?: string, artist?: string) => {
     const t = String(title || '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -1152,18 +1263,76 @@ export const App: React.FC = () => {
     return t ? `meta:${t}|${a}` : '';
   }, []);
 
-  const isTrackFavorited = useCallback(
+  const buildCanonicalTrackKey = useCallback(
+    (tr: { id?: string; title?: string; artist?: string; backend?: string }) => {
+      const backend = String(tr.backend || '').trim().toLowerCase();
+      const id = String(tr.id || '').trim();
+      if (id) {
+        if (!backend || id.toLowerCase().startsWith(`${backend}:`)) return id;
+        return `${backend}:${id}`;
+      }
+      const t = String(tr.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      const a = String(tr.artist || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (t) return backend ? `meta:${backend}:${t}|${a}` : `meta:${t}|${a}`;
+      return '';
+    },
+    []
+  );
+
+  /** 本地资料库归属（`+` / `✓`），与平台红心 / 星标独立 */
+  const isTrackInLocalLibrary = useCallback(
     (tr: { id?: string; title?: string; artist?: string; backend?: string }) => {
       if (!tr) return false;
-      if (tr.id && neteaseLikedIds.includes(tr.id)) return true;
+      const key = buildCanonicalTrackKey(tr);
       const metaKey = normFavKey(tr.title, tr.artist);
       return favorites.some((f) => {
-        if (tr.id && (f.id === tr.id || f.key === tr.id)) return true;
-        if (metaKey && normFavKey(f.title, f.artist) === metaKey) return true;
+        if (key && (f.key === key || buildCanonicalTrackKey(f) === key)) return true;
+        if (tr.id && f.id === tr.id && (!tr.backend || f.backend === tr.backend)) return true;
+        if (!tr.id && metaKey && normFavKey(f.title, f.artist) === metaKey) return true;
         return false;
       });
     },
-    [favorites, neteaseLikedIds, normFavKey]
+    [buildCanonicalTrackKey, favorites, normFavKey]
+  );
+
+  /** 星标喜欢状态（`★`），对齐 iOS FavoriteCoordinator：三端已同步镜像 + 本机星标，与本地资料库归属解耦 */
+  const isTrackFavorited = useCallback(
+    (tr: { id?: string; rawId?: string; title?: string; artist?: string; backend?: string }) => {
+      if (!tr) return false;
+      const backend = String(tr.backend || '').toLowerCase();
+      const raw = String(tr.rawId || tr.id || '').trim();
+      const syncPrefs = appSettings.favoriteSync || { netease: true, qq: true, kugou: true };
+
+      if (backend === 'netease' || raw.startsWith('ne:') || raw.startsWith('netease:')) {
+        const sid = raw.replace(/^(?:ne-song:|ne:|netease:)/i, '');
+        const entry = platformLibraries.netease;
+        if (entry?.loggedIn && syncPrefs.netease !== false && entry.snapshot) {
+          if (entry.snapshot.likedSongKeys.includes(`netease:song_id:${sid}`)) return true;
+          if (entry.snapshot.coverage === 'complete') return false;
+        }
+        if (tr.id && neteaseLikedIds.includes(tr.id)) return true;
+      } else if (backend === 'qq' || raw.startsWith('qq:')) {
+        const mid = raw.replace(/^(?:qq-song:|qq:)/i, '');
+        const entry = platformLibraries.qq;
+        if (entry?.loggedIn && syncPrefs.qq !== false && entry.snapshot) {
+          if (entry.snapshot.likedSongKeys.includes(`qq:song_mid:${mid}`)) return true;
+          if (entry.snapshot.coverage === 'complete') return false;
+        }
+      } else if (backend === 'kugou' || raw.startsWith('kugou:') || raw.startsWith('kg:')) {
+        const hash = raw.replace(/^(?:kugou:|kg:)/i, '').toLowerCase();
+        const entry = platformLibraries.kugou;
+        if (entry?.loggedIn && syncPrefs.kugou !== false && entry.snapshot) {
+          if (entry.snapshot.likedSongKeys.includes(`kugou:hash:${hash}`)) return true;
+          if (entry.snapshot.coverage === 'complete') return false;
+        }
+      }
+
+      const key = buildCanonicalTrackKey(tr);
+      if (key && starredKeys.includes(key)) return true;
+      if (tr.id && starredKeys.includes(tr.id)) return true;
+      return false;
+    },
+    [appSettings.favoriteSync, buildCanonicalTrackKey, neteaseLikedIds, platformLibraries, starredKeys]
   );
 
   const currentLibraryTrack = useMemo<LibraryTrackItem>(() => {
@@ -1187,6 +1356,11 @@ export const App: React.FC = () => {
         rawId: activeCatalogSource.rawId,
         mediaMid: activeCatalogSource.mediaMid,
         qqSongId: activeCatalogSource.qqSongId,
+        kugouFileId: activeCatalogSource.kugouFileId,
+        kugouHqHash: activeCatalogSource.kugouHqHash,
+        kugouSqHash: activeCatalogSource.kugouSqHash,
+        kugouAlbumId: activeCatalogSource.kugouAlbumId,
+        kugouAlbumAudioId: activeCatalogSource.kugouAlbumAudioId,
         backend: activeCatalogSource.backend,
         title: activeCatalogSource.title,
         artist: activeCatalogSource.artist,
@@ -1214,18 +1388,53 @@ export const App: React.FC = () => {
     [currentLibraryTrack, isTrackFavorited]
   );
 
+  /** 仅增删本机资料库（`+` / `✓`），绝不改写星标或远端平台红心 */
+  const handleToggleLocalLibraryItem = useCallback(
+    async (item: LibraryTrackItem) => {
+      const currentlyInLib = isTrackInLocalLibrary(item);
+      const nextInLib = !currentlyInLib;
+      const key = buildCanonicalTrackKey(item);
+      const metaKey = normFavKey(item.title, item.artist);
+
+      setFavorites((prev) => {
+        const filtered = prev.filter((f) => {
+          if (key && (f.key === key || buildCanonicalTrackKey(f) === key)) return false;
+          if (item.id && f.id === item.id && f.backend === item.backend) return false;
+          if (!item.id && metaKey && normFavKey(f.title, f.artist) === metaKey) return false;
+          return true;
+        });
+        return nextInLib ? [{ ...item, key, addedAt: Date.now() }, ...filtered] : filtered;
+      });
+
+      try {
+        const res = await setLocalLibraryMembershipApi(item, nextInLib);
+        if (res.ok && res.favorites) {
+          setFavorites(res.favorites);
+        }
+        showHintBriefly(nextInLib ? `已添加到本地资料库：${item.title}` : `已从本地资料库移除：${item.title}`);
+      } catch {
+        showHintBriefly(nextInLib ? `已添加到本地资料库：${item.title}` : `已从本地资料库移除：${item.title}`);
+      }
+    },
+    [buildCanonicalTrackKey, isTrackInLocalLibrary, normFavKey, showHintBriefly]
+  );
+
+  /** 仅切换星标喜欢（`★`）并按原曲来源平台同步红心，与本地资料库独立 */
   const handleToggleFavoriteItem = useCallback(
     async (item: LibraryTrackItem) => {
       const currentlyLiked = isTrackFavorited(item);
       const nextLiked = !currentlyLiked;
-      const metaKey = normFavKey(item.title, item.artist);
+      const key = buildCanonicalTrackKey(item);
 
-      // Optimistic local state update for zero-latency star response
-      setFavorites((prev) => {
-        const filtered = prev.filter(
-          (f) => f.id !== item.id && (!metaKey || normFavKey(f.title, f.artist) !== metaKey)
-        );
-        return nextLiked ? [{ ...item, addedAt: Date.now() }, ...filtered] : filtered;
+      setStarredKeys((prev) => {
+        const nextSet = new Set(prev);
+        if (nextLiked) {
+          if (key) nextSet.add(key);
+        } else {
+          if (key) nextSet.delete(key);
+          if (item.id) nextSet.delete(item.id);
+        }
+        return Array.from(nextSet);
       });
       if (item.backend === 'netease' && item.id) {
         setNeteaseLikedIds((prev) =>
@@ -1238,20 +1447,23 @@ export const App: React.FC = () => {
       }
 
       try {
-        const res = await setFavoriteTrackApi(item, nextLiked);
-        if (res.ok && res.favorites) {
-          setFavorites(res.favorites);
+        const res = await setStarredTrackApi(item, nextLiked);
+        if (res.ok && res.starredKeys) {
+          setStarredKeys(res.starredKeys);
+        }
+        if (res.platforms) {
+          setPlatformLibraries(res.platforms);
         }
         if (res.cloudMessage) {
           showHintBriefly(res.cloudMessage);
         } else {
-          showHintBriefly(nextLiked ? `已收藏：${item.title}` : `已取消收藏：${item.title}`);
+          showHintBriefly(nextLiked ? `已点亮星标：${item.title}` : `已取消星标：${item.title}`);
         }
       } catch {
-        showHintBriefly(nextLiked ? `已收藏：${item.title}` : `已取消收藏：${item.title}`);
+        showHintBriefly(nextLiked ? `已点亮星标：${item.title}` : `已取消星标：${item.title}`);
       }
     },
-    [isTrackFavorited, normFavKey, showHintBriefly]
+    [buildCanonicalTrackKey, isTrackFavorited, showHintBriefly]
   );
 
   const handleToggleCurrentFavorite = useCallback(() => {
@@ -1321,6 +1533,35 @@ export const App: React.FC = () => {
     setCatalogQueue((prev) => prev.filter((t) => t.id !== trackId));
   }, []);
 
+  /** 待播清单拖拽重排：按 upNext 展示顺序移动，同时保持当前播放曲目不中断 */
+  const handleReorderQueue = useCallback(
+    (fromUpNextIdx: number, toUpNextIdx: number) => {
+      if (fromUpNextIdx === toUpNextIdx) return;
+      setCatalogQueue((prev) => {
+        if (prev.length < 2) return prev;
+        const curIdx = activeCatalogSource
+          ? prev.findIndex((t) => t.id === activeCatalogSource.id)
+          : -1;
+        const upNext =
+          curIdx >= 0
+            ? [...prev.slice(curIdx + 1), ...prev.slice(0, curIdx)]
+            : [...prev];
+        if (
+          fromUpNextIdx < 0 ||
+          toUpNextIdx < 0 ||
+          fromUpNextIdx >= upNext.length ||
+          toUpNextIdx >= upNext.length
+        ) {
+          return prev;
+        }
+        const [moved] = upNext.splice(fromUpNextIdx, 1);
+        upNext.splice(toUpNextIdx, 0, moved);
+        return curIdx >= 0 ? [prev[curIdx], ...upNext] : upNext;
+      });
+    },
+    [activeCatalogSource]
+  );
+
   const handleClearQueue = useCallback(() => {
     setCatalogQueue(activeCatalogSource ? [activeCatalogSource] : []);
     showHintBriefly('已清空待播列表');
@@ -1328,13 +1569,23 @@ export const App: React.FC = () => {
 
   const handlePlayLibraryItem = useCallback(
     async (item: LibraryTrackItem, list?: LibraryTrackItem[]) => {
-      if (item.backend === 'netease' || item.backend === 'qq' || item.backend === 'itunes') {
+      if (
+        item.backend === 'netease' ||
+        item.backend === 'qq' ||
+        item.backend === 'kugou' ||
+        item.backend === 'itunes'
+      ) {
         const toCatalog = (it: LibraryTrackItem): CatalogTrack => ({
           id: it.id,
           rawId: it.rawId,
           mediaMid: it.mediaMid,
           qqSongId: it.qqSongId,
-          backend: it.backend as 'netease' | 'qq' | 'itunes',
+          kugouFileId: it.kugouFileId,
+          kugouHqHash: it.kugouHqHash,
+          kugouSqHash: it.kugouSqHash,
+          kugouAlbumId: it.kugouAlbumId,
+          kugouAlbumAudioId: it.kugouAlbumAudioId,
+          backend: it.backend as 'netease' | 'qq' | 'kugou' | 'itunes',
           title: it.title,
           artist: it.artist,
           album: it.album,
@@ -1344,7 +1595,13 @@ export const App: React.FC = () => {
           traits: it.traits,
         });
         const playableQueue = (list || [item])
-          .filter((it) => it.backend === 'netease' || it.backend === 'qq' || it.backend === 'itunes')
+          .filter(
+            (it) =>
+              it.backend === 'netease' ||
+              it.backend === 'qq' ||
+              it.backend === 'kugou' ||
+              it.backend === 'itunes'
+          )
           .map(toCatalog);
         await handlePlayCatalogTrack(toCatalog(item), playableQueue.length ? playableQueue : undefined);
         return;
@@ -1803,6 +2060,22 @@ export const App: React.FC = () => {
 
   useEffect(() => () => clearSheetTimer(), [clearSheetTimer]);
 
+  // Electron Windows 11 frameless fluid titlebar + system tray media controls
+  useEffect(() => {
+    const desktop = window.glowDesktop;
+    if (!desktop?.isElectron) return;
+    document.documentElement.classList.add('electron-frameless');
+    const unsub = desktop.onTrayAction((action) => {
+      if (action === 'toggle-play') handleTogglePlayGlobal();
+      else if (action === 'prev') handlePrevTrack();
+      else if (action === 'next') handleNextTrack();
+    });
+    return () => {
+      unsub();
+      document.documentElement.classList.remove('electron-frameless');
+    };
+  }, [handleNextTrack, handlePrevTrack, handleTogglePlayGlobal]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ||
@@ -1838,6 +2111,7 @@ export const App: React.FC = () => {
 
   return (
     <div className={`app-root-frame mode-${surfaceMode}`}>
+      {window.glowDesktop?.isElectron && <div className="electron-drag-bar" aria-hidden="true" />}
       {/* Desktop Music Player Shell (Always mounted behind Now Playing sheet so swipe-down reveals it seamlessly!) */}
       {isPlayerVisible && (
         <div
@@ -1863,6 +2137,8 @@ export const App: React.FC = () => {
             loadingHome={loadingHome}
             homeError={homeError}
             userPlaylists={userPlaylists}
+            platformLibraries={platformLibraries}
+            refreshingPlatforms={refreshingPlatforms}
             localTracks={tracks}
             favorites={favorites}
             recentTracks={recentTracks}
@@ -1884,6 +2160,7 @@ export const App: React.FC = () => {
             queueCount={catalogQueue.length}
             queueOpen={queueOpen}
             isTrackFavorited={isTrackFavorited}
+            isTrackInLocalLibrary={isTrackInLocalLibrary}
             onChangeTab={setShellTab}
             onSearchSubmit={(q) => void handleSearchSubmit(q)}
             onChangeSearchFilter={handleChangeSearchFilter}
@@ -1896,6 +2173,7 @@ export const App: React.FC = () => {
             onPlayCatalogTrack={(tr, q, opts) => void handlePlayCatalogTrack(tr, q, opts)}
             onPlayNext={handlePlayNext}
             onToggleFavoriteItem={(it) => void handleToggleFavoriteItem(it)}
+            onToggleLocalLibraryItem={(it) => void handleToggleLocalLibraryItem(it)}
             onPlayLibraryItem={(it, list) => void handlePlayLibraryItem(it, list)}
             onSelectLocalTrack={(id) => {
               handleSelectTrack(id);
@@ -1929,6 +2207,7 @@ export const App: React.FC = () => {
             onUpdateSettings={handleUpdateSettings}
             onRefreshAccounts={() => loadAccountAndSettings(true)}
             onRefreshLibrary={loadLibrary}
+            onRefreshPlatformLibraries={handleRefreshPlatformLibraries}
             onDropFiles={handleDropFiles}
           />
         </div>
@@ -2049,6 +2328,7 @@ export const App: React.FC = () => {
             streamQualityLabel={streamQualityLabel}
             volume={volume}
             muted={muted}
+            externalMixerActive={!liveStatus.enabled && browserMixerActive}
             isFavorited={currentTrackFavorited}
             shuffleEnabled={shuffleEnabled}
             repeatMode={repeatMode}
@@ -2138,6 +2418,7 @@ export const App: React.FC = () => {
           void handlePlayCatalogTrack(tr, catalogQueue);
         }}
         onRemoveQueueTrack={handleRemoveQueueTrack}
+        onReorderQueue={handleReorderQueue}
         onClearQueue={handleClearQueue}
         onPlayLibraryItem={(it) => {
           void handlePlayLibraryItem(it, recentTracks);

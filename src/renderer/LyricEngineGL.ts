@@ -1,3 +1,4 @@
+import { ZERO_AUDIO_BANDS, type AudioSpectrumBands } from '../core/audioSpectrum';
 import { beginStageMeasure, endStageMeasure, recordStageSample, stagePerformance } from '../core/stagePerformance';
 import { StageGpuTimer } from './StageGpuTimer';
 import {
@@ -831,6 +832,10 @@ function createR8Target(gl: WebGL2RenderingContext, width: number, height: numbe
   const fbo = gl.createFramebuffer()!;
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  }
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   return { fbo, tex, width, height };
 }
@@ -877,6 +882,7 @@ export class LyricEngineGL {
   private uFluidFallbackColors: WebGLUniformLocation | null;
   private uFluidTransitionMix: WebGLUniformLocation | null;
   private uFluidHasArtwork: WebGLUniformLocation | null;
+  private uFluidAudioBands: WebGLUniformLocation | null;
 
   // Uniforms: Fluid Composite / Pinch / Color Grading Pass
   private uFluidBackground: WebGLUniformLocation | null;
@@ -924,6 +930,9 @@ export class LyricEngineGL {
   private fluidDirty = true;
   private lastFluidTime = -Infinity;
   private lastFluidMix = -1;
+  private lastFluidBass = 0;
+  private lastFluidMid = 0;
+  private lastFluidHi = 0;
   private backdropTimeSec = 0;
 
   private fallbackArtTex: WebGLTexture;
@@ -933,6 +942,11 @@ export class LyricEngineGL {
   private hasArtworkTexture = false;
   private lastArtworkUrl = '';
   private artworkLoadSeq = 0;
+
+  // Interactive tap press-feedback pill (matches iOS v3.0+ Metal flags == 3)
+  private pressedLineIndex = -1;
+  private pressAnimLineIndex = -1;
+  private pressProgress = 0;
 
   // Apple 5pt silhouette contour glow targets (R8 separable Gaussian)
   private emissiveTarget: MipTarget | null = null;
@@ -1053,6 +1067,7 @@ export class LyricEngineGL {
     this.uFluidFallbackColors = gl.getUniformLocation(this.fluidProg, 'uFallbackColors[0]');
     this.uFluidTransitionMix = gl.getUniformLocation(this.fluidProg, 'uTransitionMix');
     this.uFluidHasArtwork = gl.getUniformLocation(this.fluidProg, 'uHasArtwork');
+    this.uFluidAudioBands = gl.getUniformLocation(this.fluidProg, 'uAudioBands');
 
     this.uFluidBackground = gl.getUniformLocation(this.fluidCompositeProg, 'uBackground');
     this.uFluidCompRes = gl.getUniformLocation(this.fluidCompositeProg, 'uResolution');
@@ -1194,6 +1209,24 @@ export class LyricEngineGL {
       // Keep previous cover or graceful palette fallback on transient network errors
     };
     el.src = trimmed;
+  }
+
+  public setPressedLine(index: number): void {
+    const valid = index >= 0 && index < this.laidOut.length ? index : -1;
+    this.pressedLineIndex = valid;
+    if (valid >= 0) {
+      if (this.pressAnimLineIndex !== valid) {
+        this.pressProgress = 0;
+      }
+      this.pressAnimLineIndex = valid;
+    }
+  }
+
+  public rebuildAtlasForFonts(config: EngineConfig): void {
+    this.atlas.invalidate();
+    if (this.lines.length > 0) {
+      this.relayout(config);
+    }
   }
 
   public getLineDocYs(): number[] {
@@ -1347,7 +1380,11 @@ export class LyricEngineGL {
     this.fluidBlurPyr = [];
   }
 
-  private drawFluidBackground(elapsedPerfSec: number, config: EngineConfig): void {
+  private drawFluidBackground(
+    elapsedPerfSec: number,
+    config: EngineConfig,
+    audioBands: AudioSpectrumBands = ZERO_AUDIO_BANDS
+  ): void {
     if (!this.fluidTarget || this.fluidBlurPyr.length < 4) this.resizeFluidTarget();
     const target = this.fluidTarget!;
     const gl = this.gl;
@@ -1357,10 +1394,19 @@ export class LyricEngineGL {
     const tClamped = Math.max(0, Math.min(1, this.artworkTransitionMix));
     const smoothMix = tClamped * tClamped * (3 - 2 * tClamped);
 
+    const beatActive =
+      audioBands.isLive &&
+      (Math.abs(audioBands.bass - this.lastFluidBass) > 0.005 ||
+        Math.abs(audioBands.mid - this.lastFluidMid) > 0.008 ||
+        Math.abs(audioBands.hi - this.lastFluidHi) > 0.008 ||
+        audioBands.bass > 0.015 ||
+        audioBands.mid > 0.06);
+    const fluidInterval = beatActive ? 1 / 60 : MOBILE_FLUID_INTERVAL;
+
     const needsBlurRefresh =
       this.fluidDirty ||
       elapsedPerfSec < this.lastFluidTime ||
-      elapsedPerfSec - this.lastFluidTime >= MOBILE_FLUID_INTERVAL - 0.0001 ||
+      elapsedPerfSec - this.lastFluidTime >= fluidInterval - 0.0001 ||
       Math.abs(smoothMix - this.lastFluidMix) > 0.0005;
 
     if (needsBlurRefresh) {
@@ -1385,6 +1431,7 @@ export class LyricEngineGL {
       gl.uniform3fv(this.uFluidFallbackColors, this.fallbackColorUniformBuf);
       gl.uniform1f(this.uFluidTransitionMix, smoothMix);
       gl.uniform1f(this.uFluidHasArtwork, this.hasArtworkTexture ? 1.0 : 0.0);
+      gl.uniform3f(this.uFluidAudioBands, audioBands.bass, audioBands.mid, audioBands.hi);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       const blurStart = beginStageMeasure('blur.backdrop.submit');
@@ -1423,6 +1470,9 @@ export class LyricEngineGL {
       this.fluidDirty = false;
       this.lastFluidTime = elapsedPerfSec;
       this.lastFluidMix = smoothMix;
+      this.lastFluidBass = audioBands.bass;
+      this.lastFluidMid = audioBands.mid;
+      this.lastFluidHi = audioBands.hi;
     }
 
     // Pass 2a: Pinch swirl + Vibrance/BackdropLUT color grading + adaptive linear scrim + dither
@@ -1525,7 +1575,9 @@ export class LyricEngineGL {
       const isRightAligned = line.alignment ? line.alignment === 'right' : isBacking;
       const fontSize = isBacking ? backingFontSize : leadFontSize;
       const fontWeight = 700;
-      const lineHeight = fontSize * (isBacking ? 1.24 : mobileTypography ? 1.25 : 1.18);
+      const lineHeight = widescreen
+        ? fontSize * (isBacking ? 1.32 : 1.44)
+        : fontSize * (isBacking ? 1.24 : mobileTypography ? 1.25 : 1.28);
       // 对齐 vocalGroupWidthCoefficient = 0.85：单人主唱 100%，多人对唱及和声行 85%
       const widthCoefficient = isBacking || songHasMultipleVocalists ? 0.85 : 1.0;
       const maxWidthForLine = maxLineWidth * widthCoefficient;
@@ -1742,27 +1794,34 @@ export class LyricEngineGL {
 
       let lineTotalHeight = Math.max(lineHeight, rows.length * lineHeight);
 
-      // Lay out translation subtitle character-by-character with exact prefix kerning
+      // Lay out translation subtitle character-by-character with generous visual breathing gap
       const transChars: LaidOutTransChar[] = [];
+      let hasTrans = false;
       if (showTranslation && line.translation) {
         ctx.font = getGlyphFont(transFontSize, 600);
         const wrappedTrans = this.wrapPlainText(ctx, line.translation, maxWidthForLine);
-        const transStartY = lineTotalHeight + 6 + transFontSize * 0.85;
+        if (wrappedTrans.length > 0) {
+          hasTrans = true;
+          const lastRowBaseline = Math.max(0, rows.length - 1) * lineHeight + fontSize * 0.88;
+          const lyricVisualBottom = Math.max(lineTotalHeight, lastRowBaseline + fontSize * 0.22);
+          const transTopGap = widescreen ? 15 : 11;
+          const transStartY = lyricVisualBottom + transTopGap + transFontSize * 0.85;
 
-        wrappedTrans.forEach((txt, tIdx) => {
-          const rowW = ctx.measureText(txt).width;
-          const rowX = isRightAligned ? backingX - rowW : leadX;
-          const rowY = transStartY + tIdx * transLineHeight;
-          const gs = Array.from(txt);
-          for (let k = 0; k < gs.length; k++) {
-            const ch = gs[k];
-            if (/^\s+$/.test(ch)) continue;
-            glyphRequests.push({ char: ch, fontSize: transFontSize, fontWeight: 600 });
-            const px = k === 0 ? 0 : ctx.measureText(gs.slice(0, k).join('')).width;
-            transChars.push({ char: ch, x: rowX + px, y: rowY });
-          }
-        });
-        lineTotalHeight += 8 + wrappedTrans.length * transLineHeight;
+          wrappedTrans.forEach((txt, tIdx) => {
+            const rowW = ctx.measureText(txt).width;
+            const rowX = isRightAligned ? backingX - rowW : leadX;
+            const rowY = transStartY + tIdx * transLineHeight;
+            const gs = Array.from(txt);
+            for (let k = 0; k < gs.length; k++) {
+              const ch = gs[k];
+              if (/^\s+$/.test(ch)) continue;
+              glyphRequests.push({ char: ch, fontSize: transFontSize, fontWeight: 600 });
+              const px = k === 0 ? 0 : ctx.measureText(gs.slice(0, k).join('')).width;
+              transChars.push({ char: ch, x: rowX + px, y: rowY });
+            }
+          });
+          lineTotalHeight = lyricVisualBottom + transTopGap + wrappedTrans.length * transLineHeight;
+        }
       }
 
       const sweep = buildLyricSweep(sweepSpans, fontSize);
@@ -1804,7 +1863,13 @@ export class LyricEngineGL {
       });
       docYs.push(cursorY);
 
-      const gapAfter = isBacking ? (widescreen ? 26 : 22) : (widescreen ? 42 : mobileTypography ? 28 : 34);
+      const gapAfter = isBacking
+        ? (widescreen ? 28 : 22)
+        : widescreen
+          ? (hasTrans ? 48 : 38)
+          : mobileTypography
+            ? (hasTrans ? 32 : 28)
+            : (hasTrans ? 38 : 34);
       cursorY += lineTotalHeight + gapAfter;
     }
 
@@ -2103,8 +2168,10 @@ export class LyricEngineGL {
     scrollEngine: CascadeSpringScrollEngine;
     config: EngineConfig;
     manualGlowGlyphs?: ManualGlowGlyphs;
+    audioBands?: AudioSpectrumBands;
   }): { activeBloomCount: number; bloomSkipped: boolean } {
     const { nowSec, elapsedPerfSec, dtSec, activeLineIndex, scrollEngine, config } = params;
+    const audioBands = params.audioBands ?? ZERO_AUDIO_BANDS;
     const gl = this.gl;
 
     const frameStart = beginStageMeasure('frame.cpu');
@@ -2119,6 +2186,17 @@ export class LyricEngineGL {
     if (this.artworkTransitionMix < 1.0) {
       this.artworkTransitionMix = Math.min(1.0, this.artworkTransitionMix + safeDt / 0.72);
       this.fluidDirty = true;
+    }
+
+    // Advance interactive tap press-feedback pill (~85ms press-in, ~190ms release)
+    if (this.pressedLineIndex >= 0 && this.pressedLineIndex === this.pressAnimLineIndex) {
+      this.pressProgress = Math.min(1.0, this.pressProgress + safeDt / 0.085);
+    } else if (this.pressProgress > 0) {
+      this.pressProgress = Math.max(0.0, this.pressProgress - safeDt / 0.19);
+      if (this.pressProgress <= 0.001) {
+        this.pressProgress = 0;
+        this.pressAnimLineIndex = -1;
+      }
     }
 
     // Smooth crossfade palette & highlight color on track switch
@@ -2148,7 +2226,7 @@ export class LyricEngineGL {
     const paddingX = this.paddingX;
     const leadX = this.contentLeftPx + paddingX;
     const backingX = this.contentLeftPx + this.contentWidthPx - paddingX;
-    const transOpacity = this.stageLayout?.widescreen ? 0.64 : 0.58;
+    const transOpacity = this.stageLayout?.widescreen ? 0.50 : 0.52;
 
     let mainCount = 0;
     let emissiveCount = 0;
@@ -2218,15 +2296,48 @@ export class LyricEngineGL {
       const vocalFocus = isScrolledAboveFocus
         ? 0
         : smoothstep01(1 + (nowSec - item.vocalStartSec) / VOCAL_FOCUS_LEAD_SEC);
-      const effectiveBlur = st.blur * (1 - vocalFocus);
+      const pressAmt = i === this.pressAnimLineIndex ? smoothstep01(this.pressProgress) : 0;
+      const effectiveBlur = st.blur * (1 - vocalFocus) * (1 - pressAmt);
       const dofLevel = dofLevelFromBlurPt(effectiveBlur);
 
       const releaseWindow = Math.max(1.8, config.releaseTailSec * 2.4);
       const isLineNearPlayback =
         i === activeLineIndex ||
         (nowSec >= item.vocalStartSec - 0.3 && nowSec <= item.vocalEndSec + releaseWindow);
-      const lineAlpha = st.opacity + (1 - st.opacity) * vocalFocus;
-      const lineScale = st.scale + (1 - st.scale) * vocalFocus;
+      const lineAlpha = Math.max(st.opacity + (1 - st.opacity) * vocalFocus, 0.86 * pressAmt);
+      const lineScale = (st.scale + (1 - st.scale) * vocalFocus) * (1 - 0.045 * pressAmt);
+      if (pressAmt > 0.01) {
+        const padH = 16;
+        const padV = 10;
+        const rawPillX = this.contentLeftPx + Math.max(4, paddingX - padH);
+        const rawPillW = Math.max(48, this.contentWidthPx - Math.max(8, (paddingX - padH) * 2));
+        const rawPillY = st.y - padV;
+        const rawPillH = item.height + padV * 2;
+        const pillW = rawPillW * lineScale;
+        const pillH = rawPillH * lineScale;
+        const pillX = linePivotX + (rawPillX - linePivotX) * lineScale;
+        const pillY = lineCenterY + (rawPillY - lineCenterY) * lineScale;
+        mainCount = this.pushInstance(
+          this.mainInstances,
+          mainCount,
+          pillX,
+          pillY,
+          pillW,
+          pillH,
+          -pillW * 0.5,
+          -pillH * 0.5,
+          pillW * 0.5,
+          pillH * 0.5,
+          0,
+          0.08 * pressAmt,
+          0,
+          0,
+          0,
+          0,
+          16.0,
+          3.0
+        );
+      }
       const showGlow = bloomEnabled && (isLineNearPlayback || isBrowsing || st.blur < DOF_PX_PER_LEVEL * 0.25);
 
       const baseAlpha = Math.min(0.52 * lineAlpha, 0.175 + 0.175 * lineAlpha);
@@ -2459,7 +2570,7 @@ export class LyricEngineGL {
     // PASS 2: Single Synchronized Main Screen Composition
     // =========================================================================
     // 2a. Composite the Apple Music real-artwork fluid backdrop before bloom and lyrics.
-    this.drawFluidBackground(elapsedPerfSec, config);
+    this.drawFluidBackground(elapsedPerfSec, config, audioBands);
 
     // 2b. Additive Apple 5pt Contour Glow Composite
     if (!bloomSkipped && this.glowBlurTarget) {

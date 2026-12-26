@@ -90,3 +90,37 @@ for (const [kind, action] of Object.entries(storeActions)) {
     assert.equal(bytes, corrupt);
   });
 }
+
+test('v4.0.1 decouples local library membership (+/✓) from star favorites (★) with iOS-compatible backup', async () => {
+  const result = await withStore('library', async (store, _, reopen) => {
+    const t1 = { id: 'ne:101', rawId: '101', backend: 'netease', title: 'Only Library', artist: 'A' };
+    const t2 = { id: 'ne:102', rawId: '102', backend: 'netease', title: 'Only Starred', artist: 'B' };
+
+    // Add t1 to local library only -> must NOT star t1
+    store.setLocalLibraryTrack(t1, true);
+    // Star t2 only -> must NOT add t2 to local library
+    store.setStarredTrack(t2, true);
+
+    const reloaded = await reopen();
+    const state = reloaded.loadLibraryState();
+    const bundle = reloaded.exportLibraryBundle();
+
+    // Removing t1 from local library leaves t2 star intact
+    reloaded.setLocalLibraryTrack(t1, false);
+    const afterRemove = (await reopen()).loadLibraryState();
+
+    return {
+      libIds: state.favorites.map((x) => x.id),
+      stars: state.starredKeys,
+      bundleStars: bundle.starredKeys,
+      afterRemoveLibIds: afterRemove.favorites.map((x) => x.id),
+      afterRemoveStars: afterRemove.starredKeys,
+    };
+  });
+
+  assert.deepEqual(result.libIds, ['ne:101']);
+  assert.deepEqual(result.stars, ['netease:ne:102']);
+  assert.deepEqual(result.bundleStars, ['netease:ne:102']);
+  assert.deepEqual(result.afterRemoveLibIds, []);
+  assert.deepEqual(result.afterRemoveStars, ['netease:ne:102']);
+});

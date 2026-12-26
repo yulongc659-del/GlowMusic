@@ -25,7 +25,9 @@ import {
   type CatalogTrack,
   type LibraryTrackItem,
   type MusicBackend,
+  type PlatformLibrariesMap,
   type SearchSourceFilter,
+  type SyncPlatform,
 } from '../core/musicPlatformApi';
 import { CatalogBrowser, type ShellTab } from './CatalogBrowser';
 import { MiniPlayerPill, type MiniPlayerPillHandle } from './MiniPlayerPill';
@@ -46,6 +48,8 @@ interface PlayerShellProps {
   loadingHome: boolean;
   homeError: string;
   userPlaylists: { netease: CatalogCard[]; qq: CatalogCard[] };
+  platformLibraries?: PlatformLibrariesMap;
+  refreshingPlatforms?: boolean;
   localTracks: LyricTrack[];
   favorites: LibraryTrackItem[];
   recentTracks: LibraryTrackItem[];
@@ -67,6 +71,7 @@ interface PlayerShellProps {
   queueCount: number;
   queueOpen: boolean;
   isTrackFavorited: (track: { id?: string; title?: string; artist?: string; backend?: string }) => boolean;
+  isTrackInLocalLibrary?: (track: { id?: string; title?: string; artist?: string; backend?: string }) => boolean;
   onChangeTab: (tab: ShellTab) => void;
   onSearchSubmit: (q: string) => void;
   onChangeSearchFilter: (filter: SearchSourceFilter) => void;
@@ -90,6 +95,7 @@ interface PlayerShellProps {
   ) => void;
   onPlayNext: (track: CatalogTrack) => void;
   onToggleFavoriteItem: (item: LibraryTrackItem) => void;
+  onToggleLocalLibraryItem?: (item: LibraryTrackItem) => void;
   onPlayLibraryItem: (item: LibraryTrackItem, list?: LibraryTrackItem[]) => void;
   onSelectLocalTrack: (trackId: string) => void;
   onTogglePlay: () => void;
@@ -110,6 +116,7 @@ interface PlayerShellProps {
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onRefreshAccounts: () => Promise<void>;
   onRefreshLibrary: () => Promise<void>;
+  onRefreshPlatformLibraries?: (platform?: SyncPlatform, force?: boolean) => Promise<void>;
   onDropFiles: (files: FileList) => void;
 }
 
@@ -128,6 +135,8 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   loadingHome,
   homeError,
   userPlaylists,
+  platformLibraries,
+  refreshingPlatforms,
   localTracks,
   favorites,
   recentTracks,
@@ -149,6 +158,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   queueCount,
   queueOpen,
   isTrackFavorited,
+  isTrackInLocalLibrary,
   onChangeTab,
   onSearchSubmit,
   onChangeSearchFilter,
@@ -161,6 +171,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   onPlayCatalogTrack,
   onPlayNext,
   onToggleFavoriteItem,
+  onToggleLocalLibraryItem,
   onPlayLibraryItem,
   onSelectLocalTrack,
   onTogglePlay,
@@ -181,6 +192,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   onUpdateSettings,
   onRefreshAccounts,
   onRefreshLibrary,
+  onRefreshPlatformLibraries,
   onDropFiles,
 }) => {
   const [collapsed, setCollapsed] = useState(false);
@@ -217,7 +229,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
           {!collapsed && (
             <div className="pl-brand">
               <span className="pl-brand-dot" />
-              <span className="pl-brand-name">AM Lyric Studio</span>
+              <span className="pl-brand-name">Glow Music</span>
             </div>
           )}
           <button
@@ -388,6 +400,9 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             onToggleShowTranslation={onToggleShowTranslation}
             onRefreshAccounts={onRefreshAccounts}
             onRefreshLibrary={onRefreshLibrary}
+            platformLibraries={platformLibraries}
+            refreshingPlatforms={refreshingPlatforms}
+            onRefreshPlatformLibraries={onRefreshPlatformLibraries}
             onOpenStageMode={onOpenStageMode}
           />
         ) : (
@@ -404,6 +419,9 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             loadingHome={loadingHome}
             homeError={homeError}
             userPlaylists={userPlaylists}
+            platformLibraries={platformLibraries}
+            refreshingPlatforms={refreshingPlatforms}
+            onRefreshPlatformLibraries={onRefreshPlatformLibraries}
             localTracks={localTracks}
             favorites={favorites}
             recentTracks={recentTracks}
@@ -416,6 +434,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             searching={searching}
             playbackHint={playbackHint}
             isTrackFavorited={isTrackFavorited}
+            isTrackInLocalLibrary={isTrackInLocalLibrary}
             onSelectBackend={onSelectBackend}
             onSwitchBrowsePlatform={onSwitchBrowsePlatform}
             onChangeSearchFilter={onChangeSearchFilter}
@@ -426,6 +445,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             onPlayCatalogTrack={onPlayCatalogTrack}
             onPlayNext={onPlayNext}
             onToggleFavoriteItem={onToggleFavoriteItem}
+            onToggleLocalLibraryItem={onToggleLocalLibraryItem}
             onPlayLibraryItem={onPlayLibraryItem}
             onSelectLocalTrack={onSelectLocalTrack}
             onOpenLyricsView={onOpenLyricsView}

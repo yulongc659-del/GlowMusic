@@ -1,3 +1,10 @@
+import {
+  extractThreeBandsFromFloatSpectrum,
+  SpectrumReactivityProcessor,
+  ZERO_AUDIO_BANDS,
+  type AudioSpectrumBands,
+} from './audioSpectrum';
+
 export interface ExternalSyncMeta {
   timelineSeq?: number;
   positionCalibrated?: boolean;
@@ -24,6 +31,15 @@ export class PlaybackClock {
   private timeOffsetSec = 0;
   private volume = 0.85;
   private muted = false;
+  /** True when Windows per-app mixer (ISimpleAudioVolume) directly controls browser volume -> keep internal WebAudio gain at 1.0 */
+  private externalMixerActive = false;
+
+  // Web Audio real-time 3-band spectrum tap (unity gain pre-fader so low volume still breathes!)
+  private mediaSourceNode: MediaElementAudioSourceNode | null = null;
+  private mediaAnalyser: AnalyserNode | null = null;
+  private mediaGainNode: GainNode | null = null;
+  private spectrumFreqBuf: Float32Array<ArrayBuffer> | null = null;
+  private readonly spectrumProcessor = new SpectrumReactivityProcessor();
 
   // Monotonic high-precision clock state
   private anchorMediaSec = 0;
@@ -80,21 +96,73 @@ export class PlaybackClock {
     }
   }
 
+  private applyAudioOutputGain(): void {
+    const effectiveVol = this.muted ? 0 : (this.externalMixerActive ? 1.0 : this.volume);
+    if (this.mediaGainNode && this.audioCtx) {
+      const now = this.audioCtx.currentTime;
+      this.mediaGainNode.gain.cancelScheduledValues(now);
+      this.mediaGainNode.gain.setTargetAtTime(effectiveVol, now, 0.015);
+      if (this.audioEl) {
+        // Keep HTMLAudioElement at unity 1.0 so AnalyserNode always receives full dynamic range
+        this.audioEl.volume = 1.0;
+        this.audioEl.muted = false;
+      }
+    } else if (this.audioEl) {
+      this.audioEl.volume = this.externalMixerActive ? 1.0 : this.volume;
+      this.audioEl.muted = this.muted;
+    }
+  }
+
+  public setExternalMixerActive(active: boolean): void {
+    const next = Boolean(active);
+    if (this.externalMixerActive === next) return;
+    this.externalMixerActive = next;
+    this.applyAudioOutputGain();
+    this.applySynthGain();
+  }
+
   public setVolume(vol: number): void {
     const clamped = Number.isFinite(vol) ? Math.max(0, Math.min(1, vol)) : 0.85;
     this.volume = clamped;
-    if (this.audioEl) {
-      this.audioEl.volume = clamped;
-    }
+    this.applyAudioOutputGain();
     this.applySynthGain();
   }
 
   public setMuted(muted: boolean): void {
     this.muted = Boolean(muted);
-    if (this.audioEl) {
-      this.audioEl.muted = this.muted;
-    }
+    this.applyAudioOutputGain();
     this.applySynthGain();
+  }
+
+  /**
+   * 采样当前帧全频谱三段背景律动（20–300Hz / 300–3500Hz / 3500–24000Hz）：
+   * - 视觉隐藏态（visualActive=false）零 FFT 开销并清零状态；
+   * - 外部 SMTC 联动模式保持纯净背景（isLive=false），与 iOS 端一致；
+   * - 网页直连音频流实时读取 pre-fader AnalyserNode 频谱并走 4 帧滑窗 + 非对称峰值衰减 + 五次曲线。
+   */
+  public sampleAudioSpectrum(dtSec: number, visualActive = true): AudioSpectrumBands {
+    if (!visualActive) {
+      this.spectrumProcessor.reset();
+      return ZERO_AUDIO_BANDS;
+    }
+    if (
+      this.mode === 'audio' &&
+      this.playing &&
+      !this.audioBuffering &&
+      this.mediaAnalyser &&
+      this.spectrumFreqBuf &&
+      this.audioCtx &&
+      this.audioCtx.state === 'running'
+    ) {
+      this.mediaAnalyser.getFloatFrequencyData(this.spectrumFreqBuf);
+      const rawBands = extractThreeBandsFromFloatSpectrum(
+        this.spectrumFreqBuf,
+        this.audioCtx.sampleRate,
+        this.mediaAnalyser.fftSize
+      );
+      return this.spectrumProcessor.step(dtSec, rawBands, true);
+    }
+    return this.spectrumProcessor.step(dtSec, null, false);
   }
 
   public getVolume(): number {
@@ -378,6 +446,8 @@ export class PlaybackClock {
     });
 
     this.audioEl = audio;
+    this.attachMediaSpectrumGraph(audio);
+    this.applyAudioOutputGain();
 
     return new Promise((resolve) => {
       let settled = false;
@@ -402,6 +472,60 @@ export class PlaybackClock {
       audio.addEventListener('loadedmetadata', done, { once: true });
       audio.addEventListener('error', () => finish(fallbackDuration), { once: true });
     });
+  }
+
+  private attachMediaSpectrumGraph(audio: HTMLAudioElement): void {
+    this.detachMediaSpectrumGraph();
+    if (typeof window === 'undefined') return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    try {
+      if (!this.audioCtx) {
+        this.audioCtx = new AudioCtx();
+      }
+      if (typeof this.audioCtx.createMediaElementSource !== 'function') return;
+      const source = this.audioCtx.createMediaElementSource(audio);
+      const analyser = this.audioCtx.createAnalyser();
+      analyser.fftSize = 2048;
+      analyser.smoothingTimeConstant = 0;
+
+      const gain = this.audioCtx.createGain();
+      const effectiveVol = this.muted ? 0 : (this.externalMixerActive ? 1.0 : this.volume);
+      gain.gain.value = effectiveVol;
+
+      // Pre-fader tap: analyser sees unity signal even when playback volume is lowered
+      source.connect(analyser);
+      source.connect(gain);
+      gain.connect(this.audioCtx.destination);
+
+      this.mediaSourceNode = source;
+      this.mediaAnalyser = analyser;
+      this.mediaGainNode = gain;
+      if (!this.spectrumFreqBuf || this.spectrumFreqBuf.length !== analyser.frequencyBinCount) {
+        this.spectrumFreqBuf = new Float32Array(new ArrayBuffer(analyser.frequencyBinCount * 4));
+      }
+      this.spectrumProcessor.reset();
+    } catch {
+      this.detachMediaSpectrumGraph();
+    }
+  }
+
+  private detachMediaSpectrumGraph(): void {
+    try {
+      this.mediaSourceNode?.disconnect();
+    } catch {}
+    try {
+      this.mediaAnalyser?.disconnect();
+    } catch {}
+    try {
+      this.mediaGainNode?.disconnect();
+    } catch {}
+    this.mediaSourceNode = null;
+    this.mediaAnalyser = null;
+    this.mediaGainNode = null;
+    this.spectrumProcessor.reset();
   }
 
   private ensureSynthContext(): void {
@@ -489,6 +613,9 @@ export class PlaybackClock {
 
     if (this.mode === 'audio' && this.audioEl) {
       const audio = this.audioEl;
+      if (this.audioCtx && this.audioCtx.state === 'suspended') {
+        void this.audioCtx.resume().catch(() => {});
+      }
       if (Math.abs(audio.currentTime - this.currentSec) > 0.08) {
         try {
           audio.currentTime = this.currentSec;
@@ -670,6 +797,7 @@ export class PlaybackClock {
 
   private teardownAudio(): void {
     this.clearStallWatchdog();
+    this.detachMediaSpectrumGraph();
     this.audioBuffering = false;
     this.stallRetryCount = 0;
     this.audioSrc = '';

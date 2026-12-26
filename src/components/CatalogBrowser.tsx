@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   Clock,
   Disc3,
   ExternalLink,
@@ -10,6 +11,7 @@ import {
   Loader2,
   Music2,
   Play,
+  Plus,
   Radio,
   RefreshCw,
   Search,
@@ -29,7 +31,9 @@ import {
   type CatalogTrack,
   type LibraryTrackItem,
   type MusicBackend,
+  type PlatformLibrariesMap,
   type SearchSourceFilter,
+  type SyncPlatform,
 } from '../core/musicPlatformApi';
 
 export type ShellTab = 'home' | 'discover' | 'library' | 'search' | 'detail' | 'settings';
@@ -47,6 +51,9 @@ interface CatalogBrowserProps {
   loadingHome: boolean;
   homeError: string;
   userPlaylists: { netease: CatalogCard[]; qq: CatalogCard[] };
+  platformLibraries?: PlatformLibrariesMap;
+  refreshingPlatforms?: boolean;
+  onRefreshPlatformLibraries?: (platform?: SyncPlatform, force?: boolean) => Promise<void>;
   localTracks: LyricTrack[];
   favorites: LibraryTrackItem[];
   recentTracks: LibraryTrackItem[];
@@ -59,6 +66,7 @@ interface CatalogBrowserProps {
   searching: boolean;
   playbackHint: string;
   isTrackFavorited: (track: { id?: string; title?: string; artist?: string; backend?: string }) => boolean;
+  isTrackInLocalLibrary?: (track: { id?: string; title?: string; artist?: string; backend?: string }) => boolean;
   onSelectBackend: (b: MusicBackend) => void;
   onSwitchBrowsePlatform: (p: 'netease' | 'qq') => void;
   onChangeSearchFilter: (filter: SearchSourceFilter) => void;
@@ -80,6 +88,7 @@ interface CatalogBrowserProps {
   ) => void;
   onPlayNext: (track: CatalogTrack) => void;
   onToggleFavoriteItem: (item: LibraryTrackItem) => void;
+  onToggleLocalLibraryItem?: (item: LibraryTrackItem) => void;
   onPlayLibraryItem: (item: LibraryTrackItem, list?: LibraryTrackItem[]) => void;
   onSelectLocalTrack: (trackId: string) => void;
   onOpenLyricsView: () => void;
@@ -122,6 +131,9 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     loadingHome,
     homeError,
     userPlaylists,
+    platformLibraries,
+    refreshingPlatforms = false,
+    onRefreshPlatformLibraries,
     localTracks,
     favorites,
     recentTracks,
@@ -134,6 +146,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     searching,
     playbackHint,
     isTrackFavorited,
+    isTrackInLocalLibrary,
     onSelectBackend,
     onSwitchBrowsePlatform,
     onChangeSearchFilter,
@@ -144,6 +157,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     onPlayCatalogTrack,
     onPlayNext,
     onToggleFavoriteItem,
+    onToggleLocalLibraryItem,
     onPlayLibraryItem,
     onSelectLocalTrack,
     onOpenLyricsView,
@@ -152,6 +166,8 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     onDropFiles,
   }) => {
     const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+    const [activeSyncPlatform, setActiveSyncPlatform] = useState<SyncPlatform>('netease');
+    const [expandedSyncList, setExpandedSyncList] = useState<boolean>(false);
     const [showAllSearchSongs, setShowAllSearchSongs] = React.useState(false);
 
     React.useEffect(() => {
@@ -167,13 +183,35 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
       const { showSourceBadge = false, layout = 'compact' } = opts;
       const active = currentTrackId === tr.id;
       const fav = isTrackFavorited(tr);
+      const inLocalLib = isTrackInLocalLibrary ? isTrackInLocalLibrary(tr) : false;
+      const toLibraryItem = (): LibraryTrackItem => ({
+        id: tr.id,
+        rawId: tr.rawId,
+        mediaMid: tr.mediaMid,
+        qqSongId: tr.qqSongId,
+        kugouFileId: tr.kugouFileId,
+        kugouHqHash: tr.kugouHqHash,
+        kugouSqHash: tr.kugouSqHash,
+        kugouAlbumId: tr.kugouAlbumId,
+        kugouAlbumAudioId: tr.kugouAlbumAudioId,
+        backend: tr.backend,
+        title: tr.title,
+        artist: tr.artist,
+        album: tr.album,
+        durationSec: tr.durationSec,
+        artworkUrl: tr.artworkUrl,
+        previewUrl: tr.previewUrl,
+        traits: tr.traits,
+      });
       const art = getArtworkProxyUrl(tr.artworkUrl);
       const srcTag =
         tr.backend === 'qq'
           ? { text: 'QQ 音乐', cls: 'src-qq' }
-          : tr.backend === 'itunes'
-            ? { text: 'Apple Music', cls: 'src-am' }
-            : { text: '网易云', cls: 'src-ne' };
+          : tr.backend === 'kugou'
+            ? { text: '酷狗', cls: 'src-kg' }
+            : tr.backend === 'itunes'
+              ? { text: 'Apple Music', cls: 'src-am' }
+              : { text: '网易云', cls: 'src-ne' };
 
       const primaryTrait = (tr.traits || []).find((t) => t === 'hi-res' || t === 'lossless') || tr.traits?.[0];
       const hasVip = (tr.traits || []).includes('vip');
@@ -262,27 +300,23 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                 <ExternalLink size={13} strokeWidth={2} />
               </button>
             )}
+            {onToggleLocalLibraryItem && (
+              <button
+                type="button"
+                className={`pl-row-btn ${inLocalLib ? 'in-library' : ''}`}
+                onClick={() => onToggleLocalLibraryItem(toLibraryItem())}
+                title={inLocalLib ? '已在本地资料库（点击移出，不影响平台红心）' : '添加到本地资料库（只影响本机）'}
+                aria-label={inLocalLib ? '从本地资料库移除' : '添加到本地资料库'}
+              >
+                {inLocalLib ? <Check size={14} strokeWidth={2.4} /> : <Plus size={14} strokeWidth={2.2} />}
+              </button>
+            )}
             <button
               type="button"
               className={`pl-row-btn ${fav ? 'favorited' : ''}`}
-              onClick={() =>
-                onToggleFavoriteItem({
-                  id: tr.id,
-                  rawId: tr.rawId,
-                  mediaMid: tr.mediaMid,
-                  qqSongId: tr.qqSongId,
-                  backend: tr.backend,
-                  title: tr.title,
-                  artist: tr.artist,
-                  album: tr.album,
-                  durationSec: tr.durationSec,
-                  artworkUrl: tr.artworkUrl,
-                  previewUrl: tr.previewUrl,
-                  traits: tr.traits,
-                })
-              }
-              title={fav ? '已喜欢（点击取消收藏）' : '喜欢 / 收藏'}
-              aria-label={fav ? '取消收藏' : '收藏'}
+              onClick={() => onToggleFavoriteItem(toLibraryItem())}
+              title={fav ? '已星标喜欢（点击取消，独立于本地资料库）' : '星标喜欢 / 同步平台红心'}
+              aria-label={fav ? '取消星标喜欢' : '星标喜欢'}
             >
               <Star size={14} fill={fav ? 'currentColor' : 'none'} strokeWidth={2} />
             </button>
@@ -304,6 +338,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     const renderLibraryRow = (item: LibraryTrackItem, idx: number, list: LibraryTrackItem[]) => {
       const active = currentTrackId === item.id;
       const fav = isTrackFavorited(item);
+      const inLocalLib = isTrackInLocalLibrary ? isTrackInLocalLibrary(item) : true;
       const art = getArtworkProxyUrl(item.artworkUrl);
       const sourceLabel =
         item.backend === 'netease'
@@ -347,11 +382,21 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
             </div>
           </div>
           <div className="pl-track-actions" onClick={(e) => e.stopPropagation()}>
+            {onToggleLocalLibraryItem && (
+              <button
+                type="button"
+                className={`pl-row-btn ${inLocalLib ? 'in-library' : ''}`}
+                onClick={() => onToggleLocalLibraryItem(item)}
+                title={inLocalLib ? '已在本地资料库（点击移出，不影响平台红心）' : '添加到本地资料库'}
+              >
+                {inLocalLib ? <Check size={14} strokeWidth={2.4} /> : <Plus size={14} strokeWidth={2.2} />}
+              </button>
+            )}
             <button
               type="button"
               className={`pl-row-btn ${fav ? 'favorited' : ''}`}
               onClick={() => onToggleFavoriteItem(item)}
-              title={fav ? '已喜欢（点击取消收藏）' : '喜欢 / 收藏'}
+              title={fav ? '已星标喜欢（点击取消）' : '星标喜欢 / 同步平台红心'}
             >
               <Star size={14} fill={fav ? 'currentColor' : 'none'} strokeWidth={2} />
             </button>
@@ -754,9 +799,51 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
 
     /* ================= Library / Personal Playlists Page ================= */
     if (tab === 'library') {
-      const neLists = userPlaylists.netease || [];
-      const qqLists = userPlaylists.qq || [];
-      const hasAnyCloud = neLists.length > 0 || qqLists.length > 0;
+      const neSnap = platformLibraries?.netease?.snapshot;
+      const qqSnap = platformLibraries?.qq?.snapshot;
+      const kgSnap = platformLibraries?.kugou?.snapshot;
+
+      const neLists =
+        neSnap && (neSnap.createdPlaylists.length > 0 || neSnap.collectedPlaylists.length > 0)
+          ? [...neSnap.createdPlaylists, ...neSnap.collectedPlaylists]
+          : userPlaylists.netease || [];
+      const qqLists =
+        qqSnap && (qqSnap.createdPlaylists.length > 0 || qqSnap.collectedPlaylists.length > 0)
+          ? [...qqSnap.createdPlaylists, ...qqSnap.collectedPlaylists]
+          : userPlaylists.qq || [];
+      const kgLists = kgSnap ? [...kgSnap.createdPlaylists, ...kgSnap.collectedPlaylists] : [];
+      const hasAnyCloud =
+        accounts.netease.loggedIn ||
+        accounts.qq.loggedIn ||
+        Boolean(accounts.kugou?.loggedIn) ||
+        neLists.length > 0 ||
+        qqLists.length > 0 ||
+        kgLists.length > 0;
+
+      const platformTabs: { id: SyncPlatform; label: string; loggedIn: boolean; count: number }[] = [
+        {
+          id: 'netease',
+          label: '网易云 · 我喜欢',
+          loggedIn: accounts.netease.loggedIn,
+          count: neSnap?.likedTracks.length || 0,
+        },
+        {
+          id: 'qq',
+          label: 'QQ 音乐 · 我喜欢',
+          loggedIn: accounts.qq.loggedIn,
+          count: qqSnap?.likedTracks.length || 0,
+        },
+        {
+          id: 'kugou',
+          label: '酷狗 · 我喜欢',
+          loggedIn: Boolean(accounts.kugou?.loggedIn),
+          count: kgSnap?.likedTracks.length || 0,
+        },
+      ];
+      const activeSyncEntry = platformLibraries?.[activeSyncPlatform];
+      const activeSyncTracks = activeSyncEntry?.snapshot?.likedTracks || [];
+      const activeTabMeta = platformTabs.find((t) => t.id === activeSyncPlatform) || platformTabs[0];
+      const visibleSyncTracks = expandedSyncList ? activeSyncTracks : activeSyncTracks.slice(0, 30);
 
       return (
         <div className="pl-content-scroll">
@@ -792,15 +879,15 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
 
           {playbackHint && <div className="pl-toast-bar">{playbackHint}</div>}
 
-          {/* Local + Cloud Synced Favorites Shelf */}
+          {/* Local Library Shelf (Decoupled from platform ★ stars) */}
           <section className="pl-shelf">
             <div className="pl-shelf-head">
               <h2 className="pl-shelf-icon-title">
                 <Heart size={17} className="pl-fav-heart-icon" fill="currentColor" />
-                <span>我喜欢的音乐</span>
+                <span>本地资料库</span>
               </h2>
               <div className="pl-shelf-head-right">
-                <span>{favorites.length} 首收藏</span>
+                <span>{favorites.length} 首已入库</span>
                 {favorites.length > 0 && (
                   <button
                     type="button"
@@ -818,7 +905,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
               </div>
             ) : (
               <div className="pl-mini-empty">
-                在播放页、底部胶囊栏或任意歌曲列表中点击 ★ 即可收藏喜欢（网易云歌曲将自动同步至云端「我喜欢的音乐」）
+                在任意歌曲列表点击 ＋ 可加入本地资料库（仅保存在本机，与 ★ 平台星标喜欢互不干扰）
               </div>
             )}
           </section>
@@ -839,12 +926,109 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
             </section>
           )}
 
+          {/* Tri-Platform Synced Liked Playlists (NetEase / QQ / Kugou, 1:1 iOS v4.0.1 parity) */}
+          <section className="pl-shelf">
+            <div className="pl-shelf-head">
+              <h2 className="pl-shelf-icon-title">
+                <Star size={17} fill="currentColor" style={{ color: '#ff375f' }} />
+                <span>三端喜欢歌单同步（网易云 · QQ 音乐 · 酷狗）</span>
+              </h2>
+              <div className="pl-shelf-head-right">
+                {onRefreshPlatformLibraries && (
+                  <button
+                    type="button"
+                    className="pl-mini-chip"
+                    disabled={refreshingPlatforms || Boolean(activeSyncEntry?.loading)}
+                    onClick={() => void onRefreshPlatformLibraries(activeSyncPlatform, true)}
+                  >
+                    <RefreshCw
+                      size={12}
+                      className={refreshingPlatforms || activeSyncEntry?.loading ? 'pl-spin' : ''}
+                    />
+                    <span>{refreshingPlatforms || activeSyncEntry?.loading ? '同步中…' : '刷新同步'}</span>
+                  </button>
+                )}
+                {activeSyncTracks.length > 0 && (
+                  <button
+                    type="button"
+                    className="pl-mini-chip active"
+                    onClick={() => onPlayCatalogTrack(activeSyncTracks[0], activeSyncTracks)}
+                  >
+                    播放全部 ({activeSyncTracks.length})
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="pl-chip-row" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+              {platformTabs.map((pt) => (
+                <button
+                  key={pt.id}
+                  type="button"
+                  className={`pl-mini-chip ${activeSyncPlatform === pt.id ? 'active' : ''}`}
+                  onClick={() => {
+                    setActiveSyncPlatform(pt.id);
+                    setExpandedSyncList(false);
+                  }}
+                >
+                  <span>{pt.label}</span>
+                  <span style={{ opacity: 0.72, marginLeft: 4 }}>
+                    {pt.loggedIn ? `${pt.count} 首` : '未登录'}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            {!activeTabMeta.loggedIn ? (
+              <div className="pl-mini-empty">
+                尚未登录 {activeTabMeta.label.split(' · ')[0]} 账号。
+                <button
+                  type="button"
+                  className="pl-mini-chip active"
+                  style={{ marginLeft: 10 }}
+                  onClick={onOpenSettings}
+                >
+                  前往设置扫码登录
+                </button>
+              </div>
+            ) : activeSyncEntry?.error && activeSyncTracks.length === 0 ? (
+              <div className="pl-mini-empty">同步异常：{activeSyncEntry.error}</div>
+            ) : activeSyncTracks.length === 0 ? (
+              <div className="pl-mini-empty">
+                {activeSyncEntry?.loading || refreshingPlatforms
+                  ? '正在从平台拉取「我喜欢」全量歌单…'
+                  : '暂无已同步曲目，点击右上角「刷新同步」拉取全量喜欢歌单'}
+              </div>
+            ) : (
+              <>
+                <div className="pl-track-grid">
+                  {visibleSyncTracks.map((tr, idx) =>
+                    renderTrackRow(tr, idx, activeSyncTracks, { showSourceBadge: false, layout: 'compact' })
+                  )}
+                </div>
+                {activeSyncTracks.length > 30 && (
+                  <div style={{ marginTop: 10, display: 'flex', justifyContent: 'center' }}>
+                    <button
+                      type="button"
+                      className="pl-ghost-pill"
+                      onClick={() => setExpandedSyncList((v) => !v)}
+                    >
+                      {expandedSyncList
+                        ? '收起列表'
+                        : `展开全部 ${activeSyncTracks.length} 首已同步喜欢曲目`}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+
           {!hasAnyCloud && (
             <div className="pl-bind-callout">
               <div>
-                <div className="pl-callout-title">绑定网易云音乐或 QQ 音乐账号</div>
+                <div className="pl-callout-title">绑定网易云音乐、QQ 音乐或酷狗概念版账号</div>
                 <div className="pl-callout-sub">
-                  支持网易云 App 一键扫码登录与 QQ 音乐 Cookie 绑定，登录后自动同步个人「我喜欢」与全部自建歌单。
+                  支持三端一键扫码登录与 Cookie/凭证绑定，登录后自动同步各自「我喜欢」全量歌单与自建/收藏歌单，并支持 ★ 红心双向同步。
                 </div>
               </div>
               <button type="button" className="pl-accent-btn" onClick={onOpenSettings}>
@@ -873,6 +1057,18 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
               </div>
               <div className="pl-card-grid">
                 {qqLists.map((c) => renderCard(c, 'square'))}
+              </div>
+            </section>
+          )}
+
+          {kgLists.length > 0 && (
+            <section className="pl-shelf">
+              <div className="pl-shelf-head">
+                <h2>酷狗概念版歌单 · {accounts.kugou?.nickname || accounts.kugou?.userid}</h2>
+                <span>{kgLists.length} 个歌单</span>
+              </div>
+              <div className="pl-card-grid">
+                {kgLists.map((c) => renderCard(c, 'square'))}
               </div>
             </section>
           )}

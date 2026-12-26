@@ -3,7 +3,30 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const LIBRARY_PATH = path.join(__dirname, '.library-state.json');
+let activeDataDir = process.env.GLOW_DATA_DIR ? path.resolve(process.env.GLOW_DATA_DIR) : __dirname;
+
+function getLibraryPath() {
+  return path.join(activeDataDir, '.library-state.json');
+}
+
+export function setLibraryDataDir(dir) {
+  if (!dir) return;
+  const resolved = path.resolve(dir);
+  if (resolved === activeDataDir) return;
+  activeDataDir = resolved;
+  cachedLibrary = null;
+  corruptOnDisk = false;
+  try {
+    fs.mkdirSync(activeDataDir, { recursive: true });
+    const targetPath = getLibraryPath();
+    const legacyPath = path.join(__dirname, '.library-state.json');
+    if (!fs.existsSync(targetPath) && fs.existsSync(legacyPath)) {
+      fs.copyFileSync(legacyPath, targetPath);
+    }
+  } catch (err) {
+    console.warn('[libraryStore] Failed to initialize data dir:', err.message);
+  }
+}
 
 const MAX_FAVORITES = 500;
 const MAX_RECENT = 120;
@@ -67,13 +90,21 @@ function sanitizeTrack(raw) {
 
 export function loadLibraryState() {
   if (cachedLibrary) return cachedLibrary;
+  const libraryPath = getLibraryPath();
   try {
-    if (fs.existsSync(LIBRARY_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(LIBRARY_PATH, 'utf8'));
+    if (fs.existsSync(libraryPath)) {
+      const parsed = JSON.parse(fs.readFileSync(libraryPath, 'utf8'));
       corruptOnDisk = false;
+      const favorites = Array.isArray(parsed?.favorites) ? parsed.favorites : [];
+      const recent = Array.isArray(parsed?.recent) ? parsed.recent : [];
+      // 缺省 starredKeys 表示旧版数据（当时所有入库曲目均为本地点过红心的歌曲），自动无损迁移并独立持久化
+      const starredKeys = Array.isArray(parsed?.starredKeys)
+        ? Array.from(new Set(parsed.starredKeys.map((k) => String(k || '').trim()).filter(Boolean)))
+        : Array.from(new Set(favorites.map((item) => item?.key || buildLibraryTrackKey(item)).filter(Boolean)));
       cachedLibrary = {
-        favorites: Array.isArray(parsed?.favorites) ? parsed.favorites : [],
-        recent: Array.isArray(parsed?.recent) ? parsed.recent : [],
+        favorites,
+        recent,
+        starredKeys,
       };
       return cachedLibrary;
     }
@@ -81,7 +112,7 @@ export function loadLibraryState() {
     corruptOnDisk = true;
     console.warn('[libraryStore] Failed to load library state:', err.message);
   }
-  cachedLibrary = { favorites: [], recent: [] };
+  cachedLibrary = { favorites: [], recent: [], starredKeys: [] };
   return cachedLibrary;
 }
 
@@ -92,7 +123,8 @@ function persistLibrary(state) {
     throw err;
   }
   try {
-    fs.writeFileSync(LIBRARY_PATH, JSON.stringify(state, null, 2), 'utf8');
+    fs.mkdirSync(activeDataDir, { recursive: true });
+    fs.writeFileSync(getLibraryPath(), JSON.stringify(state, null, 2), 'utf8');
     cachedLibrary = state;
   } catch (err) {
     console.warn('[libraryStore] Failed to persist library state:', err.message);
@@ -100,10 +132,13 @@ function persistLibrary(state) {
   }
 }
 
-export function setFavoriteTrack(rawTrack, liked) {
+/**
+ * 仅修改本机资料库归属（`+` / `✓`），保留 v1 JSON `favorites` 字段兼容性，绝不改写星标 `starredKeys` 或远端平台红心。
+ */
+export function setLocalLibraryTrack(rawTrack, inLibrary) {
   const state = loadLibraryState();
   const clean = sanitizeTrack(rawTrack);
-  if (!clean) return { state, track: null, liked: false };
+  if (!clean) return { state, track: null, inLibrary: false };
 
   const key = clean.key;
   const hasExplicitId = Boolean(String(rawTrack?.id || '').trim());
@@ -121,13 +156,44 @@ export function setFavoriteTrack(rawTrack, liked) {
   };
 
   const filtered = state.favorites.filter((item) => !matches(item));
-  const nextFavorites = liked
+  const nextFavorites = inLibrary
     ? [{ ...clean, addedAt: Date.now() }, ...filtered].slice(0, MAX_FAVORITES)
     : filtered;
 
   const nextState = { ...state, favorites: nextFavorites };
   persistLibrary(nextState);
-  return { state: nextState, track: clean, liked: Boolean(liked) };
+  return { state: nextState, track: clean, inLibrary: Boolean(inLibrary) };
+}
+
+/**
+ * 仅修改本地星标状态（`★`），与本地资料库归属（`favorites`）彻底解耦，允许只点星标不入库或入库不点星标。
+ */
+export function setStarredTrack(rawTrack, starred) {
+  const state = loadLibraryState();
+  const clean = sanitizeTrack(rawTrack);
+  if (!clean) return { state, track: null, starred: false };
+
+  const key = clean.key;
+  const existing = Array.isArray(state.starredKeys) ? state.starredKeys : [];
+  const nextSet = new Set(existing);
+  if (starred) {
+    if (key) nextSet.add(key);
+  } else {
+    if (key) nextSet.delete(key);
+    if (clean.id) nextSet.delete(clean.id);
+  }
+
+  const nextState = { ...state, starredKeys: Array.from(nextSet) };
+  persistLibrary(nextState);
+  return { state: nextState, track: clean, starred: Boolean(starred) };
+}
+
+/** 兼容旧版调用：同时维护本地资料库与星标集合 */
+export function setFavoriteTrack(rawTrack, liked) {
+  const libRes = setLocalLibraryTrack(rawTrack, liked);
+  if (!libRes.track) return { state: libRes.state, track: null, liked: false };
+  const starRes = setStarredTrack(rawTrack, liked);
+  return { state: starRes.state, track: libRes.track, liked: Boolean(liked) };
 }
 
 export function recordRecentTrack(rawTrack) {
@@ -219,6 +285,7 @@ export function exportLibraryBundle() {
     exportedAt: new Date().toISOString(),
     favorites: state.favorites,
     recent: state.recent,
+    starredKeys: Array.isArray(state.starredKeys) ? state.starredKeys : [],
   };
 }
 
@@ -227,8 +294,9 @@ export function importLibraryBundle(bundle, mode = 'merge') {
   const payload = bundle && typeof bundle === 'object' ? bundle : null;
   const rawFavs = Array.isArray(payload?.favorites) ? payload.favorites : null;
   const rawRecent = Array.isArray(payload?.recent) ? payload.recent : null;
+  const rawStarred = Array.isArray(payload?.starredKeys) ? payload.starredKeys : null;
 
-  if (!rawFavs && !rawRecent) {
+  if (!rawFavs && !rawRecent && !rawStarred) {
     return {
       ok: false,
       error: '无效的备份文件：缺少 favorites 或 recent 曲目列表',
@@ -243,9 +311,17 @@ export function importLibraryBundle(bundle, mode = 'merge') {
     ? mergeTrackLists(current.recent, rawRecent, 'playedAt', MAX_RECENT, safeMode)
     : { items: current.recent, addedCount: 0 };
 
+  const incomingStars = rawStarred
+    ? rawStarred.map((k) => String(k || '').trim()).filter(Boolean)
+    : (rawFavs ? favMerged.items.map((item) => item?.key || buildLibraryTrackKey(item)).filter(Boolean) : []);
+  const nextStarSet = safeMode === 'replace'
+    ? new Set(incomingStars)
+    : new Set([...(current.starredKeys || []), ...incomingStars]);
+
   const nextState = {
     favorites: favMerged.items,
     recent: recMerged.items,
+    starredKeys: Array.from(nextStarSet),
   };
   persistLibrary(nextState);
 

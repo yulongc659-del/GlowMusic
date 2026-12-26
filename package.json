@@ -1,8 +1,11 @@
 {
-  "name": "apple-music-lyric-lab",
+  "name": "glow-music",
+  "productName": "Glow Music",
+  "description": "Glow Music — 次世代 WebGL2 逐字歌词引擎与 Windows 桌面音乐播放器",
   "private": true,
-  "version": "1.0.0",
+  "version": "4.0.1",
   "type": "module",
+  "main": "electron/main.mjs",
   "scripts": {
     "dev": "vite",
     "bridge": "node server/bridge.mjs",
@@ -11,7 +14,65 @@
     "test:unit": "vitest run tests/unit",
     "test:known-bugs": "vitest run tests/known-bugs --passWithNoTests",
     "test:all": "vitest run",
-    "build:stage": "node ios-stage/build.mjs"
+    "build:stage": "node ios-stage/build.mjs",
+    "electron": "npm run build && electron .",
+    "electron:start": "electron .",
+    "electron:pack": "npm run build && electron-builder --win --dir",
+    "electron:build": "npm run build && electron-builder --win"
+  },
+  "build": {
+    "appId": "com.glowmusic.desktop",
+    "productName": "Glow Music",
+    "copyright": "Copyright © 2026 Glow Music",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "server/**/*",
+      "build/icon.ico",
+      "build/icon.png",
+      "!server/.app-settings.json",
+      "!server/.library-state.json",
+      "!server/.lyrics-cache/**",
+      "!server/.platform-mirrors/**",
+      "!server/.smtc-cmd.txt",
+      "!server/Interop.UIAutomationClient.dll"
+    ],
+    "asarUnpack": [
+      "server/smtc-worker.ps1"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Glow Music",
+      "artifactName": "GlowMusic-Setup-${version}-win-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "GlowMusic-${version}-win-${arch}-portable.${ext}"
+    }
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
@@ -24,6 +85,8 @@
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.5.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
     "jsdom": "^26.1.0",
     "typescript": "^5.8.3",
     "vite": "^6.3.5",

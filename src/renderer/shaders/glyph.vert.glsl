@@ -49,5 +49,10 @@ void main() {
   float flags = floor(aSweep.w + 0.5);
   float contourPx = (aSweep.w - flags) * 2.0;
   vSweepParams = vec2(aSweep.z, flags);
-  vContourUv = contourPx * (aUvRect.zw - aUvRect.xy) / max(aRect.zw, vec2(1.0e-6));
+  if (flags > 2.5) {
+    // flags == 3: Apple Music tap-highlight rounded pill SDF (vContourUv carries halfSize)
+    vContourUv = aRect.zw * 0.5;
+  } else {
+    vContourUv = contourPx * (aUvRect.zw - aUvRect.xy) / max(aRect.zw, vec2(1.0e-6));
+  }
 }

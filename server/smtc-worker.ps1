@@ -1,5 +1,6 @@
 ﻿param(
-  [string]$CmdFile = ''
+  [string]$CmdFile = '',
+  [string]$CacheDir = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -15,7 +16,11 @@ $null = [Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Sto
 # Ensure official COM UIA3 interop assembly (built directly from C:\Windows\System32\UIAutomationCore.dll).
 # Legacy .NET UIA2 (System.Windows.Automation) cannot pierce WinUI 3 DesktopChildSiteBridge (AppleMusic.exe);
 # native COM UIA3 (CUIAutomation8) traverses WinUI 3 XAML Islands natively.
-$uia3Dll = Join-Path $PSScriptRoot 'Interop.UIAutomationClient.dll'
+$uia3BaseDir = if ($CacheDir -and $CacheDir.Trim().Length -gt 0) { $CacheDir.Trim() } else { $PSScriptRoot }
+if (-not (Test-Path -LiteralPath $uia3BaseDir)) {
+  try { $null = New-Item -ItemType Directory -Force -Path $uia3BaseDir } catch {}
+}
+$uia3Dll = Join-Path $uia3BaseDir 'Interop.UIAutomationClient.dll'
 if (-not (Test-Path -LiteralPath $uia3Dll)) {
   try {
     Add-Type -TypeDefinition @"
@@ -140,7 +145,8 @@ public static class MediaControlBridge {
 
     [Guid("F4B1A599-7266-4319-A8CA-E70ACB11E8CD"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IAudioSessionControl {
-        int NotImpl1();
+        [PreserveSig]
+        int GetState(out int pRetVal);
     }
 
     [Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -204,22 +210,27 @@ public static class MediaControlBridge {
     }
 
     private static List<ISimpleAudioVolume> FindMatchingVolumes(string[] hints) {
-        var matched = new List<ISimpleAudioVolume>();
+        var activeMatched = new List<ISimpleAudioVolume>();
+        var inactiveMatched = new List<ISimpleAudioVolume>();
         try {
             var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
             IMMDevice device;
-            if (enumerator.GetDefaultAudioEndpoint(0, 1, out device) != 0 || device == null) return matched;
+            if (enumerator.GetDefaultAudioEndpoint(0, 1, out device) != 0 || device == null) return activeMatched;
             Guid iid = typeof(IAudioSessionManager2).GUID;
             object mgrObj;
-            if (device.Activate(ref iid, 23, IntPtr.Zero, out mgrObj) != 0 || mgrObj == null) return matched;
+            if (device.Activate(ref iid, 23, IntPtr.Zero, out mgrObj) != 0 || mgrObj == null) return activeMatched;
             var mgr = (IAudioSessionManager2)mgrObj;
             IAudioSessionEnumerator sessionEnum;
-            if (mgr.GetSessionEnumerator(out sessionEnum) != 0 || sessionEnum == null) return matched;
+            if (mgr.GetSessionEnumerator(out sessionEnum) != 0 || sessionEnum == null) return activeMatched;
             int count;
             sessionEnum.GetCount(out count);
             for (int i = 0; i < count; i++) {
                 IAudioSessionControl ctl;
                 if (sessionEnum.GetSession(i, out ctl) != 0 || ctl == null) continue;
+                int state = 0;
+                try { ctl.GetState(out state); } catch {}
+                // AudioSessionStateExpired (2): skip dead audio sessions so stale mixer values never hijack sync
+                if (state == 2) continue;
                 var ctl2 = ctl as IAudioSessionControl2;
                 var vol = ctl as ISimpleAudioVolume;
                 if (ctl2 == null || vol == null) continue;
@@ -230,11 +241,17 @@ public static class MediaControlBridge {
                 string pname = "";
                 try { if (pid > 0) pname = Process.GetProcessById((int)pid).ProcessName; } catch {}
                 if (MatchesHints(pname, hints) || MatchesHints(sid, hints)) {
-                    matched.Add(vol);
+                    // Prioritize AudioSessionStateActive (1) over Inactive (0)
+                    if (state == 1) {
+                        activeMatched.Add(vol);
+                    } else {
+                        inactiveMatched.Add(vol);
+                    }
                 }
             }
         } catch {}
-        return matched;
+        activeMatched.AddRange(inactiveMatched);
+        return activeMatched;
     }
 
     public static VolumeQueryResult GetAppVolume(string[] hints) {
@@ -1144,6 +1161,13 @@ $emittedInitial = $false
 # Live session volume / shuffle / repeat cache
 $cachedVolume = $null
 $cachedMuted = $false
+$cachedBrowserFound = $false
+$cachedBrowserVolume = $null
+$cachedBrowserMuted = $false
+$browserAudioHints = @('msedge', 'chrome', 'firefox', 'brave', 'opera', 'vivaldi', 'arc')
+$lastBrowserVolPollSwSec = -10.0
+$pendingDesiredBrowserVol = $null
+$pendingDesiredBrowserMute = $null
 $pendingDesiredVol = $null
 $pendingDesiredMute = $null
 $lastVolPollSwSec = -10.0
@@ -1193,7 +1217,7 @@ while ($true) {
       }
       if ($null -eq $obj -or [string]::IsNullOrEmpty([string]$obj.action)) { continue }
       $act = [string]$obj.action
-      if (($act -eq 'volume' -or $act -eq 'seek') -and $parsedCmds.Count -gt 0 -and ([string]$parsedCmds[$parsedCmds.Count - 1].action) -eq $act) {
+      if (($act -eq 'volume' -or $act -eq 'browser_volume' -or $act -eq 'seek') -and $parsedCmds.Count -gt 0 -and ([string]$parsedCmds[$parsedCmds.Count - 1].action) -eq $act) {
         $prevDropped = $parsedCmds[$parsedCmds.Count - 1]
         if ($prevDropped.id) {
           Emit-Json @{ type = 'cmd_ack'; id = [string]$prevDropped.id; ok = $true; method = 'coalesced'; reason = '' }
@@ -1254,6 +1278,49 @@ while ($true) {
             }
           } else {
             $reason = 'BRIDGE_UNAVAILABLE'
+          }
+        } elseif ($action -eq 'browser_volume') {
+          $volVal = [Math]::Max(0.0, [Math]::Min(1.0, [double]$cmdObj.volume))
+          if ($bridgeLoaded) {
+            if ([MediaControlBridge]::SetAppVolume($browserAudioHints, [float]$volVal)) {
+              $ok = $true
+              $method = 'coreaudio_browser'
+              $pendingDesiredBrowserVol = $null
+              $cachedBrowserFound = $true
+              $cachedBrowserVolume = [Math]::Round($volVal, 3)
+              if ($volVal -gt 0.001) { $cachedBrowserMuted = $false }
+              $ackVol = $cachedBrowserVolume
+              $ackMuted = $cachedBrowserMuted
+              $forceEmitSnapshot = $true
+            } else {
+              $pendingDesiredBrowserVol = [float]$volVal
+              $cachedBrowserVolume = [Math]::Round($volVal, 3)
+              $ackVol = $cachedBrowserVolume
+              $ok = $false
+              $method = 'deferred_coreaudio_browser'
+              $reason = 'NO_BROWSER_AUDIO_SESSION'
+            }
+          } else {
+            $reason = 'BRIDGE_UNAVAILABLE'
+          }
+        } elseif ($action -eq 'browser_mute') {
+          $wantMute = [bool]$cmdObj.muted
+          if ($bridgeLoaded -and [MediaControlBridge]::SetAppMute($browserAudioHints, $wantMute)) {
+            $ok = $true
+            $method = 'coreaudio_browser'
+            $pendingDesiredBrowserMute = $null
+            $cachedBrowserFound = $true
+            $cachedBrowserMuted = $wantMute
+            $ackVol = $cachedBrowserVolume
+            $ackMuted = $wantMute
+            $forceEmitSnapshot = $true
+          } else {
+            $pendingDesiredBrowserMute = $wantMute
+            $cachedBrowserMuted = $wantMute
+            $ackMuted = $wantMute
+            $ok = $false
+            $method = 'deferred_coreaudio_browser'
+            $reason = 'NO_BROWSER_AUDIO_SESSION'
           }
         } elseif ($action -eq 'mute') {
           $wantMute = [bool]$cmdObj.muted
@@ -1460,10 +1527,40 @@ while ($true) {
   $session = Select-BestSession $mgr
   $nowSwSec = $sw.Elapsed.TotalSeconds
 
+  # Poll active browser per-app Core Audio mixer volume every 250ms (for direct web audio playback sync)
+  $browserVolChanged = $false
+  if ($bridgeLoaded -and (($nowSwSec - $lastBrowserVolPollSwSec) -ge 0.25)) {
+    $lastBrowserVolPollSwSec = $nowSwSec
+    if ($null -ne $pendingDesiredBrowserVol) {
+      if ([MediaControlBridge]::SetAppVolume($browserAudioHints, [float]$pendingDesiredBrowserVol)) {
+        $pendingDesiredBrowserVol = $null
+      }
+    }
+    if ($null -ne $pendingDesiredBrowserMute) {
+      if ([MediaControlBridge]::SetAppMute($browserAudioHints, [bool]$pendingDesiredBrowserMute)) {
+        $pendingDesiredBrowserMute = $null
+      }
+    }
+    $bRes = [MediaControlBridge]::GetAppVolume($browserAudioHints)
+    if ($bRes.Found) {
+      $bRounded = [Math]::Round($bRes.Volume, 3)
+      if ((-not $cachedBrowserFound) -or $null -eq $cachedBrowserVolume -or [Math]::Abs($bRounded - $cachedBrowserVolume) -ge 0.006 -or ([bool]$bRes.Muted -ne $cachedBrowserMuted)) {
+        $cachedBrowserFound = $true
+        $cachedBrowserVolume = $bRounded
+        $cachedBrowserMuted = [bool]$bRes.Muted
+        $browserVolChanged = $true
+      }
+    } elseif ($cachedBrowserFound) {
+      $cachedBrowserFound = $false
+      $browserVolChanged = $true
+    }
+  }
+
   if ($null -eq $session) {
-    if ($hadSession -or (-not $emittedInitial)) {
+    if ($hadSession -or (-not $emittedInitial) -or $browserVolChanged -or $forceEmitSnapshot) {
       $emittedInitial = $true
       $hadSession = $false
+      $forceEmitSnapshot = $false
       $boundAppId = ''
       $lastTrackKey = ''
       $lastStatus = ''
@@ -1483,6 +1580,9 @@ while ($true) {
       Emit-Json @{
         connected = $true
         hasSession = $false
+        browserAudioFound = $cachedBrowserFound
+        browserVolume = $cachedBrowserVolume
+        browserMuted = $cachedBrowserMuted
         serverTimeMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
       }
     }
@@ -1518,9 +1618,9 @@ while ($true) {
   }
   $canSmtcSeek = if ($pb -and $pb.Controls) { [bool]$pb.Controls.IsPlaybackPositionEnabled } else { $false }
 
-  # Gently poll Core Audio session volume every 650ms (cost <0.4ms) & flush any deferred volume when audio opens
+  # Gently poll Core Audio session volume every 250ms (cost <0.4ms) & flush any deferred volume when audio opens
   $volChanged = $false
-  if ($bridgeLoaded -and (($nowSwSec - $lastVolPollSwSec) -ge 0.65)) {
+  if ($bridgeLoaded -and (($nowSwSec - $lastVolPollSwSec) -ge 0.25)) {
     $lastVolPollSwSec = $nowSwSec
     $hints = Get-AudioProcessHints $appId $isAppleMusic
     if ($null -ne $pendingDesiredVol) {
@@ -1536,7 +1636,7 @@ while ($true) {
     $vRes = [MediaControlBridge]::GetAppVolume($hints)
     if ($vRes.Found) {
       $vRounded = [Math]::Round($vRes.Volume, 3)
-      if ($null -eq $cachedVolume -or [Math]::Abs($vRounded - $cachedVolume) -ge 0.015 -or $vRes.Muted -ne $cachedMuted) {
+      if ($null -eq $cachedVolume -or [Math]::Abs($vRounded - $cachedVolume) -ge 0.006 -or $vRes.Muted -ne $cachedMuted) {
         $cachedVolume = $vRounded
         $cachedMuted = [bool]$vRes.Muted
         $volChanged = $true
@@ -1841,11 +1941,12 @@ while ($true) {
   $shuffleStr = if ($null -eq $shuffleActive) { '' } else { [string]$shuffleActive }
   $modeChanged = ($shuffleStr -ne $lastShuffleStr) -or ($repeatModeOut -ne $lastRepeatStr)
   $keepaliveDue = ($isPlaying -and (($nowSwSec - $lastEmitSwSec) -ge 4.0))
-  $shouldEmit = (-not $hadSession) -or $trackChanged -or $coverUpdated -or $statusChanged -or $seqChanged -or $volChanged -or $modeChanged -or $forceEmitSnapshot -or $keepaliveDue
+  $shouldEmit = (-not $hadSession) -or $trackChanged -or $coverUpdated -or $statusChanged -or $seqChanged -or $volChanged -or $browserVolChanged -or $modeChanged -or $forceEmitSnapshot -or $keepaliveDue
 
   if ($shouldEmit) {
     $emittedInitial = $true
     $hadSession = $true
+    $forceEmitSnapshot = $false
     $lastStatus = $status
     $lastEmittedSeq = $timelineSeq
     $lastEmitSwSec = $nowSwSec
@@ -1880,6 +1981,9 @@ while ($true) {
       isWholeSecond = $isWholeSecond
       volume = $cachedVolume
       muted = $cachedMuted
+      browserAudioFound = $cachedBrowserFound
+      browserVolume = $cachedBrowserVolume
+      browserMuted = $cachedBrowserMuted
       shuffleActive = $shuffleActive
       repeatMode = $repeatModeOut
       canSmtcSeek = $canSmtcSeek

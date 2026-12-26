@@ -1252,3 +1252,381 @@ export async function resolveQqStream(rawSongMid, mediaMidOpt = '', quality = 'm
 
   throw new Error('该曲目在 QQ 音乐需要绿钻 VIP 或受版权限制（可在设置粘贴 QQ 音乐 Cookie 解锁）');
 }
+
+/* ==================== User Library & Liked Sync (v4.0.1 iOS Parity) ==================== */
+
+async function fetchQqPlaylistTracksPaginated(disstid, cookie, maxTracks = 5000) {
+  const all = [];
+  let begin = 0;
+  const pageSize = 100;
+  let totalExpected = null;
+  let completedCleanly = true;
+  let exhausted = false;
+
+  while (begin < maxTracks) {
+    let json;
+    try {
+      json = await qqMusicu(
+        {
+          pl: {
+            module: 'music.srfDissInfo.aiDissInfo',
+            method: 'uniform_get_Dissinfo',
+            param: {
+              disstid: Number(disstid),
+              userinfo: begin === 0 ? 1 : 0,
+              tag: begin === 0 ? 1 : 0,
+              song_begin: begin,
+              song_num: pageSize,
+            },
+          },
+        },
+        cookie,
+        10000
+      );
+    } catch (err) {
+      if (begin === 0) throw err;
+      completedCleanly = false;
+      break;
+    }
+
+    const pl = json?.pl || {};
+    if (typeof pl.code === 'number' && pl.code !== 0) {
+      if (begin === 0) {
+        const err = new Error(`读取 QQ 音乐喜欢列表失败 (code ${pl.code})`);
+        err.statusCode = pl.code;
+        throw err;
+      }
+      completedCleanly = false;
+      break;
+    }
+    const plData = pl.data || {};
+    const rawSongs = plData.songlist;
+    if (!Array.isArray(rawSongs)) {
+      throw new Error('QQ 音乐喜欢列表响应缺少 songlist');
+    }
+    if (typeof plData.total_song_num === 'number' && plData.total_song_num >= 0) {
+      totalExpected = plData.total_song_num;
+    }
+    for (const v of rawSongs) {
+      if (all.length >= maxTracks) break;
+      const parsed = parseQqSong(v);
+      if (parsed) all.push(parsed);
+    }
+    begin += rawSongs.length;
+    if (rawSongs.length < pageSize || (totalExpected != null && begin >= totalExpected)) {
+      exhausted = true;
+      break;
+    }
+  }
+
+  const capped = !exhausted || (begin >= maxTracks && (totalExpected == null || begin < totalExpected));
+  return {
+    tracks: all,
+    isComplete: completedCleanly && !capped,
+    isCapped: completedCleanly && capped,
+  };
+}
+
+export async function fetchQqUserLibraryOverview(rawCookie = '', maxTracks = 5000) {
+  const cookie = String(rawCookie || '').trim();
+  const fields = parseQqCookieFields(cookie);
+  if (!fields.uin || !fields.keyst) {
+    const err = new Error('请先登录 QQ 音乐账号');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  const gtk = calcGtk(fields.keyst);
+  let likedDisstid = '';
+  let likedDirId = 201;
+  const createdPlaylists = [];
+  const collectedPlaylists = [];
+
+  // 0) 优先走 musicu PlaylistBaseRead（对微信 64 位 uin 与 QQ 号均稳定）
+  try {
+    const uinNum = Number(fields.uin);
+    if (Number.isSafeInteger(uinNum) && uinNum > 0) {
+      const muRes = await qqMusicu(
+        {
+          req: {
+            module: 'music.musicasset.PlaylistBaseRead',
+            method: 'GetPlaylistBase',
+            param: { uin: uinNum, v_dirId: [201] },
+          },
+        },
+        cookie,
+        8000
+      );
+      const mapData = muRes?.req?.data?.map_playlist || muRes?.req?.data?.v_playlist?.[0];
+      const entry = mapData?.['201'] || mapData;
+      const tid = String(entry?.tid ?? entry?.disstid ?? '').trim();
+      if (tid && tid !== '0') {
+        likedDisstid = tid;
+        likedDirId = 201;
+      }
+    }
+  } catch {}
+
+  // 1) profile_homepage 获取系统「我喜欢」(dirid=201) 与自建歌单
+  try {
+    const hpUrl = `https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?${new URLSearchParams({
+      g_tk: String(gtk),
+      uin: fields.uin,
+      format: 'json',
+      inCharset: 'utf-8',
+      outCharset: 'utf-8',
+      notice: '0',
+      platform: 'yqq.json',
+      needNewCode: '0',
+      cid: '205360838',
+      ct: '20',
+      userid: fields.uin,
+      reqfrom: '1',
+      reqtype: '0',
+    })}`;
+    const resp = await fetch(hpUrl, {
+      headers: { 'User-Agent': DEFAULT_UA, Referer: QQ_REFERER, Cookie: cookie },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (resp.ok) {
+      const root = decodeQqJsonBytes(Buffer.from(await resp.arrayBuffer()));
+      const d = root?.data || {};
+      if (!likedDisstid && Array.isArray(d.mymusic)) {
+        for (const entry of d.mymusic) {
+          const idStr = String(entry?.id ?? '').trim();
+          const title = decodeHtmlEntities(entry?.title || '');
+          if (idStr && idStr !== '0' && (title.includes('喜欢') || Number(entry?.type) === 1)) {
+            likedDisstid = idStr;
+            break;
+          }
+        }
+      }
+      for (const item of d.mydiss?.list || []) {
+        const tid = String(item?.dissid ?? '').trim();
+        const dirid = Number(item?.dirid || 0);
+        const title = decodeHtmlEntities(item?.title || '').trim();
+        const pic = upgradeHttps(item?.picurl || '');
+        const sub = decodeHtmlEntities(item?.subtitle || '').trim();
+        if (dirid === 201) {
+          if (!likedDisstid && tid && tid !== '0') likedDisstid = tid;
+          likedDirId = 201;
+          continue;
+        }
+        if (!tid || tid === '0' || !title) continue;
+        createdPlaylists.push({
+          id: tid,
+          kind: 'qq-playlist',
+          backend: 'qq',
+          title,
+          subtitle: sub || '自建歌单',
+          badge: '自建',
+          artworkUrl: pic,
+        });
+      }
+    }
+  } catch {}
+
+  // 2) 兜底 fcg_user_created_diss 补齐自建歌单与系统「我喜欢」
+  if (!likedDisstid || createdPlaylists.length === 0) {
+    try {
+      const createdUrl = `https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?${new URLSearchParams({
+        hostuin: fields.uin,
+        sin: '0',
+        size: '60',
+        g_tk: String(gtk),
+        format: 'json',
+        inCharset: 'utf8',
+        outCharset: 'utf-8',
+        platform: 'yqq.json',
+        needNewCode: '0',
+      })}`;
+      const resp = await fetch(createdUrl, {
+        headers: { 'User-Agent': DEFAULT_UA, Referer: QQ_REFERER, Cookie: cookie },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (resp.ok) {
+        const root = decodeQqJsonBytes(Buffer.from(await resp.arrayBuffer()));
+        for (const item of root?.data?.disslist || []) {
+          const tid = String(item?.tid ?? '').trim();
+          const dirid = Number(item?.dirid || 0);
+          const name = decodeHtmlEntities(item?.diss_name || '').trim();
+          const count = Number(item?.song_cnt || 0);
+          const pic = upgradeHttps(item?.diss_cover || '');
+          if (dirid === 201 || name === '我喜欢') {
+            if (!likedDisstid && tid && tid !== '0') likedDisstid = tid;
+            likedDirId = dirid > 0 ? dirid : 201;
+            continue;
+          }
+          if (!tid || tid === '0' || !name) continue;
+          if (!createdPlaylists.some((c) => c.id === tid)) {
+            createdPlaylists.push({
+              id: tid,
+              kind: 'qq-playlist',
+              backend: 'qq',
+              title: name,
+              subtitle: `${count} 首 · 自建歌单`,
+              badge: '自建',
+              artworkUrl: pic,
+              trackCount: count,
+            });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 3) 读取收藏歌单
+  try {
+    const colUrl = `https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?${new URLSearchParams({
+      g_tk: String(gtk),
+      uin: fields.uin,
+      format: 'json',
+      inCharset: 'utf8',
+      outCharset: 'utf-8',
+      platform: 'yqq.json',
+      needNewCode: '0',
+      cid: '205360956',
+      userid: fields.uin,
+      reqtype: '3',
+      sin: '0',
+      ein: '50',
+    })}`;
+    const resp = await fetch(colUrl, {
+      headers: { 'User-Agent': DEFAULT_UA, Referer: QQ_REFERER, Cookie: cookie },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (resp.ok) {
+      const root = decodeQqJsonBytes(Buffer.from(await resp.arrayBuffer()));
+      for (const item of root?.data?.cdlist || []) {
+        const tid = String(item?.dissid ?? '').trim();
+        const name = decodeHtmlEntities(item?.dissname || '').trim();
+        if (!tid || tid === '0' || !name) continue;
+        const count = Number(item?.songnum || 0);
+        const nick = decodeHtmlEntities(item?.nickname || '').trim();
+        const pic = upgradeHttps(item?.logo || '');
+        collectedPlaylists.push({
+          id: tid,
+          kind: 'qq-playlist',
+          backend: 'qq',
+          title: name,
+          subtitle: nick ? `by ${nick} · ${count} 首` : `${count} 首 · 收藏歌单`,
+          badge: '收藏',
+          artworkUrl: pic,
+          trackCount: count,
+        });
+      }
+    }
+  } catch {}
+
+  // 4) 分页读取「我喜欢」全量曲目（取消 300 首限制，最多 5000 首）
+  let likedTracks = [];
+  let isComplete = false;
+  let isCapped = false;
+  if (likedDisstid && Number(likedDisstid) > 0) {
+    const pageRes = await fetchQqPlaylistTracksPaginated(likedDisstid, cookie, maxTracks);
+    likedTracks = pageRes.tracks;
+    isComplete = pageRes.isComplete;
+    isCapped = pageRes.isCapped;
+  }
+
+  if (!(Number(likedDisstid) > 0) && createdPlaylists.length === 0 && collectedPlaylists.length === 0) {
+    const err = new Error('未读取到 QQ 音乐资料库，请稍后重试或重新登录');
+    err.statusCode = 502;
+    throw err;
+  }
+
+  return {
+    likedContainerId: likedDisstid || null,
+    likedDirId,
+    likedTracks,
+    createdPlaylists,
+    collectedPlaylists,
+    likedSongKeys: likedTracks.map((t) => `qq:song_mid:${stripQqId(t.rawId || t.id)}`),
+    coverage: likedDisstid && isComplete ? 'complete' : isCapped ? 'capped' : 'partial',
+  };
+}
+
+export async function setQqSongFavorite(track, like, rawCookie = '', likedDirId = 201) {
+  const cookie = String(rawCookie || '').trim();
+  const fields = parseQqCookieFields(cookie);
+  if (!fields.uin || !fields.keyst) {
+    return { ok: false, message: '请先登录 QQ 音乐账号' };
+  }
+  const songMid = stripQqId(track?.rawId || track?.id);
+  if (!songMid) {
+    return { ok: false, message: '缺少 QQ 音乐歌曲 MID' };
+  }
+
+  let numericId = Number(track?.qqSongId || 0);
+  if (!Number.isFinite(numericId) || numericId <= 0) {
+    try {
+      const detail = await qqMusicu(
+        {
+          songinfo: {
+            module: 'music.pf_song_detail_svr',
+            method: 'get_song_detail_yqq',
+            param: { song_mid: songMid, song_type: 0 },
+          },
+        },
+        cookie,
+        6000
+      );
+      const idVal = Number(detail?.songinfo?.data?.track_info?.id || 0);
+      if (Number.isFinite(idVal) && idVal > 0) numericId = idVal;
+    } catch {}
+  }
+  if (!Number.isFinite(numericId) || numericId <= 0) {
+    return { ok: false, message: '未能解析 QQ 音乐歌曲数字 ID' };
+  }
+
+  // 1) 首选 musicu PlaylistDetailWrite
+  try {
+    const res = await qqMusicu(
+      {
+        req: {
+          module: 'music.musicasset.PlaylistDetailWrite',
+          method: like ? 'AddSonglist' : 'DelSonglist',
+          param: {
+            dirId: Number(likedDirId) || 201,
+            v_songInfo: [{ songType: 0, songId: Math.trunc(numericId) }],
+          },
+        },
+      },
+      cookie,
+      10000
+    );
+    const code = res?.req?.code;
+    if (code === 0) return { ok: true, method: 'musicu' };
+    if (code === 1000 || code === 2001 || code === 401) {
+      return { ok: false, message: 'QQ 音乐登录态已过期，请重新扫码登录' };
+    }
+  } catch {}
+
+  // 2) 兜底经典 Web 接口
+  const gtk = calcGtk(fields.keyst);
+  const endpoint = like
+    ? `https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=${gtk}`
+    : `https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=${gtk}`;
+  const bodyStr = like
+    ? `loginUin=${fields.uin}&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&platform=yqq.post&needNewCode=0&uin=${fields.uin}&midlist=${encodeURIComponent(songMid)}&typelist=13&dirid=${Number(likedDirId) || 201}&addtype=&formsender=4&source=153&r2=0&r3=1&utf8=1&g_tk=${gtk}`
+    : `loginUin=${fields.uin}&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&platform=yqq.post&needNewCode=0&uin=${fields.uin}&dirid=${Number(likedDirId) || 201}&ids=${Math.trunc(numericId)}&source=103&types=3&formsender=4&flag=2&utf8=1&from=3&g_tk=${gtk}`;
+
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'User-Agent': DEFAULT_UA,
+      Referer: QQ_REFERER,
+      Origin: 'https://y.qq.com',
+      Cookie: cookie,
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    },
+    body: bodyStr,
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!resp.ok) {
+    return { ok: false, message: 'QQ 音乐收藏写入未响应' };
+  }
+  const obj = decodeQqJsonBytes(Buffer.from(await resp.arrayBuffer()));
+  if (obj?.code === 0) return { ok: true, method: 'web_cgi' };
+  return { ok: false, message: obj?.msg || `QQ 音乐拒绝写入 (code ${obj?.code ?? -1})` };
+}

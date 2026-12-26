@@ -1,3 +1,29 @@
+@font-face {
+  font-family: 'GlowSans Latin';
+  src: url('/fonts/Inter-LatinExt-VF.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: 'GlowSans Latin';
+  src: url('/fonts/Inter-Latin-VF.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'GlowSans SC';
+  src: url('/fonts/NotoSansSC-VF.ttf') format('truetype');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   --studio-bg: #08080a;
   --panel-bg: rgba(20, 20, 24, 0.82);
@@ -9,7 +35,55 @@
   --text-tertiary: rgba(255, 255, 255, 0.36);
   --glass-bg: rgba(28, 28, 34, 0.32);
   --glass-highlight: rgba(255, 255, 255, 0.22);
-  --font-ui: 'PingFang SC', -apple-system, 'SF Pro Display', 'SF Pro Text', 'Microsoft YaHei UI', sans-serif;
+  --font-ui: 'SF Pro Display', 'GlowSans Latin', 'PingFang SC', 'GlowSans SC', -apple-system, 'SF Pro Text', 'MiSans', 'Microsoft YaHei UI', sans-serif;
+}
+
+/* Windows 11 Electron frameless fluid window drag strip */
+.electron-drag-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 142px;
+  height: 36px;
+  z-index: 90;
+  -webkit-app-region: drag;
+  pointer-events: auto;
+}
+
+html.electron-frameless .pl-sidebar {
+  padding-top: 40px;
+}
+
+html.electron-frameless .pl-content-scroll {
+  padding-top: 44px;
+}
+
+html.electron-frameless .stage-top-bar {
+  top: 42px;
+  -webkit-app-region: no-drag;
+}
+
+html.electron-frameless .dual-top-controls,
+html.electron-frameless .phone-top-bar,
+html.electron-frameless .lab-drawer-close,
+html.electron-frameless .queue-drawer-close,
+html.electron-frameless button,
+html.electron-frameless input,
+html.electron-frameless select {
+  -webkit-app-region: no-drag;
+}
+
+html.electron-frameless .dual-top-controls {
+  padding-right: 138px;
+}
+
+html.electron-frameless .lab-drawer-panel,
+html.electron-frameless .queue-drawer-panel {
+  padding-top: 40px;
+}
+
+html.electron-frameless .lab-drawer-close {
+  top: 42px;
 }
 
 * {
@@ -3998,6 +4072,12 @@ body,
   color: #ff4d6d !important;
 }
 
+.pl-row-btn.in-library {
+  opacity: 1;
+  color: #ff375f !important;
+  background: rgba(255, 55, 95, 0.14);
+}
+
 .pl-row-btn:active {
   transform: scale(0.86);
 }
@@ -4259,6 +4339,31 @@ body,
 
 .queue-item-row:hover {
   background: rgba(255, 255, 255, 0.08);
+}
+
+.queue-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.34);
+  cursor: grab;
+  flex-shrink: 0;
+  padding: 2px 0;
+  transition: color 140ms ease;
+}
+
+.queue-item-row:hover .queue-drag-handle {
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.queue-item-row.is-dragging {
+  opacity: 0.42;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.queue-item-row.is-drag-over {
+  box-shadow: inset 0 2px 0 #ff375f;
+  background: rgba(255, 55, 95, 0.10);
 }
 
 .queue-item-thumb-wrap {

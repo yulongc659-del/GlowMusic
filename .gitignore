@@ -1,5 +1,6 @@
 node_modules/
 dist/
+release/
 .DS_Store
 .env
 .env.*
@@ -19,6 +20,7 @@ ios/dist/
 
 # Local bridge server runtime state, cookies & caches
 server/.lyrics-cache/
+server/.platform-mirrors/
 server/.smtc-cmd.txt
 server/.app-settings.json
 server/.library-state.json

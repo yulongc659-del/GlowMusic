@@ -3,12 +3,36 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SETTINGS_PATH = path.join(__dirname, '.app-settings.json');
+let activeDataDir = process.env.GLOW_DATA_DIR ? path.resolve(process.env.GLOW_DATA_DIR) : __dirname;
+
+function getSettingsPath() {
+  return path.join(activeDataDir, '.app-settings.json');
+}
+
+export function setSettingsDataDir(dir) {
+  if (!dir) return;
+  const resolved = path.resolve(dir);
+  if (resolved === activeDataDir) return;
+  activeDataDir = resolved;
+  cachedSettings = null;
+  corruptOnDisk = false;
+  try {
+    fs.mkdirSync(activeDataDir, { recursive: true });
+    const targetPath = getSettingsPath();
+    const legacyPath = path.join(__dirname, '.app-settings.json');
+    if (!fs.existsSync(targetPath) && fs.existsSync(legacyPath)) {
+      fs.copyFileSync(legacyPath, targetPath);
+    }
+  } catch (err) {
+    console.warn('[settingsStore] Failed to initialize data dir:', err.message);
+  }
+}
 
 export const VALID_STOREFRONTS = ['cn', 'hk', 'tw', 'jp', 'kr', 'us', 'gb', 'sg'];
-export const VALID_BACKENDS = ['smtc', 'netease', 'qq'];
+export const VALID_BACKENDS = ['smtc', 'netease', 'qq', 'kugou'];
 export const VALID_NE_QUALITIES = ['standard', 'exhigh', 'lossless', 'hires'];
 export const VALID_QQ_QUALITIES = ['m4a', 'mp3_128', 'mp3_320', 'flac'];
+export const VALID_KG_QUALITIES = ['mp3_128', 'mp3_320', 'flac'];
 
 const DEFAULT_SETTINGS = {
   activeBackend: 'smtc',
@@ -22,6 +46,16 @@ const DEFAULT_SETTINGS = {
   neteaseQuality: 'lossless',
   qqCookie: '',
   qqQuality: 'mp3_320',
+  kugouToken: '',
+  kugouUserId: '',
+  kugouNickname: '',
+  kugouAvatarUrl: '',
+  kugouDfid: '',
+  kugouMid: '',
+  kugouQuality: 'flac',
+  favoriteSyncNetease: true,
+  favoriteSyncQq: true,
+  favoriteSyncKugou: true,
 };
 
 let cachedSettings = null;
@@ -29,9 +63,10 @@ let corruptOnDisk = false;
 
 export function loadSettings() {
   if (cachedSettings) return cachedSettings;
+  const settingsPath = getSettingsPath();
   try {
-    if (fs.existsSync(SETTINGS_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
+    if (fs.existsSync(settingsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
       corruptOnDisk = false;
       cachedSettings = {
         ...DEFAULT_SETTINGS,
@@ -85,6 +120,36 @@ export function saveSettings(patch = {}) {
   if (typeof patch.qqQuality === 'string' && VALID_QQ_QUALITIES.includes(patch.qqQuality)) {
     next.qqQuality = patch.qqQuality;
   }
+  if (typeof patch.kugouToken === 'string') {
+    next.kugouToken = patch.kugouToken.trim();
+  }
+  if (typeof patch.kugouUserId === 'string') {
+    next.kugouUserId = patch.kugouUserId.trim();
+  }
+  if (typeof patch.kugouNickname === 'string') {
+    next.kugouNickname = patch.kugouNickname.trim();
+  }
+  if (typeof patch.kugouAvatarUrl === 'string') {
+    next.kugouAvatarUrl = patch.kugouAvatarUrl.trim();
+  }
+  if (typeof patch.kugouDfid === 'string') {
+    next.kugouDfid = patch.kugouDfid.trim();
+  }
+  if (typeof patch.kugouMid === 'string') {
+    next.kugouMid = patch.kugouMid.trim();
+  }
+  if (typeof patch.kugouQuality === 'string' && VALID_KG_QUALITIES.includes(patch.kugouQuality)) {
+    next.kugouQuality = patch.kugouQuality;
+  }
+  if (typeof patch.favoriteSyncNetease === 'boolean') {
+    next.favoriteSyncNetease = patch.favoriteSyncNetease;
+  }
+  if (typeof patch.favoriteSyncQq === 'boolean') {
+    next.favoriteSyncQq = patch.favoriteSyncQq;
+  }
+  if (typeof patch.favoriteSyncKugou === 'boolean') {
+    next.favoriteSyncKugou = patch.favoriteSyncKugou;
+  }
 
   if (corruptOnDisk) {
     const err = new Error('[settingsStore] Refusing to overwrite corrupt settings JSON on disk');
@@ -92,7 +157,8 @@ export function saveSettings(patch = {}) {
     throw err;
   }
   try {
-    fs.writeFileSync(SETTINGS_PATH, JSON.stringify(next, null, 2), 'utf8');
+    fs.mkdirSync(activeDataDir, { recursive: true });
+    fs.writeFileSync(getSettingsPath(), JSON.stringify(next, null, 2), 'utf8');
     cachedSettings = next;
   } catch (err) {
     console.warn('[settingsStore] Failed to persist settings:', err.message);
@@ -113,7 +179,14 @@ export function getPublicSettings() {
     playbackMuted: Boolean(s.playbackMuted),
     neteaseQuality: s.neteaseQuality,
     qqQuality: s.qqQuality,
+    kugouQuality: s.kugouQuality || 'flac',
     hasNeteaseCookie: Boolean(s.neteaseCookie),
     hasQqCookie: Boolean(s.qqCookie),
+    hasKugouAuth: Boolean(s.kugouToken && s.kugouUserId),
+    favoriteSync: {
+      netease: s.favoriteSyncNetease !== false,
+      qq: s.favoriteSyncQq !== false,
+      kugou: s.favoriteSyncKugou !== false,
+    },
   };
 }

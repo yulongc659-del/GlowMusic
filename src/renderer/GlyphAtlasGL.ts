@@ -3,9 +3,9 @@ import gaussianSrc from './shaders/gaussianBlur1D.frag.glsl?raw';
 import vertSrc from './shaders/fullscreen.vert.glsl?raw';
 
 const DEFAULT_FONT_FAMILY =
-  "'PingFang SC', -apple-system, 'SF Pro Display', 'Hiragino Sans GB', 'Microsoft YaHei UI', sans-serif";
+  "'SF Pro Display', 'GlowSans Latin', 'PingFang SC', 'GlowSans SC', -apple-system, 'Hiragino Sans GB', 'MiSans', 'Microsoft YaHei UI', sans-serif";
 const MAC_LYRIC_FONT_FAMILY =
-  "'Avenir Next', 'Hiragino Sans GB', 'PingFang SC', -apple-system, sans-serif";
+  "'Avenir Next', 'Hiragino Sans GB', 'PingFang SC', 'GlowSans SC', -apple-system, sans-serif";
 
 // iPadOS can report MacIntel in desktop mode.
 const isMacDesktop = typeof navigator !== 'undefined'
@@ -16,7 +16,12 @@ export function getGlyphFont(fontSize: number, fontWeight: number, mobileTypogra
   const family = fontWeight < 700 ? DEFAULT_FONT_FAMILY
     : mobileTypography ? `system-ui, ${DEFAULT_FONT_FAMILY}`
     : isMacDesktop ? MAC_LYRIC_FONT_FAMILY : DEFAULT_FONT_FAMILY;
-  return `${fontWeight} ${fontSize}px ${family}`;
+  // Windows Chromium 2D Canvas lacks macOS/iOS CoreGraphics white-on-dark stem thickening;
+  // lifting bold lyrics slightly (700 -> 750) matches Apple Music SF Pro Display Bold optical weight.
+  const resolvedWeight = !isMacDesktop && !mobileTypography && fontWeight >= 700
+    ? Math.max(fontWeight, 750)
+    : fontWeight;
+  return `${resolvedWeight} ${fontSize}px ${family}`;
 }
 
 export interface GlyphMetric {
@@ -119,7 +124,8 @@ function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string
 function createLinearR8Texture(
   gl: WebGL2RenderingContext,
   width: number,
-  height: number
+  height: number,
+  useRgbaFallback = false
 ): WebGLTexture {
   const tex = gl.createTexture()!;
   gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -127,7 +133,11 @@ function createLinearR8Texture(
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+  if (useRgbaFallback) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  } else {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+  }
   return tex;
 }
 
@@ -473,10 +483,15 @@ export class GlyphAtlasGL {
   ): [WebGLTexture, WebGLTexture, WebGLTexture] {
     const gl = this.gl;
     const makeTarget = (): TempFbo => {
-      const tex = createLinearR8Texture(gl, width, height);
+      let tex = createLinearR8Texture(gl, width, height, false);
       const fbo = gl.createFramebuffer()!;
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        gl.deleteTexture(tex);
+        tex = createLinearR8Texture(gl, width, height, true);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      }
       return { fbo, tex, width, height };
     };
 
@@ -532,6 +547,11 @@ export class GlyphAtlasGL {
         this.textures[i] = null;
       }
     }
+  }
+
+  public invalidate(): void {
+    this.releaseTextures();
+    this.glyphs.clear();
   }
 
   public destroy(): void {

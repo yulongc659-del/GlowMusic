@@ -29,11 +29,57 @@ import {
 } from './providers/tcrrryMatch.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CACHE_DIR = path.join(__dirname, '.lyrics-cache');
+let activeCacheDir = process.env.GLOW_DATA_DIR
+  ? path.join(path.resolve(process.env.GLOW_DATA_DIR), 'lyrics-cache')
+  : path.join(__dirname, '.lyrics-cache');
 const CACHE_VERSION = 'v5';
+const HOST_COOLDOWN_MS = 3 * 60 * 1000;
+const failedHostUntil = new Map();
+
+function getCacheDir() {
+  try {
+    fs.mkdirSync(activeCacheDir, { recursive: true });
+  } catch {}
+  return activeCacheDir;
+}
+
+function getLunaBeatCachePath() {
+  return path.join(getCacheDir(), 'lunabeat-songs.json');
+}
+
+function getAmLyricsCachePath() {
+  return path.join(getCacheDir(), 'zennmn-am-lyrics-index.json');
+}
+
+export function setLyricsCacheDir(dir) {
+  if (!dir) return;
+  activeCacheDir = path.join(path.resolve(dir), 'lyrics-cache');
+  getCacheDir();
+}
+
+function getUrlHost(rawUrl) {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function isHostInCooldown(rawUrl) {
+  const host = getUrlHost(rawUrl);
+  if (!host) return false;
+  const until = failedHostUntil.get(host) || 0;
+  if (until > Date.now()) return true;
+  if (until > 0) failedHostUntil.delete(host);
+  return false;
+}
+
+function markHostCooldown(rawUrl) {
+  const host = getUrlHost(rawUrl);
+  if (host) failedHostUntil.set(host, Date.now() + HOST_COOLDOWN_MS);
+}
 
 const LUNABEAT_BASE = 'https://2755337087.github.io/ttml-hub/';
-const LUNABEAT_CACHE = path.join(CACHE_DIR, 'lunabeat-songs.json');
 
 const AMLYRICS_INDEX_URLS = [
   'https://cdn.jsdelivr.net/gh/Zennmn/am-lyrics@main/index.json',
@@ -45,7 +91,6 @@ const AMLYRICS_RAW_BASES = [
   'https://fastly.jsdelivr.net/gh/Zennmn/am-lyrics@main/',
   'https://raw.githubusercontent.com/Zennmn/am-lyrics/main/',
 ];
-const AMLYRICS_CACHE = path.join(CACHE_DIR, 'zennmn-am-lyrics-index.json');
 
 const AMLL_DB_BASES = [
   'https://fastly.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/am-lyrics/',
@@ -63,8 +108,6 @@ export const LYRIC_SOURCE_PREFS = [
 ];
 
 const VALID_SOURCE_PREFS = new Set(LYRIC_SOURCE_PREFS.map((p) => p.id));
-
-fs.mkdirSync(CACHE_DIR, { recursive: true });
 
 const platformProviders = new PlatformLyricsProviders({ requestJSON: nodeRequestJSON });
 
@@ -95,29 +138,55 @@ export function normalizeTrackQuery(rawTitle = '', rawArtist = '', rawAlbum = ''
   return { title, artist, album };
 }
 
-async function fetchTextWithMirrors(urls, timeoutMs = 12000, signal) {
-  for (const url of urls) {
-    if (signal?.aborted) return '';
+async function fetchTextWithMirrors(urls, timeoutMs = 7000, signal) {
+  if (!Array.isArray(urls) || urls.length === 0 || signal?.aborted) return '';
+  const active = urls.filter((u) => !isHostInCooldown(u));
+  const candidates = active.length > 0 ? active : urls;
+
+  // Race non-cooled mirrors concurrently; first HTTP 200 non-empty body wins!
+  const raceController = new AbortController();
+  const onParentAbort = () => raceController.abort();
+  signal?.addEventListener('abort', onParentAbort, { once: true });
+
+  const tasks = candidates.map(async (url) => {
+    const reqCtrl = new AbortController();
+    const onRaceAbort = () => reqCtrl.abort();
+    raceController.signal.addEventListener('abort', onRaceAbort, { once: true });
+    const timer = setTimeout(() => reqCtrl.abort(), timeoutMs);
     try {
-      const controller = new AbortController();
-      const onParentAbort = () => controller.abort();
-      signal?.addEventListener('abort', onParentAbort, { once: true });
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const res = await fetch(url, {
-          headers: { 'User-Agent': 'AppleMusicLyricLab/2.5' },
-          signal: controller.signal,
-        });
-        if (res.ok) return await res.text();
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onParentAbort);
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'GlowMusic/3.0' },
+        signal: reqCtrl.signal,
+      });
+      if (!res.ok) {
+        // HTTP 404 is normal missing track — do NOT put host in cooldown!
+        if (res.status >= 500 || res.status === 429) {
+          markHostCooldown(url);
+        }
+        throw new Error(`HTTP ${res.status}`);
       }
-    } catch {
-      // try next mirror
+      const text = await res.text();
+      if (!text) throw new Error('Empty body');
+      raceController.abort();
+      return text;
+    } catch (err) {
+      if (!signal?.aborted && !raceController.signal.aborted && !String(err?.message || '').startsWith('HTTP ')) {
+        markHostCooldown(url);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      raceController.signal.removeEventListener('abort', onRaceAbort);
     }
+  });
+
+  try {
+    return await Promise.any(tasks);
+  } catch {
+    return '';
+  } finally {
+    signal?.removeEventListener('abort', onParentAbort);
   }
-  return '';
 }
 
 function equalVersionSets(a, b) {
@@ -193,32 +262,34 @@ async function ensureLunaBeatIndex() {
 
   lunaBeatLoading = (async () => {
     let parsed = null;
+    const lunaCachePath = getLunaBeatCachePath();
     try {
-      if (fs.existsSync(LUNABEAT_CACHE)) {
-        const stat = fs.statSync(LUNABEAT_CACHE);
+      if (fs.existsSync(lunaCachePath)) {
+        const stat = fs.statSync(lunaCachePath);
         const ageHours = (Date.now() - stat.mtimeMs) / 3600000;
         if (ageHours < 12 && stat.size > 10000) {
-          parsed = JSON.parse(fs.readFileSync(LUNABEAT_CACHE, 'utf8'));
+          parsed = JSON.parse(fs.readFileSync(lunaCachePath, 'utf8'));
         }
       }
     } catch {
       parsed = null;
     }
 
-    if (!parsed) {
+    if (!parsed && !isHostInCooldown(LUNABEAT_BASE)) {
       try {
-        const manifest = await nodeRequestJSON(`${LUNABEAT_BASE}api/v1/manifest.json`, { timeoutMs: 10000 });
+        const manifest = await nodeRequestJSON(`${LUNABEAT_BASE}api/v1/manifest.json`, { timeoutMs: 4500 });
         if (manifest?.index) {
           const songsUrl = new URL(manifest.index, `${LUNABEAT_BASE}api/v1/`).href;
-          const data = await nodeRequestJSON(songsUrl, { timeoutMs: 15000 });
+          const data = await nodeRequestJSON(songsUrl, { timeoutMs: 7000 });
           if (Array.isArray(data?.songs)) {
             parsed = data;
             try {
-              fs.writeFileSync(LUNABEAT_CACHE, JSON.stringify(data), 'utf8');
+              fs.writeFileSync(lunaCachePath, JSON.stringify(data), 'utf8');
             } catch {}
           }
         }
       } catch (err) {
+        markHostCooldown(LUNABEAT_BASE);
         console.warn('[lyricsFetcher] Failed to load LunaBeat index:', err.message);
       }
     }
@@ -291,12 +362,13 @@ async function ensureAmLyricsIndex() {
 
   amLyricsLoading = (async () => {
     let parsed = null;
+    const amCachePath = getAmLyricsCachePath();
     try {
-      if (fs.existsSync(AMLYRICS_CACHE)) {
-        const stat = fs.statSync(AMLYRICS_CACHE);
+      if (fs.existsSync(amCachePath)) {
+        const stat = fs.statSync(amCachePath);
         const ageHours = (Date.now() - stat.mtimeMs) / 3600000;
         if (ageHours < 12 && stat.size > 1000) {
-          parsed = JSON.parse(fs.readFileSync(AMLYRICS_CACHE, 'utf8'));
+          parsed = JSON.parse(fs.readFileSync(amCachePath, 'utf8'));
         }
       }
     } catch {
@@ -304,11 +376,11 @@ async function ensureAmLyricsIndex() {
     }
 
     if (!parsed) {
-      const raw = await fetchTextWithMirrors(AMLYRICS_INDEX_URLS, 12000);
+      const raw = await fetchTextWithMirrors(AMLYRICS_INDEX_URLS, 9000);
       if (raw) {
         try {
           parsed = JSON.parse(raw);
-          fs.writeFileSync(AMLYRICS_CACHE, raw, 'utf8');
+          fs.writeFileSync(amCachePath, raw, 'utf8');
         } catch {}
       }
     }
@@ -743,7 +815,7 @@ export async function resolveAutoLyrics({
       `${CACHE_VERSION}|${pref}|${sf}|${trackId || ''}|${autoBackfillTranslation ? '1' : '0'}|${normalize(norm.title)}|${normalize(norm.artist)}|${durBucket}`
     )
     .digest('hex');
-  const cachePath = path.join(CACHE_DIR, `${CACHE_VERSION}-${cacheHash}.json`);
+  const cachePath = path.join(getCacheDir(), `${CACHE_VERSION}-${cacheHash}.json`);
 
   if (!force && fs.existsSync(cachePath)) {
     try {
@@ -840,41 +912,47 @@ export async function resolveAutoLyrics({
     let result = null;
     let bestHit = directLineFallback;
 
-    // 1-3. TTML Tier (LunaBeat -> Zennmn/am-lyrics -> AMLL DB)
+    // 1-3. TTML Tier (Concurrent race across LunaBeat, Zennmn/am-lyrics, AMLL DB — keeping priority order)
     if (pref === 'auto' || pref === 'ttml') {
-      result = await fetchFromLunaBeat(songQuery, appleIds, altQueries, controller.signal);
-      if (!result) {
-        result = await fetchFromAmLyrics(songQuery, appleIds, altQueries, controller.signal);
-      }
-      if (!result) {
-        result = await fetchFromAmllDb(songQuery, appleIds, controller.signal);
-      }
+      const [lbRes, amRes, amllRes] = await Promise.allSettled([
+        fetchFromLunaBeat(songQuery, appleIds, altQueries, controller.signal),
+        fetchFromAmLyrics(songQuery, appleIds, altQueries, controller.signal),
+        fetchFromAmllDb(songQuery, appleIds, controller.signal),
+      ]);
+      result =
+        (lbRes.status === 'fulfilled' && lbRes.value) ||
+        (amRes.status === 'fulfilled' && amRes.value) ||
+        (amllRes.status === 'fulfilled' && amllRes.value) ||
+        null;
     }
 
-    // 4-7. Chinese Multi-Platform Tier (QQ / Kugou / NetEase / Soda)
+    // 4-7. Chinese Multi-Platform Tier (Concurrent race across QQ / Kugou / NetEase / Soda)
     if (!result && pref !== 'ttml' && pref !== 'lrclib') {
       const platformOrder = pref === 'auto' ? ['qq', 'kugou', 'netease', 'soda'] : [pref];
-
-      for (const provider of platformOrder) {
-        if (controller.signal.aborted) break;
-        const hit = await fetchFromPlatform(provider, primaryQuery, controller.signal);
+      const settled = await Promise.allSettled(
+        platformOrder.map((provider) => fetchFromPlatform(provider, primaryQuery, controller.signal))
+      );
+      for (const item of settled) {
+        if (item.status !== 'fulfilled') continue;
+        const hit = item.value;
         if (hit?.sawInstrumental) sawInstrumental = true;
         if (hit && !hit.empty && (!bestHit || hit.quality > bestHit.quality)) {
           bestHit = hit;
         }
-        if (isRichWordHit(bestHit)) break;
       }
 
       if (!isRichWordHit(bestHit) && secondaryQuery && !controller.signal.aborted) {
         const secondOrder = pref === 'auto' ? ['qq', 'kugou', 'netease'] : [pref];
-        for (const provider of secondOrder) {
-          if (controller.signal.aborted) break;
-          const hit = await fetchFromPlatform(provider, secondaryQuery, controller.signal);
+        const settled2 = await Promise.allSettled(
+          secondOrder.map((provider) => fetchFromPlatform(provider, secondaryQuery, controller.signal))
+        );
+        for (const item of settled2) {
+          if (item.status !== 'fulfilled') continue;
+          const hit = item.value;
           if (hit?.sawInstrumental) sawInstrumental = true;
           if (hit && !hit.empty && (!bestHit || hit.quality > bestHit.quality)) {
             bestHit = hit;
           }
-          if (isRichWordHit(bestHit)) break;
         }
       }
 
@@ -972,6 +1050,7 @@ export async function resolveAutoLyrics({
   }
 }
 
-// Warm up LunaBeat & am-lyrics indexes asynchronously on server boot
-void ensureLunaBeatIndex();
-void ensureAmLyricsIndex();
+export function prewarmLyricsIndexes() {
+  void ensureLunaBeatIndex();
+  void ensureAmLyricsIndex();
+}
