@@ -207,15 +207,20 @@ ipcMain.handle('glow:hide-to-tray', () => {
   return true;
 });
 ipcMain.handle('glow:set-titlebar-theme', (_ev, theme) => {
-  if (mainWindow && !mainWindow.isDestroyed() && typeof mainWindow.setTitleBarOverlay === 'function') {
+  if (mainWindow && !mainWindow.isDestroyed()) {
     const isDark = theme === 'dark';
     try {
-      mainWindow.setTitleBarOverlay({
-        color: '#00000000',
-        symbolColor: isDark ? '#eef1f7' : '#1c1c1e',
-        height: 36,
-      });
+      mainWindow.setBackgroundColor(isDark ? '#08080a' : '#ffffff');
     } catch {}
+    if (typeof mainWindow.setTitleBarOverlay === 'function') {
+      try {
+        mainWindow.setTitleBarOverlay({
+          color: '#00000000',
+          symbolColor: isDark ? '#eef1f7' : '#1c1c1e',
+          height: 36,
+        });
+      } catch {}
+    }
   }
   return true;
 });
