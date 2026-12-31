@@ -1681,6 +1681,33 @@ extension AuditV4PerformanceAndSyncTests {
                 ]), 0)
             }
             if urlStr.contains("musicu.fcg") {
+                var commCt: Int?
+                if let body = req.httpBody,
+                   let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let comm = obj["comm"] as? [String: Any] {
+                    commCt = comm["ct"] as? Int
+                } else if let stream = req.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let comm = obj["comm"] as? [String: Any] {
+                        commCt = comm["ct"] as? Int
+                    }
+                }
+                // 还原 QQ 线上行为：ct != 24 时 GetAlbumList / GetSingerDetail 返回 104403
+                if commCt != 24 {
+                    return (200, self.jsonData([
+                        "songs": ["code": 0, "data": ["songList": []]],
+                        "albums": ["code": 104403, "data": ["albumList": []]],
+                        "detail": ["code": 104403, "data": [:]],
+                    ]), 0)
+                }
                 return (200, self.jsonData([
                     "songs": [
                         "data": [
@@ -1697,14 +1724,26 @@ extension AuditV4PerformanceAndSyncTests {
                             ],
                         ],
                     ],
-                    "albums": ["data": ["albumList": []]],
+                    "albums": [
+                        "data": [
+                            "albumList": [
+                                [
+                                    "albumMid": "0041WVfh2vtlJE",
+                                    "albumName": "太阳之子",
+                                    "publishDate": "2026-03-25",
+                                    "totalNum": 13,
+                                    "albumType": "录音室专辑",
+                                ],
+                            ],
+                        ],
+                    ],
                     "detail": [
                         "data": [
                             "singer_list": [
                                 [
                                     "basic_info": ["name": "周杰伦"],
                                     "ex_info": ["desc": "华语流行乐男歌手"],
-                                    "pic": ["pic": "https://y.gtimg.cn/music/photo_new/T001R800x800M0000025NhlN2yWrP4.jpg"],
+                                    "pic": ["pic": "https://y.gtimg.cn/music/photo_new/T001R300x300M0000025NhlN2yWrP4.jpg"],
                                 ],
                             ],
                         ],
@@ -1725,5 +1764,7 @@ extension AuditV4PerformanceAndSyncTests {
         XCTAssertEqual(profile.name, "周杰伦")
         XCTAssertEqual(profile.biography, "华语流行乐男歌手")
         XCTAssertEqual(profile.topSongs.map(\.title), ["晴天"])
+        XCTAssertEqual(profile.albums.map(\.title), ["太阳之子"], "应使用 ct=24 通道避免 104403 丢失简介与专辑列表")
+        XCTAssertTrue(profile.artworkUrl.contains("T001R800x800"), "艺人头图应升级为 800x800 高清图")
     }
 }

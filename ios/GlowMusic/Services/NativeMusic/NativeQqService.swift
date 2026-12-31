@@ -1103,9 +1103,9 @@ actor NativeQqService {
             "detail": [
                 "module": "music.musichallSinger.SingerInfoInter",
                 "method": "GetSingerDetail",
-                "param": ["singer_mids": [resolvedMid], "pic": 1, "group_singer": 1, "wiki_singer": 1, "ex_singer": 1],
+                "param": ["singer_mids": [resolvedMid], "pic": 1, "group_singer": 1, "wiki_singer": 1, "ex_singer": 1, "basic_singer": 1],
             ],
-        ], cookie: cookie)
+        ], cookie: cookie, webMode: true)
 
         let songList = (((json["songs"] as? [String: Any])?["data"] as? [String: Any])?["songList"] as? [[String: Any]]) ?? []
         let topSongs = songList.compactMap { Self.parseSong(($0["songInfo"] as? [String: Any]) ?? $0) }
@@ -1121,6 +1121,7 @@ actor NativeQqService {
                 ?? (nameHint.isEmpty ? (topSongs.first?.artist ?? "QQ 音乐艺人") : nameHint)
         )
         let heroPic = Self.upgradeHttps((picInfo["pic"] as? String) ?? "")
+            .replacingOccurrences(of: "T001R300x300", with: "T001R800x800")
         let finalHero = heroPic.isEmpty ? "https://y.gtimg.cn/music/photo_new/T001R800x800M000\(resolvedMid).jpg" : heroPic
         let desc = NativeLyricsCrypto.decodeEntities((exInfo["desc"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let birthPlace = NativeLyricsCrypto.decodeEntities((exInfo["birth_place"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1136,8 +1137,13 @@ actor NativeQqService {
             let pub = ((item["publishDate"] as? String) ?? (item["pub_time"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let year = pub.count >= 4 ? String(pub.prefix(4)) : nil
             let dateStr = AppleCatalogService.formatChineseDate(pub)
-            let songCount = (item["totalNum"] as? Int) ?? (item["song_count"] as? Int)
             let albumType = NativeLyricsCrypto.decodeEntities((item["albumType"] as? String) ?? "")
+            let rawSongCount = (item["totalNum"] as? Int) ?? (item["song_count"] as? Int)
+            let songCount: Int? = {
+                if let c = rawSongCount, c > 0 { return c }
+                if albumType.lowercased() == "single" { return 1 }
+                return nil
+            }()
             return CatalogCard(
                 id: amid,
                 kind: "qq-album",
@@ -1223,7 +1229,7 @@ actor NativeQqService {
         let json = try await qqMusicu([
             "info": ["module": "music.musichallAlbum.AlbumInfoServer", "method": "GetAlbumDetail", "param": ["albumMid": resolvedMid]],
             "songs": ["module": "music.musichallAlbum.AlbumSongList", "method": "GetAlbumSongList", "param": ["albumMid": resolvedMid, "begin": 0, "num": 100]],
-        ], cookie: cookie)
+        ], cookie: cookie, webMode: true)
 
         let infoData = ((json["info"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
         let basic = (infoData["basicInfo"] as? [String: Any]) ?? [:]
@@ -1784,11 +1790,11 @@ actor NativeQqService {
         return comm
     }
 
-    private func qqMusicu(_ bodyObj: [String: Any], cookie: String, timeout: TimeInterval = 10) async throws -> [String: Any] {
+    private func qqMusicu(_ bodyObj: [String: Any], cookie: String, timeout: TimeInterval = 10, webMode: Bool = false) async throws -> [String: Any] {
         let normCookie = Self.normalizedCookieHeader(cookie)
         let fields = Self.parseCookieFields(normCookie)
         var payload = bodyObj
-        payload["comm"] = makeComm(fields: fields, webMode: false)
+        payload["comm"] = makeComm(fields: fields, webMode: webMode)
         return try await rawPostJSON(Self.musicuURL, body: payload, cookie: normCookie, timeout: timeout)
     }
 
