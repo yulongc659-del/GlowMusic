@@ -102,6 +102,13 @@ enum SyncPlatform: String, CaseIterable, Identifiable, Codable, Sendable {
 /// 平台个人资料库拉取协议（支持在单元测试中注入假服务，不访问真实账号）
 protocol AccountLibraryProvider: Sendable {
     func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot
+    func fetchSnapshot(for scope: AccountScope, knownLikedContainerId: String?) async throws -> PlatformLibrarySnapshot
+}
+
+extension AccountLibraryProvider {
+    func fetchSnapshot(for scope: AccountScope, knownLikedContainerId: String?) async throws -> PlatformLibrarySnapshot {
+        try await fetchSnapshot(for: scope)
+    }
 }
 
 /// 平台单曲喜欢状态读取与写入协议（支持单元测试注入假适配器验证 F01–F05）
@@ -541,6 +548,7 @@ final class LibraryMirrorStore {
                 return
             }
             if let existing = snapshots[platform],
+               lastErrors[platform] == nil,
                (existing.coverage == .complete || existing.coverage == .capped),
                Date().timeIntervalSince1970 - existing.lastSyncedAt < 90 {
                 return
@@ -550,9 +558,15 @@ final class LibraryMirrorStore {
         let seq = (refreshSeqCounter[platform] ?? 0) &+ 1
         refreshSeqCounter[platform] = seq
         let startMutationSeq = mutationSeqCounter[platform] ?? 0
+        let knownLikedId: String? = (snapshots[platform]?.accountKey == scope.accountKey)
+            ? snapshots[platform]?.likedContainerId
+            : nil
 
-        if force, let prior = inFlightRefreshes[platform] {
-            prior.task.cancel()
+        if force {
+            if let prior = inFlightRefreshes[platform] {
+                prior.task.cancel()
+            }
+            lastErrors.removeValue(forKey: platform)
         }
 
         loadingPlatforms.insert(platform)
@@ -567,7 +581,7 @@ final class LibraryMirrorStore {
             }
 
             do {
-                var fresh = try await provider.fetchSnapshot(for: scope)
+                var fresh = try await provider.fetchSnapshot(for: scope, knownLikedContainerId: knownLikedId)
                 // 提交前校验：1) 账号代次未变；2) 当前请求不旧于已提交的最新刷新序号，彻底防止慢响应回退覆盖新快照
                 guard !Task.isCancelled,
                       self.activeScopes[platform] == scope,
@@ -981,7 +995,14 @@ private struct LiveNeteaseLibraryProvider: AccountLibraryProvider {
 
 private struct LiveQqLibraryProvider: AccountLibraryProvider {
     func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
-        let payload = try await NativeQqService.shared.fetchUserLibraryOverview(expectedAccountKey: scope.accountKey)
+        try await fetchSnapshot(for: scope, knownLikedContainerId: nil)
+    }
+
+    func fetchSnapshot(for scope: AccountScope, knownLikedContainerId: String?) async throws -> PlatformLibrarySnapshot {
+        let payload = try await NativeQqService.shared.fetchUserLibraryOverview(
+            expectedAccountKey: scope.accountKey,
+            fallbackLikedDisstid: knownLikedContainerId
+        )
         var likedKeys = Set<String>()
         likedKeys.reserveCapacity(payload.likedTracks.count)
         for t in payload.likedTracks {

@@ -131,13 +131,13 @@ actor AppleCatalogService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let cc = storefront.rawValue.lowercased()
 
-        // 若没有纯数字 artistId，尝试按艺人名检索拿到最匹配的 artistId
+        // 若没有纯数字 artistId，尝试按艺人名检索拿到最匹配的 artistId（繁简归一化 + 优先有主音乐流派的高热度官方艺人）
         var resolvedId = cleanId
         if resolvedId.isEmpty || !resolvedId.allSatisfy(\.isNumber) {
             let q = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
             if !q.isEmpty {
-                let found = try await searchEntityThrowing(term: q, entity: "musicArtist", limit: 5, country: cc)
-                if let best = found.first(where: { (($0["artistName"] as? String) ?? "").caseInsensitiveCompare(q) == .orderedSame }) ?? found.first,
+                let found = try await searchEntityThrowing(term: q, entity: "musicArtist", limit: 8, country: cc)
+                if let best = Self.selectBestArtistCandidate(from: found, query: q),
                    let aid = best["artistId"] {
                     resolvedId = "\(aid)"
                 }
@@ -269,11 +269,8 @@ actor AppleCatalogService {
         let normTarget = Self.normalizeMatchToken(q)
         guard !normTarget.isEmpty else { return nil }
 
-        let rows = await searchEntity(term: q, entity: "musicArtist", limit: 5, country: cc)
-        guard let hit = rows.first(where: { row in
-            let cand = Self.normalizeMatchToken((row["artistName"] as? String) ?? "")
-            return !cand.isEmpty && (cand == normTarget || cand.contains(normTarget) || normTarget.contains(cand))
-        }) else {
+        let rows = await searchEntity(term: q, entity: "musicArtist", limit: 8, country: cc)
+        guard let hit = Self.selectBestArtistCandidate(from: rows, query: q, allowUnrelatedFallback: false) else {
             return nil
         }
 
@@ -320,9 +317,52 @@ actor AppleCatalogService {
     }
 
     nonisolated static func normalizeMatchToken(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
+        NativeLyricsCrypto.convertChineseScript(text, mode: .simplified, protectJapanese: false)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.diacriticInsensitive, .widthInsensitive, .caseInsensitive], locale: .current)
             .replacingOccurrences(of: #"[\s\-_·•\(\)\[\]（）【】《》'\".,!?:;]+"#, with: "", options: .regularExpression)
+    }
+
+    /// 在 iTunes `musicArtist` 搜索结果中挑选最可信的官方艺人：
+    /// 先统一繁简体与符号再比对，并优先具备主音乐流派 (`primaryGenreName`) 的高热度条目，
+    /// 避免简体查询「周杰伦」时跳过首位官方繁体「周杰倫」而误命中缺流派的山寨同名账号。
+    nonisolated static func selectBestArtistCandidate(
+        from rows: [[String: Any]],
+        query: String,
+        allowUnrelatedFallback: Bool = true
+    ) -> [String: Any]? {
+        guard !rows.isEmpty else { return nil }
+        let normQuery = normalizeMatchToken(query)
+        guard !normQuery.isEmpty else { return allowUnrelatedFallback ? rows.first : nil }
+
+        let hasGenre: ([String: Any]) -> Bool = { row in
+            let g = ((row["primaryGenreName"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return !g.isEmpty
+        }
+
+        if let exactWithGenre = rows.first(where: {
+            normalizeMatchToken(($0["artistName"] as? String) ?? "") == normQuery && hasGenre($0)
+        }) {
+            return exactWithGenre
+        }
+        if let exactAny = rows.first(where: {
+            normalizeMatchToken(($0["artistName"] as? String) ?? "") == normQuery
+        }) {
+            return exactAny
+        }
+        if let fuzzyWithGenre = rows.first(where: {
+            let cand = normalizeMatchToken(($0["artistName"] as? String) ?? "")
+            return !cand.isEmpty && (cand.contains(normQuery) || normQuery.contains(cand)) && hasGenre($0)
+        }) {
+            return fuzzyWithGenre
+        }
+        if let fuzzyAny = rows.first(where: {
+            let cand = normalizeMatchToken(($0["artistName"] as? String) ?? "")
+            return !cand.isEmpty && (cand.contains(normQuery) || normQuery.contains(cand))
+        }) {
+            return fuzzyAny
+        }
+        return allowUnrelatedFallback ? rows.first : nil
     }
 
     // MARK: - Pure Parsers (Testable)

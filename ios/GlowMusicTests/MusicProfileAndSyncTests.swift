@@ -1276,4 +1276,215 @@ extension MusicProfileAndSyncTests {
         await mirror.flushPersistence()
         XCTAssertNil(mirror.snapshot(for: .kugou)?.kugouFileIdByHash["abc"])
     }
+
+    // MARK: - v4.0.2 Bug-Fix Regressions (Artist Trad/Simp, Auto-Checked Lyric Source, QQ Liked Recovery)
+
+    @MainActor
+    func testArtistLookupFoldsTraditionalSimplifiedAndPrefersOfficialArtistWithGenre() {
+        let officialJay: [String: Any] = [
+            "artistId": 300117743,
+            "artistName": "周杰倫",
+            "primaryGenreName": "國語流行樂",
+        ]
+        let fakeJay: [String: Any] = [
+            "artistId": 1639252580,
+            "artistName": "周杰伦",
+        ]
+
+        // Apple HK/TW/US 搜索「周杰伦」时首位为官方繁体「周杰倫」、次位为无流派山寨「周杰伦」
+        let pickedNormal = AppleCatalogService.selectBestArtistCandidate(from: [officialJay, fakeJay], query: "周杰伦")
+        XCTAssertEqual(pickedNormal?["artistId"] as? Int, 300117743, "应先做繁简归一化并命中官方繁体周杰倫")
+
+        // 即使无流派同名山寨账号排在前列，也应优先选择带主音乐流派的官方艺人
+        let pickedReversed = AppleCatalogService.selectBestArtistCandidate(from: [fakeJay, officialJay], query: "周杰伦")
+        XCTAssertEqual(pickedReversed?["artistId"] as? Int, 300117743, "应优先命中具 primaryGenreName 的官方艺人")
+
+        // PlayerStore 艺人缓存键也应将繁简同名归一化为同一个键
+        let dir = makeTempDir("artist-key")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlayerStore(library: LibraryStore(storageDirectory: dir), defaults: makeTestDefaults("artist-key"))
+        let keySimp = store.artistProfileCacheKey(backend: "apple_music", id: "", name: "周杰伦", storefront: .hk)
+        let keyTrad = store.artistProfileCacheKey(backend: "itunes", id: "", name: "周杰倫", storefront: .hk)
+        XCTAssertEqual(keySimp, keyTrad, "繁简同名应共享同一艺人缓存键")
+    }
+
+    @MainActor
+    func testLyricSourceMenuExcludesAutoAndChecksMatchedSource() {
+        XCTAssertFalse(LyricSourcePref.manualCases.contains(.auto), "播放页单曲词源菜单不应再包含「自动最优」")
+        XCTAssertEqual(LyricSourcePref.manualCases, [.ttml, .qq, .kugou, .netease, .soda, .lrclib])
+
+        XCTAssertEqual(LyricSourcePref.fromMatched(sourceId: "kugou", sourceLabel: "酷狗音乐 (直连逐字)"), .kugou)
+        XCTAssertEqual(LyricSourcePref.fromMatched(sourceId: "ttml", sourceLabel: "AMLL TTML (直连精校逐字)"), .ttml)
+        XCTAssertEqual(LyricSourcePref.fromMatched(sourceId: nil, sourceLabel: "QQ 音乐 (直连逐字)"), .qq)
+        XCTAssertEqual(LyricSourcePref.fromMatched(sourceId: "netease", sourceLabel: nil), .netease)
+        XCTAssertEqual(LyricSourcePref.fromMatched(sourceId: "soda", sourceLabel: nil), .soda)
+        XCTAssertEqual(LyricSourcePref.fromMatched(sourceId: "lrclib", sourceLabel: nil), .lrclib)
+
+        let dir = makeTempDir("lyric-menu")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PlayerStore(library: LibraryStore(storageDirectory: dir), defaults: makeTestDefaults("lyric-menu"))
+        let trackA = TrackItem(id: "ne:1001", rawId: "1001", backend: "netease", title: "雪落下的声音", artist: "林俊杰")
+        let trackB = TrackItem(id: "ne:1002", rawId: "1002", backend: "netease", title: "晴天", artist: "周杰伦")
+
+        store.currentTrack = trackA
+        store.currentMatchedLyricSource = .kugou
+        XCTAssertEqual(store.lyricSourcePref(for: trackA), .auto, "底层全局自动策略仍保持 .auto")
+        XCTAssertEqual(store.displayedLyricSource(for: trackA), .kugou, "菜单打勾项应自动落在当前实际命中的酷狗词源")
+
+        // 单曲手动改选 QQ 音乐后，未切歌前立即呈现 QQ；另一首歌仍不带残留覆盖
+        store.trackLyricSourcePrefs[trackA.canonicalKey] = .qq
+        store.currentMatchedLyricSource = nil
+        XCTAssertEqual(store.displayedLyricSource(for: trackA), .qq)
+        XCTAssertNil(store.displayedLyricSource(for: trackB), "其他歌曲不受本曲手动覆盖影响")
+    }
+
+    @MainActor
+    func testMirrorStorePassesKnownLikedContainerIdAndRecoversFromStaleWarning() async throws {
+        final class FallbackAwareMockProvider: AccountLibraryProvider, @unchecked Sendable {
+            let lock = NSLock()
+            var receivedKnownIds: [String?] = []
+            var step = 0
+
+            func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
+                try await fetchSnapshot(for: scope, knownLikedContainerId: nil)
+            }
+
+            func fetchSnapshot(for scope: AccountScope, knownLikedContainerId: String?) async throws -> PlatformLibrarySnapshot {
+                lock.lock()
+                receivedKnownIds.append(knownLikedContainerId)
+                step += 1
+                let currentStep = step
+                lock.unlock()
+
+                let track = TrackItem(id: "qq:mid1", rawId: "mid1", backend: "qq", title: "奉献", artist: "韩寒")
+                if currentStep == 2 {
+                    // 模拟一次部分拉取失败，保留已有完整快照并写入黄色提示
+                    return PlatformLibrarySnapshot(
+                        provider: "qq", accountKey: scope.accountKey, generation: scope.generation,
+                        snapshotVersion: 2, likedContainerId: nil, likedDirId: 201,
+                        likedTracks: [], createdPlaylists: [], collectedPlaylists: [],
+                        likedSongKeys: [], kugouFileIdByHash: [:], coverage: .partial, lastSyncedAt: Date().timeIntervalSince1970
+                    )
+                }
+                return PlatformLibrarySnapshot(
+                    provider: "qq", accountKey: scope.accountKey, generation: scope.generation,
+                    snapshotVersion: UInt64(currentStep), likedContainerId: "888888", likedDirId: 201,
+                    likedTracks: [track], createdPlaylists: [], collectedPlaylists: [],
+                    likedSongKeys: [track.resolvedOrigin.strictKey], kugouFileIdByHash: [:],
+                    coverage: .complete, lastSyncedAt: Date().timeIntervalSince1970
+                )
+            }
+        }
+
+        let dir = makeTempDir("qq-recover")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let provider = FallbackAwareMockProvider()
+        let mirror = LibraryMirrorStore(providers: [.qq: provider], storageDirectory: dir)
+        _ = mirror.updateAccount(platform: .qq, accountKey: "12345678")
+
+        await mirror.refresh(platform: .qq, force: true)
+        XCTAssertNil(mirror.errorMessage(for: .qq))
+        XCTAssertEqual(mirror.snapshot(for: .qq)?.likedContainerId, "888888")
+
+        // 第二次模拟残缺分页：保留旧快照并记录警告
+        await mirror.refresh(platform: .qq, force: true)
+        XCTAssertNotNil(mirror.errorMessage(for: .qq))
+        XCTAssertEqual(mirror.snapshot(for: .qq)?.likedTracks.count, 1)
+
+        // 第三次非强制刷新在存在遗留错误时不应被 90s 缓存拦住，且应把已知 likedContainerId 传入并清除黄字警告
+        await mirror.refresh(platform: .qq, force: false)
+        XCTAssertNil(mirror.errorMessage(for: .qq), "完整拉取恢复后应立即清除遗留黄色提示")
+        XCTAssertEqual(provider.receivedKnownIds, [nil, "888888", "888888"])
+    }
+}
+
+extension AuditV4PerformanceAndSyncTests {
+    func testQQOverviewUsesFallbackLikedDisstidAndRetriesTransientPageFailure() async throws {
+        let token = UUID().uuidString
+        defer { AuditMockURLProtocol.unregister(token: token) }
+        let store = KeychainCredentialStore(service: token, backend: TestMemoryCredentialBackend(),
+                                            legacyDefaults: UserDefaults(suiteName: token)!)
+        let service = NativeQqService(credentials: store, session: AuditMockURLProtocol.makeSession(token: token))
+        _ = await service.saveCookie("uin=12345678; qm_keyst=test")
+
+        let lock = NSLock()
+        var pageTwoAttempts = 0
+
+        AuditMockURLProtocol.register(token: token) { req in
+            let urlStr = req.url?.absoluteString ?? ""
+            if urlStr.contains("c.y.qq.com") {
+                // 模拟老接口临时返回空结果，无法直接拿到 dirid=201
+                return (200, self.jsonData(["code": 0, "data": [:]]), 0)
+            }
+            var bodyObj: [String: Any] = [:]
+            if let body = req.httpBody,
+               let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                bodyObj = parsed
+            } else if let stream = req.httpBodyStream {
+                stream.open()
+                var data = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    if n > 0 { data.append(buf, count: n) } else { break }
+                }
+                stream.close()
+                if let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    bodyObj = parsed
+                }
+            }
+            if let pl = bodyObj["pl"] as? [String: Any],
+               let param = pl["param"] as? [String: Any] {
+                let begin = (param["song_begin"] as? Int) ?? 0
+                let num = (param["song_num"] as? Int) ?? 100
+                if begin == 0 {
+                    let count = min(num, 300)
+                    let items = (0..<count).map { ["mid": "mid_\($0)", "title": "Song \($0)"] }
+                    return (200, self.jsonData([
+                        "pl": [
+                            "code": 0,
+                            "data": [
+                                "songlist": items,
+                                "total_song_num": 554,
+                                "hasmore": 1,
+                            ],
+                        ],
+                    ]), 0)
+                } else {
+                    lock.lock()
+                    pageTwoAttempts += 1
+                    let attempt = pageTwoAttempts
+                    lock.unlock()
+                    if attempt == 1 {
+                        // 模拟第 2 页首轮网络抖动失败，验证自动重试恢复
+                        return (500, Data(), 0)
+                    }
+                    let remaining = max(0, 554 - begin)
+                    let count = min(num, remaining)
+                    let items = (begin..<(begin + count)).map { ["mid": "mid_\($0)", "title": "Song \($0)"] }
+                    let hasMore = (begin + count < 554) ? 1 : 0
+                    return (200, self.jsonData([
+                        "pl": [
+                            "code": 0,
+                            "data": [
+                                "songlist": items,
+                                "total_song_num": 554,
+                                "hasmore": hasMore,
+                            ],
+                        ],
+                    ]), 0)
+                }
+            }
+            return (200, self.jsonData(["req": ["code": 40000]]), 0)
+        }
+
+        let payload = try await service.fetchUserLibraryOverview(
+            expectedAccountKey: "12345678",
+            fallbackLikedDisstid: "9654832328"
+        )
+        XCTAssertEqual(payload.likedDisstid, "9654832328")
+        XCTAssertEqual(payload.likedTracks.count, 554)
+        XCTAssertTrue(payload.isComplete, "兜底 likedDisstid + 分页重试后应完整拉取全部 554 首并标为 complete")
+        XCTAssertFalse(payload.isCapped)
+    }
 }

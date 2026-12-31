@@ -166,7 +166,7 @@ struct MiniPlayerBarView: View {
             HStack(spacing: 6) {
                 if !isSnapshotRender, let track = player.currentTrack {
                     let scriptAction = player.chineseScriptToggleAction(for: track)
-                    let activeSourcePref = player.lyricSourcePref(for: track)
+                    let displayedSource = player.displayedLyricSource(for: track)
                     Menu {
                         Section {
                             if let scriptAction {
@@ -178,16 +178,24 @@ struct MiniPlayerBarView: View {
                             }
 
                             Picker(
-                                selection: Binding(
-                                    get: { activeSourcePref },
-                                    set: { player.setLyricSourcePref($0, for: track) }
+                                selection: Binding<LyricSourcePref?>(
+                                    get: { displayedSource },
+                                    set: { newPref in
+                                        if let newPref {
+                                            player.setLyricSourcePref(newPref, for: track)
+                                        }
+                                    }
                                 )
                             ) {
-                                ForEach(LyricSourcePref.allCases) { pref in
-                                    Text(pref.label).tag(pref)
+                                ForEach(LyricSourcePref.manualCases) { pref in
+                                    Text(pref.label).tag(Optional(pref))
                                 }
                             } label: {
-                                Label("本曲词源（\(activeSourcePref.shortLabel)）", systemImage: "text.quote")
+                                if let displayedSource {
+                                    Label("本曲词源（\(displayedSource.shortLabel)）", systemImage: "text.quote")
+                                } else {
+                                    Label("本曲词源", systemImage: "text.quote")
+                                }
                             }
                             .pickerStyle(.menu)
 

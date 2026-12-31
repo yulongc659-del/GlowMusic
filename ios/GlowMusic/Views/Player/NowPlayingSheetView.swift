@@ -686,24 +686,8 @@ struct NowPlayingSheetView: View {
                 .animation(.spring(duration: 0.36, bounce: 0.04), value: player.showLyrics)
             }
 
-            // 右下角悬浮功能键（词源标识 + 歌词开关 + 待播队列）
+            // 右下角悬浮功能键（歌词开关 + 待播队列）
             HStack(spacing: 14) {
-                if player.showLyrics, !player.lyricSourceLabel.isEmpty {
-                    Text(player.lyricSourceLabel)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.72))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.12))
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                                )
-                        )
-                }
-
                 AppleMusicCleanIconButton(
                     systemImage: "quote.bubble.fill",
                     iconFont: .system(size: 19, weight: .medium),
@@ -777,22 +761,6 @@ struct NowPlayingSheetView: View {
                 .accessibilityLabel("切换歌词翻译")
 
                 Spacer()
-
-                if !player.lyricSourceLabel.isEmpty {
-                    Text(player.lyricSourceLabel)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.78))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.13))
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                                )
-                        )
-                }
             }
             .padding(.horizontal, horizontalPad)
             .padding(.bottom, 22)
@@ -805,7 +773,7 @@ struct NowPlayingSheetView: View {
     @ViewBuilder
     private func trackOptionsMenuContent(track: TrackItem) -> some View {
         let scriptAction = player.chineseScriptToggleAction(for: track)
-        let activeSourcePref = player.lyricSourcePref(for: track)
+        let displayedSource = player.displayedLyricSource(for: track)
 
         Section {
             LocalLibraryAction(track: track)
@@ -827,16 +795,24 @@ struct NowPlayingSheetView: View {
 
         Section {
             Picker(
-                selection: Binding(
-                    get: { activeSourcePref },
-                    set: { player.setLyricSourcePref($0, for: track) }
+                selection: Binding<LyricSourcePref?>(
+                    get: { displayedSource },
+                    set: { newPref in
+                        if let newPref {
+                            player.setLyricSourcePref(newPref, for: track)
+                        }
+                    }
                 )
             ) {
-                ForEach(LyricSourcePref.allCases) { pref in
-                    Text(pref.label).tag(pref)
+                ForEach(LyricSourcePref.manualCases) { pref in
+                    Text(pref.label).tag(Optional(pref))
                 }
             } label: {
-                Label("本曲词源（\(activeSourcePref.shortLabel)）", systemImage: "text.quote")
+                if let displayedSource {
+                    Label("本曲词源（\(displayedSource.shortLabel)）", systemImage: "text.quote")
+                } else {
+                    Label("本曲词源", systemImage: "text.quote")
+                }
             }
             .pickerStyle(.menu)
 

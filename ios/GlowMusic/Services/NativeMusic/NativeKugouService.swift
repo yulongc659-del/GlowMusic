@@ -772,7 +772,11 @@ actor NativeKugouService {
                 let songsRes = await searchSongsResult(query: cleanName, limit: 12)
                 switch songsRes {
                 case .success(let songs):
-                    if let hit = songs.first(where: { $0.artist.localizedCaseInsensitiveContains(cleanName) && !($0.artistId ?? "").isEmpty }) ?? songs.first(where: { !($0.artistId ?? "").isEmpty }) {
+                    let normQ = AppleCatalogService.normalizeMatchToken(cleanName)
+                    if let hit = songs.first(where: {
+                        let normArtist = AppleCatalogService.normalizeMatchToken($0.artist)
+                        return !normQ.isEmpty && (normArtist == normQ || normArtist.contains(normQ)) && !($0.artistId ?? "").isEmpty
+                    }) ?? songs.first(where: { !($0.artistId ?? "").isEmpty }) {
                         resolvedId = hit.artistId ?? ""
                     }
                 case .failure(let err):

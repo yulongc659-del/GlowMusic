@@ -1041,7 +1041,10 @@ actor NativeQqService {
                 if !outcome.succeeded {
                     throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
                 }
-                if let hit = outcome.bucket.artists?.first(where: { $0.title.caseInsensitiveCompare(q) == .orderedSame }) ?? outcome.bucket.artists?.first {
+                let normQ = AppleCatalogService.normalizeMatchToken(q)
+                if let hit = outcome.bucket.artists?.first(where: {
+                    AppleCatalogService.normalizeMatchToken($0.title) == normQ
+                }) ?? outcome.bucket.artists?.first {
                     resolvedMid = hit.id
                 }
             }
@@ -1217,7 +1220,10 @@ actor NativeQqService {
     }
 
     /// 读取 QQ 音乐用户「我喜欢」歌单及自建/收藏歌单
-    func fetchUserLibraryOverview(expectedAccountKey: String? = nil) async throws -> QQUserLibraryPayload {
+    func fetchUserLibraryOverview(
+        expectedAccountKey: String? = nil,
+        fallbackLikedDisstid: String? = nil
+    ) async throws -> QQUserLibraryPayload {
         let cookie = savedCookie()
         let normCookie = Self.normalizedCookieHeader(cookie)
         let fields = Self.parseCookieFields(normCookie)
@@ -1380,6 +1386,13 @@ actor NativeQqService {
             }
         }
 
+        // 兜底：若 c.y.qq.com 老接口短时未返回 dirid=201，则复用同账号已缓存的 likedDisstid 直连 musicu 拉全量曲目
+        if likedDisstid.isEmpty,
+           let cachedId = fallbackLikedDisstid?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let tidInt = Int64(cachedId), tidInt > 0 {
+            likedDisstid = cachedId
+        }
+
         try Task.checkCancellation()
         // 4) 拉取「我喜欢」全量曲目列表（分页读取，保留原序与重复项，取消 300 首限制，并精确记录分页完整度）
         var likedTracks: [TrackItem] = []
@@ -1420,60 +1433,104 @@ actor NativeQqService {
     private func fetchPlaylistTracksPaginated(disstid: Int64, cookie: String, maxTracks: Int) async throws -> (tracks: [TrackItem], isComplete: Bool, isCapped: Bool) {
         var all: [TrackItem] = []
         var begin = 0
-        let pageSize = 100
+        var pageSize = max(1, min(300, maxTracks))
         var totalExpected: Int?
         var completedCleanly = true
         var exhausted = false
         while begin < maxTracks {
             try Task.checkCancellation()
-            let json: [String: Any]
-            do {
-                json = try await qqMusicu([
-                    "pl": [
-                        "module": "music.srfDissInfo.aiDissInfo",
-                        "method": "uniform_get_Dissinfo",
-                        "param": [
-                            "disstid": disstid,
-                            "userinfo": 1,
-                            "tag": 1,
-                            "song_begin": begin,
-                            "song_num": pageSize,
+            let requestNum = max(1, min(pageSize, maxTracks - begin))
+            var usedRequestNum = requestNum
+            var pageJson: [String: Any]?
+            var lastPageError: Error?
+
+            // 每页最多 3 次尝试（首轮失败时自动回退至 100/页并退避重试），减少大歌单因瞬时抖动/限流误判为残缺分页
+            for attempt in 0..<3 {
+                try Task.checkCancellation()
+                let attemptNum = (attempt == 0) ? requestNum : min(requestNum, 100)
+                let param: [String: Any] = [
+                    "disstid": disstid,
+                    "userinfo": begin == 0 ? 1 : 0,
+                    "tag": begin == 0 ? 1 : 0,
+                    "onlysonglist": begin == 0 ? 0 : 1,
+                    "song_begin": begin,
+                    "song_num": attemptNum,
+                ]
+                do {
+                    let res = try await qqMusicu([
+                        "pl": [
+                            "module": "music.srfDissInfo.aiDissInfo",
+                            "method": "uniform_get_Dissinfo",
+                            "param": param,
                         ],
-                    ],
-                ], cookie: cookie)
-            } catch {
-                if begin == 0 || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
-                    throw error
+                    ], cookie: cookie, timeout: 12)
+                    let pl = (res["pl"] as? [String: Any]) ?? [:]
+                    if let code = pl["code"] as? Int, code != 0 {
+                        lastPageError = NSError(domain: "GlowMusic", code: code, userInfo: [NSLocalizedDescriptionKey: "读取 QQ 音乐喜欢列表失败 (code \(code))"])
+                    } else {
+                        pageJson = res
+                        usedRequestNum = attemptNum
+                        if attempt > 0 && pageSize > 100 {
+                            pageSize = 100
+                        }
+                        break
+                    }
+                } catch {
+                    if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
+                        throw error
+                    }
+                    lastPageError = error
                 }
-                // 后续页网络中断：不把截断数据标记为 complete，防止误熄未覆盖曲目的红心
+                if attempt < 2 {
+                    let backoffMs: UInt64 = attempt == 0 ? 250 : 600
+                    try? await Task.sleep(nanoseconds: backoffMs * 1_000_000)
+                }
+            }
+
+            guard let json = pageJson else {
+                if begin == 0, let err = lastPageError {
+                    throw err
+                }
+                // 后续页多次重试仍中断：不把截断数据标记为 complete，防止误熄未覆盖曲目的红心
                 completedCleanly = false
                 break
             }
+
             let pl = (json["pl"] as? [String: Any]) ?? [:]
-            if let code = pl["code"] as? Int, code != 0 {
-                if begin == 0 {
-                    throw NSError(domain: "GlowMusic", code: code, userInfo: [NSLocalizedDescriptionKey: "读取 QQ 音乐喜欢列表失败 (code \(code))"])
-                }
-                completedCleanly = false
-                break
-            }
             let plData = (pl["data"] as? [String: Any]) ?? [:]
-            guard let rawSongs = plData["songlist"] as? [[String: Any]] else {
+            let rawSongs: [[String: Any]]
+            if let list = plData["songlist"] as? [[String: Any]] {
+                rawSongs = list
+            } else if begin > 0 {
+                // 尾页越界时服务端偶发省略 songlist 字段，按自然读完处理
+                exhausted = true
+                break
+            } else {
                 throw URLError(.cannotParseResponse)
             }
-            if let t = plData["total_song_num"] as? Int, t >= 0 { totalExpected = t }
+
+            if let t = (plData["total_song_num"] as? Int) ?? ((plData["dirinfo"] as? [String: Any])?["songnum"] as? Int), t >= 0 {
+                totalExpected = t
+            }
+            let hasMore = plData["hasmore"] as? Int
+            if rawSongs.isEmpty {
+                exhausted = true
+                break
+            }
+
             let parsed = rawSongs.compactMap { Self.parseSong($0) }
             all.append(contentsOf: parsed.prefix(maxTracks - all.count))
             begin += rawSongs.count
-            if rawSongs.count < pageSize || (totalExpected.map { begin >= $0 } ?? false) {
+            let reachedExpected = totalExpected.map { begin >= $0 } ?? false
+            if hasMore == 0 || reachedExpected || (hasMore == nil && rawSongs.count < usedRequestNum) {
                 exhausted = true
                 break
             }
         }
         try Task.checkCancellation()
-        // 仅当真正未读到末页或达到 maxTracks 上限时标为 capped；单页内跳过极个别下架/空 mid 占位条目属正常现象，不误判为分页失败
-        let capped = !exhausted || (begin >= maxTracks && (totalExpected.map { begin < $0 } ?? true))
-        return (all, completedCleanly && !capped, completedCleanly && capped)
+        // 仅当真正未读到末页且触及 maxTracks 上限时标为 capped；单页内跳过极个别下架/空 mid 占位条目属正常现象，不误判为分页失败
+        let capped = !exhausted && begin >= maxTracks && (totalExpected.map { begin < $0 } ?? true)
+        return (all, completedCleanly && exhausted, completedCleanly && capped)
     }
 
     /// 同步单曲红心到 QQ 音乐系统「我喜欢」(dirId = 201)

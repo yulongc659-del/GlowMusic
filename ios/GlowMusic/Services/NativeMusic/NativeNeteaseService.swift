@@ -729,7 +729,10 @@ actor NativeNeteaseService {
                 if !outcome.succeeded {
                     throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接网易云音乐，请检查网络后重试"])
                 }
-                if let hit = outcome.bucket.artists?.first(where: { $0.title.caseInsensitiveCompare(q) == .orderedSame }) ?? outcome.bucket.artists?.first {
+                let normQ = AppleCatalogService.normalizeMatchToken(q)
+                if let hit = outcome.bucket.artists?.first(where: {
+                    AppleCatalogService.normalizeMatchToken($0.title) == normQ
+                }) ?? outcome.bucket.artists?.first {
                     resolvedId = hit.id
                 }
             }

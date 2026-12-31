@@ -753,20 +753,20 @@ struct PlatformLikedTracksView: View {
                             Text(platform.likedListTitle)
                                 .font(.system(size: 34, weight: .bold))
                                 .foregroundStyle(.primary)
-                            HStack {
+                            HStack(spacing: 6) {
                                 let sync = player.favoriteCoordinator.isSyncEnabled(for: platform)
                                 Text("\(tracks.count) 首歌曲 · \(sync ? "星标同步已开启" : "星标仅保存在本机")")
                                 if snapshot?.coverage == .capped || snapshot?.coverage == .partial {
-                                    Text("仅显示部分曲目").foregroundStyle(.secondary)
-                                }
-                                if let err = errorMsg {
-                                    Spacer()
-                                    Text(err)
-                                        .foregroundStyle(.orange)
+                                    Text("· 仅显示部分曲目").foregroundStyle(.secondary)
                                 }
                             }
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            if let err = errorMsg {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
                         }
                         .textCase(nil)
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 10, trailing: 0))
@@ -866,7 +866,7 @@ struct PlatformLikedTracksView: View {
             await player.mirrorStore.refresh(platform: platform, force: true)
         }
         .task {
-            if snapshot == nil {
+            if snapshot == nil || errorMsg != nil {
                 await player.mirrorStore.refresh(platform: platform, force: false)
             }
         }

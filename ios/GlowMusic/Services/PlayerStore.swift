@@ -63,6 +63,8 @@ final class PlayerStore {
     var isBrowsingLyrics: Bool = false
     var lyricStatusText: String = "等待歌词"
     var lyricSourceLabel: String = ""
+    /// 当前曲目实际命中的具体词源（自动匹配成功后更新，供播放页菜单自动勾选）
+    var currentMatchedLyricSource: LyricSourcePref? = nil
     var stageErrorCode: String? = nil
     var stageReady: Bool = false
     var statusBanner: String? = nil
@@ -466,7 +468,8 @@ final class PlayerStore {
     }
 
     private static func normalizedProfileToken(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
+        NativeLyricsCrypto.convertChineseScript(text, mode: .simplified, protectJapanese: false)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.diacriticInsensitive, .widthInsensitive, .caseInsensitive], locale: .current)
     }
 
@@ -1173,6 +1176,7 @@ final class PlayerStore {
         currentLyricContent = ""
         currentTranslationLrc = nil
         lyricSourceLabel = ""
+        currentMatchedLyricSource = nil
         playbackErrorText = nil
         library.recordRecent(track)
 
@@ -1205,6 +1209,7 @@ final class PlayerStore {
             qualityBadge = "TTML 演示"
             lyricStatusText = "内置逐字验收歌词"
             lyricSourceLabel = "内置 TTML"
+            currentMatchedLyricSource = (fmt == .ttml) ? .ttml : nil
             currentLyricFormat = fmt
             currentLyricContent = content
             currentTranslationLrc = track.inlineTranslationLrc
@@ -1412,6 +1417,7 @@ final class PlayerStore {
             let fmt = track.inlineLyricFormat ?? .ttml
             lyricStatusText = "内置歌词"
             lyricSourceLabel = "内置"
+            currentMatchedLyricSource = (fmt == .ttml) ? .ttml : nil
             currentLyricFormat = fmt
             currentLyricContent = content
             currentTranslationLrc = track.inlineTranslationLrc
@@ -1430,6 +1436,7 @@ final class PlayerStore {
 
         lyricStatusText = "点击播放继续聆听"
         lyricSourceLabel = ""
+        currentMatchedLyricSource = nil
         currentLyricContent = ""
         currentTranslationLrc = nil
         pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: nil)
@@ -1439,6 +1446,9 @@ final class PlayerStore {
 
     func fetchLyricsForTrack(_ track: TrackItem, force: Bool) {
         activeLyricTask?.cancel()
+        if currentTrack?.canonicalKey == track.canonicalKey {
+            currentMatchedLyricSource = nil
+        }
         let mode = lyricEngineMode
         let useNativeDirectly = (mode == .nativeFirst) || (mode == .auto && !bridgeOnline)
         lyricStatusText = useNativeDirectly ? "原生直连匹配歌词中..." : "匹配逐字歌词中..."
@@ -1511,6 +1521,8 @@ final class PlayerStore {
                 currentLyricContent = content
                 currentTranslationLrc = res.translationLrc
                 lyricSourceLabel = res.source ?? fmt.rawValue.uppercased()
+                currentMatchedLyricSource = LyricSourcePref.fromMatched(sourceId: res.sourceId, sourceLabel: res.source)
+                    ?? (pref != .auto ? pref : nil)
                 lyricStatusText = res.syllableSynced == true ? "逐字同步 · \(lyricSourceLabel)" : "逐行同步 · \(lyricSourceLabel)"
                 pushTrackToStage(track: track, format: fmt, content: content, translation: res.translationLrc, coverDataUrl: currentCoverDataUrl)
                 // 歌词就绪瞬间用实时真实音频时钟（及真实出声状态）硬锁相，避免歌词晚到或音频尚在缓冲时错拍
@@ -1534,6 +1546,9 @@ final class PlayerStore {
                         currentLyricContent = newContent
                         currentTranslationLrc = updated.translationLrc
                         lyricSourceLabel = updated.source ?? lyricSourceLabel
+                        if let matched = LyricSourcePref.fromMatched(sourceId: updated.sourceId, sourceLabel: updated.source) {
+                            currentMatchedLyricSource = matched
+                        }
                         lyricStatusText = updated.syllableSynced == true ? "逐字同步 · \(lyricSourceLabel)" : "逐行同步 · \(lyricSourceLabel)"
                         pushTrackToStage(track: track, format: newFmt, content: newContent, translation: updated.translationLrc, coverDataUrl: currentCoverDataUrl)
                     }
@@ -1541,9 +1556,11 @@ final class PlayerStore {
             } else if res.instrumental == true {
                 lyricStatusText = "纯音乐，请欣赏"
                 lyricSourceLabel = "纯音乐"
+                currentMatchedLyricSource = nil
             } else {
                 lyricStatusText = "暂未找到匹配歌词"
                 lyricSourceLabel = ""
+                currentMatchedLyricSource = nil
             }
         }
     }
@@ -2024,6 +2041,23 @@ final class PlayerStore {
             return bridgeSettings.lyricSourcePref
         }
         return trackLyricSourcePrefs[key] ?? bridgeSettings.lyricSourcePref
+    }
+
+    /// 播放页「本曲词源」菜单展示与打勾的实际词源：
+    /// 优先显示当前实际命中的具体词源（自动最优命中哪家就勾选哪家）；尚未匹配完成时回退到单曲/全局手动指定词源
+    func displayedLyricSource(for track: TrackItem?) -> LyricSourcePref? {
+        guard let track else { return nil }
+        let key = track.canonicalKey
+        if currentTrack?.canonicalKey == key, let matched = currentMatchedLyricSource {
+            return matched
+        }
+        if let pinned = trackLyricSourcePrefs[key], pinned != .auto {
+            return pinned
+        }
+        if bridgeSettings.lyricSourcePref != .auto {
+            return bridgeSettings.lyricSourcePref
+        }
+        return nil
     }
 
     /// 仅针对单首歌曲独立切换词源，不影响其他歌曲（切到下一首歌自动恢复自动最优），并立即重新匹配本曲歌词
