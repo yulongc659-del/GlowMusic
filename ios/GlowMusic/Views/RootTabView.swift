@@ -36,6 +36,13 @@ struct RootTabView: View {
         horizontalSizeClass == .regular && verticalSizeClass == .regular
     }
 
+    private var miniSnapshotPrewarmToken: String {
+        let track = player.currentTrack
+        let id = track?.id ?? ""
+        let hasArt = player.currentArtworkImage != nil
+        return "\(id)|\(hasArt)|\(player.isPlaying)|\(player.isShuffled)|\(player.repeatMode.rawValue)|\(colorScheme == .dark)|\(isRegularWidth)"
+    }
+
     var body: some View {
         Group {
             if isRegularWidth {
@@ -80,6 +87,20 @@ struct RootTabView: View {
                 player: player,
                 library: library
             )
+            if !expanded {
+                zoomPresenter.scheduleMiniSnapshotPrewarm(
+                    player: player,
+                    isDarkMode: colorScheme == .dark
+                )
+            }
+        }
+        .onChange(of: miniSnapshotPrewarmToken) { _, _ in
+            if !player.isPlayerExpanded {
+                zoomPresenter.scheduleMiniSnapshotPrewarm(
+                    player: player,
+                    isDarkMode: colorScheme == .dark
+                )
+            }
         }
         .task {
             guard !hasRunStartupBootstrap else { return }
@@ -94,6 +115,11 @@ struct RootTabView: View {
                     isExpanded: true,
                     player: player,
                     library: library
+                )
+            } else {
+                zoomPresenter.scheduleMiniSnapshotPrewarm(
+                    player: player,
+                    isDarkMode: colorScheme == .dark
                 )
             }
         }
@@ -203,9 +229,9 @@ struct RootTabView: View {
                     ))
                 }
 
-                Tab("喜爱歌曲", systemImage: "star.fill", value: IPadSidebarItem.favorites) {
+                Tab("本地收藏", systemImage: "rectangle.stack.fill", value: IPadSidebarItem.favorites) {
                     IPadLibraryTrackListRootView(
-                        title: "喜爱歌曲",
+                        title: "本地收藏",
                         showsRecent: false,
                         emptyText: "点＋或在歌曲菜单中选择「添加到资料库」。",
                         isSelectedTab: selectedSidebarItem == .favorites
@@ -646,14 +672,23 @@ private final class NowPlayingHostingController<Content: View>: UIHostingControl
         case .began:
             guard !isBeingDismissed else { return }
             if let runningSnapBack = snapBackAnimator {
+                // 必须在 stopAnimation(true) 清除展示层之前先采样当前位置、圆角与暗幕透明度，
+                // 随后立刻写回模型层，杜绝回弹中途重新接手时瞬间跳回顶部 y = 0
+                let sampledY = max(0, view.layer.presentation()?.affineTransform().ty ?? view.transform.ty)
+                let sampledCorner = view.layer.presentation()?.cornerRadius ?? view.layer.cornerRadius
+                let sampledScrimOpacity = dragScrimView?.layer.presentation()?.opacity ?? Float(dragScrimView?.alpha ?? 0)
                 runningSnapBack.stopAnimation(true)
                 snapBackAnimator = nil
-                dragStartOffsetY = max(0, view.layer.presentation()?.affineTransform().ty ?? view.transform.ty)
+                dragStartOffsetY = sampledY
+                currentDragOffsetY = sampledY
+                view.transform = CGAffineTransform(translationX: 0, y: sampledY)
+                view.layer.cornerRadius = sampledCorner
+                dragScrimView?.alpha = CGFloat(sampledScrimOpacity)
             } else {
                 dragStartOffsetY = 0
                 let stableInsets = view.window?.safeAreaInsets ?? container.safeAreaInsets
                 delegate.artworkBridge.lockSafeArea(using: stableInsets)
-                cachedFullScreenCornerRadius = resolveHardwareCornerRadius(in: container)
+                cachedFullScreenCornerRadius = delegate.resolveFullScreenCornerRadius(in: container, frame: container.bounds)
                 let pillGeom = delegate.resolvePillGeometry(in: container)
                 cachedMaxFreeDragY = max(240, pillGeom.pillFrame.minY - 24)
                 hiddenDragPillHostView = pillGeom.hostView
@@ -912,6 +947,12 @@ private final class ZoomPlayerPresenter {
         }
     }
 
+    func scheduleMiniSnapshotPrewarm(player: PlayerStore, isDarkMode: Bool) {
+        transitionDelegate.player = player
+        transitionDelegate.sourceView = sourceView
+        transitionDelegate.scheduleMiniSnapshotPrewarm(isDarkMode: isDarkMode)
+    }
+
     func dismissPresentedPlayer(player: PlayerStore? = nil) {
         guard let vc = presentedVC else {
             player?.flushDeferredRouteAfterDismiss()
@@ -966,6 +1007,9 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
     var cachedMiniSnapshotImage: UIImage?
     var cachedMiniSnapshotKey: String = ""
     weak var cachedMiniSnapshotArtwork: UIImage?
+    private var miniSnapshotPrewarmTask: Task<Void, Never>?
+    private var cachedFullScreenCornerKey: String = ""
+    private var cachedFullScreenCornerRadius: CGFloat = 53
 
     /// 二段式手动下拉收起状态交接（Stage 1 拖动态 → Stage 2 松手液态玻璃融汇态）
     var isInteractivelyDraggingSheet: Bool = false
@@ -982,6 +1026,53 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
             pendingDragScrimView?.removeFromSuperview()
         }
         pendingDragScrimView = nil
+    }
+
+    /// 按窗口尺寸与安全区缓存硬件屏幕圆角，避免每次展开/收起都临时挂卸探针视图
+    func resolveFullScreenCornerRadius(in container: UIView, frame: CGRect) -> CGFloat {
+        let key = "\(Int(frame.width.rounded()))x\(Int(frame.height.rounded()))|\(Int(container.safeAreaInsets.top.rounded()))|\(Int(container.safeAreaInsets.bottom.rounded()))"
+        if key == cachedFullScreenCornerKey {
+            return cachedFullScreenCornerRadius
+        }
+        let probe = UIView(frame: frame)
+        probe.isHidden = true
+        probe.cornerConfiguration = .uniformCorners(radius: .containerConcentric())
+        container.addSubview(probe)
+        probe.layoutIfNeeded()
+        let detected = probe.effectiveRadius(corner: .topLeft)
+        probe.removeFromSuperview()
+        let resolved: CGFloat
+        if detected > 0.5 {
+            resolved = detected
+        } else if container.safeAreaInsets.bottom > 0 {
+            resolved = UIDevice.current.userInterfaceIdiom == .pad ? 18.0 : 53.0
+        } else {
+            resolved = 0.0
+        }
+        cachedFullScreenCornerKey = key
+        cachedFullScreenCornerRadius = resolved
+        return resolved
+    }
+
+    /// 在迷你条状态稳定后的主线程空闲窗口提前预热同键快照，彻底消除首次展开同步 ImageRenderer 带来的首帧抖动
+    func scheduleMiniSnapshotPrewarm(isDarkMode: Bool) {
+        miniSnapshotPrewarmTask?.cancel()
+        miniSnapshotPrewarmTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard let self,
+                  !Task.isCancelled,
+                  let player = self.player,
+                  !player.isPlayerExpanded,
+                  let source = self.sourceView,
+                  source.window != nil,
+                  source.bounds.width > 40,
+                  source.bounds.height > 20 else { return }
+            _ = self.captureOrReuseMiniBarImage(
+                targetSize: source.bounds.size,
+                isDarkMode: isDarkMode,
+                hideArtworkSlot: player.currentTrack != nil
+            )
+        }
     }
 
     init(artworkBridge: NowPlayingArtworkBridge) {
@@ -1445,15 +1536,8 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
     }
 
     private func resolveFullScreenCornerRadius(in container: UIView, frame: CGRect) -> CGFloat {
-        let probe = UIView(frame: frame)
-        probe.isHidden = true
-        probe.cornerConfiguration = .uniformCorners(radius: .containerConcentric())
-        container.addSubview(probe)
-        probe.layoutIfNeeded()
-        let detected = probe.effectiveRadius(corner: .topLeft)
-        probe.removeFromSuperview()
-        if detected > 0.5 {
-            return detected
+        if let delegate {
+            return delegate.resolveFullScreenCornerRadius(in: container, frame: frame)
         }
         if container.safeAreaInsets.bottom > 0 {
             return UIDevice.current.userInterfaceIdiom == .pad ? 18.0 : 53.0
@@ -1529,8 +1613,29 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
                 return fallback
             }
 
-            let fromStyle = transitionContext.viewController(forKey: .from)?.traitCollection.userInterfaceStyle ?? .unspecified
             let finalFrame = transitionContext.finalFrame(for: toVC)
+            // 系统开启「减弱动态效果」时采用简洁短淡入替代大幅弹簧形变与封面飞行，兼顾可访问性与常规体验
+            if UIAccessibility.isReduceMotionEnabled {
+                toView.frame = finalFrame
+                toView.alpha = 0.0
+                toView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                container.addSubview(toView)
+                let reduceAnimator = UIViewPropertyAnimator(duration: 0.22, curve: .easeInOut) {
+                    toView.alpha = 1.0
+                }
+                reduceAnimator.addCompletion { [weak self] _ in
+                    let completed = !transitionContext.transitionWasCancelled
+                    if !completed {
+                        toView.removeFromSuperview()
+                    }
+                    self?.activeAnimator = nil
+                    transitionContext.completeTransition(completed)
+                }
+                activeAnimator = reduceAnimator
+                return reduceAnimator
+            }
+
+            let fromStyle = transitionContext.viewController(forKey: .from)?.traitCollection.userInterfaceStyle ?? .unspecified
             let geom = delegate?.resolvePillGeometry(in: container)
             let pillFrame = geom?.pillFrame ?? CGRect(x: 20, y: bounds.height - 150, width: bounds.width - 40, height: 56)
             let contentInsetRect = geom?.contentInsetRect ?? CGRect(origin: .zero, size: pillFrame.size)
@@ -1685,6 +1790,31 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
             let inheritedScrim = delegate?.pendingDragScrimView
             delegate?.clearPendingDragHandoff(removeScrim: false)
             let isFromManualDrag = dragOffsetY > 0.5
+
+            // 系统开启「减弱动态效果」且非手动拖拽释放时采用轻量淡出收起
+            if UIAccessibility.isReduceMotionEnabled && !isFromManualDrag {
+                let geom = delegate?.resolvePillGeometry(in: container)
+                geom?.hostView?.alpha = 1.0
+                let reduceAnimator = UIViewPropertyAnimator(duration: 0.20, curve: .easeInOut) {
+                    fromView.alpha = 0.0
+                    inheritedScrim?.alpha = 0.0
+                }
+                reduceAnimator.addCompletion { [weak self] position in
+                    let completed = !transitionContext.transitionWasCancelled && position == .end
+                    inheritedScrim?.removeFromSuperview()
+                    self?.delegate?.artworkBridge.setSheetArtworkDonated(false)
+                    self?.delegate?.artworkBridge.unlockSafeArea()
+                    if completed {
+                        fromView.removeFromSuperview()
+                    } else {
+                        fromView.alpha = 1.0
+                    }
+                    self?.activeAnimator = nil
+                    transitionContext.completeTransition(completed)
+                }
+                activeAnimator = reduceAnimator
+                return reduceAnimator
+            }
 
             let fullFrame = CGRect(origin: .zero, size: bounds.size)
             let toStyle = transitionContext.viewController(forKey: .to)?.traitCollection.userInterfaceStyle ?? .unspecified
