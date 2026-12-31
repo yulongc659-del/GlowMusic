@@ -27,11 +27,15 @@ final class MusicProfileAndSyncTests: XCTestCase {
         var handler: ((AccountScope) async throws -> PlatformLibrarySnapshot)?
         private(set) var callCount: Int = 0
 
+        private func beginFetch() -> ((AccountScope) async throws -> PlatformLibrarySnapshot)? {
+            lock.withLock {
+                callCount += 1
+                return handler
+            }
+        }
+
         func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
-            lock.lock()
-            callCount += 1
-            let h = handler
-            lock.unlock()
+            let h = beginFetch()
             guard let h else {
                 return PlatformLibrarySnapshot.empty(provider: scope.provider, accountKey: scope.accountKey, generation: scope.generation)
             }
@@ -55,16 +59,39 @@ final class MusicProfileAndSyncTests: XCTestCase {
         private(set) var activeInFlight: Int = 0
         private(set) var maxConcurrentInFlight: Int = 0
 
+        private func readCapabilities() -> LibraryCapabilities {
+            lock.withLock { caps }
+        }
+
+        private func readStatusHandler() -> ((TrackOrigin, AccountScope) async throws -> RemoteFavoriteState)? {
+            lock.withLock { statusHandler }
+        }
+
+        private func recordWriteStart(
+            desired: Bool,
+            origin: TrackOrigin,
+            scope: AccountScope
+        ) -> ((Bool, TrackItem, TrackOrigin, AccountScope) async throws -> FavoriteWriteReceipt)? {
+            lock.withLock {
+                writes.append(WriteCall(desired: desired, songID: origin.songID, accountKey: scope.accountKey, generation: scope.generation))
+                activeInFlight += 1
+                maxConcurrentInFlight = max(maxConcurrentInFlight, activeInFlight)
+                return setHandler
+            }
+        }
+
+        private func recordWriteEnd() {
+            lock.withLock {
+                activeInFlight -= 1
+            }
+        }
+
         func capabilities(in scope: AccountScope) async -> LibraryCapabilities {
-            lock.lock()
-            defer { lock.unlock() }
-            return caps
+            readCapabilities()
         }
 
         func status(of origin: TrackOrigin, in scope: AccountScope) async throws -> RemoteFavoriteState {
-            lock.lock()
-            let h = statusHandler
-            lock.unlock()
+            let h = readStatusHandler()
             return try await h?(origin, scope) ?? .unknown
         }
 
@@ -74,17 +101,8 @@ final class MusicProfileAndSyncTests: XCTestCase {
             origin: TrackOrigin,
             in scope: AccountScope
         ) async throws -> FavoriteWriteReceipt {
-            lock.lock()
-            writes.append(WriteCall(desired: desired, songID: origin.songID, accountKey: scope.accountKey, generation: scope.generation))
-            activeInFlight += 1
-            maxConcurrentInFlight = max(maxConcurrentInFlight, activeInFlight)
-            let h = setHandler
-            lock.unlock()
-            defer {
-                lock.lock()
-                activeInFlight -= 1
-                lock.unlock()
-            }
+            let h = recordWriteStart(desired: desired, origin: origin, scope: scope)
+            defer { recordWriteEnd() }
             if let h {
                 return try await h(desired, track, origin, scope)
             }
@@ -803,12 +821,19 @@ final class AuditV4PerformanceAndSyncTests: XCTestCase {
             var callCount = 0
             var handler: ((Int, AccountScope) async throws -> PlatformLibrarySnapshot)?
 
+            private func beginCall() -> (Int, ((Int, AccountScope) async throws -> PlatformLibrarySnapshot)?) {
+                lock.withLock {
+                    callCount += 1
+                    return (callCount, handler)
+                }
+            }
+
+            func resetCallCount() {
+                lock.withLock { callCount = 0 }
+            }
+
             func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
-                lock.lock()
-                callCount += 1
-                let idx = callCount
-                let h = handler
-                lock.unlock()
+                let (idx, h) = beginCall()
                 return try await h!(idx, scope)
             }
         }
@@ -857,9 +882,7 @@ final class AuditV4PerformanceAndSyncTests: XCTestCase {
         XCTAssertEqual(mirror.snapshot(for: .netease)?.likedTracks.first?.rawId, "2", "先发慢刷新绝不能回退覆盖后发快刷新")
 
         // (b) 刷新途中确认收藏 + 非强制并发合并
-        provider.lock.lock()
-        provider.callCount = 0
-        provider.lock.unlock()
+        provider.resetCallCount()
         provider.handler = { _, scope in
             try? await Task.sleep(nanoseconds: 80_000_000)
             return PlatformLibrarySnapshot(
@@ -1361,16 +1384,20 @@ extension MusicProfileAndSyncTests {
             var receivedKnownIds: [String?] = []
             var step = 0
 
+            private func recordStep(knownLikedContainerId: String?) -> Int {
+                lock.withLock {
+                    receivedKnownIds.append(knownLikedContainerId)
+                    step += 1
+                    return step
+                }
+            }
+
             func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
                 try await fetchSnapshot(for: scope, knownLikedContainerId: nil)
             }
 
             func fetchSnapshot(for scope: AccountScope, knownLikedContainerId: String?) async throws -> PlatformLibrarySnapshot {
-                lock.lock()
-                receivedKnownIds.append(knownLikedContainerId)
-                step += 1
-                let currentStep = step
-                lock.unlock()
+                let currentStep = recordStep(knownLikedContainerId: knownLikedContainerId)
 
                 let track = TrackItem(id: "qq:mid1", rawId: "mid1", backend: "qq", title: "奉献", artist: "韩寒")
                 if currentStep == 2 {
@@ -1423,8 +1450,17 @@ extension AuditV4PerformanceAndSyncTests {
         let service = NativeQqService(credentials: store, session: AuditMockURLProtocol.makeSession(token: token))
         _ = await service.saveCookie("uin=12345678; qm_keyst=test")
 
-        let lock = NSLock()
-        var pageTwoAttempts = 0
+        final class AtomicCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int {
+                lock.withLock {
+                    value += 1
+                    return value
+                }
+            }
+        }
+        let pageTwoCounter = AtomicCounter()
 
         AuditMockURLProtocol.register(token: token) { req in
             let urlStr = req.url?.absoluteString ?? ""
@@ -1467,10 +1503,7 @@ extension AuditV4PerformanceAndSyncTests {
                         ],
                     ]), 0)
                 } else {
-                    lock.lock()
-                    pageTwoAttempts += 1
-                    let attempt = pageTwoAttempts
-                    lock.unlock()
+                    let attempt = pageTwoCounter.increment()
                     if attempt == 1 {
                         // 模拟第 2 页首轮网络抖动失败，验证自动重试恢复
                         return (500, Data(), 0)
@@ -2308,5 +2341,306 @@ extension AuditV4PerformanceAndSyncTests {
         XCTAssertNotNil(stream)
         XCTAssertEqual(stream?.ext, "mp3", "filename 归属校验应阻止将 MP3 响应误标为 FLAC")
         XCTAssertEqual(stream?.bitrateKbps, 128)
+    }
+
+    // MARK: - v4.1.1 独立审计与细节修复回归测试
+
+    func testAudioStreamCacheRejectsPartial206AndTruncated200AndAcceptsComplete206() {
+        let url = URL(string: "https://cdn.example.com/song.flac")!
+        let totalBytes: Int64 = 326_440
+        let halfBytes: Int64 = 163_220
+
+        // 1. 206 仅返回前半段（无 Content-Range、半段范围或未知总长）必须全部拒绝
+        let partial206NoRange = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: nil)!
+        XCTAssertFalse(AudioStreamCache.validateCompleteHTTPResponse(partial206NoRange, fileSize: halfBytes))
+
+        let partial206HalfRange = HTTPURLResponse(
+            url: url,
+            statusCode: 206,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Range": "bytes 0-\(halfBytes - 1)/\(totalBytes)"]
+        )!
+        XCTAssertFalse(AudioStreamCache.validateCompleteHTTPResponse(partial206HalfRange, fileSize: halfBytes))
+
+        let partial206UnknownTotal = HTTPURLResponse(
+            url: url,
+            statusCode: 206,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Range": "bytes 0-\(totalBytes - 1)/*"]
+        )!
+        XCTAssertFalse(AudioStreamCache.validateCompleteHTTPResponse(partial206UnknownTotal, fileSize: totalBytes))
+
+        // 2. 206 明确证明覆盖 0-(total-1)/total 且实收长度 == total 才允许入库
+        let full206 = HTTPURLResponse(
+            url: url,
+            statusCode: 206,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Range": "bytes 0-\(totalBytes - 1)/\(totalBytes)"]
+        )!
+        XCTAssertTrue(AudioStreamCache.validateCompleteHTTPResponse(full206, fileSize: totalBytes))
+        XCTAssertFalse(AudioStreamCache.validateCompleteHTTPResponse(full206, fileSize: halfBytes))
+
+        // 3. 200 声明 Content-Length 但实收截断必须拒绝；长度一致允许
+        let truncated200 = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Length": "\(totalBytes)"]
+        )!
+        XCTAssertFalse(AudioStreamCache.validateCompleteHTTPResponse(truncated200, fileSize: halfBytes))
+        XCTAssertTrue(AudioStreamCache.validateCompleteHTTPResponse(truncated200, fileSize: totalBytes))
+    }
+
+    func testAudioStreamCacheStaleTransferCannotClearOrCommitNewerInFlightTask() async throws {
+        let token = UUID().uuidString
+        defer { AuditMockURLProtocol.unregister(token: token) }
+
+        final class SequenceCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            func next() -> Int { lock.withLock { n += 1; return n } }
+        }
+        let seq = SequenceCounter()
+        let flacHeader = Data([0x66, 0x4C, 0x61, 0x43, 0x00, 0x00, 0x00, 0x22])
+        let oldPayload = flacHeader + Data(repeating: 0x11, count: 8192)
+        let newPayload = flacHeader + Data(repeating: 0x22, count: 12288)
+
+        AuditMockURLProtocol.register(token: token) { _ in
+            let idx = seq.next()
+            if idx == 1 {
+                return (200, oldPayload, 180)
+            }
+            return (200, newPayload, 20)
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-cache-epoch-\(token)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = AudioStreamCache(directory: tempDir, session: AuditMockURLProtocol.makeSession(token: token))
+        let url = URL(string: "https://cdn.example.com/epoch-\(token).flac")!
+        let key = "epoch:shared:\(token)"
+
+        let oldTask = Task {
+            await cache.downloadToCache(url: url, httpHeaders: [:], cacheKey: key, fileExtension: "flac", highPriority: false)
+        }
+        try? await Task.sleep(for: .milliseconds(35))
+
+        await cache.clearAll()
+        let newURL = await cache.downloadToCache(url: url, httpHeaders: [:], cacheKey: key, fileExtension: "flac", highPriority: true)
+        let oldURL = await oldTask.value
+
+        XCTAssertNil(oldURL, "过期旧下载绝不得提交或覆盖新代次缓存")
+        XCTAssertNotNil(newURL)
+        if let newURL {
+            let bytes = try Data(contentsOf: newURL)
+            XCTAssertEqual(bytes.count, newPayload.count, "磁盘缓存必须保留新任务提交的完整内容")
+        }
+    }
+
+    @MainActor
+    func testAudioEngineColdSeekKeepsActivePlayerAliveUntilReplacementReady() async throws {
+        let token = UUID().uuidString
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-cold-seek-alive-\(token)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let flacURL = tempDir.appendingPathComponent("short4.flac")
+        try Self.generateRealVariableBitrateFLAC(at: flacURL, durationSec: 4)
+        let flacData = try Data(contentsOf: flacURL)
+        let server = try LocalRangeHTTPServer(data: flacData, contentType: "audio/flac")
+        defer { server.stop() }
+
+        let cache = AudioStreamCache(directory: tempDir.appendingPathComponent("cache", isDirectory: true))
+        let engine = AudioEngine(streamCache: cache)
+        defer { engine.stopForTrackSwitch() }
+
+        let streamURL = URL(string: "http://127.0.0.1:\(server.port)/short4.flac")!
+        engine.loadStream(
+            url: streamURL,
+            fallbackDurationSec: 4,
+            autoPlay: false,
+            overrideMIMEType: "audio/flac",
+            cacheKey: "cold:alive:\(token)"
+        )
+        XCTAssertNotNil(engine.debugCurrentAVSession().item)
+
+        let seekDone = expectation(description: "cold seek upgrade done")
+        var resolved: Double = -1
+        engine.seek(to: 1.8) { pos in
+            resolved = pos
+            seekDone.fulfill()
+        }
+        // 关键验收（A1）：替代 item 就绪前保留现役播放器且状态切至 .loading
+        XCTAssertNotNil(engine.debugCurrentAVSession().item, "冷缓存精确跳转升级期间应保留现役播放器直到替代 item 就绪")
+        XCTAssertEqual(engine.playbackStatus, .loading)
+
+        await fulfillment(of: [seekDone], timeout: 8.0)
+        XCTAssertEqual(resolved, 1.8, accuracy: 0.25)
+        XCTAssertFalse(engine.debugPrecisionState().isImpreciseRemote)
+        XCTAssertEqual(engine.debugPrecisionState().currentAssetURL?.isFileURL, true)
+    }
+
+    @MainActor
+    func testColdRestoredTrackFirstLyricTapPreservesSeekSeconds() async {
+        let suiteName = "glow.cold.restore.seek.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-restore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let library = LibraryStore(storageDirectory: tempDir)
+        let restoredNetTrack = TrackItem(
+            id: "qq:restore-net",
+            rawId: "restore-net",
+            backend: "qq",
+            title: "Restored Track",
+            artist: "Tester",
+            durationSec: 180
+        )
+        let hub = NativeMusicHub(streamResolverOverride: { _, _, _, _, _, _ in
+            try? await Task.sleep(for: .milliseconds(80))
+            return nil
+        })
+        let store = PlayerStore(
+            library: library,
+            mirrorStore: LibraryMirrorStore(providers: [:], storageDirectory: tempDir),
+            systemVolume: SystemVolumeController(initialVolume: 0.5, observeSystemSession: false),
+            defaults: defaults,
+            musicHub: hub
+        )
+        // 模拟冷启动恢复网络曲目（isCurrentTrackPendingLoad == true）
+        store.prepareRestoredTrackWithoutAutoplay(restoredNetTrack)
+        XCTAssertTrue(store.isCurrentTrackPendingLoad)
+
+        // 用户直接点第 42.5 秒歌词 -> 必须保留 42.5s 而不是丢回 0:00
+        store.seek(to: 42.5, autoPlayIfPaused: true)
+        XCTAssertFalse(store.isCurrentTrackPendingLoad)
+        XCTAssertEqual(store.currentTimeSec, 42.5, accuracy: 0.25, "冷启动恢复首点歌词必须保留目标秒数")
+
+        // 解析中途再次点第 68.0 秒歌词 -> 应覆盖为最新目标秒数 68.0s 并在回退演示时钟起播时落位到 68.0s
+        store.seek(to: 68.0, autoPlayIfPaused: true)
+        XCTAssertEqual(store.currentTimeSec, 68.0, accuracy: 0.25)
+
+        try? await Task.sleep(for: .milliseconds(160))
+        XCTAssertEqual(store.currentTimeSec, 68.0, accuracy: 0.60, "解析完成后起播必须落位到用户最后一次点词的秒数")
+        store.audio.stopForTrackSwitch()
+    }
+
+    func testNativeMusicHubCoalescesConcurrentSameKeyResolutionsAndIsolatesEpoch() async {
+        final class CallCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            func increment() -> Int { lock.withLock { count += 1; return count } }
+            func read() -> Int { lock.withLock { count } }
+        }
+        let counter = CallCounter()
+        let hub = NativeMusicHub(streamResolverOverride: { track, _, _, _, _, _ in
+            let idx = counter.increment()
+            try? await Task.sleep(for: .milliseconds(160))
+            return NativeMusicHub.ResolvedDirectPlayback(
+                url: URL(string: "https://cdn.example.com/\(track.rawId)-\(idx).flac")!,
+                ext: "flac",
+                mimeType: "audio/flac",
+                qualityLabel: "无损 FLAC",
+                bitrateKbps: 1000,
+                isTrial: false,
+                headers: [:],
+                fallbackUsed: false,
+                fallbackReason: nil
+            )
+        })
+
+        let track = TrackItem(id: "ne:coalesce1", rawId: "coalesce1", backend: "netease", title: "Coalesce", artist: "Artist")
+        let prefetchTask = Task {
+            await hub.resolveTrackStream(track: track, neteaseQuality: .lossless, qqQuality: .flac, kugouQuality: .flac)
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        let playTask = Task {
+            await hub.resolveTrackStream(track: track, neteaseQuality: .lossless, qqQuality: .flac, kugouQuality: .flac)
+        }
+        // 取消预取订阅者绝不能打断已共享同一在途任务的点播调用
+        prefetchTask.cancel()
+        let playResult = await playTask.value
+        _ = await prefetchTask.value
+
+        XCTAssertNotNil(playResult, "取消预取不应中止共享在途任务的点播解析")
+        XCTAssertEqual(counter.read(), 1, "同键并发预取与点播必须合并为 1 次底层解析请求")
+
+        let cachedResult = await hub.resolveTrackStream(track: track, neteaseQuality: .lossless, qqQuality: .flac, kugouQuality: .flac)
+        XCTAssertEqual(cachedResult?.url, playResult?.url)
+        XCTAssertEqual(counter.read(), 1)
+
+        await hub.clearStreamCache()
+        let afterClear = await hub.resolveTrackStream(track: track, neteaseQuality: .lossless, qqQuality: .flac, kugouQuality: .flac)
+        XCTAssertNotNil(afterClear)
+        XCTAssertEqual(counter.read(), 2)
+    }
+
+    @MainActor
+    func testMoveQueueItemsTracksExactPlayingSlotWithDuplicateSongs() {
+        let suiteName = "glow.queue.dup.move.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-dup-move-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let library = LibraryStore(storageDirectory: tempDir)
+        let store = PlayerStore(
+            library: library,
+            mirrorStore: LibraryMirrorStore(providers: [:], storageDirectory: tempDir),
+            systemVolume: SystemVolumeController(initialVolume: 0.5, observeSystemSession: false),
+            defaults: defaults
+        )
+
+        let qingtian = TrackItem(id: "qq:qt", rawId: "qt", backend: "qq", title: "晴天", artist: "周杰伦")
+        let daoxiang = TrackItem(id: "qq:dx", rawId: "dx", backend: "qq", title: "稻香", artist: "周杰伦")
+        let faruxue = TrackItem(id: "qq:frx", rawId: "frx", backend: "qq", title: "发如雪", artist: "周杰伦")
+        store.queue = [qingtian, daoxiang, qingtian, faruxue]
+        store.queueIndex = 2
+        store.currentTrack = qingtian
+
+        store.moveQueueItems(fromOffsets: IndexSet(integer: 3), toOffset: 0)
+        XCTAssertEqual(store.queueIndex, 3, "队列存在同名同曲时，拖拽重排必须精准追踪原第 3 首而非错位到第 1 首")
+        XCTAssertEqual(store.queue[store.queueIndex].canonicalKey, qingtian.canonicalKey)
+
+        store.moveQueueItems(fromOffsets: IndexSet(integer: 3), toOffset: 0)
+        XCTAssertEqual(store.queueIndex, 0)
+    }
+
+    @MainActor
+    func testSystemVolumeControllerRecoversHardwareVolumeAfterSettleWindow() async {
+        final class ClockAndVolumeBox: @unchecked Sendable {
+            var now: CFTimeInterval = 10.0
+            var hardwareVolume: Float = 0.80
+        }
+        let box = ClockAndVolumeBox()
+        let controller = SystemVolumeController(
+            initialVolume: 0.50,
+            observeSystemSession: false,
+            nowProvider: { box.now },
+            systemWriter: { box.hardwareVolume = $0 },
+            systemReader: { box.hardwareVolume },
+            postSettleDelayMs: 40
+        )
+
+        controller.beginUserDrag()
+        controller.setUserVolume(0.80, forceCommit: true)
+        controller.endUserDrag(finalValue: 0.80)
+        XCTAssertEqual(controller.volume, 0.80, accuracy: 0.001)
+
+        // 100ms 后实体键将系统音量降到 0.72：窗口内仍屏蔽回弹
+        box.now = 10.10
+        box.hardwareVolume = 0.72
+        controller.handleExternalSystemVolume(0.72)
+        XCTAssertEqual(controller.volume, 0.80, accuracy: 0.001, "稳定窗内仍屏蔽即时回弹")
+
+        // 稳定窗结束后自动补读真实系统音量，滑块精准恢复 0.72
+        box.now = 10.35
+        try? await Task.sleep(for: .milliseconds(90))
+        XCTAssertEqual(controller.volume, 0.72, accuracy: 0.001, "稳定窗结束后应自动补读并同步期间按下的实体音量键")
     }
 }

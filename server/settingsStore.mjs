@@ -158,7 +158,28 @@ export function saveSettings(patch = {}) {
   }
   try {
     fs.mkdirSync(activeDataDir, { recursive: true });
-    fs.writeFileSync(getSettingsPath(), JSON.stringify(next, null, 2), 'utf8');
+    const target = getSettingsPath();
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    const bak = `${target}.bak`;
+    const payload = JSON.stringify(next, null, 2);
+    fs.writeFileSync(tmp, payload, 'utf8');
+    if (fs.existsSync(target)) {
+      try {
+        fs.copyFileSync(target, bak);
+      } catch {
+        // ignore backup failure
+      }
+    }
+    try {
+      fs.renameSync(tmp, target);
+    } catch (renameErr) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup failure
+      }
+      throw renameErr;
+    }
     cachedSettings = next;
   } catch (err) {
     console.warn('[settingsStore] Failed to persist settings:', err.message);
