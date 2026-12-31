@@ -346,6 +346,7 @@ final class PlayerStore {
         favoriteCoordinator.cancelPendingTasks(for: platform)
         _ = mirrorStore.updateAccount(platform: platform, accountKey: nil)
         Task { await musicHub.clearStreamCache() }
+        audio.clearLocalStreamCache()
         switch platform {
         case .appleMusic: break
         case .netease: accounts.netease = .empty
@@ -1383,11 +1384,13 @@ final class PlayerStore {
                     showTransientBanner(reason)
                 }
                 let mime = resolved.ext.flatMap { NativeMusicHub.mimeType(for: $0) }
+                let streamCacheKey = "\(track.canonicalKey)|bridge|\(resolved.ext ?? "audio")|\(resolved.qualityLabel ?? "std")"
                 audio.loadStream(
                     url: url,
                     fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
                     autoPlay: true,
-                    overrideMIMEType: mime
+                    overrideMIMEType: mime,
+                    cacheKey: streamCacheKey
                 )
                 return
             }
@@ -1412,12 +1415,16 @@ final class PlayerStore {
                 if direct.fallbackUsed, let reason = direct.fallbackReason, !reason.isEmpty {
                     showTransientBanner(reason)
                 }
+                let streamCacheKey: String? = direct.isTrial
+                    ? nil
+                    : "\(track.canonicalKey)|\(direct.ext)|\(direct.qualityLabel)"
                 audio.loadStream(
                     url: direct.url,
                     fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
                     autoPlay: true,
                     httpHeaders: direct.headers,
-                    overrideMIMEType: direct.mimeType
+                    overrideMIMEType: direct.mimeType,
+                    cacheKey: streamCacheKey
                 )
                 scheduleNextTrackStreamPrefetch(currentSessionId: sessionId)
                 return
@@ -2572,12 +2579,16 @@ final class PlayerStore {
                         if let r = cross.fallbackReason, !r.isEmpty {
                             self.showTransientBanner(r)
                         }
+                        let crossCacheKey: String? = cross.isTrial
+                            ? nil
+                            : "\(track.canonicalKey)|\(cross.ext)|\(cross.qualityLabel)"
                         self.audio.loadStream(
                             url: cross.url,
                             fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
                             autoPlay: true,
                             httpHeaders: cross.headers,
-                            overrideMIMEType: cross.mimeType
+                            overrideMIMEType: cross.mimeType,
+                            cacheKey: crossCacheKey
                         )
                         return
                     }

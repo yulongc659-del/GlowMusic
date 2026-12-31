@@ -1765,23 +1765,30 @@ actor NativeQqService {
                 let fn = ((info["filename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let purl = ((info["purl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !fn.isEmpty && !purl.isEmpty {
-                    purlByFile[fn] = purl
+                    purlByFile[fn.lowercased()] = purl
                 }
             }
 
-            // 按音质从高到低挑选首个可用直链
+            // 按音质从高到低挑选首个可用直链（严格校验 filename 归属，避免响应乱序或省略缺档时把 MP3/M4A 误标为 FLAC MIME）
             for (idx, tier) in tiers.enumerated() {
                 let fn = filenames[idx]
-                let fallbackPurl = (idx < infos.count) ? (((infos[idx]["purl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)) : ""
-                let purl = purlByFile[fn] ?? fallbackPurl
+                let fallbackPurl: String = {
+                    guard idx < infos.count else { return "" }
+                    let rowFn = ((infos[idx]["filename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard rowFn.isEmpty || rowFn.caseInsensitiveCompare(fn) == .orderedSame else { return "" }
+                    return ((infos[idx]["purl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }()
+                let purl = purlByFile[fn.lowercased()] ?? fallbackPurl
                 guard !purl.isEmpty else { continue }
                 let full = (purl.hasPrefix("http") ? purl : "\(sip)\(purl)")
                     .replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
                 guard let url = URL(string: full) else { continue }
+                let urlExt = url.pathExtension.lowercased()
+                let resolvedExt = ["flac", "mp3", "m4a", "ogg", "wav"].contains(urlExt) ? urlExt : tier.1
                 var hdrs = ["User-Agent": Self.defaultUA, "Referer": Self.referer]
                 if !normCookie.isEmpty { hdrs["Cookie"] = normCookie }
                 return NativeNeteaseService.DirectStream(
-                    url: url, ext: tier.1, qualityLabel: tier.2, bitrateKbps: tier.3, isTrial: false, headers: hdrs
+                    url: url, ext: resolvedExt, qualityLabel: tier.2, bitrateKbps: tier.3, isTrial: false, headers: hdrs
                 )
             }
         }

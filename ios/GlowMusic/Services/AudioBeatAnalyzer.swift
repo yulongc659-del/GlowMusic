@@ -434,9 +434,10 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         return max(78.0, min(120.0, estimated))
     }
 
-    /// 异步为当前 `AVPlayerItem` 挂载非破坏性 `MTAudioProcessingTap`（仅分析 PCM，不修改音量与输出信号）
+    /// 为当前 `AVPlayerItem` 挂载非破坏性 `MTAudioProcessingTap`（仅分析 PCM，不修改音量与输出信号）；
+    /// 若调用方已预加载 `preloadedAudioTrack`，则同步挂载，避免跳转/起播中途二次重建音频渲染管线
     @MainActor
-    func attachTap(to item: AVPlayerItem) {
+    func attachTap(to item: AVPlayerItem, preloadedAudioTrack: AVAssetTrack? = nil) {
         let gen: UInt64 = stateLock.withLock { st in
             st.activeGeneration &+= 1
             st.bass = 0
@@ -447,46 +448,57 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
             return st.activeGeneration
         }
 
+        if let preloadedAudioTrack {
+            applyTap(to: item, audioTrack: preloadedAudioTrack, generation: gen)
+            return
+        }
+
         let asset = item.asset
-        Task { @MainActor [weak item] in
-            guard let tracks = try? await asset.loadTracks(withMediaType: .audio),
+        Task { @MainActor [weak self, weak item] in
+            guard let self,
+                  let tracks = try? await asset.loadTracks(withMediaType: .audio),
                   let audioTrack = tracks.first,
                   let item else {
                 return
             }
-            let stillActive = AudioBeatAnalyzer.shared.stateLock.withLock { $0.activeGeneration == gen }
-            guard stillActive else { return }
-
-            let tapContext = AudioTapDSPContext(analyzer: AudioBeatAnalyzer.shared, generation: gen)
-            let retainedClientInfo = Unmanaged.passRetained(tapContext)
-            var callbacks = MTAudioProcessingTapCallbacks(
-                version: kMTAudioProcessingTapCallbacksVersion_0,
-                clientInfo: retainedClientInfo.toOpaque(),
-                init: audioTapInit,
-                finalize: audioTapFinalize,
-                prepare: audioTapPrepare,
-                unprepare: audioTapUnprepare,
-                process: audioTapProcess
-            )
-
-            var tapOut: MTAudioProcessingTap?
-            let status = MTAudioProcessingTapCreate(
-                kCFAllocatorDefault,
-                &callbacks,
-                kMTAudioProcessingTapCreationFlag_PostEffects,
-                &tapOut
-            )
-            guard status == noErr, let tap = tapOut else {
-                retainedClientInfo.release()
-                return
-            }
-
-            let params = AVMutableAudioMixInputParameters(track: audioTrack)
-            params.audioTapProcessor = tap
-            let mix = AVMutableAudioMix()
-            mix.inputParameters = [params]
-            item.audioMix = mix
+            self.applyTap(to: item, audioTrack: audioTrack, generation: gen)
         }
+    }
+
+    @MainActor
+    private func applyTap(to item: AVPlayerItem, audioTrack: AVAssetTrack, generation gen: UInt64) {
+        let stillActive = stateLock.withLock { $0.activeGeneration == gen }
+        guard stillActive else { return }
+
+        let tapContext = AudioTapDSPContext(analyzer: self, generation: gen)
+        let retainedClientInfo = Unmanaged.passRetained(tapContext)
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: retainedClientInfo.toOpaque(),
+            init: audioTapInit,
+            finalize: audioTapFinalize,
+            prepare: audioTapPrepare,
+            unprepare: audioTapUnprepare,
+            process: audioTapProcess
+        )
+
+        var tapOut: MTAudioProcessingTap?
+        let status = MTAudioProcessingTapCreate(
+            kCFAllocatorDefault,
+            &callbacks,
+            kMTAudioProcessingTapCreationFlag_PostEffects,
+            &tapOut
+        )
+        guard status == noErr, let tap = tapOut else {
+            retainedClientInfo.release()
+            return
+        }
+
+        let params = AVMutableAudioMixInputParameters(track: audioTrack)
+        params.audioTapProcessor = tap
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = [params]
+        item.audioMix = mix
     }
 
     /// 写入带精准媒体时间戳的 10ms 低频帧（内部与自动化测试共用）
