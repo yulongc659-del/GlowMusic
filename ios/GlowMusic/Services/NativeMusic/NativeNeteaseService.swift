@@ -1180,9 +1180,11 @@ actor NativeNeteaseService {
                     timeout: 8
                 ),
                 let dataArr = json["data"] as? [[String: Any]],
-                let first = dataArr.first,
-                let rawUrl = first["url"] as? String,
-                rawUrl.hasPrefix("http") else { continue }
+                let first = dataArr.first else { continue }
+                guard let rawUrl = first["url"] as? String, rawUrl.hasPrefix("http") else {
+                    // 首选接口已返回明确无该档位 URL，直接降级下一音质，不再对备用域名发重复请求
+                    break
+                }
 
                 let httpsStr = rawUrl.replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
                 guard let url = URL(string: httpsStr) else { continue }

@@ -168,6 +168,7 @@ final class PlayerStore {
     private(set) var activeLyricTask: Task<Void, Never>?
     private var activeArtworkTask: Task<Void, Never>?
     private var activePlayResolutionTask: Task<Void, Never>?
+    private var activeNextTrackPrefetchTask: Task<Void, Never>?
     private var activeBackgroundArtworkRepairTask: Task<Void, Never>?
     private let musicHub: NativeMusicHub
     private var currentLyricFormat: LyricFormat = .ttml
@@ -344,6 +345,7 @@ final class PlayerStore {
         qrKeys[platform] = nil
         favoriteCoordinator.cancelPendingTasks(for: platform)
         _ = mirrorStore.updateAccount(platform: platform, accountKey: nil)
+        Task { await musicHub.clearStreamCache() }
         switch platform {
         case .appleMusic: break
         case .netease: accounts.netease = .empty
@@ -1195,6 +1197,8 @@ final class PlayerStore {
     func playTrack(_ track: TrackItem, inQueue list: [TrackItem]? = nil, at index: Int? = nil, openFullPlayer: Bool = false) {
         activePlayResolutionTask?.cancel()
         activePlayResolutionTask = nil
+        activeNextTrackPrefetchTask?.cancel()
+        activeNextTrackPrefetchTask = nil
         playbackSessionId &+= 1
         recoveryStep = .original
         recovering = false
@@ -1294,12 +1298,17 @@ final class PlayerStore {
                 }
             }
 
-            // 3a. Apple Music / iTunes 曲目：已有 storeID 时立刻起播、缺图后台独立补齐，绝不因补图拖慢首响
+            // 3a. Apple Music / iTunes 曲目：已有本地 persistentID 或 storeID 时立刻起播，不等待联网反查；缺图后台异步补齐
             if isAppleMusicTrack {
+                let persistentIdHint: String? = {
+                    guard track.backend == "apple_music" else { return nil }
+                    let raw = track.rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (!raw.isEmpty && raw != "0" && UInt64(raw) != nil) ? raw : nil
+                }()
                 var storeId = Self.extractAppleMusicStoreId(from: track)
                 let needsArtwork = track.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-                if storeId == nil {
+                if storeId == nil && persistentIdHint == nil {
                     if let hit = await hub.lookupItunesTrack(
                         title: track.title,
                         artist: track.artist,
@@ -1320,7 +1329,7 @@ final class PlayerStore {
                         }
                     }
                 } else if needsArtwork {
-                    // 已有有效 storeId 仅缺图时，异步后台补图，零阻塞起播
+                    // 已有有效 persistentID / storeId 仅缺图时，异步后台补图，零阻塞起播
                     Task(priority: .utility) { @MainActor [weak self] in
                         guard let self else { return }
                         if let remoteArt = await hub.lookupItunesArtworkUrl(
@@ -1340,7 +1349,6 @@ final class PlayerStore {
                 }
 
                 guard !Task.isCancelled, sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
-                let persistentIdHint = track.backend == "apple_music" ? track.rawId : nil
                 let startedNativeAM = await audio.playAppleMusicTrack(
                     storeId: storeId,
                     persistentId: persistentIdHint,
@@ -1411,6 +1419,7 @@ final class PlayerStore {
                     httpHeaders: direct.headers,
                     overrideMIMEType: direct.mimeType
                 )
+                scheduleNextTrackStreamPrefetch(currentSessionId: sessionId)
                 return
             }
 
@@ -1459,6 +1468,30 @@ final class PlayerStore {
             }
         }
         return nil
+    }
+
+    /// 当前曲目起播后在后台低优先级预解析队列下一首的流媒体地址（切下一首 0ms 拿到直链立即边下边播）
+    private func scheduleNextTrackStreamPrefetch(currentSessionId: Int) {
+        activeNextTrackPrefetchTask?.cancel()
+        let nextIdx = queueIndex + 1
+        guard queue.indices.contains(nextIdx) else { return }
+        let nextTrack = queue[nextIdx]
+        guard nextTrack.backend == "netease" || nextTrack.backend == "qq" || nextTrack.backend == "kugou" else { return }
+        let hub = self.musicHub
+        let neQ = bridgeSettings.neteaseQuality
+        let qqQ = bridgeSettings.qqQuality
+        let kgQ = self.kugouQuality
+        activeNextTrackPrefetchTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, let self, self.playbackSessionId == currentSessionId else { return }
+            _ = await hub.resolveTrackStream(
+                track: nextTrack,
+                neteaseQuality: neQ,
+                qqQuality: qqQ,
+                kugouQuality: kgQ,
+                allowFallback: true
+            )
+        }
     }
 
     /// 冷启动恢复最近一次播放的歌曲（静默暂停态，不抢占音频焦点；加载封面与歌词以便随时展开或点击续播）
@@ -2475,6 +2508,9 @@ final class PlayerStore {
 
         audio.onPlaybackFailed = { [weak self] reason in
             guard let self else { return }
+            if let failedKey = self.currentTrack?.canonicalKey {
+                Task { await self.musicHub.invalidateStreamCache(for: failedKey) }
+            }
             guard !self.recovering else { return }
             let failedSession = self.playbackSessionId
             // 1. 优先尝试同音质备用 CDN 节点（如酷狗 backupUrl），无损直切零降质

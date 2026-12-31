@@ -28,6 +28,56 @@ actor NativeMusicHub {
     private var failedArtworkLookupAt: [String: Date] = [:]
     private static let artworkLookupFailureCooldownSec: TimeInterval = 600
 
+    private struct CachedResolvedStream {
+        var playback: ResolvedDirectPlayback
+        var storedAt: Date
+    }
+    private var streamCache: [String: CachedResolvedStream] = [:]
+    private var streamCacheOrder: [String] = []
+    private static let streamCacheTTLSec: TimeInterval = 180
+    private static let streamCacheMaxEntries = 16
+
+    func clearStreamCache() {
+        streamCache.removeAll()
+        streamCacheOrder.removeAll()
+    }
+
+    func invalidateStreamCache(for trackCanonicalKey: String) {
+        let prefix = "\(trackCanonicalKey)|"
+        streamCache = streamCache.filter { !$0.key.hasPrefix(prefix) }
+        streamCacheOrder.removeAll { $0.hasPrefix(prefix) }
+    }
+
+    private func streamCacheKey(
+        track: TrackItem,
+        ne: NetEaseQuality,
+        qq: QQQuality,
+        kg: KugouQuality
+    ) -> String {
+        "\(track.canonicalKey)|\(ne.rawValue)|\(qq.rawValue)|\(kg.rawValue)"
+    }
+
+    private func readCachedStream(for key: String) -> ResolvedDirectPlayback? {
+        guard let entry = streamCache[key] else { return nil }
+        if Date().timeIntervalSince(entry.storedAt) > Self.streamCacheTTLSec {
+            streamCache.removeValue(forKey: key)
+            streamCacheOrder.removeAll { $0 == key }
+            return nil
+        }
+        return entry.playback
+    }
+
+    private func writeCachedStream(_ playback: ResolvedDirectPlayback, for key: String) {
+        guard !playback.isTrial else { return }
+        streamCache[key] = CachedResolvedStream(playback: playback, storedAt: Date())
+        streamCacheOrder.removeAll { $0 == key }
+        streamCacheOrder.append(key)
+        while streamCacheOrder.count > Self.streamCacheMaxEntries {
+            let victim = streamCacheOrder.removeFirst()
+            streamCache.removeValue(forKey: victim)
+        }
+    }
+
     init(
         netease: NativeNeteaseService = .shared,
         qq: NativeQqService = .shared,
@@ -509,6 +559,35 @@ actor NativeMusicHub {
         kugouQuality: KugouQuality = .flac,
         allowFallback: Bool = true,
         skipOriginal: Bool = false
+    ) async -> ResolvedDirectPlayback? {
+        if Task.isCancelled { return nil }
+
+        let cacheKey = streamCacheKey(track: track, ne: neteaseQuality, qq: qqQuality, kg: kugouQuality)
+        if allowFallback && !skipOriginal, let cached = readCachedStream(for: cacheKey) {
+            return cached
+        }
+
+        let resolved = await resolveTrackStreamUncached(
+            track: track,
+            neteaseQuality: neteaseQuality,
+            qqQuality: qqQuality,
+            kugouQuality: kugouQuality,
+            allowFallback: allowFallback,
+            skipOriginal: skipOriginal
+        )
+        if allowFallback && !skipOriginal, let resolved {
+            writeCachedStream(resolved, for: cacheKey)
+        }
+        return resolved
+    }
+
+    private func resolveTrackStreamUncached(
+        track: TrackItem,
+        neteaseQuality: NetEaseQuality,
+        qqQuality: QQQuality,
+        kugouQuality: KugouQuality,
+        allowFallback: Bool,
+        skipOriginal: Bool
     ) async -> ResolvedDirectPlayback? {
         if Task.isCancelled { return nil }
 

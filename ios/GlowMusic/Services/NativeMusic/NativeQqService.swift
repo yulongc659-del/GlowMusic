@@ -1715,13 +1715,77 @@ actor NativeQqService {
             chain = [("C400", "m4a", "M4A 标准", 96)]
         }
 
-        for (prefix, ext, label, kbps) in chain {
-            let filename = "\(prefix)\(mediaMid).\(ext)"
-            if let stream = await requestVkeyStream(songMid: songMid, uin: uinParam, filename: filename, ext: ext, label: label, kbps: kbps, cookie: cookie) {
-                return stream
-            }
+        // 一次性批量查询当前画质及以下全部降级档位（由最多 8 次串行请求压缩为 1 次往返，显著降低起播首响延迟）
+        if let batchStream = await requestBatchVkeyStream(songMid: songMid, mediaMid: mediaMid, uin: uinParam, tiers: chain, cookie: cookie) {
+            return batchStream
         }
         return await requestVkeyStream(songMid: songMid, uin: uinParam, filename: nil, ext: "m4a", label: "M4A 试听/标准", kbps: 96, cookie: cookie)
+    }
+
+    private func requestBatchVkeyStream(
+        songMid: String,
+        mediaMid: String,
+        uin: String,
+        tiers: [(String, String, String, Int)],
+        cookie: String
+    ) async -> NativeNeteaseService.DirectStream? {
+        guard !tiers.isEmpty else { return nil }
+        let normCookie = Self.normalizedCookieHeader(cookie)
+        let fields = Self.parseCookieFields(normCookie)
+        let filenames = tiers.map { "\($0.0)\(mediaMid).\($0.1)" }
+        let param: [String: Any] = [
+            "guid": fields.uin.isEmpty ? "542516244" : fields.uin,
+            "songmid": Array(repeating: songMid, count: filenames.count),
+            "songtype": Array(repeating: 0, count: filenames.count),
+            "filename": filenames,
+            "uin": uin,
+            "loginflag": 1,
+            "platform": "20",
+        ]
+        let reqBody: [String: Any] = [
+            "req_0": ["module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": param],
+        ]
+
+        // 优先走实测无 101404 限制的 ct=24/cv=0 通道；仅在无可用 purl 时再试一次 ct=11 通道
+        let candidates: [[String: Any]] = [
+            makeComm(fields: fields, webMode: true),
+            makeComm(fields: fields, webMode: false),
+        ]
+        for comm in candidates {
+            var payload = reqBody
+            payload["comm"] = comm
+            guard let vj = try? await rawPostJSON(Self.musicuURL, body: payload, cookie: normCookie, timeout: 8),
+                  let data = (vj["req_0"] as? [String: Any])?["data"] as? [String: Any],
+                  let infos = data["midurlinfo"] as? [[String: Any]],
+                  !infos.isEmpty else { continue }
+
+            let sip = ((data["sip"] as? [String])?.first { $0.hasPrefix("http") }) ?? "https://ws.stream.qqmusic.qq.com/"
+            var purlByFile: [String: String] = [:]
+            for info in infos {
+                let fn = ((info["filename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let purl = ((info["purl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fn.isEmpty && !purl.isEmpty {
+                    purlByFile[fn] = purl
+                }
+            }
+
+            // 按音质从高到低挑选首个可用直链
+            for (idx, tier) in tiers.enumerated() {
+                let fn = filenames[idx]
+                let fallbackPurl = (idx < infos.count) ? (((infos[idx]["purl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)) : ""
+                let purl = purlByFile[fn] ?? fallbackPurl
+                guard !purl.isEmpty else { continue }
+                let full = (purl.hasPrefix("http") ? purl : "\(sip)\(purl)")
+                    .replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
+                guard let url = URL(string: full) else { continue }
+                var hdrs = ["User-Agent": Self.defaultUA, "Referer": Self.referer]
+                if !normCookie.isEmpty { hdrs["Cookie"] = normCookie }
+                return NativeNeteaseService.DirectStream(
+                    url: url, ext: tier.1, qualityLabel: tier.2, bitrateKbps: tier.3, isTrial: false, headers: hdrs
+                )
+            }
+        }
+        return nil
     }
 
     private func requestVkeyStream(

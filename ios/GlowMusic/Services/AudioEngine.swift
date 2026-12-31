@@ -146,8 +146,8 @@ struct PlaybackProgressAnchor: Equatable, Sendable {
 }
 
 /// 统一原生音频层：
-/// 1) AVPlayer：播网易云/QQ 无损流媒体与本地导入音频，强制开启 AVURLAssetPreferPreciseDurationAndTimingKey
-///    并精确观测 timeControlStatus（仅在 .playing 时驱动歌词时钟推进，杜绝缓冲抢跑与 FLAC 跳转错位）
+/// 1) AVPlayer：播网易云/QQ/酷狗无损流媒体与本地导入音频，远程 HTTP 流启用边下边播（关闭全量预扫 + 轻量前瞻缓冲），
+///    并精确观测 timeControlStatus（仅在 .playing 时驱动歌词时钟推进，杜绝缓冲抢跑与跳转错位）
 /// 2) DemoClock：离线 TTML 验收演示高精度时钟
 /// 3) MPMusicPlayerController.systemMusicPlayer：真机直连系统 Apple Music 无损联动与双向播控
 @MainActor
@@ -455,6 +455,28 @@ final class AudioEngine {
 
     // MARK: - AVPlayer Streaming / Local File Playback
 
+    /// 远程 HTTP 音频流禁用全量预扫（`PreferPreciseDuration = false`），避免 30–50 MB 无损 FLAC/MP3 在首声前扫描整首文件；
+    /// 仅本地磁盘文件开启精确预扫（SSD 毫秒级无阻塞）
+    nonisolated static func streamingAssetOptions(
+        for url: URL,
+        httpHeaders: [String: String] = [:],
+        overrideMIMEType: String? = nil
+    ) -> [String: Any] {
+        var options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: url.isFileURL]
+        if !httpHeaders.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = httpHeaders
+        }
+        if let mime = overrideMIMEType, !mime.isEmpty {
+            options[AVURLAssetOverrideMIMETypeKey] = mime
+        }
+        return options
+    }
+
+    /// 远程流采用 3.0s 轻量前瞻缓冲，首包即出声并持续后台流式加载后续内容
+    nonisolated static func recommendedForwardBufferDuration(for url: URL) -> TimeInterval {
+        url.isFileURL ? 0 : 3.0
+    }
+
     func loadStream(
         url: URL,
         fallbackDurationSec: Double,
@@ -478,16 +500,15 @@ final class AudioEngine {
         isClockAdvancing = false
         playbackStatus = autoPlay ? .loading : .paused
 
-        // 关键：开启精确时长与采样表解析，并为直连 CDN 注入 Referer/Cookie 及精准 MIME（修复无损 FLAC 跳转错位）
-        var options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: true]
-        if !httpHeaders.isEmpty {
-            options["AVURLAssetHTTPHeaderFieldsKey"] = httpHeaders
-        }
-        if let mime = overrideMIMEType, !mime.isEmpty {
-            options[AVURLAssetOverrideMIMETypeKey] = mime
-        }
+        // 远程 HTTP 流关闭全量预扫 + 轻量前瞻缓冲（3s），点开即边播边下载，同时为直连 CDN 注入 Referer/Cookie 与精准 MIME
+        let options = Self.streamingAssetOptions(for: url, httpHeaders: httpHeaders, overrideMIMEType: overrideMIMEType)
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
+        let bufferSec = Self.recommendedForwardBufferDuration(for: url)
+        if bufferSec > 0 {
+            item.preferredForwardBufferDuration = bufferSec
+        }
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
         AudioBeatAnalyzer.shared.attachTap(to: item)
         let avPlayer = AVPlayer(playerItem: item)
         // 保持 AVPlayer 满电平 1.0，交由系统硬件音量统一控制（与 Apple Music / 实体音量键完全对齐，避免双重衰减）

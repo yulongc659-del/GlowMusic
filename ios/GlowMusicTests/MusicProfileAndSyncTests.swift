@@ -1767,4 +1767,54 @@ extension AuditV4PerformanceAndSyncTests {
         XCTAssertEqual(profile.albums.map(\.title), ["太阳之子"], "应使用 ct=24 通道避免 104403 丢失简介与专辑列表")
         XCTAssertTrue(profile.artworkUrl.contains("T001R800x800"), "艺人头图应升级为 800x800 高清图")
     }
+
+    func testProgressiveStreamingDisablesFullPrecisePreScanForRemoteHTTP() {
+        let remoteURL = URL(string: "https://cdn.example.com/lossless.flac")!
+        let remoteOpts = AudioEngine.streamingAssetOptions(
+            for: remoteURL,
+            httpHeaders: ["Referer": "https://y.qq.com/"],
+            overrideMIMEType: "audio/flac"
+        )
+        XCTAssertEqual(remoteOpts[AVURLAssetPreferPreciseDurationAndTimingKey] as? Bool, false,
+                       "远程 HTTP 无损流必须关闭全量预扫以实现边播边加载")
+        XCTAssertEqual(remoteOpts[AVURLAssetOverrideMIMETypeKey] as? String, "audio/flac")
+        XCTAssertEqual(AudioEngine.recommendedForwardBufferDuration(for: remoteURL), 3.0, accuracy: 0.01)
+
+        let localURL = URL(fileURLWithPath: "/tmp/local.flac")
+        let localOpts = AudioEngine.streamingAssetOptions(for: localURL)
+        XCTAssertEqual(localOpts[AVURLAssetPreferPreciseDurationAndTimingKey] as? Bool, true)
+        XCTAssertEqual(AudioEngine.recommendedForwardBufferDuration(for: localURL), 0, accuracy: 0.01)
+    }
+
+    func testQQBatchVkeyResolvesHighestAvailableTierInSingleRequest() async {
+        let token = UUID().uuidString
+        defer { AuditMockURLProtocol.unregister(token: token) }
+
+        AuditMockURLProtocol.register(token: token) { _ in
+            // 模拟 F000 无损无权限、M800 320k 与 M500 128k 可用，单次批量请求应直接选出 M800 320k
+            return (200, self.jsonData([
+                "req_0": [
+                    "code": 0,
+                    "data": [
+                        "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                        "midurlinfo": [
+                            ["filename": "F000testmid.flac", "purl": ""],
+                            ["filename": "M800testmid.mp3", "purl": "M800testmid.mp3?vkey=ok320"],
+                            ["filename": "M500testmid.mp3", "purl": "M500testmid.mp3?vkey=ok128"],
+                            ["filename": "C400testmid.m4a", "purl": "C400testmid.m4a?vkey=ok96"],
+                        ],
+                    ],
+                ],
+            ]), 0)
+        }
+
+        let store = KeychainCredentialStore(service: token, backend: TestMemoryCredentialBackend(),
+                                            legacyDefaults: UserDefaults(suiteName: token)!)
+        let qq = NativeQqService(credentials: store, session: AuditMockURLProtocol.makeSession(token: token))
+        let stream = await qq.resolveStream(rawSongMid: "testmid", mediaMidOpt: "testmid", quality: .flac)
+        XCTAssertNotNil(stream)
+        XCTAssertEqual(stream?.ext, "mp3")
+        XCTAssertEqual(stream?.bitrateKbps, 320)
+        XCTAssertEqual(AuditMockURLProtocol.urls(for: token).count, 1, "QQ 音乐多档音质探测应合并为单次批量 CgiGetVkey 请求")
+    }
 }
