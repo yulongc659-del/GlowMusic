@@ -9,13 +9,17 @@ struct FluidUniforms {
     float time;               // 流动时间（秒）
     float transitionMix;      // 切歌封面 crossfade 进度 [0..1]
     float scrimStrength;      // 暗化遮罩强度 [0..0.85]
-    float bgSaturation;       // 背景饱和度倍率 [0.20..1.60]
+    float bgSaturation;       // 背景饱和度倍率（含横竖屏/模式 2×2 分级）
     float bgContrast;         // 深度对比度 [0.50..1.50]
     float hasArtwork;         // 1.0=采样真实专辑封面纹理，0.0=回退渐变
-    float lyricsMode;         // 0.0=封面模式，1.0=歌词模式（平滑过渡）
+    float lyricsMode;         // 0.0=封面模式，1.0=歌词模式（0.8s easeInOut 平滑过渡）
     float audioBass;          // 20-300Hz 低频（底鼓/贝斯/钢琴低音）能量 [0..1]
     float audioMid;           // 300-3500Hz 中频（人声/吉他/主旋律）能量 [0..1]
     float audioHi;            // 3500-24000Hz 高频（镲片/空气感/明亮度）能量 [0..1]
+    float whiteScrimAlpha;    // 暗部丝绒防死黑兜底提亮（默认 0.10）
+    float warpMix;            // 形态扭曲正弦节拍 (sin(t / 3.5) + 1) * 0.5
+    float isLandscape;        // 1.0=横屏宽画幅，0.0=竖屏
+    float _pad0;
 };
 
 struct GlyphUniforms {
@@ -103,7 +107,8 @@ fragment float4 fluidFragment(
     constant FluidUniforms &u [[buffer(0)]]
 ) {
     float aspect = u.resolution.x / max(1.0, u.resolution.y);
-    float2 p = float2((in.uv.x - 0.5) * aspect, in.uv.y - 0.5);
+    float sAspect = sqrt(max(0.25, aspect));
+    float2 p = float2((in.uv.x - 0.5) * sAspect, (in.uv.y - 0.5) / sAspect);
     float t = u.time;
     float bass = clamp(u.audioBass, 0.0, 1.0);
     float mid = clamp(u.audioMid, 0.0, 1.0);
@@ -116,6 +121,11 @@ fragment float4 fluidFragment(
     float blobScale = 1.0 + 0.33 * (blobEnergy * blobEnergy);
     float2 ps = p / blobScale;
 
+    // 模糊前先做饱和度（2.4 / 2.0 / 2.9 / 2.4 × 用户倍率）与暗幕压暗（默认 0.50），
+    // 在 RGBA16Float 管线保留宽动态范围交给后级大核模糊充分中和，杜绝模糊后二次拉爆霓虹色
+    float blackScrim = clamp(0.50 + (clamp(u.scrimStrength, 0.0, 0.85) - 0.22) * 0.85, 0.12, 0.88);
+    float satMul = clamp(u.bgSaturation, 0.15, 4.5) * (1.0 + 0.166 * hi);
+
     if (u.hasArtwork < 0.5) {
         // 无封面曲目的优雅深丝绒回退渐变
         float2 q = rot2d(ps, t * 0.06);
@@ -126,46 +136,44 @@ fragment float4 fluidFragment(
         float3 fbCol = mix(cBot, cTop, wTop);
         fbCol = (fbCol - 0.5) * (1.0 + 0.076 * bass) + 0.5;
         float fbLuma = dot(fbCol, float3(0.2126, 0.7152, 0.0722));
-        fbCol = mix(float3(fbLuma), fbCol, 1.0 + 0.166 * hi);
-        return float4(clamp(fbCol, 0.0, 1.0), 1.0);
+        fbCol = mix(float3(fbLuma), fbCol, min(satMul, 1.8));
+        fbCol *= (1.0 - blackScrim * 0.65);
+        return float4(clamp(fbCol, -0.35, 2.0), 1.0);
     }
 
     float tMix = clamp(u.transitionMix, 0.0, 1.0);
+    const float kTwoPi = 6.28318530718;
 
-    // Layer 0: 全屏超大底图缓慢顺时针旋转，随鼓点由中心向外自然膨胀回弹（零黑边）
-    float2 uv0 = rot2d(ps * 0.72, t * 0.065) + 0.5;
+    // Layer 0: 全屏底图（scale 1.4, parent=-1, timeScale=120s），零黑边铺底旋转
+    float angle0 = t * (kTwoPi / 120.0);
+    float2 p0 = rot2d(ps / 1.4, -angle0);
+    float2 uv0 = p0 + 0.5;
     float3 col = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv0, tMix);
 
-    // Layer 1: 大尺度斜向流云层，缓慢偏心公转 + 逆时针自转，形成冷暖交替光带
-    float2 c1 = float2(sin(t * 0.11 + 0.4) * 0.18, cos(t * 0.09 + 1.1) * 0.24);
+    // Layer 1: 独立偏心反向旋转流云层（translate(-0.25, +0.15) * scale 0.7, parent=-1, timeScale=70s）
+    float2 c1 = float2(-0.125 * max(1.0, aspect * 0.85), 0.075);
     float2 d1 = ps - c1;
-    float2 uv1 = rot2d(d1 * 1.06, -t * 0.095 + 0.9) + 0.5;
-    float w1 = 0.64 * (1.0 - smoothstep(0.10, 0.92, length(d1)));
+    float angle1 = -t * (kTwoPi / 70.0);
+    float2 uv1 = rot2d(d1 / 0.7, -angle1) + 0.5;
+    float w1 = 0.66 * (1.0 - smoothstep(0.08, 0.78, length(d1)));
     float3 s1 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv1, tMix);
     col = mix(col, s1, w1);
 
-    // Layer 2: 中尺度漫射光斑层，在中上部宽轨道游走，塑造柔和亮团
-    float2 c2 = float2(cos(t * 0.14 + 2.1) * 0.25, sin(t * 0.12 + 0.7) * 0.30 - 0.06);
-    float2 d2 = ps - c2;
-    float2 uv2 = rot2d(d2 * 1.42, t * 0.13 + 2.4) + 0.5;
-    float w2 = 0.56 * (1.0 - smoothstep(0.06, 0.70, length(d2)));
+    // Layer 2: 挂载在 Layer 0 坐标系下的父子嵌套公转层（parent=0, scale 0.7, timeScale=90s），随底图公转并独立自转
+    float2 d2Local = p0 - float2(0.24, 0.24);
+    float angle2 = t * (kTwoPi / 90.0);
+    float2 uv2 = rot2d(d2Local / 0.7, -angle2) + 0.5;
+    float w2 = 0.62 * (1.0 - smoothstep(0.06, 0.58, length(d2Local)));
     float3 s2 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv2, tMix);
     col = mix(col, s2, w2);
 
-    // Layer 3: 小尺度点缀光晕层，在中下部反向游走，丰富画面纵向呼吸层次
-    float2 c3 = float2(sin(t * 0.16 + 3.9) * 0.23, cos(t * 0.13 + 2.7) * 0.28 + 0.10);
-    float2 d3 = ps - c3;
-    float2 uv3 = rot2d(d3 * 1.82, -t * 0.17 + 4.2) + 0.5;
-    float w3 = 0.45 * (1.0 - smoothstep(0.04, 0.56, length(d3)));
-    float3 s3 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv3, tMix);
-    col = mix(col, s3, w3);
-
-    // 模糊前色块自身对比度（低频 +7.6%）与高频饱和度（高频 +16.6%，Rec.709 亮度保持）微呼吸
+    // 模糊前色块低频对比 (+7.6%) + 2×2 环境饱和度 × 高频呼吸 (+16.6%) + 暗幕压暗（RGBA16Float 不硬截断）
     col = (col - 0.5) * (1.0 + 0.076 * bass) + 0.5;
     float preLuma = dot(col, float3(0.2126, 0.7152, 0.0722));
-    col = mix(float3(preLuma), col, 1.0 + 0.166 * hi);
+    col = mix(float3(preLuma), col, satMul);
+    col *= (1.0 - blackScrim);
 
-    return float4(clamp(col, 0.0, 1.0), 1.0);
+    return float4(clamp(col, -0.35, 2.0), 1.0);
 }
 
 // MARK: - 3. 原版 Apple Music Pinch 网格扭曲 + 3 步色彩控制 + 梯度抖动 (PinchRenderer)
@@ -192,60 +200,53 @@ fragment float4 fluidCompositeFragment(
     constant FluidUniforms &u [[buffer(0)]]
 ) {
     float aspect = u.resolution.x / max(1.0, u.resolution.y);
-    float2 p = float2((in.uv.x - 0.5) * aspect, in.uv.y - 0.5);
+    float sAspect = sqrt(max(0.25, aspect));
+    float2 p = float2((in.uv.x - 0.5) * sAspect, (in.uv.y - 0.5) / sAspect);
     float t = u.time;
 
-    // 1) 纯时间驱动的双核心有机 Pinch 网格扭曲（音频律动已全部落在模糊前的旋转色块层，不叠加生硬四角闪光）
-    float2 pCenter1 = float2(sin(t * 0.15) * 0.18, cos(t * 0.12 + 0.8) * 0.26);
-    float2 pCenter2 = float2(cos(t * 0.13 + 2.6) * 0.20, sin(t * 0.16 + 1.9) * 0.28);
-    float2 pw = applyPinchSwirl(p, pCenter1, 0.73, sin(t * 0.18) * 0.42, 0.07);
-    pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(t * 0.15 + 1.4) * 0.36, -0.05);
-    float2 warpedUv = clamp(float2(pw.x / max(0.001, aspect) + 0.5, pw.y + 0.5), float2(0.015), float2(0.985));
+    // 1) 周期 ≈ 22s (warpTimingSpeed = 3.5) 的双核心有机 Pinch 网格扭曲
+    float warpPhase = t / 3.5;
+    float warpWave = (clamp(u.warpMix, 0.0, 1.0) - 0.5) * 2.0;
+    float2 pCenter1 = float2(sin(warpPhase * 0.72) * 0.18, cos(warpPhase * 0.58 + 0.8) * 0.26);
+    float2 pCenter2 = float2(cos(warpPhase * 0.64 + 2.6) * 0.20, sin(warpPhase * 0.76 + 1.9) * 0.28);
+    float2 pw = applyPinchSwirl(p, pCenter1, 0.73, warpWave * 0.44, 0.075 * (0.65 + 0.35 * u.warpMix));
+    pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(warpPhase + 1.1) * 0.38, -0.055 * (0.65 + 0.35 * (1.0 - u.warpMix)));
+    float2 warpedUv = clamp(float2(pw.x / max(0.001, sAspect) + 0.5, pw.y * sAspect + 0.5), float2(0.015), float2(0.985));
 
-    half3 c = half3(bgTex.sample(linearSampler, warpedUv).rgb);
+    half3 c = clamp(half3(bgTex.sample(linearSampler, warpedUv).rgb), 0.0h, 1.0h);
 
-    // 2) Step A: Vibrance 曲线饱和度补偿（FP16 管线，低彩度保护白/灰不发绿，中彩度对抗模糊发灰，高彩度防霓虹溢色）
     const half3 kLumaW = half3(0.2126h, 0.7152h, 0.0722h);
-    half luma = dot(c, kLumaW);
-    half maxC = max(c.r, max(c.g, c.b));
-    half minC = min(c.r, min(c.g, c.b));
-    half chroma = maxC - minC;
-    half lowGate = smoothstep(0.008h, 0.068h, chroma);
-    half highCalm = 1.0h - smoothstep(0.45h, 0.88h, chroma);
-    half baseSatBoost = mix(1.04h, mix(1.10h, 1.72h, highCalm), lowGate);
-    half satFactor = half(clamp(u.bgSaturation, 0.15, 1.80)) * baseSatBoost;
-    c = clamp(mix(half3(luma), c, satFactor), 0.0h, 1.0h);
 
-    // 3) Step B: BackdropLUT 同款数学防溢色曲线（灰阶 100% 恒等，柔和收敛纯红/纯蓝为丝绒质感）
+    // 2) Step A: 末级叠 10% 奶白柔雾（叠在已压暗的模糊底图之上，形成克制烟熏丝绒感并防纯黑封面死黑）
+    half wScrim = half(clamp(u.whiteScrimAlpha, 0.0, 0.25));
+    c = mix(c, half3(1.0h), wScrim);
+
+    // 3) Step B: 全亮度线性红/蓝丝绒色域收敛（红 -36%、蓝 -32%，灰阶与绿/黄/青 100% 恒等保真）
     half excessR = max(0.0h, c.r - max(c.g, c.b));
-    half redPull = excessR * excessR * 0.30h;
-    c.r -= redPull;
-    c.gb += redPull * 0.20h;
+    c.r -= excessR * 0.305h;
+    c.gb += excessR * 0.055h;
 
     half excessB = max(0.0h, c.b - max(c.r, c.g));
-    half bluePull = excessB * excessB * 0.28h;
-    c.b -= bluePull;
-    c.rg += bluePull * 0.16h;
+    c.b -= excessB * 0.290h;
+    c.rg += excessB * 0.035h;
     c = clamp(c, 0.0h, 1.0h);
 
-    // 4) Step C: 色相保持的柔和层次对比度（代数化简 S-curve 缩放，全域 C∞ 连续、零除零、零硬阈值纯黑斑块断层）
+    // 4) Step C: 可选用户对比度滑块（默认 1.04 居中零附加拉艳，手调时平滑响应）
     half l2 = dot(c, kLumaW);
     half contrast = half(clamp(u.bgContrast, 0.50, 1.55));
-    half cAmt = clamp(contrast - 1.0h, -0.50h, 0.55h) * 1.15h;
-    half lScale = 1.0h + (l2 * (3.0h - 2.0h * l2) - 1.0h) * cAmt;
-    c = clamp(c * lScale, 0.0h, 1.0h);
+    half cAmt = clamp(contrast - 1.04h, -0.54h, 0.51h) * 0.90h;
+    if (abs(cAmt) > 0.001h) {
+        half lScale = 1.0h + (l2 * (3.0h - 2.0h * l2) - 1.0h) * cAmt;
+        c = clamp(c * lScale, 0.0h, 1.0h);
+    }
 
-    // 5) Step D: 自适应线性黑色幕布（默认 scrimStrength=0.22 -> 基础 blackScrim ≈ 0.358）
+    // 5) Step D: 纯白高亮封面可读性护眼兜底（常规封面 luma < 0.50 零干预）+ 极轻柔底部压暗
     half l3 = dot(c, kLumaW);
-    half userScrim = half(clamp(u.scrimStrength, 0.0, 0.85));
-    half baseScrim = clamp(userScrim * 0.90h + 0.16h, 0.04h, 0.86h);
     half lMode = half(clamp(u.lyricsMode, 0.0, 1.0));
-    half brightGuard = smoothstep(0.45h, 0.95h, l3) * mix(0.10h, 0.17h, lMode);
-    half totalBlackScrim = clamp(baseScrim + brightGuard + 0.02h * lMode, 0.04h, 0.88h);
-    c *= (1.0h - totalBlackScrim);
+    half brightGuard = smoothstep(0.50h, 0.92h, l3) * mix(0.04h, 0.14h, lMode);
+    c *= (1.0h - brightGuard);
 
-    // 极轻柔底部播控护眼压暗，不吃掉四周与顶部的明亮流光带
-    half bottomShade = smoothstep(0.70h, 1.0h, half(in.uv.y)) * 0.08h;
+    half bottomShade = smoothstep(0.74h, 1.0h, half(in.uv.y)) * 0.06h;
     c *= (1.0h - bottomShade);
 
     // 6) 交错梯度抖动，消除 8-bit 屏幕暗部渐变色带

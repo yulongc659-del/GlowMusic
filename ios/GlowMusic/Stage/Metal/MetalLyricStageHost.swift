@@ -127,6 +127,10 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     private var rightInsetPx: Double = 0
     private var widescreenLayout: Bool = false
     private var pausedVisual: Bool = true
+    /// 缓存系统「减弱动态效果」状态，开启时背景流体自动降速 10×
+    private var isReduceMotionEnabled: Bool = UIAccessibility.isReduceMotionEnabled
+    /// 缓存系统「增强对比度」状态，开启时歌词景深模糊归零保持全行锐利可读
+    private var isHighContrastEnabled: Bool = UIAccessibility.isDarkerSystemColorsEnabled
     /// 应用前后台 GPU 执行许可标志：在 willResignActive / didEnterBackground 瞬间立即阻断 Metal 提交，避免后台 GPU 拒单花屏
     private var isAppActiveForGPU: Bool = (UIApplication.shared.applicationState != .background)
     private var lifecycleObservers: [NSObjectProtocol] = []
@@ -218,7 +222,26 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                 self?.handleAppForegrounding()
             }
         }
-        lifecycleObservers = [willResign, didEnterBg, memWarn, willEnterFg, didBecomeActive]
+        let reduceMotionChanged = nc.addObserver(
+            forName: UIAccessibility.reduceMotionStatusDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.isReduceMotionEnabled = UIAccessibility.isReduceMotionEnabled
+            }
+        }
+        let contrastChanged = nc.addObserver(
+            forName: UIAccessibility.darkerSystemColorsStatusDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.isHighContrastEnabled = UIAccessibility.isDarkerSystemColorsEnabled
+                self?.wakeInteractive(duration: 0.4)
+            }
+        }
+        lifecycleObservers = [willResign, didEnterBg, memWarn, willEnterFg, didBecomeActive, reduceMotionChanged, contrastChanged]
     }
 
     private func handleAppBackgrounding(releaseOffscreenTextures: Bool) {
@@ -951,11 +974,11 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         // 推进 120Hz 原版 Spring A 底部柔化边罩动画（收起延迟 0.10s / 展开 0.0s）
         stepBottomInsetSpring(nowPerfSec: nowPerfSec, dtSec: dtSec, renderer: r)
 
-        // 120Hz 锁帧原生惯性减速（与渲染帧完美同步，零抖动）
+        // 120Hz 锁帧原生惯性减速（与渲染帧完美同步，零抖动；isInertia=true 不重置松手 3.0s 计时）
         if !isTouchingPan && abs(inertiaVelocityPtPerSec) > 12 {
             if nowPerfSec >= suppressScrollUntil {
                 let stepPx = inertiaVelocityPtPerSec * dtSec
-                scroll.applyUserScroll(deltaY: stepPx, nowPerfSec: nowPerfSec, direct: true)
+                scroll.applyUserScroll(deltaY: stepPx, nowPerfSec: nowPerfSec, direct: true, isInertia: true)
                 lastScrollMotionPerfSec = nowPerfSec
             }
             let decay = pow(0.998, dtSec * 1000.0)
@@ -1022,7 +1045,8 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                     activeLineIndex: effectiveActiveLine,
                     lineLayoutYs: targetLineYs,
                     config: config,
-                    interludeFocus: layout?.focus
+                    interludeFocus: layout?.focus,
+                    isHighContrast: isHighContrastEnabled
                 )
             } else {
                 scroll.step(
@@ -1035,8 +1059,13 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                     visibleTopY: topInsetPx,
                     visibleBottomY: max(topInsetPx + 80.0, currentViewHeight - displayedBottomInsetPx),
                     transitionGapSec: selection.transitionGapSec,
-                    isWordSynced: r.isWordSyncedTrack
+                    isWordSynced: r.isWordSyncedTrack,
+                    isPlaying: clock.isPlaying,
+                    isHighContrast: isHighContrastEnabled
                 )
+                if !scroll.isBrowsing && abs(inertiaVelocityPtPerSec) > 0 {
+                    inertiaVelocityPtPerSec = 0
+                }
                 scrollStepCount &+= 1
             }
         }
@@ -1052,7 +1081,8 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             config: config,
             scrollIndicatorAlpha: scrollIndicatorAlpha,
             showLyricsLayer: showLyricsLayer,
-            isPlayingBackdrop: clock.isPlaying
+            isPlayingBackdrop: clock.isPlaying,
+            isReduceMotion: isReduceMotionEnabled
         )
         publishBrowsing()
         updatePreferredFrameRate(nowPerfSec: nowPerfSec)
@@ -1138,6 +1168,8 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             isTouchingPan = true
             panLastY = pt.y
             lastScrollMotionPerfSec = now
+            scroll.beginUserDrag(nowPerfSec: now)
+            publishBrowsing()
             if !isControlsHidden {
                 onWindowInteraction?()
             }
@@ -1148,13 +1180,14 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             if abs(delta) > 0.01 && now >= suppressScrollUntil {
                 pendingTap = nil
                 let scrollStep = -delta // 正值=向下翻看后续歌词，负值=向上回翻前面歌词
-                scroll.applyUserScroll(deltaY: scrollStep, nowPerfSec: now, direct: true)
+                scroll.applyUserScroll(deltaY: scrollStep, nowPerfSec: now, direct: true, isInertia: false)
                 lastScrollMotionPerfSec = now
                 publishBrowsing()
             }
             wakeInteractive(duration: 2.0)
         case .ended, .cancelled, .failed:
             isTouchingPan = false
+            scroll.endUserDrag(nowPerfSec: now)
             let vy = Double(gr.velocity(in: view).y)
             let scrollVelY = -vy // 与 UIScrollView velocity.y 同向：>0 向下翻后续歌词，<0 向上回翻前面歌词
             let clamped = max(-4200.0, min(4200.0, scrollVelY))

@@ -127,8 +127,15 @@ final class MetalCascadeSpringScrollEngine {
         var fadeIsPressIn: Bool = true
     }
 
+    private struct LineBlurTrack {
+        var startVal: Double = 0.0
+        var targetVal: Double = 0.0
+        var startSec: Double = 0.0
+    }
+
     private(set) var states: [MetalLineSpringState] = []
     private var pressTracks: [LinePressTrack] = []
+    private var blurTracks: [LineBlurTrack] = []
     private var pressedLineIndex: Int? = nil
     private var activeLineIndex: Int = 0
     private var lastAnchorLineIndex: Int = -1
@@ -142,11 +149,15 @@ final class MetalCascadeSpringScrollEngine {
     private var activeTransitionC: Double = 23.56
 
     private(set) var isBrowsing: Bool = false
+    private(set) var isUserDragging: Bool = false
+    private(set) var allowAnimateToNextLineAfterScroll: Bool = true
     private(set) var isScrubbing: Bool = false
     private var scrubScrollOffsetY: Double = 0
     private var browseOffsetY: Double = 0
     private var browseVelocityY: Double = 0
     private var directBrowseOriginY: Double?
+    private var dragEndedPerfSec: Double? = nil
+    private var lastBrowseActiveLine: Int = -1
     private var lastInteractionPerfSec: Double = 0
     private var totalContentHeight: Double = 1000
     private var firstLineDocY: Double = 12
@@ -155,7 +166,9 @@ final class MetalCascadeSpringScrollEngine {
     private var viewportHeight: Double = 800
     private var anchorYRatio: Double = 0.25
 
-    // 原版 Apple Music (iOS 26.1) 精确物理常量
+    // 精确物理常量（滑词去模糊/复模糊：0.12s cubic-bezier(0.33, 0.0, 0.20, 0.10)；松手后 3.0s 解锁下次切行自动吸回）
+    static let blurAnimDurationSec: Double = 0.12
+    static let browseAutoResumeSec: Double = 3.0
     private static let pressScaleTarget: Double = 0.95
     private static let pressInMass: Double = 1.0
     private static let pressInStiffness: Double = 322.0
@@ -169,7 +182,6 @@ final class MetalCascadeSpringScrollEngine {
     private static let tapScrollMass: Double = 1.45
     private static let tapScrollStiffness: Double = 260.0
     private static let tapScrollDamping: Double = 40.5
-    private static let browseAutoResumeSec: Double = 3.0
 
     func setAnchorYRatio(_ ratio: Double) {
         if ratio.isFinite {
@@ -197,6 +209,10 @@ final class MetalCascadeSpringScrollEngine {
         self.tapTransitionTargetLine = -1
         self.pressedLineIndex = nil
         self.isBrowsing = false
+        self.isUserDragging = false
+        self.allowAnimateToNextLineAfterScroll = true
+        self.dragEndedPerfSec = nil
+        self.lastBrowseActiveLine = 0
         self.isScrubbing = false
         self.browseVelocityY = 0
         self.directBrowseOriginY = nil
@@ -225,6 +241,7 @@ final class MetalCascadeSpringScrollEngine {
             )
         }
         self.pressTracks = Array(repeating: LinePressTrack(), count: lineLayoutYs.count)
+        self.blurTracks = Array(repeating: LineBlurTrack(), count: lineLayoutYs.count)
     }
 
     /// 封面模式切回歌词模式时瞬时锚定到当前活跃行，跳过中间全部积分步且绝不闪现旧位置 (F29)
@@ -232,7 +249,8 @@ final class MetalCascadeSpringScrollEngine {
         activeLineIndex: Int,
         lineLayoutYs: [Double],
         config: EngineConfigModel,
-        interludeFocus: MetalInterludeScrollFocus? = nil
+        interludeFocus: MetalInterludeScrollFocus? = nil,
+        isHighContrast: Bool = false
     ) {
         let count = lineLayoutYs.count
         guard count > 0 else { return }
@@ -254,11 +272,19 @@ final class MetalCascadeSpringScrollEngine {
         self.browseOffsetY = focusScrollY
         self.scrubScrollOffsetY = focusScrollY
         self.focusInitialized = true
+        self.isBrowsing = false
+        self.isUserDragging = false
+        self.allowAnimateToNextLineAfterScroll = true
+        self.dragEndedPerfSec = nil
+        self.lastBrowseActiveLine = safeActive
         self.isTapTransition = false
         self.tapTransitionTargetLine = -1
         self.interludeGapPx = interludeFocus?.gapPx ?? 0
 
-        let maxBlurPt = Self.maxAppleBlurPt(config: config)
+        if blurTracks.count != count {
+            blurTracks = Array(repeating: LineBlurTrack(), count: count)
+        }
+        let maxBlurPt = isHighContrast ? 0.0 : Self.maxAppleBlurPt(config: config)
         for i in 0..<count {
             let y = lineLayoutYs[i] - focusScrollY
             let lineDist = abs(i - safeActive)
@@ -290,6 +316,7 @@ final class MetalCascadeSpringScrollEngine {
             states[i].blur = targetBlur
             states[i].opacity = targetOpacity
             states[i].scale = targetScale
+            blurTracks[i] = LineBlurTrack(startVal: targetBlur, targetVal: targetBlur, startSec: 0)
         }
     }
 
@@ -381,20 +408,54 @@ final class MetalCascadeSpringScrollEngine {
         pressTracks[index].fadeIsPressIn = false
     }
 
-    /// 手指持续按住拖拽期间刷新交互时间戳，确保原版 3.0s 自动恢复倒计时严格在松手后开始
-    func touchBrowsingInteraction(nowPerfSec: Double) {
-        if isBrowsing {
-            lastInteractionPerfSec = nowPerfSec
-        }
-    }
-
-    func applyUserScroll(deltaY: Double, nowPerfSec: Double, direct: Bool = false) {
+    /// 手指开始拖动歌词：立刻进入自由浏览态、锁定自动吸回并作废旧 3.0s 计时器（全体行在 0.12s 内去模糊）
+    func beginUserDrag(nowPerfSec: Double) {
+        isUserDragging = true
         if !isBrowsing {
             isBrowsing = true
             isTapTransition = false
             browseVelocityY = 0
+            lastBrowseActiveLine = activeLineIndex
         }
+        allowAnimateToNextLineAfterScroll = false
+        dragEndedPerfSec = nil
         lastInteractionPerfSec = nowPerfSec
+    }
+
+    /// 手指松开瞬间：严格从松手时刻起算 3.0s 冷却计时（后续惯性滑行不再续命）
+    func endUserDrag(nowPerfSec: Double) {
+        isUserDragging = false
+        if isBrowsing {
+            dragEndedPerfSec = nowPerfSec
+            lastInteractionPerfSec = nowPerfSec
+        }
+    }
+
+    /// 手指持续按住拖拽期间保持冷却锁定，确保 3.0s 计时严格在松手后启动
+    func touchBrowsingInteraction(nowPerfSec: Double) {
+        if isBrowsing && isUserDragging {
+            allowAnimateToNextLineAfterScroll = false
+            dragEndedPerfSec = nil
+            lastInteractionPerfSec = nowPerfSec
+        }
+    }
+
+    func applyUserScroll(deltaY: Double, nowPerfSec: Double, direct: Bool = false, isInertia: Bool = false) {
+        if !isInertia {
+            if !isBrowsing {
+                isBrowsing = true
+                isTapTransition = false
+                browseVelocityY = 0
+                lastBrowseActiveLine = activeLineIndex
+            }
+            allowAnimateToNextLineAfterScroll = false
+            if isUserDragging {
+                dragEndedPerfSec = nil
+            } else {
+                dragEndedPerfSec = nowPerfSec
+            }
+            lastInteractionPerfSec = nowPerfSec
+        }
         directBrowseOriginY = direct ? (directBrowseOriginY ?? browseOffsetY) : nil
         browseOffsetY = clampBrowseOffset(browseOffsetY + deltaY)
         browseVelocityY = direct ? 0 : deltaY * 5.2
@@ -402,11 +463,15 @@ final class MetalCascadeSpringScrollEngine {
 
     func exitBrowsing(targetLineIdx: Int? = nil, isTap: Bool = false) {
         isBrowsing = false
+        isUserDragging = false
+        allowAnimateToNextLineAfterScroll = true
+        dragEndedPerfSec = nil
         browseVelocityY = 0
         directBrowseOriginY = nil
         if let targetLineIdx {
             lastAnchorLineIndex = -1
             activeLineIndex = targetLineIdx
+            lastBrowseActiveLine = targetLineIdx
             isTapTransition = isTap
             tapTransitionTargetLine = isTap ? targetLineIdx : -1
         } else {
@@ -421,6 +486,9 @@ final class MetalCascadeSpringScrollEngine {
         isScrubbing = scrubbing
         if scrubbing {
             isBrowsing = false
+            isUserDragging = false
+            allowAnimateToNextLineAfterScroll = true
+            dragEndedPerfSec = nil
             isTapTransition = false
             tapTransitionTargetLine = -1
             pressedLineIndex = nil
@@ -454,7 +522,9 @@ final class MetalCascadeSpringScrollEngine {
         visibleTopY: Double? = nil,
         visibleBottomY: Double? = nil,
         transitionGapSec: Double? = nil,
-        isWordSynced: Bool = true
+        isWordSynced: Bool = true,
+        isPlaying: Bool = true,
+        isHighContrast: Bool = false
     ) {
         let previousGapPx = interludeGapPx
         interludeGapPx = interludeFocus?.gapPx ?? 0
@@ -462,16 +532,32 @@ final class MetalCascadeSpringScrollEngine {
 
         let clampedDt = min(0.05, max(0.0005, dtSec))
         let anchorY = viewportHeight * anchorYRatio
+        let safeActive = max(0, min(lineLayoutYs.count - 1, activeLineIndex))
 
-        if isBrowsing && (nowPerfSec - lastInteractionPerfSec) > Self.browseAutoResumeSec {
-            isBrowsing = false
-            isTapTransition = false
-            directBrowseOriginY = nil
-            lastAnchorLineIndex = -1
+        // 自由滑词松手 3.0s 后解锁自动跟随；不在到期瞬间硬拽，而是在播放态下一次切行到来时顺势自然吸回并复模糊
+        if isBrowsing {
+            if !isUserDragging {
+                let releaseSec = dragEndedPerfSec ?? lastInteractionPerfSec
+                if !allowAnimateToNextLineAfterScroll && (nowPerfSec - releaseSec) >= Self.browseAutoResumeSec {
+                    allowAnimateToNextLineAfterScroll = true
+                    lastBrowseActiveLine = safeActive
+                }
+                if allowAnimateToNextLineAfterScroll && isPlaying && lastBrowseActiveLine >= 0 && safeActive != lastBrowseActiveLine {
+                    isBrowsing = false
+                    isTapTransition = false
+                    directBrowseOriginY = nil
+                    dragEndedPerfSec = nil
+                    lastAnchorLineIndex = -1
+                }
+            } else {
+                lastBrowseActiveLine = safeActive
+            }
+            if isBrowsing && !allowAnimateToNextLineAfterScroll {
+                lastBrowseActiveLine = safeActive
+            }
         }
         let directBrowsing = (directBrowseOriginY != nil)
 
-        let safeActive = max(0, min(lineLayoutYs.count - 1, activeLineIndex))
         let anchorChanged = (safeActive != lastAnchorLineIndex)
         self.activeLineIndex = safeActive
         if anchorChanged && isTapTransition && safeActive != tapTransitionTargetLine {
@@ -485,6 +571,9 @@ final class MetalCascadeSpringScrollEngine {
         if pressTracks.count != states.count {
             pressTracks = Array(repeating: LinePressTrack(), count: states.count)
         }
+        if blurTracks.count != states.count {
+            blurTracks = Array(repeating: LineBlurTrack(), count: states.count)
+        }
 
         if isScrubbing {
             // 拖动进度条时由单一平滑滚动偏移刚性驱动全部歌词行：间距绝对恒定、零行间追尾重叠、120Hz 丝滑追随
@@ -496,6 +585,7 @@ final class MetalCascadeSpringScrollEngine {
             browseOffsetY = scrubScrollOffsetY
             lastAnchorLineIndex = safeActive
 
+            let maxBlurPt = isHighContrast ? 0.0 : Self.maxAppleBlurPt(config: config)
             for i in 0..<count {
                 let y = lineLayoutYs[i] - scrubScrollOffsetY
                 states[i].y = y
@@ -505,7 +595,6 @@ final class MetalCascadeSpringScrollEngine {
                 states[i].activateAtSec = nowPerfSec
 
                 let lineDist = abs(i - safeActive)
-                let maxBlurPt = Self.maxAppleBlurPt(config: config)
                 var targetBlur = 0.0
                 var targetOpacity = 1.0
                 var targetScale = 1.0
@@ -516,9 +605,8 @@ final class MetalCascadeSpringScrollEngine {
                     targetOpacity = focus.opacity
                     targetScale = max(0.955, 1.0 - Double(lineDist) * 0.011)
                 }
-                let blurLerp = 1.0 - exp(-20.0 * clampedDt)
+                stepLineBlur(at: i, targetBlur: targetBlur, nowPerfSec: nowPerfSec)
                 let opLerp = 1.0 - exp(-18.0 * clampedDt)
-                states[i].blur += (targetBlur - states[i].blur) * blurLerp
                 states[i].opacity += (targetOpacity - states[i].opacity) * opLerp
                 states[i].scale += (targetScale - states[i].scale) * opLerp
             }
@@ -682,7 +770,7 @@ final class MetalCascadeSpringScrollEngine {
             stepPressFeedback(at: i, nowPerfSec: nowPerfSec, subSteps: subSteps, h: h)
 
             let lineDist = abs(i - safeActive)
-            let maxBlurPt = Self.maxAppleBlurPt(config: config)
+            let maxBlurPt = isHighContrast ? 0.0 : Self.maxAppleBlurPt(config: config)
             var targetBlur = 0.0
             var targetOpacity = 1.0
             var targetScale = 1.0
@@ -713,14 +801,13 @@ final class MetalCascadeSpringScrollEngine {
                 states[i].blur = targetBlur
                 states[i].opacity = targetOpacity
                 states[i].scale = targetScale
+                blurTracks[i] = LineBlurTrack(startVal: targetBlur, targetVal: targetBlur, startSec: nowPerfSec)
                 continue
             }
 
-            // 对齐原版 0.12s 利落景深切换：入焦明快清晰，退焦柔和顺滑
-            let blurRate = isBrowsing ? 24.0 : (targetBlur < states[i].blur ? 20.0 : 14.0)
-            let blurLerp = 1.0 - exp(-blurRate * clampedDt)
+            // 确定性 0.12s cubic-bezier(0.33, 0.0, 0.20, 0.10) 去模糊 / 复模糊动画
+            stepLineBlur(at: i, targetBlur: targetBlur, nowPerfSec: nowPerfSec)
             let opLerp = 1.0 - exp(-(isBrowsing ? 14.0 : 11.0) * clampedDt)
-            states[i].blur += (targetBlur - states[i].blur) * blurLerp
             states[i].opacity += (targetOpacity - states[i].opacity) * opLerp
             states[i].scale += (targetScale - states[i].scale) * opLerp
         }
@@ -733,6 +820,23 @@ final class MetalCascadeSpringScrollEngine {
             }
         }
         focusInitialized = true
+    }
+
+    private func stepLineBlur(at i: Int, targetBlur: Double, nowPerfSec: Double) {
+        guard i >= 0 && i < states.count && i < blurTracks.count else { return }
+        if abs(targetBlur - blurTracks[i].targetVal) > 1e-4 {
+            blurTracks[i].startVal = states[i].blur
+            blurTracks[i].targetVal = targetBlur
+            blurTracks[i].startSec = nowPerfSec
+        }
+        let elapsed = nowPerfSec - blurTracks[i].startSec
+        if elapsed >= Self.blurAnimDurationSec {
+            states[i].blur = blurTracks[i].targetVal
+        } else if elapsed > 0 {
+            let t = elapsed / Self.blurAnimDurationSec
+            let eased = Self.cubicBezierY(t: t, x1: 0.33, y1: 0.0, x2: 0.20, y2: 0.10)
+            states[i].blur = blurTracks[i].startVal + (blurTracks[i].targetVal - blurTracks[i].startVal) * eased
+        }
     }
 
     private func stepPressFeedback(at i: Int, nowPerfSec: Double, subSteps: Int, h: Double) {
@@ -810,6 +914,9 @@ final class MetalCascadeSpringScrollEngine {
                 return true
             }
             if i < pressTracks.count && pressTracks[i].pendingReleaseAtSec != nil {
+                return true
+            }
+            if i < blurTracks.count && abs(st.blur - blurTracks[i].targetVal) > 0.01 {
                 return true
             }
         }
