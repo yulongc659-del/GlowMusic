@@ -1031,21 +1031,57 @@ actor NativeQqService {
 
     // MARK: - Artist Profile, Album Profile & Account Library / Favorite Sync
 
-    func fetchArtistProfile(mid: String, nameHint: String = "") async throws -> ArtistProfile {
+    /// 轻量智能联想（对繁体/英文别名如「周杰倫」「Jay Chou」「太阳之子」匹配度极高）
+    private func fetchSmartboxCards(query: String) async -> (artists: [CatalogCard], albums: [CatalogCard]) {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty,
+              let smartURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/splcloud/fcgi-bin/smartbox_new.fcg", query: [
+                  ("format", "json"), ("inCharset", "utf8"), ("outCharset", "utf-8"), ("key", q),
+              ]) else {
+            return ([], [])
+        }
+        guard case .success(let obj) = await fetchPublicJSONResult(url: smartURL, timeout: 4.5) else {
+            return ([], [])
+        }
+        return (Self.parseSearchArtistsPayload(obj), Self.parseSearchAlbumsPayload(obj))
+    }
+
+    func fetchArtistProfile(
+        mid: String,
+        nameHint: String = "",
+        requireReliableMatch: Bool = false
+    ) async throws -> ArtistProfile {
         let cookie = savedCookie()
         var resolvedMid = mid.trimmingCharacters(in: .whitespacesAndNewlines)
         if resolvedMid.isEmpty {
-            let q = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawQ = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            let q = NativeLyricsCrypto.convertChineseScript(rawQ, mode: .simplified, protectJapanese: false)
             if !q.isEmpty {
-                let outcome = await searchCatalogWithStatus(query: q, scope: .songsAndArtists)
-                if !outcome.succeeded {
-                    throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
-                }
-                let normQ = AppleCatalogService.normalizeMatchToken(q)
-                if let hit = outcome.bucket.artists?.first(where: {
+                let normQ = AppleCatalogService.normalizeMatchToken(rawQ)
+                // 优先用轻量 smartbox_new.fcg（毫秒级命中繁简名与官方英文别名，如「周杰倫」「Jay Chou」-> 周杰伦）
+                let smart = await fetchSmartboxCards(query: q)
+                if let exactSmart = smart.artists.first(where: {
                     AppleCatalogService.normalizeMatchToken($0.title) == normQ
-                }) ?? outcome.bucket.artists?.first {
-                    resolvedMid = hit.id
+                }) {
+                    resolvedMid = exactSmart.id
+                } else if let firstSmart = smart.artists.first,
+                          rawQ.unicodeScalars.allSatisfy({ $0.isASCII }) {
+                    // 纯英文别名（如 Jay Chou）在 QQ smartbox 首位即官方对应艺人
+                    resolvedMid = firstSmart.id
+                }
+
+                if resolvedMid.isEmpty {
+                    let outcome = await searchCatalogWithStatus(query: q, scope: .songsAndArtists)
+                    if !outcome.succeeded {
+                        throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
+                    }
+                    if let exact = outcome.bucket.artists?.first(where: {
+                        AppleCatalogService.normalizeMatchToken($0.title) == normQ
+                    }) {
+                        resolvedMid = exact.id
+                    } else if !requireReliableMatch, let fallback = outcome.bucket.artists?.first {
+                        resolvedMid = fallback.id
+                    }
                 }
             }
         }
@@ -1141,23 +1177,42 @@ actor NativeQqService {
         let cookie = savedCookie()
         var resolvedMid = mid.trimmingCharacters(in: .whitespacesAndNewlines)
         if resolvedMid.isEmpty {
-            let q = "\(titleHint) \(artistHint)".trimmingCharacters(in: .whitespacesAndNewlines)
-            if !q.isEmpty {
-                let outcome = await searchCatalogWithStatus(query: q, scope: .all)
-                if !outcome.succeeded {
-                    throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
-                }
-                let normTitle = AppleCatalogService.normalizeMatchToken(titleHint)
-                let normArtist = AppleCatalogService.normalizeMatchToken(artistHint)
-                let hit = outcome.bucket.albums?.first(where: { card in
+            let simpTitle = NativeLyricsCrypto.convertChineseScript(titleHint, mode: .simplified, protectJapanese: false)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let simpArtist = NativeLyricsCrypto.convertChineseScript(artistHint, mode: .simplified, protectJapanese: false)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normTitle = AppleCatalogService.normalizeMatchToken(titleHint)
+            let normArtist = AppleCatalogService.normalizeMatchToken(artistHint)
+
+            let matchAlbum: ([CatalogCard]) -> CatalogCard? = { cards in
+                cards.first(where: { card in
                     let ct = AppleCatalogService.normalizeMatchToken(card.title)
                     let ca = AppleCatalogService.normalizeMatchToken(card.subtitle)
                     let titleOk = !normTitle.isEmpty && (ct == normTitle || ct.contains(normTitle) || normTitle.contains(ct))
                     let artistOk = normArtist.isEmpty || ca == normArtist || ca.contains(normArtist) || normArtist.contains(ca)
                     return titleOk && artistOk
-                }) ?? (normArtist.isEmpty ? outcome.bucket.albums?.first(where: { $0.title.localizedCaseInsensitiveContains(titleHint) }) : nil)
-                if let hit {
+                }) ?? cards.first(where: { card in
+                    let ct = AppleCatalogService.normalizeMatchToken(card.title)
+                    return !normTitle.isEmpty && ct == normTitle
+                })
+            }
+
+            if !simpTitle.isEmpty {
+                let smart = await fetchSmartboxCards(query: simpTitle)
+                if let hit = matchAlbum(smart.albums) {
                     resolvedMid = hit.id
+                }
+            }
+            if resolvedMid.isEmpty {
+                let q = "\(simpTitle) \(simpArtist)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !q.isEmpty {
+                    let outcome = await searchCatalogWithStatus(query: q, scope: .all)
+                    if !outcome.succeeded {
+                        throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
+                    }
+                    if let hit = matchAlbum(outcome.bucket.albums ?? []) {
+                        resolvedMid = hit.id
+                    }
                 }
             }
         }

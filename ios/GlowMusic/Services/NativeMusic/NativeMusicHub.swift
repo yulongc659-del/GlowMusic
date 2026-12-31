@@ -367,7 +367,18 @@ actor NativeMusicHub {
         case "kugou":
             return try await kugou.fetchArtistProfile(id: id, nameHint: nameHint)
         case "itunes", "apple_music", "smtc":
-            return try await apple.fetchArtistProfile(id: id, nameHint: nameHint, storefront: storefront)
+            // Apple 公开 iTunes Lookup 缺少艺人真人头像、简介与真实热度排行，
+            // 先按繁简/别名归一化对齐完整档案（与 QQ 音乐音源体验一致），未收录的小众艺人再平滑回退 Apple 原目录
+            var lookupName = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if lookupName.isEmpty, !id.isEmpty {
+                lookupName = (await apple.resolveArtistName(id: id, storefront: storefront)) ?? ""
+            }
+            if !lookupName.isEmpty,
+               let unified = try? await qq.fetchArtistProfile(mid: "", nameHint: lookupName, requireReliableMatch: true),
+               (!unified.topSongs.isEmpty || !unified.albums.isEmpty) {
+                return unified
+            }
+            return try await apple.fetchArtistProfile(id: id, nameHint: lookupName.isEmpty ? nameHint : lookupName, storefront: storefront)
         default:
             return try await netease.fetchArtistProfile(id: id, nameHint: nameHint)
         }
@@ -417,7 +428,34 @@ actor NativeMusicHub {
         case "kugou":
             return try await kugou.fetchAlbumProfile(id: id, titleHint: titleHint, artistHint: artistHint)
         case "itunes", "apple_music", "smtc":
-            return try await apple.fetchAlbumProfile(id: id, titleHint: titleHint, artistHint: artistHint, storefront: storefront)
+            do {
+                let appleProfile = try await apple.fetchAlbumProfile(
+                    id: id,
+                    titleHint: titleHint,
+                    artistHint: artistHint,
+                    storefront: storefront
+                )
+                if !appleProfile.tracks.isEmpty {
+                    return appleProfile
+                }
+            } catch {
+                if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
+                    throw error
+                }
+            }
+            // 若 Apple 跨区仍无曲目（如地区版权限制或仅大陆上架专辑），自动回退 QQ / 网易云补齐完整曲目列表，杜绝空白专辑页
+            let cleanTitle = titleHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTitle.isEmpty {
+                if let qqProfile = try? await qq.fetchAlbumProfile(mid: "", titleHint: cleanTitle, artistHint: artistHint),
+                   !qqProfile.tracks.isEmpty {
+                    return qqProfile
+                }
+                if let neProfile = try? await netease.fetchAlbumProfile(id: "", titleHint: cleanTitle, artistHint: artistHint),
+                   !neProfile.tracks.isEmpty {
+                    return neProfile
+                }
+            }
+            throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "暂未读取到该专辑的曲目列表"])
         default:
             return try await netease.fetchAlbumProfile(id: id, titleHint: titleHint, artistHint: artistHint)
         }

@@ -1580,3 +1580,150 @@ extension MusicProfileAndSyncTests {
         XCTAssertTrue(coord.isTrackLiked(track))
     }
 }
+
+extension AuditV4PerformanceAndSyncTests {
+    func testAppleAlbumFallsBackAcrossStorefrontsWhenPrimaryHasNoTracks() async throws {
+        let token = UUID().uuidString
+        defer { AuditMockURLProtocol.unregister(token: token) }
+
+        AuditMockURLProtocol.register(token: token) { req in
+            let urlStr = req.url?.absoluteString ?? ""
+            if urlStr.contains("country=us") {
+                // 还原真机美区查《太陽之子》仅返回 1 条 collection 壳、0 首曲目的现象
+                return (200, self.jsonData([
+                    "resultCount": 1,
+                    "results": [
+                        [
+                            "wrapperType": "collection",
+                            "collectionId": 1887230874,
+                            "collectionName": "太陽之子",
+                            "artistId": 300117743,
+                            "artistName": "Jay Chou",
+                            "primaryGenreName": "Mandopop",
+                            "releaseDate": "2026-03-25T07:00:00Z",
+                            "trackCount": 13,
+                        ],
+                    ],
+                ]), 0)
+            }
+            if urlStr.contains("country=hk") {
+                return (200, self.jsonData([
+                    "resultCount": 3,
+                    "results": [
+                        [
+                            "wrapperType": "collection",
+                            "collectionId": 1887230874,
+                            "collectionName": "太陽之子",
+                            "artistId": 300117743,
+                            "artistName": "周杰倫",
+                            "primaryGenreName": "國語流行樂",
+                            "releaseDate": "2026-03-25T07:00:00Z",
+                            "trackCount": 2,
+                        ],
+                        [
+                            "wrapperType": "track",
+                            "kind": "song",
+                            "trackId": 1887230875,
+                            "trackName": "太陽之子",
+                            "artistId": 300117743,
+                            "artistName": "周杰倫",
+                            "collectionId": 1887230874,
+                            "collectionName": "太陽之子",
+                            "discNumber": 1,
+                            "trackNumber": 1,
+                            "trackTimeMillis": 230_000,
+                        ],
+                        [
+                            "wrapperType": "track",
+                            "kind": "song",
+                            "trackId": 1887230876,
+                            "trackName": "西西里",
+                            "artistId": 300117743,
+                            "artistName": "周杰倫",
+                            "collectionId": 1887230874,
+                            "collectionName": "太陽之子",
+                            "discNumber": 1,
+                            "trackNumber": 2,
+                            "trackTimeMillis": 215_000,
+                        ],
+                    ],
+                ]), 0)
+            }
+            return (200, self.jsonData(["resultCount": 0, "results": []]), 0)
+        }
+
+        let apple = AppleCatalogService(session: AuditMockURLProtocol.makeSession(token: token))
+        let profile = try await apple.fetchAlbumProfile(
+            id: "1887230874",
+            titleHint: "太陽之子",
+            artistHint: "Jay Chou",
+            storefront: .us
+        )
+        XCTAssertEqual(profile.tracks.map(\.title), ["太陽之子", "西西里"], "主区服仅返回 collection 壳时应自动跨区拉取完整曲目列表")
+    }
+
+    func testAppleArtistProfileUnifiesToRichQQProfileForChineseAndAliasNames() async throws {
+        let token = UUID().uuidString
+        defer { AuditMockURLProtocol.unregister(token: token) }
+
+        AuditMockURLProtocol.register(token: token) { req in
+            let urlStr = req.url?.absoluteString ?? ""
+            if urlStr.contains("smartbox_new.fcg") {
+                return (200, self.jsonData([
+                    "code": 0,
+                    "data": [
+                        "singer": [
+                            "itemlist": [
+                                ["mid": "0025NhlN2yWrP4", "name": "周杰伦"],
+                            ],
+                        ],
+                    ],
+                ]), 0)
+            }
+            if urlStr.contains("musicu.fcg") {
+                return (200, self.jsonData([
+                    "songs": [
+                        "data": [
+                            "songList": [
+                                [
+                                    "songInfo": [
+                                        "mid": "0039MnYb0qxYhV",
+                                        "name": "晴天",
+                                        "singer": [["mid": "0025NhlN2yWrP4", "name": "周杰伦"]],
+                                        "album": ["mid": "000MkMni19ClKG", "name": "叶惠美"],
+                                        "interval": 269,
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ],
+                    "albums": ["data": ["albumList": []]],
+                    "detail": [
+                        "data": [
+                            "singer_list": [
+                                [
+                                    "basic_info": ["name": "周杰伦"],
+                                    "ex_info": ["desc": "华语流行乐男歌手"],
+                                    "pic": ["pic": "https://y.gtimg.cn/music/photo_new/T001R800x800M0000025NhlN2yWrP4.jpg"],
+                                ],
+                            ],
+                        ],
+                    ],
+                ]), 0)
+            }
+            return (200, self.jsonData(["resultCount": 0, "results": []]), 0)
+        }
+
+        let hub = makeMockHub(token: token)
+        let profile = try await hub.fetchArtistProfile(
+            backend: "apple_music",
+            id: "300117743",
+            nameHint: "周杰倫",
+            storefront: .us
+        )
+        XCTAssertEqual(profile.backend, "qq")
+        XCTAssertEqual(profile.name, "周杰伦")
+        XCTAssertEqual(profile.biography, "华语流行乐男歌手")
+        XCTAssertEqual(profile.topSongs.map(\.title), ["晴天"])
+    }
+}
