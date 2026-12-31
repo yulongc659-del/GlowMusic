@@ -143,6 +143,8 @@ final class PlayerStore {
     @ObservationIgnored private var inflightEnrichKeys: Set<String> = []
     /// 启动恢复最近一次听的歌时为 true：仅展示封面/标题与歌词不自动出声，点播放时无缝走完整起播解析
     private(set) var isCurrentTrackPendingLoad: Bool = false
+    /// 绑定当前曲目会话的待生效跳转目标（覆盖冷启动恢复首点歌词、URL 解析中提前点词与连点只认最后一次）
+    @ObservationIgnored private var pendingSeekIntent: (sessionId: Int, trackKey: String, seconds: Double, autoPlay: Bool)?
 
     // MARK: - Monotonic Clock Calibration for Codex Stage
     private var timelineSeq: Int = 0
@@ -207,14 +209,15 @@ final class PlayerStore {
         library: LibraryStore,
         mirrorStore: LibraryMirrorStore? = nil,
         favoriteCoordinator: FavoriteCoordinator? = nil,
-        systemVolume: SystemVolumeController = .shared,
+        systemVolume: SystemVolumeController? = nil,
         defaults: UserDefaults = .standard,
         bridgeTransport: BridgeAPIClient.Transport? = nil,
         musicHub: NativeMusicHub = .shared
     ) {
+        let resolvedSystemVolume = systemVolume ?? .shared
         self.library = library
         self.musicHub = musicHub
-        self.systemVolume = systemVolume
+        self.systemVolume = resolvedSystemVolume
         let resolvedMirror = mirrorStore ?? LibraryMirrorStore()
         self.mirrorStore = resolvedMirror
         self.favoriteCoordinator = favoriteCoordinator ?? FavoriteCoordinator(
@@ -225,8 +228,8 @@ final class PlayerStore {
         self.defaults = defaults
         self.bridgeTransport = bridgeTransport
         self.bridgeBaseURL = defaults.string(forKey: "glowmusic.bridgeURL.v1") ?? BridgeAPIClient.defaultBaseURL
-        self.volume = systemVolume.volume
-        self.audioRouteName = systemVolume.routeName
+        self.volume = resolvedSystemVolume.volume
+        self.audioRouteName = resolvedSystemVolume.routeName
         loadPersistedPreferences()
         wireAudioCallbacks()
         wireStageCallbacks()
@@ -1195,7 +1198,13 @@ final class PlayerStore {
         isPlayingAppQueue = queue.count > 1
     }
 
-    func playTrack(_ track: TrackItem, inQueue list: [TrackItem]? = nil, at index: Int? = nil, openFullPlayer: Bool = false) {
+    func playTrack(
+        _ track: TrackItem,
+        inQueue list: [TrackItem]? = nil,
+        at index: Int? = nil,
+        openFullPlayer: Bool = false,
+        initialSeekSec: Double? = nil
+    ) {
         activePlayResolutionTask?.cancel()
         activePlayResolutionTask = nil
         activeNextTrackPrefetchTask?.cancel()
@@ -1228,9 +1237,18 @@ final class PlayerStore {
 
         isCurrentTrackPendingLoad = false
         currentTrack = track
-        currentTimeSec = 0
         durationSec = max(1, track.durationSec)
-        reconcileProgressAnchor(reportedPos: 0, durationSec: durationSec, isAdvancing: false, discontinuity: true)
+        let startSec: Double = {
+            guard let sec = initialSeekSec, sec.isFinite, sec > 0.05 else { return 0 }
+            return min(durationSec, sec)
+        }()
+        if startSec > 0.05 {
+            pendingSeekIntent = (sessionId: sessionId, trackKey: track.canonicalKey, seconds: startSec, autoPlay: true)
+        } else {
+            pendingSeekIntent = nil
+        }
+        currentTimeSec = startSec
+        reconcileProgressAnchor(reportedPos: startSec, durationSec: durationSec, isAdvancing: false, discontinuity: true)
         isPlaying = true
         stageErrorCode = nil
         currentArtworkImage = nil
@@ -1278,6 +1296,9 @@ final class PlayerStore {
             pushTrackToStage(track: track, format: fmt, content: content, translation: track.inlineTranslationLrc, coverDataUrl: currentCoverDataUrl)
             audio.loadDemoTrack(durationSec: track.durationSec > 0 ? track.durationSec : 36, autoPlay: true)
             isSwitchingTrack = false
+            if let seekSec = consumePendingSeekSeconds(sessionId: sessionId, trackKey: track.canonicalKey) {
+                seek(to: seekSec, autoPlayIfPaused: true)
+            }
             return
         }
 
@@ -1364,6 +1385,9 @@ final class PlayerStore {
                     isSwitchingTrack = false
                     lastSystemSnapshotAt = CACurrentMediaTime()
                     refreshSystemPollingProfile()
+                    if let seekSec = consumePendingSeekSeconds(sessionId: sessionId, trackKey: track.canonicalKey) {
+                        seek(to: seekSec, autoPlayIfPaused: true)
+                    }
                     return
                 } else {
                     // Apple Music 站内起播失败时自动关闭联动，平滑回退至网易云/QQ 跨源音源
@@ -1385,12 +1409,14 @@ final class PlayerStore {
                 }
                 let mime = resolved.ext.flatMap { NativeMusicHub.mimeType(for: $0) }
                 let streamCacheKey = "\(track.canonicalKey)|bridge|\(resolved.ext ?? "audio")|\(resolved.qualityLabel ?? "std")"
+                let pendingSec = consumePendingSeekSeconds(sessionId: sessionId, trackKey: track.canonicalKey)
                 audio.loadStream(
                     url: url,
                     fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
-                    autoPlay: true,
+                    autoPlay: isPlaying,
                     overrideMIMEType: mime,
-                    cacheKey: streamCacheKey
+                    cacheKey: streamCacheKey,
+                    initialSeekSec: pendingSec
                 )
                 return
             }
@@ -1418,25 +1444,37 @@ final class PlayerStore {
                 let streamCacheKey: String? = direct.isTrial
                     ? nil
                     : "\(track.canonicalKey)|\(direct.ext)|\(direct.qualityLabel)"
+                let pendingSec = consumePendingSeekSeconds(sessionId: sessionId, trackKey: track.canonicalKey)
                 audio.loadStream(
                     url: direct.url,
                     fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
-                    autoPlay: true,
+                    autoPlay: isPlaying,
                     httpHeaders: direct.headers,
                     overrideMIMEType: direct.mimeType,
-                    cacheKey: streamCacheKey
+                    cacheKey: streamCacheKey,
+                    initialSeekSec: pendingSec
                 )
                 scheduleNextTrackStreamPrefetch(currentSessionId: sessionId)
                 return
             }
 
             guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+            let pendingSec = consumePendingSeekSeconds(sessionId: sessionId, trackKey: track.canonicalKey)
             if let preview = track.previewUrl, let previewURL = URL(string: preview) {
                 qualityBadge = "试听预览"
-                audio.loadStream(url: previewURL, fallbackDurationSec: 30, autoPlay: true)
+                audio.loadStream(
+                    url: previewURL,
+                    fallbackDurationSec: 30,
+                    autoPlay: isPlaying,
+                    initialSeekSec: pendingSec
+                )
             } else {
                 qualityBadge = "演示时钟"
-                audio.loadDemoTrack(durationSec: track.durationSec > 0 ? track.durationSec : 210, autoPlay: true)
+                audio.loadDemoTrack(durationSec: track.durationSec > 0 ? track.durationSec : 210, autoPlay: isPlaying)
+                if let pendingSec {
+                    isSwitchingTrack = false
+                    seek(to: pendingSec, autoPlayIfPaused: false)
+                }
                 let fallbackBanner: String
                 if isAppleMusicTrack {
                     fallbackBanner = "Apple Music 未能起播该曲目，请检查系统媒体库权限与账号地区"
@@ -1477,9 +1515,18 @@ final class PlayerStore {
         return nil
     }
 
-    /// 当前曲目起播后在后台低优先级预解析队列下一首的流媒体地址（切下一首 0ms 拿到直链立即边下边播）
+    private func consumePendingSeekSeconds(sessionId: Int, trackKey: String) -> Double? {
+        guard let intent = pendingSeekIntent,
+              intent.sessionId == sessionId,
+              intent.trackKey == trackKey else { return nil }
+        pendingSeekIntent = nil
+        return intent.seconds
+    }
+
+    /// 当前曲目起播后在后台低优先级预解析队列下一首的流媒体地址（切下一首 0ms 拿到直链立即边下边播；随机播放无确定下一首时不盲猜预取）
     private func scheduleNextTrackStreamPrefetch(currentSessionId: Int) {
         activeNextTrackPrefetchTask?.cancel()
+        guard !isShuffled else { return }
         let nextIdx = queueIndex + 1
         guard queue.indices.contains(nextIdx) else { return }
         let nextTrack = queue[nextIdx]
@@ -1502,7 +1549,7 @@ final class PlayerStore {
     }
 
     /// 冷启动恢复最近一次播放的歌曲（静默暂停态，不抢占音频焦点；加载封面与歌词以便随时展开或点击续播）
-    private func prepareRestoredTrackWithoutAutoplay(_ track: TrackItem) {
+    func prepareRestoredTrackWithoutAutoplay(_ track: TrackItem) {
         currentTrack = track
         durationSec = max(1, track.durationSec)
         currentTimeSec = 0
@@ -1717,11 +1764,13 @@ final class PlayerStore {
         }
         if isCurrentTrackPendingLoad {
             let activeQueue = queue.isEmpty ? library.recent : queue
-            playTrack(track, inQueue: activeQueue, at: queueIndex, openFullPlayer: false)
+            let savedSeek = (pendingSeekIntent?.trackKey == track.canonicalKey) ? pendingSeekIntent?.seconds : nil
+            playTrack(track, inQueue: activeQueue, at: queueIndex, openFullPlayer: false, initialSeekSec: savedSeek)
             return
         }
         if isPlaying {
             isPlaying = false
+            pendingSeekIntent = nil
             audio.pause()
         } else {
             isPlaying = true
@@ -1731,14 +1780,30 @@ final class PlayerStore {
     }
 
     func seek(to seconds: Double, autoPlayIfPaused: Bool = false) {
+        let clamped = max(0, min(durationSec > 0 ? durationSec : seconds, seconds))
         if isCurrentTrackPendingLoad, let track = currentTrack {
             let activeQueue = queue.isEmpty ? library.recent : queue
-            if autoPlayIfPaused {
-                playTrack(track, inQueue: activeQueue, at: queueIndex, openFullPlayer: false)
+            if autoPlayIfPaused || isPlaying {
+                playTrack(track, inQueue: activeQueue, at: queueIndex, openFullPlayer: false, initialSeekSec: clamped)
+            } else {
+                // 冷启动暂停态仅拖动进度条时记录目标秒数，后续点播放即从该秒数起播
+                pendingSeekIntent = (sessionId: playbackSessionId, trackKey: track.canonicalKey, seconds: clamped, autoPlay: false)
+                currentTimeSec = clamped
+                reconcileProgressAnchor(reportedPos: clamped, durationSec: durationSec, isAdvancing: false, discontinuity: true)
             }
             return
         }
-        let clamped = max(0, min(durationSec > 0 ? durationSec : seconds, seconds))
+        // 新歌正在解析直链 URL 尚未挂载音频流时点按歌词：记录最新目标秒数，等 loadStream 到达后一步精确落位，不被 0:00 覆盖
+        if isSwitchingTrack, let track = currentTrack {
+            let wantPlay = autoPlayIfPaused || isPlaying
+            if wantPlay {
+                isPlaying = true
+            }
+            pendingSeekIntent = (sessionId: playbackSessionId, trackKey: track.canonicalKey, seconds: clamped, autoPlay: wantPlay)
+            currentTimeSec = clamped
+            reconcileProgressAnchor(reportedPos: clamped, durationSec: durationSec, isAdvancing: false, discontinuity: true)
+            return
+        }
         currentTimeSec = clamped
         reconcileProgressAnchor(reportedPos: clamped, durationSec: durationSec, isAdvancing: false, discontinuity: true)
         let now = CACurrentMediaTime()
@@ -1882,14 +1947,19 @@ final class PlayerStore {
         audioRouteName = systemVolume.routeName
     }
 
-    /// 支持待播清单拖拽重排，同时保持当前播放曲目的 `queueIndex` 精准对齐
+    /// 支持待播清单拖拽重排，按原始槽位索引精确追踪当前播放曲目（队列含同名同曲重复项也不错位）
     func moveQueueItems(fromOffsets source: IndexSet, toOffset destination: Int) {
         guard !queue.isEmpty, !source.isEmpty else { return }
-        let playingKey = (queueIndex >= 0 && queueIndex < queue.count) ? queue[queueIndex].canonicalKey : currentTrack?.canonicalKey
+        let oldPlayingIndex = queueIndex
+        var trackedIndices = Array(queue.indices)
         queue.move(fromOffsets: source, toOffset: destination)
-        if let playingKey,
-           let newIdx = queue.firstIndex(where: { $0.canonicalKey == playingKey }) {
-            queueIndex = newIdx
+        trackedIndices.move(fromOffsets: source, toOffset: destination)
+        if oldPlayingIndex >= 0 && oldPlayingIndex < trackedIndices.count,
+           let movedPos = trackedIndices.firstIndex(of: oldPlayingIndex) {
+            queueIndex = movedPos
+        } else if let playingKey = currentTrack?.canonicalKey,
+                  let fallbackIdx = queue.firstIndex(where: { $0.canonicalKey == playingKey }) {
+            queueIndex = fallbackIdx
         }
         HapticsManager.shared.queueReordered()
     }

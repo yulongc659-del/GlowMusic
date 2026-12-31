@@ -551,7 +551,8 @@ final class AudioEngine {
         autoPlay: Bool = true,
         httpHeaders: [String: String] = [:],
         overrideMIMEType: String? = nil,
-        cacheKey: String? = nil
+        cacheKey: String? = nil,
+        initialSeekSec: Double? = nil
     ) {
         playbackSessionId &+= 1
         seekGeneration &+= 1
@@ -564,7 +565,11 @@ final class AudioEngine {
         mode = .avPlayer
         activeFallbackDurationSec = max(0, fallbackDurationSec)
         durationSec = max(1.0, fallbackDurationSec)
-        currentTimeSec = 0
+        let clampedInitialSeek: Double? = {
+            guard let sec = initialSeekSec, sec.isFinite, sec > 0.05 else { return nil }
+            return min(durationSec > 0 ? durationSec : sec, sec)
+        }()
+        currentTimeSec = clampedInitialSeek ?? 0
         isPlaying = autoPlay
         // 关键：在 AVPlayer 真正进入 timeControlStatus == .playing 之前绝不让歌词时钟抢跑
         isClockAdvancing = false
@@ -583,6 +588,12 @@ final class AudioEngine {
         activeStreamFileExt = fileExt
         hasRetriedRemoteAfterLocalFailure = false
 
+        let initialSeekTuple: (targetSec: Double, seekGen: Int, completion: (Double) -> Void)? = clampedInitialSeek.map { sec in
+            isSeekingAVPlayer = true
+            let gen = self.seekGeneration
+            return (sec, gen, { _ in })
+        }
+
         // 命中本地磁盘精确缓存（重播 / 单曲循环 / 近期切回）：0ms 零流量直连 SSD 精确帧表，首声即 0.00s 全精确
         if needsUpgrade,
            let cachedLocalURL = streamCache.cachedFileURLIfPresent(cacheKey: resolvedCacheKey, fileExtension: fileExt) {
@@ -591,6 +602,7 @@ final class AudioEngine {
             #endif
             activeLocalPreciseURL = cachedLocalURL
             isUsingImpreciseRemoteStream = false
+            pendingUpgradeSeek = initialSeekTuple
             activeUpgradeSeekTask?.cancel()
             activeUpgradeSeekTask = Task { @MainActor [weak self] in
                 await self?.preloadAndMountPreciseAVPlayer(
@@ -603,7 +615,21 @@ final class AudioEngine {
             return
         }
 
-        // 未命中缓存：远程 HTTP 流立即以边下边播模式极速出声，同时后台静默缓存完整文件以备精确跳转
+        // 冷启动或点词直达某秒且为远程变码率流（FLAC/MP3/OGG）：直接高优拉取精确索引落位，避免先从 0:00 误出声
+        if needsUpgrade, let pendingSeek = initialSeekTuple {
+            #if DEBUG
+            NSLog("[AudioEngine] loadStream cold-initial-seek host=%@ target=%.2f", url.host ?? "-", pendingSeek.targetSec)
+            #endif
+            activeLocalPreciseURL = nil
+            isUsingImpreciseRemoteStream = true
+            pendingUpgradeSeek = pendingSeek
+            onTimeUpdate?(pendingSeek.targetSec, durationSec, isPlaying)
+            onClockStateChanged?(pendingSeek.targetSec, durationSec, false, true)
+            startPreciseSeekUpgradeTask(remoteURL: url, sessionGen: sessionGen)
+            return
+        }
+
+        // 未命中缓存：远程 HTTP 流立即以边下边播模式极速出声，待真实出声推进后再异步缓存完整文件以备精确跳转
         #if DEBUG
         NSLog("[AudioEngine] loadStream progressive host=%@ ext=%@ needsUpgrade=%@", url.host ?? "-", fileExt, needsUpgrade ? "Y" : "N")
         #endif
@@ -616,18 +642,62 @@ final class AudioEngine {
             overrideMIMEType: overrideMIMEType,
             autoPlay: autoPlay,
             sessionGen: sessionGen,
-            initialSeek: nil
+            initialSeek: initialSeekTuple
         )
 
         if needsUpgrade {
-            // 错峰 200ms 再启动后台落盘下载，确保首包 3s 音频缓冲独享全部带宽、零首响竞争
+            // 仅在播放器未自动播放或弱网久未起播时作为 2.5s 保底调度；正常播歌优先在 timeControlStatus == .playing 后启动，零首声带宽竞争
             activeDownloadDelayTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.sleep(for: .milliseconds(2500))
                 guard let self,
                       !Task.isCancelled,
                       self.mode == .avPlayer,
-                      self.playbackSessionId == sessionGen else { return }
+                      self.playbackSessionId == sessionGen,
+                      self.activeStreamDownloadTask == nil else { return }
                 _ = self.ensureBackgroundStreamDownload(sessionGen: sessionGen, highPriority: false)
+            }
+        }
+    }
+
+    private func startPreciseSeekUpgradeTask(remoteURL: URL, sessionGen: UInt64) {
+        activeUpgradeSeekTask?.cancel()
+        activeUpgradeSeekTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let localURL: URL?
+            if let readyLocal = self.activeLocalPreciseURL {
+                localURL = readyLocal
+            } else if let dlTask = self.ensureBackgroundStreamDownload(sessionGen: sessionGen, highPriority: true) {
+                localURL = await dlTask.value
+            } else {
+                localURL = nil
+            }
+            guard !Task.isCancelled,
+                  self.mode == .avPlayer,
+                  self.playbackSessionId == sessionGen else { return }
+
+            self.isUsingImpreciseRemoteStream = false
+            if let localURL {
+                #if DEBUG
+                NSLog("[AudioEngine] seek-upgrade -> local file=%@", localURL.lastPathComponent)
+                #endif
+                self.activeLocalPreciseURL = localURL
+                await self.preloadAndMountPreciseAVPlayer(
+                    url: localURL,
+                    httpHeaders: [:],
+                    overrideMIMEType: nil,
+                    sessionGen: sessionGen
+                )
+            } else {
+                #if DEBUG
+                NSLog("[AudioEngine] seek-upgrade -> remote fallback host=%@", remoteURL.host ?? "-")
+                #endif
+                // 单次签名 CDN 拒绝二次下载时，回退至远程 PreferPrecise = true（不限 3s 缓冲 + 预加载帧索引）
+                await self.preloadAndMountPreciseAVPlayer(
+                    url: remoteURL,
+                    httpHeaders: self.activeStreamHeaders,
+                    overrideMIMEType: self.activeStreamMIMEType,
+                    sessionGen: sessionGen
+                )
             }
         }
     }
@@ -909,6 +979,20 @@ final class AudioEngine {
                 switch observedPlayer.timeControlStatus {
                 case .playing:
                     self.playbackStatus = .playing
+                    // 确认首声真正进入稳态推进后再启动后台整曲缓存，彻底避免与 AVPlayer 首包抢占弱网带宽
+                    if self.isUsingImpreciseRemoteStream && self.activeStreamDownloadTask == nil {
+                        self.activeDownloadDelayTask?.cancel()
+                        self.activeDownloadDelayTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            guard let self,
+                                  !Task.isCancelled,
+                                  self.mode == .avPlayer,
+                                  self.playbackSessionId == sessionGen,
+                                  self.isUsingImpreciseRemoteStream,
+                                  self.activeStreamDownloadTask == nil else { return }
+                            _ = self.ensureBackgroundStreamDownload(sessionGen: sessionGen, highPriority: false)
+                        }
+                    }
                 case .waitingToPlayAtSpecifiedRate:
                     if case .failed = self.playbackStatus { break }
                     self.playbackStatus = self.isPlaying ? .loading : .paused
@@ -1183,56 +1267,20 @@ final class AudioEngine {
             onClockStateChanged?(clamped, durationSec, false, true)
 
             // 1. 远程变码率流（FLAC / MP3 / OGG）尚处于边下边播（PreferPrecise = false）阶段：
-            //    立即释放旧流连接把全部带宽让给本地落盘缓存（失败则回退远程精确帧表），
-            //    预加载完成帧索引后再执行 .zero 精确跳转，彻底根除 FLAC / VBR MP3 跳转错位
+            //    在替代的精确 AVPlayerItem 预加载就绪前保留现役播放器（仅暂停并收缩其前瞻缓冲让出带宽，绝不提前销毁清空），
+            //    状态明确切为 .loading；精确索引就绪后原子切换并以 .zero 精确落位至最新目标时间
             if isUsingImpreciseRemoteStream, let remoteURL = activeRemoteStreamURL {
                 let alreadyUpgrading = (pendingUpgradeSeek != nil)
                 pendingUpgradeSeek = (clamped, gen, completion)
+                playbackStatus = .loading
                 if alreadyUpgrading {
                     // 已在下载/建索引升级途中，覆盖为最新目标时间即可，不打断进行中的下载与索引扫描
                     return
                 }
-                teardownAVPlayer(keepStreamContext: true)
-                activeUpgradeSeekTask?.cancel()
-                activeUpgradeSeekTask = Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let localURL: URL?
-                    if let readyLocal = self.activeLocalPreciseURL {
-                        localURL = readyLocal
-                    } else if let dlTask = self.ensureBackgroundStreamDownload(sessionGen: sessionGen, highPriority: true) {
-                        localURL = await dlTask.value
-                    } else {
-                        localURL = nil
-                    }
-                    guard !Task.isCancelled,
-                          self.mode == .avPlayer,
-                          self.playbackSessionId == sessionGen else { return }
-
-                    self.isUsingImpreciseRemoteStream = false
-                    if let localURL {
-                        #if DEBUG
-                        NSLog("[AudioEngine] seek-upgrade -> local file=%@ target=%.2f", localURL.lastPathComponent, clamped)
-                        #endif
-                        self.activeLocalPreciseURL = localURL
-                        await self.preloadAndMountPreciseAVPlayer(
-                            url: localURL,
-                            httpHeaders: [:],
-                            overrideMIMEType: nil,
-                            sessionGen: sessionGen
-                        )
-                    } else {
-                        #if DEBUG
-                        NSLog("[AudioEngine] seek-upgrade -> remote fallback host=%@ target=%.2f", remoteURL.host ?? "-", clamped)
-                        #endif
-                        // 单次签名 CDN 拒绝二次下载时，回退至远程 PreferPrecise = true（不限 3s 缓冲 + 预加载帧索引）
-                        await self.preloadAndMountPreciseAVPlayer(
-                            url: remoteURL,
-                            httpHeaders: self.activeStreamHeaders,
-                            overrideMIMEType: self.activeStreamMIMEType,
-                            sessionGen: sessionGen
-                        )
-                    }
-                }
+                player?.pause()
+                currentAVItem?.preferredForwardBufferDuration = 0.5
+                currentAVItem?.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+                startPreciseSeekUpgradeTask(remoteURL: remoteURL, sessionGen: sessionGen)
                 return
             }
 
@@ -1861,10 +1909,13 @@ actor AudioStreamCache {
     private let maxEntries: Int
 
     private struct InFlightDownload {
+        let transferID: UUID
+        let epoch: UInt64
         var task: Task<URL?, Never>
         var urlTask: URLSessionDownloadTask?
     }
     private var inFlight: [String: InFlightDownload] = [:]
+    private var cacheEpoch: UInt64 = 0
 
     init(
         directory: URL? = nil,
@@ -1970,6 +2021,7 @@ actor AudioStreamCache {
     }
 
     func clearAll() {
+        cacheEpoch &+= 1
         for (_, entry) in inFlight {
             entry.urlTask?.cancel()
             entry.task.cancel()
@@ -1980,6 +2032,45 @@ actor AudioStreamCache {
         }
         for file in items {
             try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    /// 解析标准 HTTP `Content-Range` 头（如 `bytes 0-326439/326440`），拒绝未知总长 `/*` 或非法范围
+    nonisolated static func parseContentRange(_ header: String) -> (start: Int64, end: Int64, total: Int64)? {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
+        let body = trimmed.dropFirst(6).trimmingCharacters(in: .whitespacesAndNewlines)
+        let slashParts = body.split(separator: "/", maxSplits: 1)
+        guard slashParts.count == 2,
+              let total = Int64(slashParts[1].trimmingCharacters(in: .whitespaces)),
+              total > 0 else { return nil }
+        let dashParts = slashParts[0].split(separator: "-", maxSplits: 1)
+        guard dashParts.count == 2,
+              let start = Int64(dashParts[0].trimmingCharacters(in: .whitespaces)),
+              let end = Int64(dashParts[1].trimmingCharacters(in: .whitespaces)),
+              start >= 0, end >= start, end < total else { return nil }
+        return (start, end, total)
+    }
+
+    /// 严格核验整文件缓存 HTTP 完整性：
+    /// - 200：若声明了有效 Content-Length，实收文件体积必须精确相等（拦截中途截断）；
+    /// - 206：必须携带覆盖 `0-(total-1)/total` 的完整 Content-Range 且实收体积等于 `total`（严防半文件被当成完整缓存提交）。
+    nonisolated static func validateCompleteHTTPResponse(_ http: HTTPURLResponse, fileSize: Int64) -> Bool {
+        guard fileSize >= 4096 else { return false }
+        switch http.statusCode {
+        case 200:
+            if http.expectedContentLength > 0 && fileSize != http.expectedContentLength {
+                return false
+            }
+            return true
+        case 206:
+            guard let cr = http.value(forHTTPHeaderField: "Content-Range"),
+                  let parsed = parseContentRange(cr) else {
+                return false
+            }
+            return parsed.start == 0 && parsed.end == parsed.total - 1 && fileSize == parsed.total
+        default:
+            return false
         }
     }
 
@@ -2009,6 +2100,8 @@ actor AudioStreamCache {
         let capturedSession = session
         let capturedDir = directory
         let priority: Float = highPriority ? URLSessionTask.highPriority : URLSessionTask.lowPriority
+        let transferID = UUID()
+        let capturedEpoch = cacheEpoch
 
         let downloadTask = Task<URL?, Never> { [weak self] in
             let stagedResult: (staging: URL, resolvedExt: String)? = await withCheckedContinuation { cont in
@@ -2020,10 +2113,15 @@ actor AudioStreamCache {
                         cont.resume(returning: nil)
                         return
                     }
+                    let fileSize = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? NSNumber)?.int64Value ?? 0
                     if let http = response as? HTTPURLResponse {
-                        guard http.statusCode == 200 || http.statusCode == 206 else {
+                        guard Self.validateCompleteHTTPResponse(http, fileSize: fileSize) else {
                             #if DEBUG
-                            NSLog("[AudioStreamCache] download http=%d host=%@", http.statusCode, url.host ?? "-")
+                            NSLog("[AudioStreamCache] rejected incomplete http=%d bytes=%lld range=%@ host=%@",
+                                  http.statusCode,
+                                  fileSize,
+                                  http.value(forHTTPHeaderField: "Content-Range") ?? "-",
+                                  url.host ?? "-")
                             #endif
                             cont.resume(returning: nil)
                             return
@@ -2057,41 +2155,78 @@ actor AudioStreamCache {
                     _ = self
                 }
                 dl.priority = priority
-                Task { await self?.bindURLTask(dl, forCacheKey: cacheKey) }
+                Task { await self?.bindURLTask(dl, forCacheKey: cacheKey, transferID: transferID, epoch: capturedEpoch) }
                 dl.resume()
             }
 
             guard let staged = stagedResult else {
-                await self?.finishInFlight(cacheKey: cacheKey)
+                await self?.finishInFlight(cacheKey: cacheKey, transferID: transferID)
                 return nil
             }
             let finalDst = self?.destinationURL(cacheKey: cacheKey, fileExtension: staged.resolvedExt)
                 ?? capturedDir.appendingPathComponent("\(UUID().uuidString).\(staged.resolvedExt)")
-            let committed = await self?.commitStagedFile(staged.staging, to: finalDst, cacheKey: cacheKey)
+            let committed = await self?.commitStagedFile(
+                staged.staging,
+                to: finalDst,
+                cacheKey: cacheKey,
+                transferID: transferID,
+                epoch: capturedEpoch
+            )
             return committed
         }
 
-        inFlight[cacheKey] = InFlightDownload(task: downloadTask, urlTask: nil)
+        inFlight[cacheKey] = InFlightDownload(transferID: transferID, epoch: capturedEpoch, task: downloadTask, urlTask: nil)
         return await downloadTask.value
     }
 
-    private func bindURLTask(_ urlTask: URLSessionDownloadTask, forCacheKey cacheKey: String) {
-        if var entry = inFlight[cacheKey] {
+    private func bindURLTask(
+        _ urlTask: URLSessionDownloadTask,
+        forCacheKey cacheKey: String,
+        transferID: UUID,
+        epoch: UInt64
+    ) {
+        if cacheEpoch == epoch,
+           var entry = inFlight[cacheKey],
+           entry.transferID == transferID {
             entry.urlTask = urlTask
             inFlight[cacheKey] = entry
         } else if urlTask.state == .running || urlTask.state == .suspended {
-            // 绑定前已被切歌取消，立即终止仍在运行中的底层下载
+            // 绑定前已被切歌取消、换号清缓存或被同键新任务顶替，立即终止旧底层下载
             urlTask.cancel()
         }
     }
 
-    private func finishInFlight(cacheKey: String) {
-        inFlight.removeValue(forKey: cacheKey)
+    private func finishInFlight(cacheKey: String, transferID: UUID) {
+        if inFlight[cacheKey]?.transferID == transferID {
+            inFlight.removeValue(forKey: cacheKey)
+        }
     }
 
-    private func commitStagedFile(_ staging: URL, to dst: URL, cacheKey: String) -> URL? {
-        defer { inFlight.removeValue(forKey: cacheKey) }
+    private func commitStagedFile(
+        _ staging: URL,
+        to dst: URL,
+        cacheKey: String,
+        transferID: UUID,
+        epoch: UInt64
+    ) -> URL? {
         let fm = FileManager.default
+        // 严格核验任务身份与缓存代次：切歌取消、换号清库或同键新任务接手后，绝不得删改新登记或提交过期临时文件
+        guard cacheEpoch == epoch,
+              inFlight[cacheKey]?.transferID == transferID else {
+            try? fm.removeItem(at: staging)
+            return nil
+        }
+        defer {
+            if inFlight[cacheKey]?.transferID == transferID {
+                inFlight.removeValue(forKey: cacheKey)
+            }
+        }
+        // 单文件超出总缓存上限时拒绝落盘，避免破坏容量预算
+        let stagedSize = (try? fm.attributesOfItem(atPath: staging.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard stagedSize >= 4096, stagedSize <= maxTotalBytes else {
+            try? fm.removeItem(at: staging)
+            return nil
+        }
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             if fm.fileExists(atPath: dst.path) {
@@ -2135,9 +2270,13 @@ actor AudioStreamCache {
         for e in entries {
             if total <= maxTotalBytes && remainingCount <= maxEntries { break }
             if e.url.standardizedFileURL == protectedURL.standardizedFileURL { continue }
-            try? fm.removeItem(at: e.url)
-            total -= e.size
-            remainingCount -= 1
+            do {
+                try fm.removeItem(at: e.url)
+                total -= e.size
+                remainingCount -= 1
+            } catch {
+                // 删除失败时不核减已用量，确保预算统计准确
+            }
         }
     }
 

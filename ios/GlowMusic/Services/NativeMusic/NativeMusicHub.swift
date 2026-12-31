@@ -32,29 +32,50 @@ actor NativeMusicHub {
         var playback: ResolvedDirectPlayback
         var storedAt: Date
     }
+    private struct InFlightStreamResolution {
+        let epoch: UInt64
+        let task: Task<ResolvedDirectPlayback?, Never>
+    }
+    typealias StreamResolverOverride = @Sendable (
+        TrackItem,
+        NetEaseQuality,
+        QQQuality,
+        KugouQuality,
+        Bool,
+        Bool
+    ) async -> ResolvedDirectPlayback?
+
+    private let streamResolverOverride: StreamResolverOverride?
     private var streamCache: [String: CachedResolvedStream] = [:]
     private var streamCacheOrder: [String] = []
+    private var streamCacheEpoch: UInt64 = 0
+    private var inflightStreamResolutions: [String: InFlightStreamResolution] = [:]
     private static let streamCacheTTLSec: TimeInterval = 180
     private static let streamCacheMaxEntries = 16
 
     func clearStreamCache() {
+        streamCacheEpoch &+= 1
         streamCache.removeAll()
         streamCacheOrder.removeAll()
+        inflightStreamResolutions.removeAll()
     }
 
     func invalidateStreamCache(for trackCanonicalKey: String) {
         let prefix = "\(trackCanonicalKey)|"
         streamCache = streamCache.filter { !$0.key.hasPrefix(prefix) }
         streamCacheOrder.removeAll { $0.hasPrefix(prefix) }
+        inflightStreamResolutions = inflightStreamResolutions.filter { !$0.key.hasPrefix(prefix) }
     }
 
     private func streamCacheKey(
         track: TrackItem,
         ne: NetEaseQuality,
         qq: QQQuality,
-        kg: KugouQuality
+        kg: KugouQuality,
+        allowFallback: Bool,
+        skipOriginal: Bool
     ) -> String {
-        "\(track.canonicalKey)|\(ne.rawValue)|\(qq.rawValue)|\(kg.rawValue)"
+        "\(track.canonicalKey)|\(ne.rawValue)|\(qq.rawValue)|\(kg.rawValue)|fb:\(allowFallback ? 1 : 0)|so:\(skipOriginal ? 1 : 0)"
     }
 
     private func readCachedStream(for key: String) -> ResolvedDirectPlayback? {
@@ -67,8 +88,8 @@ actor NativeMusicHub {
         return entry.playback
     }
 
-    private func writeCachedStream(_ playback: ResolvedDirectPlayback, for key: String) {
-        guard !playback.isTrial else { return }
+    private func writeCachedStream(_ playback: ResolvedDirectPlayback, for key: String, epoch: UInt64) {
+        guard streamCacheEpoch == epoch, !playback.isTrial else { return }
         streamCache[key] = CachedResolvedStream(playback: playback, storedAt: Date())
         streamCacheOrder.removeAll { $0 == key }
         streamCacheOrder.append(key)
@@ -78,11 +99,18 @@ actor NativeMusicHub {
         }
     }
 
+    private func clearInFlightStreamResolution(for key: String, epoch: UInt64) {
+        if inflightStreamResolutions[key]?.epoch == epoch {
+            inflightStreamResolutions.removeValue(forKey: key)
+        }
+    }
+
     init(
         netease: NativeNeteaseService = .shared,
         qq: NativeQqService = .shared,
         kugou: NativeKugouService = .shared,
-        apple: AppleCatalogService = .shared
+        apple: AppleCatalogService = .shared,
+        streamResolverOverride: StreamResolverOverride? = nil
     ) {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
@@ -93,6 +121,7 @@ actor NativeMusicHub {
         self.qq = qq
         self.kugou = kugou
         self.apple = apple
+        self.streamResolverOverride = streamResolverOverride
     }
 
     static func mimeType(for ext: String) -> String? {
@@ -562,23 +591,59 @@ actor NativeMusicHub {
     ) async -> ResolvedDirectPlayback? {
         if Task.isCancelled { return nil }
 
-        let cacheKey = streamCacheKey(track: track, ne: neteaseQuality, qq: qqQuality, kg: kugouQuality)
-        if allowFallback && !skipOriginal, let cached = readCachedStream(for: cacheKey) {
-            return cached
-        }
-
-        let resolved = await resolveTrackStreamUncached(
+        let cacheKey = streamCacheKey(
             track: track,
-            neteaseQuality: neteaseQuality,
-            qqQuality: qqQuality,
-            kugouQuality: kugouQuality,
+            ne: neteaseQuality,
+            qq: qqQuality,
+            kg: kugouQuality,
             allowFallback: allowFallback,
             skipOriginal: skipOriginal
         )
-        if allowFallback && !skipOriginal, let resolved {
-            writeCachedStream(resolved, for: cacheKey)
+        let cacheable = allowFallback && !skipOriginal
+        if cacheable, let cached = readCachedStream(for: cacheKey) {
+            return cached
         }
-        return resolved
+
+        let currentEpoch = streamCacheEpoch
+        if let existing = inflightStreamResolutions[cacheKey], existing.epoch == currentEpoch {
+            // 共享在途解析任务：单个订阅者（如预取）被取消时绝不打断已被点播复用的解析请求
+            let result = await existing.task.value
+            return Task.isCancelled ? nil : result
+        }
+
+        let overrideResolver = streamResolverOverride
+        let sharedTask = Task<ResolvedDirectPlayback?, Never> { [weak self] in
+            guard let self else { return nil }
+            let resolved: ResolvedDirectPlayback?
+            if let overrideResolver {
+                resolved = await overrideResolver(
+                    track,
+                    neteaseQuality,
+                    qqQuality,
+                    kugouQuality,
+                    allowFallback,
+                    skipOriginal
+                )
+            } else {
+                resolved = await self.resolveTrackStreamUncached(
+                    track: track,
+                    neteaseQuality: neteaseQuality,
+                    qqQuality: qqQuality,
+                    kugouQuality: kugouQuality,
+                    allowFallback: allowFallback,
+                    skipOriginal: skipOriginal
+                )
+            }
+            if cacheable, let resolved {
+                await self.writeCachedStream(resolved, for: cacheKey, epoch: currentEpoch)
+            }
+            await self.clearInFlightStreamResolution(for: cacheKey, epoch: currentEpoch)
+            return resolved
+        }
+
+        inflightStreamResolutions[cacheKey] = InFlightStreamResolution(epoch: currentEpoch, task: sharedTask)
+        let result = await sharedTask.value
+        return Task.isCancelled ? nil : result
     }
 
     private func resolveTrackStreamUncached(

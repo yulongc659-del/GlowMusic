@@ -31,9 +31,12 @@ final class SystemVolumeController {
     @ObservationIgnored private var suppressExternalUntil: CFTimeInterval = 0
     @ObservationIgnored private var lastWrittenValue: Float = -1
     @ObservationIgnored private var lastWriteTimestamp: CFTimeInterval = 0
+    @ObservationIgnored private var postSettleSyncTask: Task<Void, Never>?
 
     @ObservationIgnored private let nowProvider: () -> CFTimeInterval
     @ObservationIgnored private let systemWriterOverride: ((Float) -> Void)?
+    @ObservationIgnored private let systemReaderOverride: (() -> Float)?
+    @ObservationIgnored private let postSettleDelayMs: UInt64
     @ObservationIgnored private let observeSystemSession: Bool
 
     init(
@@ -41,12 +44,16 @@ final class SystemVolumeController {
         initialRouteName: String? = nil,
         observeSystemSession: Bool = true,
         nowProvider: @escaping () -> CFTimeInterval = { CACurrentMediaTime() },
-        systemWriter: ((Float) -> Void)? = nil
+        systemWriter: ((Float) -> Void)? = nil,
+        systemReader: (() -> Float)? = nil,
+        postSettleDelayMs: UInt64 = 320
     ) {
         self.observeSystemSession = observeSystemSession
         self.nowProvider = nowProvider
         self.systemWriterOverride = systemWriter
-        let initial = initialVolume ?? Self.readAudioSessionVolume()
+        self.systemReaderOverride = systemReader
+        self.postSettleDelayMs = postSettleDelayMs
+        let initial = initialVolume ?? systemReader?() ?? Self.readAudioSessionVolume()
         self.volume = Self.clampVolume(initial)
         self.routeName = initialRouteName ?? Self.readCurrentAudioRouteName()
 
@@ -56,6 +63,7 @@ final class SystemVolumeController {
     }
 
     deinit {
+        postSettleSyncTask?.cancel()
         outputVolumeObservation?.invalidate()
         if let routeChangeObserver {
             NotificationCenter.default.removeObserver(routeChangeObserver)
@@ -83,6 +91,8 @@ final class SystemVolumeController {
 
     func beginUserDrag() {
         isUserDragging = true
+        postSettleSyncTask?.cancel()
+        postSettleSyncTask = nil
     }
 
     func setUserVolume(_ newValue: Float, forceCommit: Bool = false) {
@@ -108,6 +118,7 @@ final class SystemVolumeController {
         commitToSystem(clamped, at: now)
         isUserDragging = false
         suppressExternalUntil = now + 0.30
+        schedulePostSettleReconcile()
     }
 
     /// 点按左右喇叭图标做微调或边界直达
@@ -119,7 +130,31 @@ final class SystemVolumeController {
         onVolumeChanged?(target)
         commitToSystem(target, at: now)
         suppressExternalUntil = now + 0.30
+        schedulePostSettleReconcile()
         return target
+    }
+
+    /// 300ms 防回弹稳定窗结束后补一次真实系统音量读取，确保窗口期间按下的实体音量键最终仍 100% 同步到滑块
+    private func schedulePostSettleReconcile() {
+        postSettleSyncTask?.cancel()
+        let delayMs = postSettleDelayMs
+        postSettleSyncTask = Task { @MainActor [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard let self, !Task.isCancelled, !self.isUserDragging else { return }
+            self.reconcileWithSystemAfterSettle()
+        }
+    }
+
+    func reconcileWithSystemAfterSettle() {
+        guard !isUserDragging else { return }
+        if let reader = systemReaderOverride {
+            handleExternalSystemVolume(reader(), force: true)
+            return
+        }
+        guard observeSystemSession else { return }
+        handleExternalSystemVolume(Self.readAudioSessionVolume(), force: true)
     }
 
     // MARK: - System Sync
