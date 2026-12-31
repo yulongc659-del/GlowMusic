@@ -337,7 +337,8 @@ actor AppleMusicLibraryService {
     ) -> SnapshotBuildResult {
         let limit = max(1, maxTracks)
 
-        // 1) 识别系统「喜爱歌曲」歌单（优先智能歌单 + 非空）
+        // 1) 优先展示系统 Apple Music 全部资料库歌曲（按添加时间倒序，最新添加在最前）；
+        //    仅当全部歌曲查询为空时，兜底回退到系统「喜爱歌曲」歌单
         let favCandidates = playlists.filter { !$0.isFolder && isFavoriteSongsPlaylistName($0.name) }
         let favoritePlaylist = favCandidates.first(where: { $0.isSmart && !$0.tracks.isEmpty })
             ?? favCandidates.first(where: { !$0.tracks.isEmpty })
@@ -346,27 +347,30 @@ actor AppleMusicLibraryService {
         let usedFavoritePlaylist: Bool
         let sourceLikedRecords: [SongRecord]
 
-        if let fav = favoritePlaylist {
-            likedContainerId = "\(favoritePlaylistContainerPrefix)\(fav.persistentID)"
-            usedFavoritePlaylist = true
-            sourceLikedRecords = fav.tracks
-        } else {
+        if !songs.isEmpty {
             likedContainerId = allLibrarySongsContainerId
             usedFavoritePlaylist = false
-            // 兜底：按添加时间倒序展示系统资料库全部歌曲
             sourceLikedRecords = songs.sorted { lhs, rhs in
                 if lhs.dateAdded != rhs.dateAdded {
                     return lhs.dateAdded > rhs.dateAdded
                 }
                 return lhs.persistentID > rhs.persistentID
             }
+        } else if let fav = favoritePlaylist {
+            likedContainerId = "\(favoritePlaylistContainerPrefix)\(fav.persistentID)"
+            usedFavoritePlaylist = true
+            sourceLikedRecords = fav.tracks
+        } else {
+            likedContainerId = allLibrarySongsContainerId
+            usedFavoritePlaylist = false
+            sourceLikedRecords = []
         }
 
         let totalLikedCount = sourceLikedRecords.count
         let capped = totalLikedCount > limit
         let likedTracks = sourceLikedRecords.prefix(limit).map { makeTrackItem(from: $0) }
 
-        // 2) 拆分自建歌单与订阅/收藏歌单（剔除文件夹、重复的「喜爱歌曲」以及空智能占位歌单）
+        // 2) 拆分自建/智能歌单（保留「喜爱歌曲」方便在歌单中随时查看）与订阅/收藏歌单，过滤文件夹与空占位歌单
         var created: [CatalogCard] = []
         var collected: [CatalogCard] = []
         var seenPlaylistIds = Set<UInt64>()
@@ -374,7 +378,7 @@ actor AppleMusicLibraryService {
         for pl in playlists {
             guard pl.persistentID != 0, !pl.isFolder else { continue }
             guard seenPlaylistIds.insert(pl.persistentID).inserted else { continue }
-            if let fav = favoritePlaylist, fav.persistentID == pl.persistentID {
+            if usedFavoritePlaylist, let fav = favoritePlaylist, fav.persistentID == pl.persistentID {
                 continue
             }
             let title = pl.name.trimmingCharacters(in: .whitespacesAndNewlines)

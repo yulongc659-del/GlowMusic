@@ -92,7 +92,7 @@ enum SyncPlatform: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var likedListTitle: String {
         switch self {
-        case .appleMusic: return "Apple Music · 喜爱歌曲"
+        case .appleMusic: return "Apple Music · 资料库歌曲"
         case .netease: return "网易云 · 我喜欢"
         case .qq: return "QQ 音乐 · 我喜欢"
         case .kugou: return "酷狗 · 我喜欢"
@@ -558,7 +558,8 @@ final class LibraryMirrorStore {
                 await inFlight.task.value
                 return
             }
-            if let existing = snapshots[platform],
+            if platform != .appleMusic,
+               let existing = snapshots[platform],
                lastErrors[platform] == nil,
                (existing.coverage == .complete || existing.coverage == .capped),
                Date().timeIntervalSince1970 - existing.lastSyncedAt < 90 {

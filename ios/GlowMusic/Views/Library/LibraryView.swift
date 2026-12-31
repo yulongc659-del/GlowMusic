@@ -587,10 +587,10 @@ struct PlatformLikedHubView: View {
         switch platform {
         case .appleMusic:
             let snap = player.mirrorStore.snapshot(for: .appleMusic)
-            if snap?.likedContainerId == AppleMusicLibraryService.allLibrarySongsContainerId {
-                return "系统资料库歌曲 · 单向只读同步"
+            if snap?.likedContainerId?.hasPrefix(AppleMusicLibraryService.favoritePlaylistContainerPrefix) == true {
+                return "系统喜爱歌曲 · 单向只读同步"
             }
-            return "系统喜爱歌曲 · 单向只读同步"
+            return "系统资料库歌曲 · 单向只读同步"
         case .netease: return player.accounts.netease.nickname
         case .qq: return player.accounts.qq.nickname
         case .kugou: return player.accounts.kugou.nickname
@@ -819,9 +819,9 @@ struct PlatformLikedTracksView: View {
                                 .foregroundStyle(.primary)
                             HStack(spacing: 6) {
                                 if platform == .appleMusic {
-                                    let isAllFallback = snapshot?.likedContainerId == AppleMusicLibraryService.allLibrarySongsContainerId
-                                    Text(isAllFallback
-                                        ? "\(tracks.count) 首歌曲 · 资料库全部歌曲 · 单向只读同步"
+                                    let isFavFallback = snapshot?.likedContainerId?.hasPrefix(AppleMusicLibraryService.favoritePlaylistContainerPrefix) == true
+                                    Text(isFavFallback
+                                        ? "\(tracks.count) 首歌曲 · 喜爱歌曲 · 单向只读同步"
                                         : "\(tracks.count) 首歌曲 · 单向只读同步")
                                 } else {
                                     let sync = player.favoriteCoordinator.isSyncEnabled(for: platform)
@@ -1334,9 +1334,9 @@ struct IPadPlatformPlaylistHubView: View {
         switch platform {
         case .appleMusic:
             let snap = player.mirrorStore.snapshot(for: .appleMusic)
-            return snap?.likedContainerId == AppleMusicLibraryService.allLibrarySongsContainerId
-                ? "系统资料库歌曲 · 单向同步"
-                : "系统喜爱歌曲 · 单向同步"
+            return snap?.likedContainerId?.hasPrefix(AppleMusicLibraryService.favoritePlaylistContainerPrefix) == true
+                ? "系统喜爱歌曲 · 单向同步"
+                : "系统资料库歌曲 · 单向同步"
         case .netease: return player.accounts.netease.nickname
         case .qq: return player.accounts.qq.nickname
         case .kugou: return player.accounts.kugou.nickname
