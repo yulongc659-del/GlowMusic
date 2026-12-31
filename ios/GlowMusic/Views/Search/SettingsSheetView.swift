@@ -240,7 +240,51 @@ struct SettingsSheetView: View {
                     Text("手机内置纯 Swift 原生多源搜词引擎（TTML 精校 / QQ QRC / 酷狗 KRC / 网易云 YRC / 汽水 / LRCLIB + 跨源中文翻译），出门不连电脑也能直接匹配逐字歌词。")
                 }
 
-                // 3. 网易云与 QQ 账号登录（手机原生直连扫码 + Cookie）
+                // 3. 系统 Apple Music 资料库与网易云 / QQ / 酷狗账号登录
+                Section {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(player.appleMusicLibraryAuth.isAuthorized ? "已授权系统音乐资料库" : "未授权")
+                                .font(.headline)
+                            Text(appleMusicLibraryStatusSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if player.appleMusicLibraryAuth.isAuthorized {
+                            GlassCapsuleActionButton(title: "立即同步", systemImage: "arrow.clockwise") {
+                                Task {
+                                    await player.mirrorStore.refresh(platform: .appleMusic, force: true)
+                                    let count = player.mirrorStore.snapshot(for: .appleMusic)?.likedTracks.count ?? 0
+                                    alertMessage = "已同步 Apple Music 资料库（\(count) 首曲目）"
+                                }
+                            }
+                        } else if player.appleMusicLibraryAuth == .denied || player.appleMusicLibraryAuth == .restricted {
+                            GlassCapsuleActionButton(title: "前往设置", systemImage: "gearshape") {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            }
+                        } else {
+                            GlassCapsuleActionButton(title: "立即授权", systemImage: "music.quarternote.3", tint: Color(hex: "#FA243C"), prominent: true) {
+                                Task {
+                                    let state = await player.requestAppleMusicLibraryAccess()
+                                    if state.isAuthorized {
+                                        let count = player.mirrorStore.snapshot(for: .appleMusic)?.likedTracks.count ?? 0
+                                        alertMessage = "Apple Music 资料库授权成功，已同步 \(count) 首曲目"
+                                    } else if state == .denied || state == .restricted {
+                                        alertMessage = "未获得媒体资料库权限，可在系统设置 → Glow Music 中手动开启"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Apple Music 资料库")
+                } footer: {
+                    Text("通过系统 MediaPlayer 读取「音乐」App 里的喜爱歌曲与歌单（单向只读同步），点击曲目直接原生无损播放。")
+                }
+
                 Section("网易云音乐账号") {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
@@ -722,6 +766,25 @@ struct SettingsSheetView: View {
         qrRawUrl = nil
         qrSavedHint = nil
         qrStatusText = ""
+    }
+
+    private var appleMusicLibraryStatusSummary: String {
+        switch player.appleMusicLibraryAuth {
+        case .authorized:
+            let snap = player.mirrorStore.snapshot(for: .appleMusic)
+            let songCount = snap?.likedTracks.count ?? 0
+            let plCount = (snap?.createdPlaylists.count ?? 0) + (snap?.collectedPlaylists.count ?? 0)
+            if snap != nil {
+                return "已同步 \(songCount) 首歌曲 · \(plCount) 个歌单（单向只读）"
+            }
+            return "已授权 · 点击立即同步系统喜爱歌曲与歌单"
+        case .notDetermined:
+            return "授权后即可在「平台收藏」与「平台歌单」浏览并播放 Apple Music 曲库"
+        case .denied, .restricted:
+            return "未开启权限，请在系统设置 → Glow Music 允许访问「媒体与 Apple Music」"
+        case .unavailable:
+            return "当前环境不支持读取系统音乐资料库"
+        }
     }
 
     private func decodeBase64Image(_ dataUrl: String) -> UIImage? {

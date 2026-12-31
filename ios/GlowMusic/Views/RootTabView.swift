@@ -103,6 +103,7 @@ struct RootTabView: View {
                 player.setAppForeground(true)
                 player.sendClockSnapshotToStage(discontinuity: returnedFromBackground)
                 player.setStageVisualVisible(player.shouldStageVisualBeActive)
+                player.refreshAppleMusicLibraryAuthState(triggerRefresh: returnedFromBackground)
             } else if phase == .background {
                 player.setAppForeground(false)
                 player.setStageVisualVisible(false)
@@ -219,6 +220,19 @@ struct RootTabView: View {
             }
 
             TabSection("平台歌单") {
+                Tab("Apple Music", systemImage: SyncPlatform.appleMusic.systemIcon, value: IPadSidebarItem.platform(.appleMusic)) {
+                    IPadPlatformPlaylistHubView(
+                        platform: .appleMusic,
+                        isSelectedTab: selectedSidebarItem == .platform(.appleMusic)
+                    )
+                    .modifier(iPadFloatingMiniPlayerModifier(
+                        isEnabled: selectedSidebarItem == .platform(.appleMusic),
+                        isDarkMode: colorScheme == .dark,
+                        presenter: zoomPresenter,
+                        onOpenQueue: { showMiniQueueSheet = true }
+                    ))
+                }
+
                 Tab("网易云", systemImage: SyncPlatform.netease.systemIcon, value: IPadSidebarItem.platform(.netease)) {
                     IPadPlatformPlaylistHubView(
                         platform: .netease,

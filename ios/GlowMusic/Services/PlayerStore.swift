@@ -1,4 +1,5 @@
 import Foundation
+import MediaPlayer
 import Observation
 import SwiftUI
 import UIKit
@@ -103,6 +104,8 @@ final class PlayerStore {
     var bridgeSettings: BridgeAppSettings = .default
     var kugouQuality: KugouQuality = .flac
     var accounts: AccountsState = .empty
+    /// 系统 Apple Music 媒体资料库授权状态（免费证书通过 MediaPlayer 直接同步资料库与歌单）
+    var appleMusicLibraryAuth: AppleMusicLibraryAuthState = AppleMusicLibraryService.currentAuthorizationState()
     var appleMusicSyncEnabled: Bool = false
     var lyricEngineMode: LyricEngineMode = .auto
     var stageRendererBackend: StageRendererBackend = .metal
@@ -327,6 +330,9 @@ final class PlayerStore {
     }
 
     // 每个平台独立隔离凭据变更，旧扫码、旧校验和旧写入不能越过换号边界。
+    @ObservationIgnored private var activeAppleMusicLibraryDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var mediaLibraryChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private var isObservingMediaLibraryChanges: Bool = false
     @ObservationIgnored private var accountRevision: [SyncPlatform: UInt64] = [:]
     @ObservationIgnored private var changingAccounts: Set<SyncPlatform> = []
     @ObservationIgnored private var qrKeys: [SyncPlatform: String] = [:]
@@ -339,6 +345,7 @@ final class PlayerStore {
         favoriteCoordinator.cancelPendingTasks(for: platform)
         _ = mirrorStore.updateAccount(platform: platform, accountKey: nil)
         switch platform {
+        case .appleMusic: break
         case .netease: accounts.netease = .empty
         case .qq: accounts.qq = .empty
         case .kugou: accounts.kugou = .empty
@@ -365,11 +372,14 @@ final class PlayerStore {
         // 桥接端的登录凭据不能用于本机直连收藏。桥接离线也不阻塞本机镜像恢复。
         for platform in SyncPlatform.allCases where revisions[platform] == accountRevision[platform] && !changingAccounts.contains(platform) {
             switch platform {
+            case .appleMusic:
+                appleMusicLibraryAuth = AppleMusicLibraryService.currentAuthorizationState()
             case .netease: accounts.netease = ne
             case .qq: accounts.qq = qq
             case .kugou: accounts.kugou = kg
             }
         }
+        startObservingAppleMusicLibraryChangesIfAuthorized()
         syncAccountScopesAndRefreshMirrors(triggerRefresh: true)
         let health = await healthTask
         guard request == refreshRevision else { return }
@@ -383,8 +393,54 @@ final class PlayerStore {
 
     // MARK: - Account Scopes, Mirror Refresh & Unified Favorite Sync
 
-    /// 将当前三平台登录状态同步到 LibraryMirrorStore，登录/换号后自动拉取「我喜欢」与个人歌单镜像
+    /// 刷新系统 Apple Music 媒体资料库授权状态（如从系统设置返回前台后立即感知并自动拉取资料库与歌单）
+    func refreshAppleMusicLibraryAuthState(triggerRefresh: Bool = true) {
+        let next = AppleMusicLibraryService.currentAuthorizationState()
+        let becameAuthorized = !appleMusicLibraryAuth.isAuthorized && next.isAuthorized
+        appleMusicLibraryAuth = next
+        startObservingAppleMusicLibraryChangesIfAuthorized()
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: triggerRefresh || becameAuthorized)
+    }
+
+    /// 请求系统 Apple Music 媒体资料库访问权限；授权成功后立即自动同步「喜爱歌曲」与个人歌单
+    @discardableResult
+    func requestAppleMusicLibraryAccess() async -> AppleMusicLibraryAuthState {
+        let next = await AppleMusicLibraryService.requestAuthorization()
+        appleMusicLibraryAuth = next
+        startObservingAppleMusicLibraryChangesIfAuthorized()
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: false)
+        if next.isAuthorized {
+            await mirrorStore.refresh(platform: .appleMusic, force: true)
+        }
+        return next
+    }
+
+    private func startObservingAppleMusicLibraryChangesIfAuthorized() {
+        #if !targetEnvironment(simulator)
+        guard appleMusicLibraryAuth.isAuthorized, !isObservingMediaLibraryChanges else { return }
+        isObservingMediaLibraryChanges = true
+        MPMediaLibrary.default().beginGeneratingLibraryChangeNotifications()
+        mediaLibraryChangeObserver = NotificationCenter.default.addObserver(
+            forName: .MPMediaLibraryDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.appleMusicLibraryAuth.isAuthorized else { return }
+                self.activeAppleMusicLibraryDebounceTask?.cancel()
+                self.activeAppleMusicLibraryDebounceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    guard !Task.isCancelled, let self, self.appleMusicLibraryAuth.isAuthorized else { return }
+                    await self.mirrorStore.refresh(platform: .appleMusic, force: true)
+                }
+            }
+        }
+        #endif
+    }
+
+    /// 将当前各平台登录/授权状态同步到 LibraryMirrorStore，绑定/换号后自动拉取喜欢列表与个人歌单镜像
     func syncAccountScopesAndRefreshMirrors(triggerRefresh: Bool) {
+        let amKey: String? = appleMusicLibraryAuth.isAuthorized ? "local-library" : nil
         let neKey: String? = (accounts.netease.loggedIn && accounts.netease.uid > 0) ? "\(accounts.netease.uid)" : nil
         let qqKey: String? = (accounts.qq.loggedIn && !accounts.qq.uin.isEmpty) ? accounts.qq.uin : nil
         let kgKey: String? = (accounts.kugou.loggedIn && !accounts.kugou.userid.isEmpty) ? accounts.kugou.userid : nil
@@ -397,6 +453,7 @@ final class PlayerStore {
         if prevQq != qqKey { favoriteCoordinator.cancelPendingTasks(for: .qq) }
         if prevKg != kgKey { favoriteCoordinator.cancelPendingTasks(for: .kugou) }
 
+        _ = mirrorStore.updateAccount(platform: .appleMusic, accountKey: amKey)
         _ = mirrorStore.updateAccount(platform: .netease, accountKey: neKey)
         _ = mirrorStore.updateAccount(platform: .qq, accountKey: qqKey)
         _ = mirrorStore.updateAccount(platform: .kugou, accountKey: kgKey)
@@ -1379,10 +1436,14 @@ final class PlayerStore {
         }
     }
 
-    private static func extractAppleMusicStoreId(from track: TrackItem) -> String? {
-        let raw = track.rawId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !raw.isEmpty && raw.allSatisfy(\.isNumber) && raw != "0" {
-            return raw
+    static func extractAppleMusicStoreId(from track: TrackItem) -> String? {
+        for candidate in [track.appleMusicUrl, track.trackViewUrl] {
+            guard let str = candidate, let url = URL(string: str),
+                  let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { continue }
+            if let iVal = comps.queryItems?.first(where: { $0.name == "i" })?.value,
+               !iVal.isEmpty, iVal.allSatisfy(\.isNumber), iVal != "0" {
+                return iVal
+            }
         }
         if track.id.hasPrefix("itunes:") {
             let tail = String(track.id.dropFirst("itunes:".count))
@@ -1390,12 +1451,11 @@ final class PlayerStore {
                 return tail
             }
         }
-        for candidate in [track.appleMusicUrl, track.trackViewUrl] {
-            guard let str = candidate, let url = URL(string: str),
-                  let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { continue }
-            if let iVal = comps.queryItems?.first(where: { $0.name == "i" })?.value,
-               !iVal.isEmpty, iVal.allSatisfy(\.isNumber) {
-                return iVal
+        // 对于 backend == "apple_music"，rawId 存放的是系统媒体库 persistentID，不可误当成 Apple Music 目录 storeID
+        if track.backend.lowercased() != "apple_music" {
+            let raw = track.rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty && raw.allSatisfy(\.isNumber) && raw != "0" {
+                return raw
             }
         }
         return nil

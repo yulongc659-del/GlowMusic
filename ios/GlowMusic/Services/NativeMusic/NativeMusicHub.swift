@@ -335,6 +335,9 @@ actor NativeMusicHub {
         title: String = "",
         storefront: StorefrontCode = .us
     ) async throws -> CatalogDetail {
+        if kind == "apple-library-playlist" {
+            return try await AppleMusicLibraryService.shared.fetchPlaylistDetail(persistentIDString: id, titleHint: title)
+        }
         if backend == "itunes" || backend == "apple_music" || kind.hasPrefix("itunes-") || kind.hasPrefix("apple-") {
             if kind.contains("artist") {
                 return try await apple.fetchArtistProfile(id: id, nameHint: title, storefront: storefront).toCatalogDetail()

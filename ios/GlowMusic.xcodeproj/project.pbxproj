@@ -90,6 +90,8 @@
 		8DD6A58B6B5448B28F2D0968 /* StagePerformance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 748284D2EA3C40B2A6A3B7A0 /* StagePerformance.swift */; };
 		AA110001BB220001CC330001 /* AppleCatalogService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA110001BB220001CC330101 /* AppleCatalogService.swift */; };
 		AA110001BB220001CC330002 /* AppleCatalogService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA110001BB220001CC330101 /* AppleCatalogService.swift */; };
+		AA110001BB220001CC330011 /* AppleMusicLibraryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA110001BB220001CC330111 /* AppleMusicLibraryService.swift */; };
+		AA110001BB220001CC330012 /* AppleMusicLibraryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA110001BB220001CC330111 /* AppleMusicLibraryService.swift */; };
 		AA110001BB220001CC330003 /* AccountLibrarySync.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA110001BB220001CC330102 /* AccountLibrarySync.swift */; };
 		AA110001BB220001CC330004 /* AccountLibrarySync.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA110001BB220001CC330102 /* AccountLibrarySync.swift */; };
 		AA110001BB220001CC330005 /* ArtistDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA110001BB220001CC330103 /* ArtistDetailView.swift */; };
@@ -153,6 +155,7 @@
 		1BD62434FA399B379C20E06A /* GlowMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GlowMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		748284D2EA3C40B2A6A3B7A0 /* StagePerformance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Stage/StagePerformance.swift"; sourceTree = "<group>"; };
 		AA110001BB220001CC330101 /* AppleCatalogService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/NativeMusic/AppleCatalogService.swift"; sourceTree = "<group>"; };
+		AA110001BB220001CC330111 /* AppleMusicLibraryService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/NativeMusic/AppleMusicLibraryService.swift"; sourceTree = "<group>"; };
 		AA110001BB220001CC330102 /* AccountLibrarySync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/LibrarySync/AccountLibrarySync.swift"; sourceTree = "<group>"; };
 		AA110001BB220001CC330103 /* ArtistDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Views/Components/ArtistDetailView.swift"; sourceTree = "<group>"; };
 		AA110001BB220001CC330104 /* AlbumDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Views/Components/AlbumDetailView.swift"; sourceTree = "<group>"; };
@@ -270,6 +273,7 @@
 				043C4E16461FFA123AA5662B /* NativeQqService.swift */,
 				D2B83E5C8F495E21B6C7D932 /* NativeKugouService.swift */,
 				AA110001BB220001CC330101 /* AppleCatalogService.swift */,
+				AA110001BB220001CC330111 /* AppleMusicLibraryService.swift */,
 				AA110001BB220001CC330102 /* AccountLibrarySync.swift */,
 			);
 			name = "Services/NativeMusic";
@@ -486,6 +490,7 @@
 				BE9E61EC858C0EFB24594F2E /* NativeQqService.swift in Sources */,
 				C1A92F4B7E384D10A5B6C821 /* NativeKugouService.swift in Sources */,
 				AA110001BB220001CC330001 /* AppleCatalogService.swift in Sources */,
+				AA110001BB220001CC330011 /* AppleMusicLibraryService.swift in Sources */,
 				AA110001BB220001CC330003 /* AccountLibrarySync.swift in Sources */,
 				F4A23F842CB4471297EBCB09 /* StagePerformance.swift in Sources */,
 				0EAAB89AAD5AB54FFAE00397 /* LyricStageWebView.swift in Sources */,
@@ -541,6 +546,7 @@
 				96681572A7A347859AAC7A9F /* NativeQqService.swift in Sources */,
 				E836A920A8C00AC7FF3C0A64 /* NativeKugouService.swift in Sources */,
 				AA110001BB220001CC330002 /* AppleCatalogService.swift in Sources */,
+				AA110001BB220001CC330012 /* AppleMusicLibraryService.swift in Sources */,
 				AA110001BB220001CC330004 /* AccountLibrarySync.swift in Sources */,
 				8DD6A58B6B5448B28F2D0968 /* StagePerformance.swift in Sources */,
 				A209306FC6678C7494ECE3B7 /* LyricStageWebView.swift in Sources */,

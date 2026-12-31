@@ -296,6 +296,33 @@ actor ArtworkCacheActor {
             return (decoded.image, dataUrl, pal)
         }
 
+        // 1.5) 系统 Apple Music 资料库原生封面（按需解码 + 内存 LRU 缓存，不写盘不耗流量）
+        if trimmed.hasPrefix("am-art://") || trimmed.hasPrefix("am-pl-art://") {
+            let needPalette = includePalette
+            let targetPx = maxPixelSize
+            let loaded: (UIImage?, AlbumPalette?) = await Task.detached(priority: .userInitiated) {
+                guard let raw = AppleMusicLibraryService.loadNativeArtwork(urlString: trimmed, maxPixelSize: targetPx) else {
+                    return (nil, nil)
+                }
+                let scaled = Self.downsampleImageIfNeeded(raw, maxPixelSize: targetPx)
+                let pal: AlbumPalette? = needPalette ? Self.extractPalette(from: scaled) : nil
+                return (scaled, pal)
+            }.value
+            guard let img = loaded.0 else {
+                return (nil, nil, .defaultDarkVelvet)
+            }
+            storeImage(img, for: trimmed, isFullSourceResolution: targetPx >= 800)
+            let resolvedPal: AlbumPalette
+            if let pal = loaded.1 {
+                storePalette(pal, for: trimmed)
+                resolvedPal = pal
+            } else {
+                resolvedPal = cachedPalette(for: trimmed) ?? .defaultDarkVelvet
+            }
+            let dataUrl = cachedOrEncodedDataUrl(for: img, key: trimmed, includeDataUrl: includeDataUrl)
+            return (img, dataUrl, resolvedPal)
+        }
+
         // 2) 兼容历史旧版绝对 file:// 路径：若旧沙盒 UUID 已失效，自动按文件名重定向到当前沙盒 artwork-cache 目录
         if trimmed.hasPrefix("file://") {
             let candidateURL = URL(string: trimmed)

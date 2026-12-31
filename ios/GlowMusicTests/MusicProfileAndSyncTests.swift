@@ -1488,3 +1488,98 @@ extension AuditV4PerformanceAndSyncTests {
         XCTAssertFalse(payload.isCapped)
     }
 }
+
+extension MusicProfileAndSyncTests {
+    @MainActor
+    func testAppleMusicLibraryPrefersFavoritePlaylistAndSplitsPlaylists() {
+        let s1 = AppleMusicLibraryService.SongRecord(
+            persistentID: 100001, storeID: "1440857781", title: "晴天", artist: "周杰倫",
+            album: "葉惠美", durationSec: 269.4, dateAdded: 1000, discNumber: 1, trackNumber: 3, isCloudItem: true
+        )
+        let s2 = AppleMusicLibraryService.SongRecord(
+            persistentID: 100002, storeID: "", title: "本地无损曲", artist: "测试艺人",
+            album: "测试专辑", durationSec: 201.0, dateAdded: 2000, discNumber: 1, trackNumber: 1, isCloudItem: false
+        )
+        let s3 = AppleMusicLibraryService.SongRecord(
+            persistentID: 100003, storeID: "1440857799", title: "七里香", artist: "周杰倫",
+            album: "七里香", durationSec: 299.0, dateAdded: 3000, discNumber: 1, trackNumber: 2, isCloudItem: true
+        )
+
+        let favPl = AppleMusicLibraryService.PlaylistRecord(
+            persistentID: 9001, name: "喜爱歌曲", author: "", descriptionText: "",
+            isSmart: true, isFolder: false, tracks: [s1, s2]
+        )
+        let userPl = AppleMusicLibraryService.PlaylistRecord(
+            persistentID: 9002, name: "开车听", author: "", descriptionText: "夜驾歌单",
+            isSmart: false, isFolder: false, tracks: [s1, s3]
+        )
+        let applePl = AppleMusicLibraryService.PlaylistRecord(
+            persistentID: 9003, name: "華語流行精選", author: "Apple Music", descriptionText: "编辑推荐",
+            isSmart: false, isFolder: false, tracks: [s1, s2, s3]
+        )
+        let folderPl = AppleMusicLibraryService.PlaylistRecord(
+            persistentID: 9004, name: "文件夹", author: "", descriptionText: "",
+            isSmart: false, isFolder: true, tracks: [s1]
+        )
+        let emptyPl = AppleMusicLibraryService.PlaylistRecord(
+            persistentID: 9005, name: "空歌单", author: "", descriptionText: "",
+            isSmart: false, isFolder: false, tracks: []
+        )
+
+        let res = AppleMusicLibraryService.buildSnapshot(
+            songs: [s1, s2, s3],
+            playlists: [favPl, userPl, applePl, folderPl, emptyPl]
+        )
+
+        XCTAssertTrue(res.usedFavoritePlaylist)
+        XCTAssertEqual(res.likedContainerId, "favorite-playlist:9001")
+        XCTAssertEqual(res.likedTracks.count, 2)
+        XCTAssertEqual(res.likedTracks[0].id, "apple_music:100001")
+        XCTAssertEqual(res.likedTracks[0].artworkUrl, "am-art://100001")
+        XCTAssertEqual(PlayerStore.extractAppleMusicStoreId(from: res.likedTracks[0]), "1440857781")
+        XCTAssertNil(PlayerStore.extractAppleMusicStoreId(from: res.likedTracks[1]), "不应把系统媒体库 persistentID 误当成 Apple Music storeID")
+        XCTAssertEqual(res.createdPlaylists.map(\.title), ["开车听"], "喜爱歌曲不应重复出现在歌单分组，文件夹与空歌单应被过滤")
+        XCTAssertEqual(res.createdPlaylists.first?.kind, "apple-library-playlist")
+        XCTAssertEqual(res.createdPlaylists.first?.artworkUrl, "am-pl-art://9002")
+        XCTAssertEqual(res.collectedPlaylists.map(\.title), ["華語流行精選"])
+        XCTAssertTrue(res.isComplete)
+        XCTAssertFalse(res.isCapped)
+    }
+
+    @MainActor
+    func testAppleMusicLibraryFallsBackToAllLibrarySongsAndStaysReadOnlyForStars() {
+        let older = AppleMusicLibraryService.SongRecord(
+            persistentID: 200001, storeID: "100", title: "旧歌", artist: "A",
+            album: "", durationSec: 180, dateAdded: 100, discNumber: nil, trackNumber: nil, isCloudItem: true
+        )
+        let newer = AppleMusicLibraryService.SongRecord(
+            persistentID: 200002, storeID: "200", title: "新歌", artist: "B",
+            album: "", durationSec: 210, dateAdded: 500, discNumber: nil, trackNumber: nil, isCloudItem: true
+        )
+        let emptyFav = AppleMusicLibraryService.PlaylistRecord(
+            persistentID: 8001, name: "Favorite Songs", author: "", descriptionText: "",
+            isSmart: true, isFolder: false, tracks: []
+        )
+
+        let res = AppleMusicLibraryService.buildSnapshot(songs: [older, newer], playlists: [emptyFav])
+        XCTAssertFalse(res.usedFavoritePlaylist)
+        XCTAssertEqual(res.likedContainerId, AppleMusicLibraryService.allLibrarySongsContainerId)
+        XCTAssertEqual(res.likedTracks.map(\.title), ["新歌", "旧歌"], "兜底全部资料库歌曲应按添加时间倒序排列")
+
+        // 验证 Apple Music 平台在 FavoriteCoordinator 中始终单向只读，点星标只写本地不报远端同步失败
+        let dir = makeTempDir("am-readonly")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let library = LibraryStore(storageDirectory: dir)
+        let mirror = LibraryMirrorStore(providers: [:], storageDirectory: dir.appendingPathComponent("mirrors"))
+        let coord = FavoriteCoordinator(library: library, mirrorStore: mirror, defaults: makeTestDefaults("am-readonly"))
+        XCTAssertFalse(SyncPlatform.appleMusic.supportsBidirectionalFavoriteSync)
+        coord.setSyncEnabled(true, for: .appleMusic)
+        XCTAssertFalse(coord.isSyncEnabled(for: .appleMusic))
+
+        let track = res.likedTracks[0]
+        XCTAssertFalse(track.resolvedOrigin.isStrictRemoteWritable)
+        let notice = coord.setFavorite(true, for: track)
+        XCTAssertEqual(notice, "已在本机标记喜欢")
+        XCTAssertTrue(coord.isTrackLiked(track))
+    }
+}
