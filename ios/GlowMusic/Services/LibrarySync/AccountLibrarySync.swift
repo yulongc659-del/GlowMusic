@@ -979,7 +979,7 @@ extension RemoteFavoriteState {
 
 private struct LiveAppleMusicLibraryProvider: AccountLibraryProvider {
     func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
-        let payload = try await AppleMusicLibraryService.shared.fetchLibrarySnapshot(maxTracks: 5000)
+        let payload = try await AppleMusicLibraryService.shared.fetchLibrarySnapshot(maxTracks: nil)
         var likedKeys = Set<String>()
         likedKeys.reserveCapacity(payload.likedTracks.count)
         for t in payload.likedTracks {

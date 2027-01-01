@@ -1949,21 +1949,40 @@ extension AuditV4PerformanceAndSyncTests {
         }
     }
 
-    /// 轻量本地 POSIX HTTP Range 测试服务器（支持 200 / 206 Range，亦可模拟拒绝非 Range 全量下载以覆盖远程精确兜底）
+    /// 轻量本地 POSIX HTTP Range 测试服务器（支持 200 / 206 Range、非 Range 403、忽略 Range 200 以及延迟限速模拟）
     private final class LocalRangeHTTPServer: @unchecked Sendable {
         let port: UInt16
         private let listenFD: Int32
         private let fileData: Data
         private let contentType: String
         private let rejectFullDownloadWithoutRange: Bool
+        private let rejectRangeWithHTTPStatus: Int?
+        private let ignoreRangeHeader: Bool
+        private let perRangeDelayMs: Int
+        private let fullDownloadDelayMs: Int
         private let queue = DispatchQueue(label: "com.glowmusic.tests.http.range", attributes: .concurrent)
         private let stopLock = NSLock()
         private var stopped = false
+        private var rangeRequestsCount: Int = 0
+        private var fullRequestsCount: Int = 0
+        private var totalBytesSent: Int64 = 0
 
-        init(data: Data, contentType: String, rejectFullDownloadWithoutRange: Bool = false) throws {
+        init(
+            data: Data,
+            contentType: String,
+            rejectFullDownloadWithoutRange: Bool = false,
+            rejectRangeWithHTTPStatus: Int? = nil,
+            ignoreRangeHeader: Bool = false,
+            perRangeDelayMs: Int = 0,
+            fullDownloadDelayMs: Int = 0
+        ) throws {
             self.fileData = data
             self.contentType = contentType
             self.rejectFullDownloadWithoutRange = rejectFullDownloadWithoutRange
+            self.rejectRangeWithHTTPStatus = rejectRangeWithHTTPStatus
+            self.ignoreRangeHeader = ignoreRangeHeader
+            self.perRangeDelayMs = max(0, perRangeDelayMs)
+            self.fullDownloadDelayMs = max(0, fullDownloadDelayMs)
 
             let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
             guard fd >= 0 else { throw NSError(domain: "HTTPServer", code: Int(errno)) }
@@ -2046,6 +2065,12 @@ extension AuditV4PerformanceAndSyncTests {
             }
         }
 
+        func stats() -> (rangeRequests: Int, fullRequests: Int, bytesSent: Int64) {
+            stopLock.lock()
+            defer { stopLock.unlock() }
+            return (rangeRequestsCount, fullRequestsCount, totalBytesSent)
+        }
+
         private func handle(clientFD: Int32) {
             defer { Darwin.close(clientFD) }
             var reqBuf = [UInt8](repeating: 0, count: 4096)
@@ -2056,7 +2081,20 @@ extension AuditV4PerformanceAndSyncTests {
             let rangeHeader = lines.first(where: { $0.lowercased().hasPrefix("range:") })
             let total = fileData.count
 
-            if let rangeHeader,
+            if let rejectStatus = rejectRangeWithHTTPStatus, let rh = rangeHeader {
+                // 仅拦截我们代理发送的 128KB 探测/分块 Range（0-131071），允许系统直连 AVPlayer 正常拉流，
+                // 模拟酷狗/QQ 个别节点在代理 Range 异常时无感回退直连 AVPlayer
+                if rh.contains("bytes=0-131071") {
+                    let body = Data("Range Blocked".utf8)
+                    let head = "HTTP/1.1 \(rejectStatus) Error\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                    sendAll(clientFD, Data(head.utf8))
+                    sendAll(clientFD, body)
+                    return
+                }
+            }
+
+            if !ignoreRangeHeader,
+               let rangeHeader,
                let eq = rangeHeader.firstIndex(of: "=") {
                 let spec = rangeHeader[rangeHeader.index(after: eq)...].trimmingCharacters(in: .whitespaces)
                 let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
@@ -2067,7 +2105,14 @@ extension AuditV4PerformanceAndSyncTests {
                     sendAll(clientFD, Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
                     return
                 }
+                if perRangeDelayMs > 0 {
+                    usleep(useconds_t(perRangeDelayMs * 1000))
+                }
                 let slice = fileData.subdata(in: start..<(end + 1))
+                stopLock.lock()
+                rangeRequestsCount += 1
+                totalBytesSent += Int64(slice.count)
+                stopLock.unlock()
                 let head = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(contentType)\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(end)/\(total)\r\nContent-Length: \(slice.count)\r\nConnection: close\r\n\r\n"
                 sendAll(clientFD, Data(head.utf8))
                 sendAll(clientFD, slice)
@@ -2082,7 +2127,15 @@ extension AuditV4PerformanceAndSyncTests {
                 return
             }
 
-            let head = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nAccept-Ranges: bytes\r\nContent-Length: \(total)\r\nConnection: close\r\n\r\n"
+            if fullDownloadDelayMs > 0 {
+                usleep(useconds_t(fullDownloadDelayMs * 1000))
+            }
+            stopLock.lock()
+            fullRequestsCount += 1
+            totalBytesSent += Int64(total)
+            stopLock.unlock()
+            let acceptRangesLine = ignoreRangeHeader ? "" : "Accept-Ranges: bytes\r\n"
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\n\(acceptRangesLine)Content-Length: \(total)\r\nConnection: close\r\n\r\n"
             sendAll(clientFD, Data(head.utf8))
             sendAll(clientFD, fileData)
         }
@@ -2231,14 +2284,20 @@ extension AuditV4PerformanceAndSyncTests {
         await fulfillment(of: [seekDone], timeout: 10.0)
 
         let precision = engine.debugPrecisionState()
-        XCTAssertFalse(precision.isImpreciseRemote)
-        XCTAssertEqual(precision.currentAssetURL?.isFileURL, true, "跳转后应升级为本地精确 file:// 资产")
+        let proxyState = engine.debugRangeProxyState()
+        XCTAssertFalse(precision.isImpreciseRemote, "冷缓存跳转后应进入精确时间轴（按需帧切片或本地完整缓存）")
+        XCTAssertTrue(proxyState.isFastSliced || precision.currentAssetURL?.isFileURL == true,
+                      "远程 Range FLAC 冷缓存跳转应使用按需帧切片或本地精确文件")
         XCTAssertEqual(resolvedPos, 25.5, accuracy: 0.20)
         XCTAssertEqual(engine.durationSec, 32.0, accuracy: 0.25)
 
-        // 用真实 AVAssetReader 从升级后的本地精确资产读取 25.5s 处解码 PCM，Goertzel 验证主频对应第 25 秒（0s 误差）
-        let upgradedURL = try XCTUnwrap(precision.currentAssetURL)
-        let verifyAsset = AVURLAsset(url: upgradedURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        // 等待后台稀疏补齐将完整文件晋升到本地缓存，并用真实 AVAssetReader + Goertzel 校验第 25.5 秒主频精确为第 25 秒（0.00s 误差）
+        let promoteDeadline = Date().addingTimeInterval(6.0)
+        while Date() < promoteDeadline && engine.debugPrecisionState().localCacheURL == nil {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        let promotedLocalURL = try XCTUnwrap(engine.debugPrecisionState().localCacheURL, "后台稀疏填充应将整首 FLAC 晋升至本地缓存")
+        let verifyAsset = AVURLAsset(url: promotedLocalURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let loadedVerifyTracks = try await verifyAsset.loadTracks(withMediaType: .audio)
         let verifyTrack = try XCTUnwrap(loadedVerifyTracks.first)
         let reader = try AVAssetReader(asset: verifyAsset)
@@ -2286,16 +2345,16 @@ extension AuditV4PerformanceAndSyncTests {
                 bestSec = sec
             }
         }
-        XCTAssertEqual(bestSec, 25, "升级后本地精确帧表在 25.5s 处解码音频必须严格对齐第 25 秒（0.00s 误差）")
+        XCTAssertEqual(bestSec, 25, "晋升后的本地精确帧表在 25.5s 处解码音频必须严格对齐第 25 秒（0.00s 误差）")
 
-        // 路径 B：单次下载被拒（403）时自动回退远程 PreferPrecise = true（不限 3s 缓冲 + 预加载帧索引），seek 仍精确到位
-        let fallbackServer = try LocalRangeHTTPServer(data: flacData, contentType: "audio/flac", rejectFullDownloadWithoutRange: true)
-        defer { fallbackServer.stop() }
+        // 路径 B：单次非 Range 下载被拒（403）但支持 Range 206 的 CDN，单流稀疏代理与按需切片应照常零误差精确跳转
+        let rangeOnlyServer = try LocalRangeHTTPServer(data: flacData, contentType: "audio/flac", rejectFullDownloadWithoutRange: true)
+        defer { rangeOnlyServer.stop() }
         let cacheB = AudioStreamCache(directory: tempDir.appendingPathComponent("cacheB", isDirectory: true))
         let engineB = AudioEngine(streamCache: cacheB)
         defer { engineB.stopForTrackSwitch() }
 
-        let fallbackURL = URL(string: "http://127.0.0.1:\(fallbackServer.port)/var32.flac")!
+        let fallbackURL = URL(string: "http://127.0.0.1:\(rangeOnlyServer.port)/var32.flac")!
         engineB.loadStream(
             url: fallbackURL,
             fallbackDurationSec: 32,
@@ -2303,16 +2362,40 @@ extension AuditV4PerformanceAndSyncTests {
             overrideMIMEType: "audio/flac",
             cacheKey: "e2e:fallback32"
         )
-        let fallbackSeekDone = expectation(description: "e2e remote precise fallback seek")
+        let fallbackSeekDone = expectation(description: "e2e range-only cdn seek")
         var fallbackResolved: Double = -1
         engineB.seek(to: 25.5) { pos in
             fallbackResolved = pos
             fallbackSeekDone.fulfill()
         }
         await fulfillment(of: [fallbackSeekDone], timeout: 10.0)
-        XCTAssertFalse(engineB.debugPrecisionState().isImpreciseRemote, "下载受限时应切至远程精确帧表")
-        XCTAssertEqual(engineB.debugPrecisionState().currentAssetURL, fallbackURL)
+        XCTAssertFalse(engineB.debugPrecisionState().isImpreciseRemote, "仅支持 Range 的 CDN 应由按需帧切片精确落位")
         XCTAssertEqual(fallbackResolved, 25.5, accuracy: 0.20)
+
+        // 路径 C：彻底忽略 Range 的传统 200 CDN，应自动平滑回退直连与本地精确缓存
+        let nonRangeServer = try LocalRangeHTTPServer(data: flacData, contentType: "audio/flac", ignoreRangeHeader: true)
+        defer { nonRangeServer.stop() }
+        let cacheC = AudioStreamCache(directory: tempDir.appendingPathComponent("cacheC", isDirectory: true))
+        let engineC = AudioEngine(streamCache: cacheC)
+        defer { engineC.stopForTrackSwitch() }
+        let nonRangeURL = URL(string: "http://127.0.0.1:\(nonRangeServer.port)/var32.flac")!
+        engineC.loadStream(
+            url: nonRangeURL,
+            fallbackDurationSec: 32,
+            autoPlay: false,
+            overrideMIMEType: "audio/flac",
+            cacheKey: "e2e:nonrange32"
+        )
+        let nonRangeSeekDone = expectation(description: "e2e non-range fallback seek")
+        var nonRangeResolved: Double = -1
+        engineC.seek(to: 18.2) { pos in
+            nonRangeResolved = pos
+            nonRangeSeekDone.fulfill()
+        }
+        await fulfillment(of: [nonRangeSeekDone], timeout: 10.0)
+        XCTAssertFalse(engineC.debugPrecisionState().isImpreciseRemote)
+        XCTAssertEqual(engineC.debugPrecisionState().currentAssetURL?.isFileURL, true)
+        XCTAssertEqual(nonRangeResolved, 18.2, accuracy: 0.25)
     }
 
     func testQQBatchVkeyRejectsMismatchedFilenameFallbackIndex() async {
@@ -2478,7 +2561,10 @@ extension AuditV4PerformanceAndSyncTests {
         await fulfillment(of: [seekDone], timeout: 8.0)
         XCTAssertEqual(resolved, 1.8, accuracy: 0.25)
         XCTAssertFalse(engine.debugPrecisionState().isImpreciseRemote)
-        XCTAssertEqual(engine.debugPrecisionState().currentAssetURL?.isFileURL, true)
+        XCTAssertTrue(
+            engine.debugPrecisionState().currentAssetURL?.isFileURL == true || engine.debugRangeProxyState().isFastSliced,
+            "冷缓存跳转完成后应处于按需帧切片或本地精确文件状态"
+        )
     }
 
     @MainActor
@@ -2642,5 +2728,522 @@ extension AuditV4PerformanceAndSyncTests {
         box.now = 10.35
         try? await Task.sleep(for: .milliseconds(90))
         XCTAssertEqual(controller.volume, 0.72, accuracy: 0.001, "稳定窗结束后应自动补读并同步期间按下的实体音量键")
+    }
+
+    // MARK: - v4.1.2 按需 Range 帧切片冷跳、听后回调与缓存迁移回归测试
+
+    func testFLACFrameIndexerSkipsLargePictureAndLocatesExactFrameWithZeroDrift() async throws {
+        let token = UUID().uuidString
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-flac-indexer-\(token)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let flacURL = tempDir.appendingPathComponent("var32.flac")
+        try Self.generateRealVariableBitrateFLAC(at: flacURL, durationSec: 32)
+        let rawFlac = try Data(contentsOf: flacURL)
+        let rawBytes = [UInt8](rawFlac)
+
+        // 构造「ID3v2 + fLaC + STREAMINFO + 200KB 嵌入式封面 PICTURE + 原始帧体」的复杂真实文件，验证跳块零冗余读取
+        var metaCursor = 4
+        var streamInfoPayload: [UInt8] = []
+        while metaCursor + 4 <= rawBytes.count {
+            let hdr = rawBytes[metaCursor]
+            let isLast = (hdr & 0x80) != 0
+            let bType = hdr & 0x7F
+            let bLen = (Int(rawBytes[metaCursor + 1]) << 16) | (Int(rawBytes[metaCursor + 2]) << 8) | Int(rawBytes[metaCursor + 3])
+            metaCursor += 4
+            if bType == 0 && bLen == 34 {
+                streamInfoPayload = Array(rawBytes[metaCursor..<(metaCursor + 34)])
+            }
+            metaCursor += bLen
+            if isLast { break }
+        }
+        let audioBody = rawFlac.subdata(in: metaCursor..<rawFlac.count)
+        let fakePictureLen = 200_000
+        var wrapped = Data([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20]) // 32B ID3v2
+        wrapped.append(Data(repeating: 0x00, count: 32))
+        wrapped.append(contentsOf: [0x66, 0x4C, 0x61, 0x43]) // fLaC
+        wrapped.append(contentsOf: [0x00, 0x00, 0x00, 0x22]) // STREAMINFO (not last)
+        wrapped.append(contentsOf: streamInfoPayload)
+        wrapped.append(contentsOf: [
+            0x86, // LAST + PICTURE (type 6)
+            UInt8((fakePictureLen >> 16) & 0xFF),
+            UInt8((fakePictureLen >> 8) & 0xFF),
+            UInt8(fakePictureLen & 0xFF),
+        ])
+        wrapped.append(Data(repeating: 0xAA, count: fakePictureLen))
+        wrapped.append(audioBody)
+
+        final class ReadTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var totalBytesRead: Int = 0
+            var readCount: Int = 0
+            func record(_ n: Int) {
+                lock.lock()
+                totalBytesRead += n
+                readCount += 1
+                lock.unlock()
+            }
+        }
+        let immutableWrapped = wrapped
+        let tracker = ReadTracker()
+        let readerClosure: @Sendable (Int64, Int) async throws -> Data = { off, len in
+            let s = Int(off)
+            let e = min(immutableWrapped.count, s + len)
+            let slice = immutableWrapped.subdata(in: s..<e)
+            tracker.record(slice.count)
+            return slice
+        }
+
+        let parsedMeta = try await FLACFrameIndexer.parseMetadata(totalLength: Int64(immutableWrapped.count), readRange: readerClosure)
+        let meta = try XCTUnwrap(parsedMeta)
+        XCTAssertEqual(meta.sampleRate, 44_100)
+        XCTAssertEqual(meta.durationSec, 32.0, accuracy: 0.05)
+        XCTAssertLessThan(tracker.totalBytesRead, 100_000, "解析元数据必须直接跳过 200KB 嵌入式 PICTURE 块而不下载其正文")
+
+        let locatedOpt = try await FLACFrameIndexer.locateFrame(
+            targetSec: 25.5,
+            totalLength: Int64(immutableWrapped.count),
+            meta: meta,
+            readRange: readerClosure
+        )
+        let located = try XCTUnwrap(locatedOpt)
+        XCTAssertEqual(located.frame.exactSec, 25.5, accuracy: 0.12)
+        XCTAssertLessThan(tracker.totalBytesRead, 650_000, "按需插值二分定位应仅读取少量 Range 窗口而非整首 2.9MB 文件")
+
+        // 用生成的 42B 合成头 + 帧切片字节实际解码并 Goertzel 验证主频精确为第 25 秒（0.00s 误差）
+        let synthHeader = FLACFrameIndexer.buildSyntheticHeader(meta: meta, fromSample: located.frame.sampleNumber)
+        var slicedData = synthHeader
+        slicedData.append(immutableWrapped.subdata(in: Int(located.frame.byteOffset)..<immutableWrapped.count))
+        let slicedFile = tempDir.appendingPathComponent("sliced25.flac")
+        try slicedData.write(to: slicedFile)
+
+        let asset = AVURLAsset(url: slicedFile, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let track = try XCTUnwrap(tracks.first)
+        let avReader = try AVAssetReader(asset: asset)
+        let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        avReader.add(out)
+        XCTAssertTrue(avReader.startReading())
+        var decoded: [Float] = []
+        while let sb = out.copyNextSampleBuffer(), decoded.count < 8192 {
+            guard let bb = CMSampleBufferGetDataBuffer(sb) else { continue }
+            var length = 0
+            var ptr: UnsafeMutablePointer<Int8>?
+            if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &ptr) == noErr,
+               let ptr {
+                let cnt = length / MemoryLayout<Float>.size
+                let fp = UnsafeRawPointer(ptr).assumingMemoryBound(to: Float.self)
+                decoded.append(contentsOf: UnsafeBufferPointer(start: fp, count: cnt))
+            }
+        }
+        XCTAssertGreaterThanOrEqual(decoded.count, 8192)
+        let startIdx = 4096
+        let n = 4096
+        var bestSec = -1
+        var bestPower = -1.0
+        for sec in 0..<32 {
+            let w = 2.0 * Double.pi * (400.0 + Double(sec) * 40.0) / 44_100.0
+            let coeff = 2.0 * cos(w)
+            var s1 = 0.0, s2 = 0.0
+            for i in 0..<n {
+                let s0 = Double(decoded[startIdx + i]) + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            }
+            let power = s1 * s1 + s2 * s2 - coeff * s1 * s2
+            if power > bestPower {
+                bestPower = power
+                bestSec = sec
+            }
+        }
+        XCTAssertEqual(bestSec, 25, "合成帧切片在目标位置解码出的实际音频必须严格对齐第 25 秒（0.00s 误差）")
+    }
+
+    @MainActor
+    func testColdCacheSlowNetworkFLACSeekCompletesWithoutWaitingForFullFileDownload() async throws {
+        let token = UUID().uuidString
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-cold-fast-seek-\(token)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let flacURL = tempDir.appendingPathComponent("var32.flac")
+        try Self.generateRealVariableBitrateFLAC(at: flacURL, durationSec: 32)
+        let flacData = try Data(contentsOf: flacURL)
+
+        // 模拟整曲非 Range 下载需耗时 2.5s，但单次小 Range 仅需 5ms 的真实网络场景
+        let server = try LocalRangeHTTPServer(
+            data: flacData,
+            contentType: "audio/flac",
+            perRangeDelayMs: 5,
+            fullDownloadDelayMs: 2500
+        )
+        defer { server.stop() }
+
+        let cache = AudioStreamCache(directory: tempDir.appendingPathComponent("cache", isDirectory: true))
+        let engine = AudioEngine(streamCache: cache)
+        defer { engine.stopForTrackSwitch() }
+
+        let url = URL(string: "http://127.0.0.1:\(server.port)/var32.flac")!
+        engine.loadStream(
+            url: url,
+            fallbackDurationSec: 32,
+            autoPlay: true,
+            overrideMIMEType: "audio/flac",
+            cacheKey: "cold:fast:\(token)"
+        )
+        let playDeadline = Date().addingTimeInterval(5.0)
+        while Date() < playDeadline && !engine.isClockAdvancing {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(engine.isClockAdvancing)
+        let playerIDBeforeSeek = engine.debugRangeProxyState().playerIdentity
+        XCTAssertNotNil(playerIDBeforeSeek)
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let seekDone = expectation(description: "cold fast range seek")
+        var resolvedPos: Double = -1
+        engine.seek(to: 25.5) { pos in
+            resolvedPos = pos
+            seekDone.fulfill()
+        }
+        await fulfillment(of: [seekDone], timeout: 5.0)
+        let seekElapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+
+        let serverStats = server.stats()
+        let proxyState = engine.debugRangeProxyState()
+        XCTAssertEqual(serverStats.fullRequests, 0, "按需 Range 跳转不应发起耗时的全量整曲 GET 下载")
+        XCTAssertLessThan(seekElapsedMs, 1500.0, "冷缓存跳转必须远快于 2500ms 整曲下载，实际耗时 \(String(format: "%.1f", seekElapsedMs))ms")
+        XCTAssertEqual(resolvedPos, 25.5, accuracy: 0.18)
+        XCTAssertTrue(proxyState.isFastSliced, "冷缓存未下完时应通过精确帧切片直接起播")
+        XCTAssertEqual(proxyState.streamTimeOffsetSec, 25.5, accuracy: 0.15)
+        XCTAssertEqual(proxyState.playerIdentity, playerIDBeforeSeek, "切换切片时应通过 replaceCurrentItem 复用现役 AVPlayer 避免音频硬件重建")
+    }
+
+    @MainActor
+    func testMidSongBackwardSeekUsesLocalSparseCacheAndPrewarmedAssetWithoutRebuildingPlayer() async throws {
+        let token = UUID().uuidString
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-backward-seek-\(token)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let flacURL = tempDir.appendingPathComponent("var32.flac")
+        try Self.generateRealVariableBitrateFLAC(at: flacURL, durationSec: 32)
+        let flacData = try Data(contentsOf: flacURL)
+
+        let server = try LocalRangeHTTPServer(data: flacData, contentType: "audio/flac")
+        defer { server.stop() }
+        let cache = AudioStreamCache(directory: tempDir.appendingPathComponent("cache", isDirectory: true))
+        let engine = AudioEngine(streamCache: cache)
+        defer { engine.stopForTrackSwitch() }
+
+        let url = URL(string: "http://127.0.0.1:\(server.port)/var32.flac")!
+        engine.loadStream(
+            url: url,
+            fallbackDurationSec: 32,
+            autoPlay: true,
+            overrideMIMEType: "audio/flac",
+            cacheKey: "backward:prewarm:\(token)"
+        )
+
+        // 模拟听了一会：等后台单流稀疏填充补齐整首并完成后台 AVURLAsset 帧表预热
+        let prewarmDeadline = Date().addingTimeInterval(8.0)
+        while Date() < prewarmDeadline && !engine.debugRangeProxyState().hasPreloadedLocal {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(engine.debugRangeProxyState().hasPreloadedLocal, "听歌期间后台落盘完成后应自动预热本地 AVURLAsset 帧表")
+        let playerIDBeforeBackward = engine.debugRangeProxyState().playerIdentity
+        let serverStatsBeforeBackward = server.stats()
+
+        // 第一次点歌词回调：必须直接命中预热好的本地资产、复用现役 AVPlayer、0 次额外网络请求
+        let tFirst0 = CFAbsoluteTimeGetCurrent()
+        let firstBackDone = expectation(description: "first backward seek on prewarmed local")
+        var firstResolved: Double = -1
+        engine.seek(to: 6.2) { pos in
+            firstResolved = pos
+            firstBackDone.fulfill()
+        }
+        await fulfillment(of: [firstBackDone], timeout: 5.0)
+        let firstBackMs = (CFAbsoluteTimeGetCurrent() - tFirst0) * 1000.0
+
+        XCTAssertEqual(firstResolved, 6.2, accuracy: 0.15)
+        XCTAssertEqual(engine.debugPrecisionState().currentAssetURL?.isFileURL, true)
+        XCTAssertEqual(engine.debugRangeProxyState().playerIdentity, playerIDBeforeBackward, "听后首次回调切换本地资产应复用现役 AVPlayer")
+        XCTAssertEqual(server.stats().rangeRequests, serverStatsBeforeBackward.rangeRequests, "本地预热后回调不应产生任何额外网络请求")
+        XCTAssertLessThan(firstBackMs, 800.0)
+
+        // 第二次点歌词回调：纯本地 SSD 直接 seek(.zero)
+        let tSecond0 = CFAbsoluteTimeGetCurrent()
+        let secondBackDone = expectation(description: "second backward seek direct local")
+        var secondResolved: Double = -1
+        engine.seek(to: 2.4) { pos in
+            secondResolved = pos
+            secondBackDone.fulfill()
+        }
+        await fulfillment(of: [secondBackDone], timeout: 5.0)
+        let secondBackMs = (CFAbsoluteTimeGetCurrent() - tSecond0) * 1000.0
+
+        XCTAssertEqual(secondResolved, 2.4, accuracy: 0.15)
+        XCTAssertEqual(engine.debugRangeProxyState().playerIdentity, playerIDBeforeBackward)
+        XCTAssertLessThan(secondBackMs, 500.0)
+    }
+
+    func testAudioStreamCacheV2IsolationAndAppleMusicUnlimitedDefault() {
+        XCTAssertEqual(AudioStreamCache.currentDirectoryName, "GlowAudioStreamCacheV2")
+        XCTAssertNotEqual(AudioStreamCache.currentDirectoryName, AudioStreamCache.legacyDirectoryName)
+
+        // 构造 5200 首 Apple Music 资料库曲目，验证默认不设 5000 首截断上限
+        let songs: [AppleMusicLibraryService.SongRecord] = (1...5200).map { idx in
+            AppleMusicLibraryService.SongRecord(
+                persistentID: UInt64(idx),
+                storeID: "\(100_000 + idx)",
+                title: "Song \(idx)",
+                artist: "Artist",
+                album: "Album",
+                durationSec: 210,
+                dateAdded: Double(idx),
+                discNumber: 1,
+                trackNumber: idx,
+                isCloudItem: true
+            )
+        }
+        let unlimited = AppleMusicLibraryService.buildSnapshot(songs: songs, playlists: [])
+        XCTAssertEqual(unlimited.likedTracks.count, 5200)
+        XCTAssertTrue(unlimited.isComplete)
+        XCTAssertFalse(unlimited.isCapped)
+
+        let explicitlyCapped = AppleMusicLibraryService.buildSnapshot(songs: songs, playlists: [], maxTracks: 100)
+        XCTAssertEqual(explicitlyCapped.likedTracks.count, 100)
+        XCTAssertFalse(explicitlyCapped.isComplete)
+        XCTAssertTrue(explicitlyCapped.isCapped)
+    }
+
+    @MainActor
+    func testMidDownloadBackwardSeekHitsAlreadyPlayedLocalSparseCacheWithZeroNetwork() async throws {
+        let token = UUID().uuidString
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-mid-dl-backward-\(token)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let flacURL = tempDir.appendingPathComponent("var32.flac")
+        try Self.generateRealVariableBitrateFLAC(at: flacURL, durationSec: 32)
+        let flacData = try Data(contentsOf: flacURL)
+
+        // 模拟慢速网络（每次 Range 120ms），验证整首远未下完时回跳到已播前段（1.5s）直接命中本地稀疏分块，0 新增网络请求
+        let server = try LocalRangeHTTPServer(data: flacData, contentType: "audio/flac", perRangeDelayMs: 120)
+        defer { server.stop() }
+
+        let cache = AudioStreamCache(directory: tempDir.appendingPathComponent("cache", isDirectory: true))
+        let session = SparseRangeAudioSession(
+            remoteURL: URL(string: "http://127.0.0.1:\(server.port)/var32.flac")!,
+            httpHeaders: [:],
+            cacheKey: "mid-dl-back:\(token)",
+            expectedExtension: "flac",
+            networkSession: cache.networkSession,
+            streamCache: cache,
+            sparseDirectory: cache.sparseStagingDirectory,
+            onCompletedLocalCache: { _ in }
+        )
+        defer { Task { await session.invalidate() } }
+
+        // 模拟播放器已经顺序播放过前 512 KB（约前 7 秒），整首 2.7 MB 尚未下完
+        _ = try await session.readBytes(offset: 0, length: 512 * 1024, isForeground: true)
+        let beforeStats = await session.debugStats()
+        XCTAssertLessThan(beforeStats.completedChunks, beforeStats.totalChunks, "验证场景前提：整首文件尚未下载完成")
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let sliceOpt = try await session.locateExactSeekSlice(targetSec: 2.0)
+        let slice = try XCTUnwrap(sliceOpt)
+        _ = try await session.readBytes(offset: slice.byteOffset, length: 65_536, isForeground: true)
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+
+        let afterStats = await session.debugStats()
+        XCTAssertEqual(slice.exactStartSec, 2.0, accuracy: 0.15)
+        XCTAssertEqual(afterStats.rangeRequests, beforeStats.rangeRequests,
+                       "回跳到已播区间的定位与读取必须全部命中本地稀疏 SSD 缓存，0 次额外网络请求")
+        XCTAssertLessThan(elapsedMs, 100.0, "本地稀疏回跳定位 + 读取应毫秒级完成，实际 \(String(format: "%.1f", elapsedMs))ms")
+    }
+
+    @MainActor
+    func testAudioEngineTransparentlyFallsBackToDirectAVPlayerWhenProxyRangeFailsWith403() async throws {
+        let token = UUID().uuidString
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glow-proxy-403-fallback-\(token)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let flacURL = tempDir.appendingPathComponent("short4.flac")
+        try Self.generateRealVariableBitrateFLAC(at: flacURL, durationSec: 4)
+        let flacData = try Data(contentsOf: flacURL)
+
+        // 模拟酷狗/QQ 边缘节点对代理 0-131071 探测返回 403，但允许原生 AVPlayer 直连播放：
+        // AudioEngine 必须自动无感回退直连 AVPlayer 正常起播，绝不误报 onPlaybackFailed
+        let server = try LocalRangeHTTPServer(
+            data: flacData,
+            contentType: "audio/flac",
+            rejectRangeWithHTTPStatus: 403
+        )
+        defer { server.stop() }
+
+        let cache = AudioStreamCache(directory: tempDir.appendingPathComponent("cache", isDirectory: true))
+        let engine = AudioEngine(streamCache: cache)
+        defer { engine.stopForTrackSwitch() }
+
+        var failureReasons: [String] = []
+        engine.onPlaybackFailed = { reason in
+            failureReasons.append(reason)
+        }
+
+        let streamURL = URL(string: "http://127.0.0.1:\(server.port)/short4.flac")!
+        engine.loadStream(
+            url: streamURL,
+            fallbackDurationSec: 4,
+            autoPlay: true,
+            overrideMIMEType: "audio/flac",
+            cacheKey: "proxy-403:\(token)"
+        )
+
+        let deadline = Date().addingTimeInterval(6.0)
+        while Date() < deadline && !engine.isClockAdvancing {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(engine.isClockAdvancing, "代理 403 受限时应自动回退直连 AVPlayer 并正常起播")
+        XCTAssertTrue(failureReasons.isEmpty, "代理自动回退直连期间不应向 PlayerStore 误报播放失败: \(failureReasons)")
+        XCTAssertEqual(engine.debugPrecisionState().currentAssetURL, streamURL)
+    }
+
+    func testQQResolveStreamRecoversRealMediaMidWhenDifferentFromSongMidAndPopulatesBackupSips() async {
+        let token = UUID().uuidString
+        defer { AuditMockURLProtocol.unregister(token: token) }
+
+        final class RequestCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func next() -> Int { lock.withLock { count += 1; return count } }
+        }
+        let counter = RequestCounter()
+
+        AuditMockURLProtocol.register(token: token) { req in
+            let idx = counter.next()
+            let bodyData: Data? = {
+                if let direct = req.httpBody { return direct }
+                guard let stream = req.httpBodyStream else { return nil }
+                stream.open()
+                defer { stream.close() }
+                var acc = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    if n > 0 { acc.append(buf, count: n) } else { break }
+                }
+                return acc
+            }()
+            let bodyStr = bodyData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            // 第 1 次批量用 songmid 查不到 purl（模拟收藏曲目缺少独立 mediaMid，如周杰伦《晴天》）
+            if bodyStr.contains("F0000039MnYb0qxYhV.flac") {
+                return (200, self.jsonData([
+                    "req_0": [
+                        "code": 0,
+                        "data": [
+                            "sip": ["http://aqqmusic.tc.qq.com/", "http://sjy6.stream.qqmusic.qq.com/"],
+                            "midurlinfo": [
+                                ["filename": "F0000039MnYb0qxYhV.flac", "purl": ""],
+                                ["filename": "M8000039MnYb0qxYhV.mp3", "purl": ""],
+                                ["filename": "M5000039MnYb0qxYhV.mp3", "purl": ""],
+                                ["filename": "C4000039MnYb0qxYhV.m4a", "purl": ""],
+                            ],
+                        ],
+                    ],
+                ]), 0)
+            }
+            // 第 2 次用服务端揭示的真实 media_mid (003Qui1q2u1Zho) 重试批量，拿到无损 FLAC + 双 sip 备用节点
+            if bodyStr.contains("F000003Qui1q2u1Zho.flac") {
+                return (200, self.jsonData([
+                    "req_0": [
+                        "code": 0,
+                        "data": [
+                            "sip": ["http://aqqmusic.tc.qq.com/", "http://sjy6.stream.qqmusic.qq.com/"],
+                            "midurlinfo": [
+                                ["filename": "F000003Qui1q2u1Zho.flac", "purl": "F000003Qui1q2u1Zho.flac?vkey=REALFLAC"],
+                            ],
+                        ],
+                    ],
+                ]), 0)
+            }
+            // 无 filename 探测请求：返回真实 media_mid 对应的 C400 文件名
+            _ = idx
+            return (200, self.jsonData([
+                "req_0": [
+                    "code": 0,
+                    "data": [
+                        "sip": ["http://aqqmusic.tc.qq.com/", "http://sjy6.stream.qqmusic.qq.com/"],
+                        "midurlinfo": [
+                            ["filename": "C400003Qui1q2u1Zho.m4a", "purl": "C400003Qui1q2u1Zho.m4a?vkey=FALLBACKM4A"],
+                        ],
+                    ],
+                ],
+            ]), 0)
+        }
+
+        let store = KeychainCredentialStore(service: token, backend: TestMemoryCredentialBackend(),
+                                            legacyDefaults: UserDefaults(suiteName: token)!)
+        let qq = NativeQqService(credentials: store, session: AuditMockURLProtocol.makeSession(token: token))
+        let stream = await qq.resolveStream(rawSongMid: "0039MnYb0qxYhV", mediaMidOpt: nil, quality: .flac)
+        XCTAssertNotNil(stream)
+        XCTAssertEqual(stream?.ext, "flac", "应自动发现真实 media_mid 并解锁无损 FLAC 而非受限切走")
+        XCTAssertEqual(stream?.url.absoluteString, "https://aqqmusic.tc.qq.com/F000003Qui1q2u1Zho.flac?vkey=REALFLAC")
+        XCTAssertEqual(stream?.backupUrls.first?.absoluteString, "https://sjy6.stream.qqmusic.qq.com/F000003Qui1q2u1Zho.flac?vkey=REALFLAC")
+    }
+
+    func testInfoPlistATSAllowsArbitraryLoadsWithoutLocalNetworkingOverride() throws {
+        // iOS 10+ 规范：若 NSAppTransportSecurity 同时包含 NSAllowsLocalNetworking = YES，系统会直接忽略 NSAllowsArbitraryLoads，
+        // 导致 URLSession 拦截酷狗纯 HTTP 音频 CDN（-1022 ATS 错误）。必须确保仅保留 NSAllowsArbitraryLoads = true。
+        let plistURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("GlowMusic/Info.plist")
+        let plistData = try Data(contentsOf: plistURL)
+        let root = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
+        )
+        let ats = try XCTUnwrap(root["NSAppTransportSecurity"] as? [String: Any])
+        XCTAssertEqual(ats["NSAllowsArbitraryLoads"] as? Bool, true)
+        XCTAssertNil(ats["NSAllowsLocalNetworking"], "不得与 NSAllowsArbitraryLoads 并存，否则 iOS 会忽略后者并拦截酷狗 HTTP 音频节点")
+        XCTAssertNil(ats["NSAllowsArbitraryLoadsForMedia"], "不得与 NSAllowsArbitraryLoads 并存，否则 iOS 会忽略后者并拦截 URLSession HTTP 请求")
+        XCTAssertNil(ats["NSAllowsArbitraryLoadsInWebContent"], "不得与 NSAllowsArbitraryLoads 并存，否则 iOS 会忽略后者")
+    }
+
+    @MainActor
+    func testMetalStageTransitionFreezePausesMTKViewAndResumesCleanly() {
+        let host = MetalLyricStageController()
+        let view = host.makeOrReuseMTKView()
+        host.updateOptions(pausedVisual: false)
+        XCTAssertFalse(view.isPaused, "视觉激活时 MTKView 应处于渲染态")
+
+        host.setTransitionFrozen(true)
+        XCTAssertTrue(view.isPaused, "手动下拉/收起转场冻结期间必须暂停 MTKView 让出 GPU")
+
+        // 转场冻结期间即便收到视觉选项刷新也绝不可提前解冻抢占 GPU
+        host.updateOptions(pausedVisual: false)
+        XCTAssertTrue(view.isPaused)
+
+        // 取消下拉回弹后解除冻结立即恢复渲染
+        host.setTransitionFrozen(false)
+        XCTAssertFalse(view.isPaused)
+
+        // 正常收起完成：先关 pausedVisual 再解冻，MTKView 保持暂停不闪醒
+        host.setTransitionFrozen(true)
+        host.updateOptions(pausedVisual: true)
+        host.setTransitionFrozen(false)
+        XCTAssertTrue(view.isPaused, "收起完成后解除冻结不应唤醒已暂停的 MTKView")
     }
 }

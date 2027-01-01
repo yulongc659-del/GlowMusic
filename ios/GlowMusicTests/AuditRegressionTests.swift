@@ -1,5 +1,6 @@
 import MediaPlayer
 import MetalKit
+import os
 import XCTest
 
 final class AuditRegressionTests: XCTestCase {
@@ -2242,6 +2243,195 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(scroll.states[5].blur, 0.0, accuracy: 1e-6)
     }
 
+    /// 验证封面同步内存镜像与压缩原图字节 LRU：
+    /// 列表 320px 渲染后可零 await 同步拿到预览图；升级播放页 800px 复用本地原图字节零二次拉网；内存警告后同步镜像彻底清空。
+    func testArtworkSyncMirrorSupportsImmediateThumbnailAndZeroRefetchUpgrade() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("glow-art-sync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        let bigImg = UIGraphicsImageRenderer(size: CGSize(width: 1000, height: 1000), format: fmt).image { ctx in
+            UIColor.systemYellow.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1000, height: 1000))
+        }
+        let bigJpeg = try XCTUnwrap(bigImg.jpegData(compressionQuality: 0.88))
+
+        let fetchCounter = OSAllocatedUnfairLock(initialState: 0)
+        let testUrlStr = "https://mock-art.glowmusic.local/talking-to-the-moon-\(UUID().uuidString).jpg"
+
+        ArtworkTestURLProtocol.handler = { req in
+            fetchCounter.withLock { $0 += 1 }
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "image/jpeg",
+                    "Cache-Control": "no-store"
+                ]
+            )!
+            return (resp, bigJpeg)
+        }
+        defer { ArtworkTestURLProtocol.handler = nil }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [ArtworkTestURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        let cache = ArtworkCacheActor(cacheDirectory: tempDir, urlSession: mockSession)
+
+        // 1. 列表首屏按 320px 拉取
+        let listRes = await cache.loadArtwork(urlString: testUrlStr, bridgeBaseURL: "", maxPixelSize: 320, includePalette: false)
+        XCTAssertNotNil(listRes.image)
+        XCTAssertEqual(fetchCounter.withLock { $0 }, 1)
+
+        // 2. 同步镜像立即命中 320px 缩略图（meetsTarget == false 提示后台仍需升 800px 高清）
+        let thumbSync = try XCTUnwrap(cache.bestAvailableCachedImageSync(for: testUrlStr, targetPixelSize: 800))
+        XCTAssertFalse(thumbSync.meetsTarget)
+        XCTAssertLessThanOrEqual(ArtworkCacheActor.imagePixelMaxSide(of: thumbSync.image), 322)
+
+        // 3. 播放页按 800px 升级解码 + 取色：即使服务端下发 no-store，也必须命中内存 rawDataCache 零二次拉网
+        let hdRes = await cache.loadArtwork(urlString: testUrlStr, bridgeBaseURL: "", maxPixelSize: 800, includePalette: true)
+        XCTAssertGreaterThanOrEqual(ArtworkCacheActor.imagePixelMaxSide(of: try XCTUnwrap(hdRes.image)), 790)
+        XCTAssertEqual(fetchCounter.withLock { $0 }, 1, "列表缩略图升级播放页高清图不得二次发起网络下载")
+
+        let hdSync = try XCTUnwrap(cache.bestAvailableCachedImageSync(for: testUrlStr, targetPixelSize: 800))
+        XCTAssertTrue(hdSync.meetsTarget)
+        XCTAssertNotNil(cache.cachedPaletteSync(for: testUrlStr))
+
+        // 4. 内存警告必须同步清空只读镜像，避免残留悬挂引用
+        await cache.handleMemoryWarning()
+        XCTAssertNil(cache.bestAvailableCachedImageSync(for: testUrlStr, targetPixelSize: 800))
+    }
+
+    /// 验证 playTrack 切歌与重播封面零闪灰占位：
+    /// 1) 列表已加载 320px 缩略图时，playTrack 同步帧内立即保留缩略图上屏并在后台无感升 800px；
+    /// 2) 重播同曲或切换同专辑曲目时全程复用高清实例，绝不先置 nil 触发重新加载；
+    /// 3) 切换至冷缓存异曲时立即清旧图，避免错显上一首封面。
+    @MainActor
+    func testPlayTrackSeedsCachedThumbnailSynchronouslyAndPreservesSameCoverWithoutNilFlash() async throws {
+        try await withIsolatedStorage { directory, defaults in
+            let artDir = directory.appendingPathComponent("art-fixture", isDirectory: true)
+            try FileManager.default.createDirectory(at: artDir, withIntermediateDirectories: true)
+
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1.0
+            let goldImg = UIGraphicsImageRenderer(size: CGSize(width: 1000, height: 1000), format: fmt).image { ctx in
+                UIColor.systemOrange.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 1000, height: 1000))
+            }
+            let blueImg = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 600), format: fmt).image { ctx in
+                UIColor.systemBlue.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 600))
+            }
+            let goldUrl = artDir.appendingPathComponent("gold-\(UUID().uuidString).jpg")
+            let blueUrl = artDir.appendingPathComponent("blue-\(UUID().uuidString).jpg")
+            try XCTUnwrap(goldImg.jpegData(compressionQuality: 0.9)).write(to: goldUrl, options: .atomic)
+            try XCTUnwrap(blueImg.jpegData(compressionQuality: 0.9)).write(to: blueUrl, options: .atomic)
+
+            // 模拟列表页先按 320px 缓存封面
+            _ = await ArtworkCacheActor.shared.loadArtwork(
+                urlString: goldUrl.absoluteString,
+                bridgeBaseURL: "",
+                maxPixelSize: 320,
+                includePalette: false
+            )
+
+            let trackA = TrackItem(
+                id: "local:gold-1",
+                rawId: "gold-1",
+                backend: "local",
+                title: "Talking to the Moon",
+                artist: "Bruno Mars",
+                album: "Doo-Wops & Hooligans",
+                durationSec: 218,
+                artworkUrl: goldUrl.absoluteString,
+                inlineLyricFormat: .lrc,
+                inlineLyricContent: "[00:00.00]I know you're somewhere out there"
+            )
+            let trackB = TrackItem(
+                id: "local:gold-2",
+                rawId: "gold-2",
+                backend: "local",
+                title: "Grenade",
+                artist: "Bruno Mars",
+                album: "Doo-Wops & Hooligans",
+                durationSec: 222,
+                artworkUrl: goldUrl.absoluteString,
+                inlineLyricFormat: .lrc,
+                inlineLyricContent: "[00:00.00]Easy come, easy go"
+            )
+            let trackC = TrackItem(
+                id: "local:blue-cold",
+                rawId: "blue-cold",
+                backend: "local",
+                title: "Cold Track",
+                artist: "Other Artist",
+                album: "Other Album",
+                durationSec: 180,
+                artworkUrl: blueUrl.absoluteString,
+                inlineLyricFormat: .lrc,
+                inlineLyricContent: "[00:00.00]Cold line"
+            )
+
+            let player = PlayerStore(library: LibraryStore(storageDirectory: directory), defaults: defaults)
+            defer { player.audio.stopForTrackSwitch() }
+
+            // 1) 从列表点击播放：同步帧内（无需 await）即持有 320px 封面，零灰音符占位
+            player.playTrack(trackA, inQueue: [trackA, trackB, trackC], at: 0, openFullPlayer: true)
+            let immediateThumb = try XCTUnwrap(player.currentArtworkImage, "列表已缓存缩略图时，playTrack 同步帧内不得置 nil 闪占位")
+            XCTAssertLessThanOrEqual(ArtworkCacheActor.imagePixelMaxSide(of: immediateThumb), 322)
+
+            // 2) 等待后台无感升级为 800/1024px 高清图
+            var upgradedImage: UIImage?
+            for _ in 0..<40 {
+                if let img = player.currentArtworkImage, ArtworkCacheActor.imagePixelMaxSide(of: img) >= 790 {
+                    upgradedImage = img
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let hdImage = try XCTUnwrap(upgradedImage, "后台应将列表 320px 封面无感升级至高清分辨率")
+
+            // 3) 重播同一首歌：同步帧内保持同一高清封面实例，绝不清零重新加载
+            player.playTrack(trackA, inQueue: [trackA, trackB, trackC], at: 0, openFullPlayer: true)
+            XCTAssertTrue(player.currentArtworkImage === hdImage, "重播同一首歌不得清空或重新加载已有高清封面")
+
+            // 4) 切换至同专辑另一首歌（相同 artworkUrl）：同步帧内同样直接复用高清封面
+            player.playTrack(trackB, inQueue: [trackA, trackB, trackC], at: 1, openFullPlayer: true)
+            XCTAssertTrue(player.currentArtworkImage === hdImage, "切至同专辑曲目应直接复用当前高清封面")
+
+            // 5) 切换至未入内存的冷缓存新曲：同步帧内清空旧封面，避免错误沿用上一首封面
+            player.playTrack(trackC, inQueue: [trackA, trackB, trackC], at: 2, openFullPlayer: true)
+            XCTAssertNil(player.currentArtworkImage, "切至未缓存的不同封面新曲时应立即清空旧图")
+        }
+    }
+
+}
+
+private final class ArtworkTestURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }
 
 final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {

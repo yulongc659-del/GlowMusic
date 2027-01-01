@@ -17,6 +17,9 @@ struct ArtworkVisualStyle: Equatable {
 final class NowPlayingArtworkBridge {
     weak var sheetArtworkView: UIView?
     weak var sheetArtworkImage: UIImage?
+    var sheetArtworkTrackId: String?
+    /// 若冷启动/冷缓存新曲在 680ms 展开飞行期间异步完成封面解码，实时回填给飞行视图
+    var onFlyingArtworkImageUpdated: ((UIImage) -> Void)?
     var sheetVisualStyle: ArtworkVisualStyle = ArtworkVisualStyle(
         cornerRadius: 10,
         shadowOpacity: 0.45,
@@ -43,12 +46,17 @@ final class NowPlayingArtworkBridge {
     func registerSheetArtwork(
         view: UIView,
         image: UIImage?,
+        trackId: String?,
         visualStyle: ArtworkVisualStyle
     ) {
         sheetArtworkView = view
         sheetArtworkImage = image
+        sheetArtworkTrackId = trackId
         sheetVisualStyle = visualStyle
         view.alpha = isSheetArtworkDonated ? 0.0 : 1.0
+        if isSheetArtworkDonated, let image {
+            onFlyingArtworkImageUpdated?(image)
+        }
     }
 
     func unregisterSheetArtwork(view: UIView) {
@@ -296,10 +304,11 @@ struct NowPlayingSheetView: View {
                                             : (player.isPlaying ? 16.0 : 4.0)
 
                                         NowPlayingDonatableArtwork(
+                                            trackId: track.id,
                                             urlString: track.artworkUrl,
                                             preloadedImage: player.currentArtworkImage,
                                             bridgeBaseURL: player.bridgeBaseURL,
-                                            maxPixelSize: regularPortrait ? 1024 : 640,
+                                            maxPixelSize: regularPortrait ? 1024 : 800,
                                             cornerRadius: artCornerRadius,
                                             borderWidth: artInnerStrokeWidth,
                                             shadowOpacity: Float(artShadowOpacity),
@@ -583,10 +592,11 @@ struct NowPlayingSheetView: View {
                 let shadowRadius: CGFloat = player.isPlaying ? 24 : (6.0 / 0.73)
                 let shadowY: CGFloat = player.isPlaying ? 10 : (1.0 / 0.73)
                 NowPlayingDonatableArtwork(
+                    trackId: track.id,
                     urlString: track.artworkUrl,
                     preloadedImage: player.currentArtworkImage,
                     bridgeBaseURL: player.bridgeBaseURL,
-                    maxPixelSize: 640,
+                    maxPixelSize: 800,
                     cornerRadius: 10,
                     borderWidth: pixelStroke,
                     shadowOpacity: shadowOpacity,
@@ -647,6 +657,7 @@ struct NowPlayingSheetView: View {
                     let ipadShadowRadius: CGFloat = player.isPlaying ? 24 : (6.0 / 0.73)
                     let ipadShadowY: CGFloat = player.isPlaying ? 10 : (1.0 / 0.73)
                     NowPlayingDonatableArtwork(
+                        trackId: track.id,
                         urlString: track.artworkUrl,
                         preloadedImage: player.currentArtworkImage,
                         bridgeBaseURL: player.bridgeBaseURL,
@@ -1752,6 +1763,7 @@ private struct NowPlayingProgressScrubber: View {
 /// - 展开/收起转场期间将底层原生 UIView 坐标与图像同步借调给 `NowPlayingSheetAnimator`，
 ///   第 0 帧同步隐藏、终帧同步恢复，彻底消除双封面重影与落地 1 帧白闪。
 private struct NowPlayingDonatableArtwork: View {
+    let trackId: String
     let urlString: String
     var preloadedImage: UIImage?
     var bridgeBaseURL: String
@@ -1764,11 +1776,18 @@ private struct NowPlayingDonatableArtwork: View {
     var visualStyle: ArtworkVisualStyle
     var artworkBridge: NowPlayingArtworkBridge?
 
-    @State private var loadedImage: UIImage?
+    @State private var loadedArt: (url: String, image: UIImage)?
 
     var body: some View {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchedLoaded = (loadedArt?.url == trimmed) ? loadedArt?.image : nil
+        let syncCached = (preloadedImage == nil && matchedLoaded == nil && !trimmed.isEmpty)
+            ? ArtworkCacheActor.shared.bestAvailableCachedImageSync(for: trimmed, targetPixelSize: maxPixelSize)?.image
+            : nil
+
         DonatableArtworkRepresentable(
-            image: preloadedImage ?? loadedImage,
+            trackId: trackId,
+            image: preloadedImage ?? matchedLoaded ?? syncCached,
             cornerRadius: cornerRadius,
             borderWidth: borderWidth,
             shadowOpacity: shadowOpacity,
@@ -1779,21 +1798,28 @@ private struct NowPlayingDonatableArtwork: View {
         )
         .task(id: "\(urlString)|\(bridgeBaseURL)|\(preloadedImage != nil)|\(maxPixelSize)") {
             guard preloadedImage == nil else {
-                loadedImage = nil
+                loadedArt = nil
                 return
             }
             let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
-                loadedImage = nil
+                loadedArt = nil
                 return
+            }
+            if let syncHit = ArtworkCacheActor.shared.bestAvailableCachedImageSync(for: trimmed, targetPixelSize: maxPixelSize) {
+                loadedArt = (trimmed, syncHit.image)
+                if syncHit.meetsTarget {
+                    return
+                }
+            } else if loadedArt?.url != trimmed {
+                loadedArt = nil
             }
             if let cached = await ArtworkCacheActor.shared.cachedImage(for: trimmed, minPixelSize: maxPixelSize) {
                 guard !Task.isCancelled else { return }
-                loadedImage = cached
+                loadedArt = (trimmed, cached)
                 return
             }
             guard !Task.isCancelled else { return }
-            loadedImage = nil
             let result = await ArtworkCacheActor.shared.loadArtwork(
                 urlString: trimmed,
                 bridgeBaseURL: bridgeBaseURL,
@@ -1802,12 +1828,17 @@ private struct NowPlayingDonatableArtwork: View {
                 includePalette: false
             )
             guard !Task.isCancelled else { return }
-            loadedImage = result.image
+            if let img = result.image {
+                loadedArt = (trimmed, img)
+            } else if loadedArt?.url != trimmed {
+                loadedArt = nil
+            }
         }
     }
 }
 
 private struct DonatableArtworkRepresentable: UIViewRepresentable {
+    let trackId: String
     let image: UIImage?
     let cornerRadius: CGFloat
     let borderWidth: CGFloat
@@ -1837,7 +1868,7 @@ private struct DonatableArtworkRepresentable: UIViewRepresentable {
             shadowOffsetY: shadowOffsetY,
             animated: false
         )
-        artworkBridge?.registerSheetArtwork(view: view, image: image, visualStyle: visualStyle)
+        artworkBridge?.registerSheetArtwork(view: view, image: image, trackId: trackId, visualStyle: visualStyle)
         return view
     }
 
@@ -1853,7 +1884,7 @@ private struct DonatableArtworkRepresentable: UIViewRepresentable {
             shadowOffsetY: shadowOffsetY,
             animated: animated
         )
-        artworkBridge?.registerSheetArtwork(view: uiView, image: image, visualStyle: visualStyle)
+        artworkBridge?.registerSheetArtwork(view: uiView, image: image, trackId: trackId, visualStyle: visualStyle)
     }
 
     static func dismantleUIView(_ uiView: DonatableArtworkUIView, coordinator: Coordinator) {

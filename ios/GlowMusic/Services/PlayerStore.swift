@@ -160,6 +160,8 @@ final class PlayerStore {
     private var pendingBackupStreamUrls: [URL] = []
     private var pendingBackupStreamHeaders: [String: String] = [:]
     private var pendingBackupStreamMime: String?
+    private var currentStreamHost: String = ""
+    private var triedSecondaryNeteaseRecovery: Bool = false
     private var isSwitchingTrack: Bool = false
     private var isPlayingAppQueue: Bool = false
     @ObservationIgnored private(set) var isUserScrubbing: Bool = false
@@ -1235,6 +1237,10 @@ final class PlayerStore {
         }
         isPlayingAppQueue = (self.queue.count > 1)
 
+        let previousTrack = currentTrack
+        let previousArtwork = currentArtworkImage
+        let previousCoverDataUrl = currentCoverDataUrl
+
         isCurrentTrackPendingLoad = false
         currentTrack = track
         durationSec = max(1, track.durationSec)
@@ -1251,8 +1257,13 @@ final class PlayerStore {
         reconcileProgressAnchor(reportedPos: startSec, durationSec: durationSec, isAdvancing: false, discontinuity: true)
         isPlaying = true
         stageErrorCode = nil
-        currentArtworkImage = nil
-        currentCoverDataUrl = nil
+        // 在展开全屏播放页前同步复用同曲/同专辑已显封面或内存缩略图镜像，杜绝重播与列表进播放页闪现灰占位或重新拉网
+        let needsArtworkLoad = seedArtworkSynchronously(
+            for: track,
+            previousTrack: previousTrack,
+            previousArtwork: previousArtwork,
+            previousCoverDataUrl: previousCoverDataUrl
+        )
         currentLyricContent = ""
         currentTranslationLrc = nil
         lyricSourceLabel = ""
@@ -1278,10 +1289,17 @@ final class PlayerStore {
         }
 
         // 1. 立即清空上一首歌词并占位新曲目（遵守 Codex 协议）
-        pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: nil)
+        pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: currentCoverDataUrl)
 
-        // 2. 加载专辑封面并提取 6 色动态封面色
-        loadArtworkAndPalette(for: track)
+        // 2. 若已命中目标分辨率封面与调色板则直接完成，否则保持当前缩略图可见并在后台无感升级高清图与 6 色色盘
+        if needsArtworkLoad {
+            loadArtworkAndPalette(for: track)
+        } else {
+            activeArtworkTask?.cancel()
+            activeArtworkTask = nil
+            provideWebArtworkIfNeeded()
+            syncNowPlayingMetadata()
+        }
 
         // 3. 依据音源类型起播
         if track.backend == "local", let content = track.inlineLyricContent {
@@ -1434,6 +1452,8 @@ final class PlayerStore {
             ) {
                 guard !Task.isCancelled, sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
                 if direct.fallbackUsed { recoveryStep = .crossPlatform }
+                triedSecondaryNeteaseRecovery = false
+                currentStreamHost = direct.url.host?.lowercased() ?? ""
                 qualityBadge = direct.qualityLabel
                 pendingBackupStreamUrls = direct.backupUrls
                 pendingBackupStreamHeaders = direct.headers
@@ -1523,33 +1543,52 @@ final class PlayerStore {
         return intent.seconds
     }
 
-    /// 当前曲目起播后在后台低优先级预解析队列下一首的流媒体地址（切下一首 0ms 拿到直链立即边下边播；随机播放无确定下一首时不盲猜预取）
+    /// 当前曲目起播后在后台低优先级预解析队列下一首的流媒体地址与高清封面（切下一首即刻边下边播且封面零闪占位）
     private func scheduleNextTrackStreamPrefetch(currentSessionId: Int) {
         activeNextTrackPrefetchTask?.cancel()
         guard !isShuffled else { return }
         let nextIdx = queueIndex + 1
         guard queue.indices.contains(nextIdx) else { return }
         let nextTrack = queue[nextIdx]
-        guard nextTrack.backend == "netease" || nextTrack.backend == "qq" || nextTrack.backend == "kugou" else { return }
+        let shouldPrefetchStream = (nextTrack.backend == "netease" || nextTrack.backend == "qq" || nextTrack.backend == "kugou")
+        let nextArtUrl = nextTrack.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard shouldPrefetchStream || !nextArtUrl.isEmpty else { return }
         let hub = self.musicHub
         let neQ = bridgeSettings.neteaseQuality
         let qqQ = bridgeSettings.qqQuality
         let kgQ = self.kugouQuality
+        let base = bridgeBaseURL
+        let artworkTargetPx = UIDevice.current.userInterfaceIdiom == .pad ? 1024 : 800
         activeNextTrackPrefetchTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled, let self, self.playbackSessionId == currentSessionId else { return }
-            _ = await hub.resolveTrackStream(
-                track: nextTrack,
-                neteaseQuality: neQ,
-                qqQuality: qqQ,
-                kugouQuality: kgQ,
-                allowFallback: true
-            )
+            if !nextArtUrl.isEmpty {
+                _ = await ArtworkCacheActor.shared.loadArtwork(
+                    urlString: nextArtUrl,
+                    bridgeBaseURL: base,
+                    includeDataUrl: false,
+                    maxPixelSize: artworkTargetPx,
+                    includePalette: true
+                )
+            }
+            guard !Task.isCancelled, self.playbackSessionId == currentSessionId else { return }
+            if shouldPrefetchStream {
+                _ = await hub.resolveTrackStream(
+                    track: nextTrack,
+                    neteaseQuality: neQ,
+                    qqQuality: qqQ,
+                    kugouQuality: kgQ,
+                    allowFallback: true
+                )
+            }
         }
     }
 
     /// 冷启动恢复最近一次播放的歌曲（静默暂停态，不抢占音频焦点；加载封面与歌词以便随时展开或点击续播）
     func prepareRestoredTrackWithoutAutoplay(_ track: TrackItem) {
+        let previousTrack = currentTrack
+        let previousArtwork = currentArtworkImage
+        let previousCoverDataUrl = currentCoverDataUrl
         currentTrack = track
         durationSec = max(1, track.durationSec)
         currentTimeSec = 0
@@ -1558,7 +1597,19 @@ final class PlayerStore {
         isCurrentTrackPendingLoad = true
         playbackErrorText = nil
         qualityBadge = track.backendBadge
-        loadArtworkAndPalette(for: track)
+        let needsArtworkLoad = seedArtworkSynchronously(
+            for: track,
+            previousTrack: previousTrack,
+            previousArtwork: previousArtwork,
+            previousCoverDataUrl: previousCoverDataUrl
+        )
+        if needsArtworkLoad {
+            loadArtworkAndPalette(for: track)
+        } else {
+            activeArtworkTask?.cancel()
+            activeArtworkTask = nil
+            syncNowPlayingMetadata()
+        }
 
         if track.backend == "local", let content = track.inlineLyricContent {
             let fmt = track.inlineLyricFormat ?? .ttml
@@ -1712,9 +1763,69 @@ final class PlayerStore {
         }
     }
 
+    /// 在切歌/重播/恢复的同步主线程帧内优先复用当前已显同源封面或内存缓存镜像（含列表 200/320px 缩略图），
+    /// 返回是否仍需后台异步补齐高清大图、调色板或 Web Data URL。
+    private func seedArtworkSynchronously(
+        for track: TrackItem,
+        previousTrack: TrackItem?,
+        previousArtwork: UIImage?,
+        previousCoverDataUrl: String?
+    ) -> Bool {
+        let artworkTargetPx = UIDevice.current.userInterfaceIdiom == .pad ? 1024 : 800
+        let prevUrl = previousTrack?.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let newUrl = track.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sameArtworkAsCurrent = previousArtwork != nil && (
+            (!newUrl.isEmpty && newUrl == prevUrl)
+                || (newUrl.isEmpty && previousTrack?.canonicalKey == track.canonicalKey)
+        )
+        let syncHit = newUrl.isEmpty
+            ? nil
+            : ArtworkCacheActor.shared.bestAvailableCachedImageSync(for: newUrl, targetPixelSize: artworkTargetPx)
+        let syncPalette = newUrl.isEmpty
+            ? nil
+            : ArtworkCacheActor.shared.cachedPaletteSync(for: newUrl)
+
+        if let syncHit {
+            if currentArtworkImage !== syncHit.image {
+                currentArtworkImage = syncHit.image
+            }
+            if !sameArtworkAsCurrent {
+                currentCoverDataUrl = nil
+            } else {
+                currentCoverDataUrl = previousCoverDataUrl
+            }
+            if let syncPalette {
+                albumPalette = syncPalette
+            }
+            let hasDataUrlIfNeeded = (stage.backend == .metal) || (currentCoverDataUrl != nil)
+            return !syncHit.meetsTarget || syncPalette == nil || !hasDataUrlIfNeeded
+        }
+
+        if sameArtworkAsCurrent, let previousArtwork {
+            if currentArtworkImage !== previousArtwork {
+                currentArtworkImage = previousArtwork
+            }
+            currentCoverDataUrl = previousCoverDataUrl
+            if let syncPalette {
+                albumPalette = syncPalette
+            }
+            let hasDataUrlIfNeeded = (stage.backend == .metal) || (currentCoverDataUrl != nil)
+            return !newUrl.isEmpty && (syncPalette == nil || !hasDataUrlIfNeeded)
+        }
+
+        currentArtworkImage = nil
+        currentCoverDataUrl = nil
+        if newUrl.isEmpty {
+            stage.updateArtwork(nil)
+            return false
+        }
+        return true
+    }
+
     private func loadArtworkAndPalette(for track: TrackItem) {
         activeArtworkTask?.cancel()
         let urlStr = track.artworkUrl
+        let trimmedUrl = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = bridgeBaseURL
         let trackKey = track.canonicalKey
         let needsDataUrl = (stage.backend != .metal)
@@ -1727,15 +1838,26 @@ final class PlayerStore {
                 includeDataUrl: needsDataUrl,
                 maxPixelSize: artworkTargetPx
             )
-            guard !Task.isCancelled, currentTrack?.canonicalKey == trackKey else { return }
-            withAnimation(.easeInOut(duration: 0.55)) {
-                self.currentArtworkImage = result.image
-                self.albumPalette = result.palette
-            }
-            if result.image == nil {
+            guard !Task.isCancelled,
+                  currentTrack?.canonicalKey == trackKey,
+                  currentTrack?.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedUrl else { return }
+            if let img = result.image {
+                // 直接替换高清纹理/图像，避免缩略图升级高清时叠加 0.55s SwiftUI 事务引起封面重绘闪烁；背景色盘仍平滑过渡
+                if self.currentArtworkImage !== img {
+                    self.currentArtworkImage = img
+                }
+                withAnimation(.easeInOut(duration: 0.55)) {
+                    self.albumPalette = result.palette
+                }
+            } else if self.currentArtworkImage == nil {
+                withAnimation(.easeInOut(duration: 0.55)) {
+                    self.albumPalette = result.palette
+                }
                 self.stage.updateArtwork(nil)
             }
-            self.currentCoverDataUrl = result.dataUrl
+            if let dataUrl = result.dataUrl {
+                self.currentCoverDataUrl = dataUrl
+            }
             self.provideWebArtworkIfNeeded()
             // Metal 后端已通过 currentArtworkImage / albumPalette 的 didSet 直接增量更新封面纹理与色盘，无需整曲重排；
             // 仅 WebGL2 兼容后端补发 coverDataUrl（且 WebGL2 侧会跳过歌词重排与滚动复位）(F18)
@@ -1745,7 +1867,7 @@ final class PlayerStore {
                     format: self.currentLyricFormat,
                     content: self.currentLyricContent,
                     translation: self.currentTranslationLrc,
-                    coverDataUrl: result.dataUrl
+                    coverDataUrl: self.currentCoverDataUrl
                 )
             }
             self.syncNowPlayingMetadata()
@@ -2590,12 +2712,13 @@ final class PlayerStore {
             }
             guard !self.recovering else { return }
             let failedSession = self.playbackSessionId
-            // 1. 优先尝试同音质备用 CDN 节点（如酷狗 backupUrl），无损直切零降质
+            // 1. 优先尝试同音质备用 CDN 节点（如酷狗 backupUrl 或 QQ 备用 sip），无损直切零降质
             if !self.pendingBackupStreamUrls.isEmpty,
                let track = self.currentTrack {
                 let nextUrl = self.pendingBackupStreamUrls.removeFirst()
                 let headers = self.pendingBackupStreamHeaders
                 let mime = self.pendingBackupStreamMime
+                self.currentStreamHost = nextUrl.host?.lowercased() ?? ""
                 self.playbackErrorText = nil
                 self.audio.loadStream(
                     url: nextUrl,
@@ -2643,6 +2766,7 @@ final class PlayerStore {
                         self.pendingBackupStreamUrls = cross.backupUrls
                         self.pendingBackupStreamHeaders = cross.headers
                         self.pendingBackupStreamMime = cross.mimeType
+                        self.currentStreamHost = cross.url.host?.lowercased() ?? ""
                         self.recovering = false
                         self.qualityBadge = cross.qualityLabel
                         self.playbackErrorText = nil
@@ -2659,6 +2783,59 @@ final class PlayerStore {
                             httpHeaders: cross.headers,
                             overrideMIMEType: cross.mimeType,
                             cacheKey: crossCacheKey
+                        )
+                        return
+                    }
+                    self.isPlaying = false
+                    self.playbackErrorText = reason
+                    self.showTransientBanner("音频播放失败：\(reason)")
+                    self.sendClockSnapshotToStage(discontinuity: false, explicitAdvancing: false)
+                }
+                return
+            }
+
+            // 3. 若 QQ / Apple Music 曲目在原节点或跨源酷狗节点全部失败，自动补救切至网易云音源（仅一次，绝不循环）
+            if let track = self.currentTrack,
+               track.backend != "netease",
+               !self.triedSecondaryNeteaseRecovery {
+                self.triedSecondaryNeteaseRecovery = true
+                self.recovering = true
+                let isKugouNode = self.currentStreamHost.contains("kugou")
+                self.showTransientBanner(isKugouNode ? "酷狗备用节点异常，正在切换网易云音源…" : "当前音频节点异常，正在尝试切换备用音源…")
+                self.activePlayResolutionTask = Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled, self.playbackSessionId == failedSession else { return }
+                    defer {
+                        if self.playbackSessionId == failedSession { self.recovering = false }
+                    }
+                    let fallback = await self.musicHub.resolveFallbackPlatformStream(
+                        track: track,
+                        target: "netease",
+                        neteaseQuality: self.bridgeSettings.neteaseQuality,
+                        qqQuality: self.bridgeSettings.qqQuality,
+                        kugouQuality: self.kugouQuality,
+                        reason: "已自动切换网易云音源继续播放"
+                    )
+                    guard !Task.isCancelled, self.playbackSessionId == failedSession,
+                          self.currentTrack?.canonicalKey == track.canonicalKey else { return }
+                    if let fallback, !fallback.isTrial {
+                        self.pendingBackupStreamUrls = fallback.backupUrls
+                        self.pendingBackupStreamHeaders = fallback.headers
+                        self.pendingBackupStreamMime = fallback.mimeType
+                        self.currentStreamHost = fallback.url.host?.lowercased() ?? ""
+                        self.recovering = false
+                        self.qualityBadge = fallback.qualityLabel
+                        self.playbackErrorText = nil
+                        if let r = fallback.fallbackReason, !r.isEmpty {
+                            self.showTransientBanner(r)
+                        }
+                        let cacheKey = "\(track.canonicalKey)|\(fallback.ext)|\(fallback.qualityLabel)"
+                        self.audio.loadStream(
+                            url: fallback.url,
+                            fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
+                            autoPlay: true,
+                            httpHeaders: fallback.headers,
+                            overrideMIMEType: fallback.mimeType,
+                            cacheKey: cacheKey
                         )
                         return
                     }
@@ -2772,10 +2949,12 @@ final class PlayerStore {
             if !isSameSong {
                 self.isPlayingAppQueue = false
                 self.audio.adoptSystemAppleMusicControl(snapshot: snap)
-                // 切歌瞬间清空上一首封面与背景数据，防止 MiniPlayer 残留旧曲（如 GLOW）封面
-                self.currentArtworkImage = nil
+                // 系统快照已自带原生封面时直接同步上屏，仅无图切歌时清旧图，避免切曲瞬间闪灰占位
+                self.currentArtworkImage = snap.artwork
                 self.currentCoverDataUrl = nil
-                self.albumPalette = .defaultDarkVelvet
+                if snap.artwork == nil {
+                    self.albumPalette = .defaultDarkVelvet
+                }
                 self.currentLyricContent = ""
                 self.currentTranslationLrc = nil
 
@@ -2817,8 +2996,10 @@ final class PlayerStore {
                             self.currentTrack?.artworkUrl = localSchemeUrl
                             self.library.updateArtwork(for: track, artworkUrl: localSchemeUrl)
                         }
-                        withAnimation(.easeInOut(duration: 0.5)) {
+                        if self.currentArtworkImage !== art {
                             self.currentArtworkImage = art
+                        }
+                        withAnimation(.easeInOut(duration: 0.5)) {
                             self.albumPalette = registered.palette
                         }
                         self.currentCoverDataUrl = registered.dataUrl
@@ -2846,8 +3027,8 @@ final class PlayerStore {
                                 includeDataUrl: needsDataUrl
                             )
                             guard self.currentTrack?.id == sysId, self.currentArtworkImage == nil, let img = loaded.image else { return }
+                            self.currentArtworkImage = img
                             withAnimation(.easeInOut(duration: 0.5)) {
-                                self.currentArtworkImage = img
                                 self.albumPalette = loaded.palette
                             }
                             self.currentCoverDataUrl = loaded.dataUrl

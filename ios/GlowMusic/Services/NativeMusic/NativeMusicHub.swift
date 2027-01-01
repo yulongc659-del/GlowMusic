@@ -797,6 +797,26 @@ actor NativeMusicHub {
         return nil
     }
 
+    /// 供播放失败容灾精确指定单一目标平台救场（例如 QQ 切酷狗节点失效后自动补救切网易云）
+    func resolveFallbackPlatformStream(
+        track: TrackItem,
+        target: String,
+        neteaseQuality: NetEaseQuality,
+        qqQuality: QQQuality,
+        kugouQuality: KugouQuality = .flac,
+        reason: String
+    ) async -> ResolvedDirectPlayback? {
+        guard let cross = await resolveCrossPlatformMatch(
+            track: track,
+            target: target,
+            neQuality: neteaseQuality,
+            qqQuality: qqQuality,
+            kgQuality: kugouQuality
+        ) else { return nil }
+        if target == "kugou" && cross.isTrial { return nil }
+        return wrap(cross, fallbackUsed: true, reason: reason)
+    }
+
     private func wrap(_ s: NativeNeteaseService.DirectStream, fallbackUsed: Bool, reason: String?) -> ResolvedDirectPlayback {
         ResolvedDirectPlayback(
             url: s.url,

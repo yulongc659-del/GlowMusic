@@ -99,7 +99,7 @@ actor AppleMusicLibraryService {
 
     // MARK: - Library & Playlist Snapshot
 
-    func fetchLibrarySnapshot(maxTracks: Int = 5000) async throws -> SnapshotBuildResult {
+    func fetchLibrarySnapshot(maxTracks: Int? = nil) async throws -> SnapshotBuildResult {
         #if targetEnvironment(simulator)
         throw NSError(
             domain: "GlowMusic",
@@ -116,7 +116,7 @@ actor AppleMusicLibraryService {
             )
         }
 
-        let limit = max(1, maxTracks)
+        let limit = maxTracks.map { max(1, $0) }
         return await Task.detached(priority: .userInitiated) {
             let playlistCollections = (MPMediaQuery.playlists().collections as? [MPMediaPlaylist]) ?? []
             var playlistRecords: [PlaylistRecord] = []
@@ -333,9 +333,9 @@ actor AppleMusicLibraryService {
     nonisolated static func buildSnapshot(
         songs: [SongRecord],
         playlists: [PlaylistRecord],
-        maxTracks: Int = 5000
+        maxTracks: Int? = nil
     ) -> SnapshotBuildResult {
-        let limit = max(1, maxTracks)
+        let limit = maxTracks.map { max(1, $0) }
 
         // 1) 优先展示系统 Apple Music 全部资料库歌曲（按添加时间倒序，最新添加在最前）；
         //    仅当全部歌曲查询为空时，兜底回退到系统「喜爱歌曲」歌单
@@ -367,8 +367,13 @@ actor AppleMusicLibraryService {
         }
 
         let totalLikedCount = sourceLikedRecords.count
-        let capped = totalLikedCount > limit
-        let likedTracks = sourceLikedRecords.prefix(limit).map { makeTrackItem(from: $0) }
+        let capped = limit.map { totalLikedCount > $0 } ?? false
+        let likedTracks: [TrackItem]
+        if let limit {
+            likedTracks = sourceLikedRecords.prefix(limit).map { makeTrackItem(from: $0) }
+        } else {
+            likedTracks = sourceLikedRecords.map { makeTrackItem(from: $0) }
+        }
 
         // 2) 拆分自建/智能歌单（保留「喜爱歌曲」方便在歌单中随时查看）与订阅/收藏歌单，过滤文件夹与空占位歌单
         var created: [CatalogCard] = []

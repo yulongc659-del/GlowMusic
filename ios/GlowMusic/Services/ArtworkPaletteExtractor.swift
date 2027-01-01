@@ -1,24 +1,44 @@
 import CryptoKit
 import Foundation
 import ImageIO
+import os
 import SwiftUI
 import UIKit
 
 /// 封面下载缓存、内置演示封面生成、以及基于专辑封面的 6 色暗丝绒调色板提取器
-/// (F19: 有界解码字节预算 + 下采样解码 + 同键并发合并 + Web Data URL 按需延迟编码 + 磁盘软限清理)
+/// (F19: 有界解码字节预算 + 下采样解码 + 同键并发合并 + Web Data URL 按需延迟编码 + 磁盘软限清理
+///  + OSAllocatedUnfairLock 同步只读内存镜像与有界原图字节 LRU，彻底消除切歌/列表→播放页占位闪白与重复拉网)
 actor ArtworkCacheActor {
     static let shared = ArtworkCacheActor()
 
     static let defaultImageCostLimitBytes: Int = 48 * 1024 * 1024 // 48 MiB 解码预算
+    static let defaultRawDataCostLimitBytes: Int = 12 * 1024 * 1024 // 12 MiB 压缩原图字节预算（约 200~350 张封面，列表缩略图升级高清零重复拉网）
     static let defaultDiskSoftLimitBytes: Int64 = 256 * 1024 * 1024 // 256 MiB 磁盘软限
+    private static let maxSingleRawDataBytes: Int = 3 * 1024 * 1024
     private static let maxPaletteEntries = 256
     private static let maxDataUrlEntries = 32
+
+    private struct SyncImageSnapshot: @unchecked Sendable {
+        let image: UIImage
+        let pixelMaxSide: Int
+        let isFullSourceResolution: Bool
+    }
+
+    private struct SyncMirrorState: @unchecked Sendable {
+        var images: [String: SyncImageSnapshot] = [:]
+        var palettes: [String: AlbumPalette] = [:]
+    }
 
     private struct CachedImageEntry {
         let image: UIImage
         let byteCost: Int
         let pixelMaxSide: Int
         let isFullSourceResolution: Bool
+        var lastAccessTick: UInt64
+    }
+
+    private struct CachedRawDataEntry {
+        let data: Data
         var lastAccessTick: UInt64
     }
 
@@ -32,15 +52,36 @@ actor ArtworkCacheActor {
         var lastAccessTick: UInt64
     }
 
+    /// 独立封面下载 Session：配置 8 MiB 内存 / 96 MiB 磁盘 URLCache，避免默认 tiny URLCache.shared 导致列表图升高清反复回源
+    nonisolated static let defaultArtworkURLSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("GlowArtworkURLCache", isDirectory: true)
+        cfg.urlCache = URLCache(
+            memoryCapacity: 8 * 1024 * 1024,
+            diskCapacity: 96 * 1024 * 1024,
+            directory: cacheDir
+        )
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        cfg.timeoutIntervalForRequest = 10
+        return URLSession(configuration: cfg)
+    }()
+
     private let imageCostLimitBytes: Int
+    private let rawDataCostLimitBytes: Int
     private let diskSoftLimitBytes: Int64
     private let cacheDirectory: URL
+    private let urlSession: URLSession
     private var accessTick: UInt64 = 0
     private var currentImageCostBytes: Int = 0
+    private var currentRawDataBytes: Int = 0
 
     private var imageCache: [String: CachedImageEntry] = [:]
+    private var rawDataCache: [String: CachedRawDataEntry] = [:]
     private var paletteCache: [String: CachedPaletteEntry] = [:]
     private var dataUrlCache: [String: CachedDataUrlEntry] = [:]
+    /// 主线程零 await 同步只读镜像（所有写/淘汰/内存告警路径严格与 actor 内部缓存同步更新）
+    private let syncMirrorLock = OSAllocatedUnfairLock(initialState: SyncMirrorState())
     /// 按规范化 URL 合并原图下载，避免同一封面被 900px 展示图与 320px 取色同时重复下载
     private var inflightDataDownloads: [String: Task<Data?, Never>] = [:]
     private var inflightLoads: [String: Task<(UIImage?, AlbumPalette?, Bool), Never>] = [:]
@@ -48,12 +89,16 @@ actor ArtworkCacheActor {
 
     init(
         imageCostLimitBytes: Int = ArtworkCacheActor.defaultImageCostLimitBytes,
+        rawDataCostLimitBytes: Int = ArtworkCacheActor.defaultRawDataCostLimitBytes,
         diskSoftLimitBytes: Int64 = ArtworkCacheActor.defaultDiskSoftLimitBytes,
-        cacheDirectory: URL = ArtworkCacheActor.artworkCacheDirectory
+        cacheDirectory: URL = ArtworkCacheActor.artworkCacheDirectory,
+        urlSession: URLSession = ArtworkCacheActor.defaultArtworkURLSession
     ) {
         self.imageCostLimitBytes = max(1024 * 1024, imageCostLimitBytes)
+        self.rawDataCostLimitBytes = max(512 * 1024, rawDataCostLimitBytes)
         self.diskSoftLimitBytes = max(4 * 1024 * 1024, diskSoftLimitBytes)
         self.cacheDirectory = cacheDirectory
+        self.urlSession = urlSession
         self.memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -71,12 +116,41 @@ actor ArtworkCacheActor {
 
     func handleMemoryWarning() {
         imageCache.removeAll()
+        rawDataCache.removeAll()
         dataUrlCache.removeAll()
         currentImageCostBytes = 0
+        currentRawDataBytes = 0
+        syncMirrorLock.withLock { state in
+            state.images.removeAll()
+        }
     }
 
     func memoryStats() -> (imageCount: Int, imageBytes: Int, paletteCount: Int, dataUrlCount: Int) {
         (imageCache.count, currentImageCostBytes, paletteCache.count, dataUrlCache.count)
+    }
+
+    /// 零 await 同步读取当前内存中最优可用封面（即使当前仅有列表 200/320px 缩略图也立即返回，同时标记是否已满足目标分辨率），
+    /// 供 `playTrack`、转场借调封面及 SwiftUI 首帧渲染直接使用，杜绝重播与列表进播放页时闪现灰音符占位。
+    nonisolated func bestAvailableCachedImageSync(
+        for urlString: String,
+        targetPixelSize: Int = 0
+    ) -> (image: UIImage, meetsTarget: Bool)? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return syncMirrorLock.withLock { state in
+            guard let entry = state.images[trimmed] else { return nil }
+            let meets = entry.isFullSourceResolution
+                || targetPixelSize <= 0
+                || entry.pixelMaxSide >= targetPixelSize
+            return (entry.image, meets)
+        }
+    }
+
+    /// 零 await 同步读取已提取的 6 色专辑调色板
+    nonisolated func cachedPaletteSync(for urlString: String) -> AlbumPalette? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return syncMirrorLock.withLock { $0.palettes[trimmed] }
     }
 
     func cachedImage(for key: String, minPixelSize: Int = 0) -> UIImage? {
@@ -129,6 +203,13 @@ actor ArtworkCacheActor {
             lastAccessTick: accessTick
         )
         currentImageCostBytes += cost
+        syncMirrorLock.withLock { state in
+            state.images[key] = SyncImageSnapshot(
+                image: image,
+                pixelMaxSide: newMaxSide,
+                isFullSourceResolution: isFullSourceResolution
+            )
+        }
         evictImagesIfNeeded(keepingKey: key)
     }
 
@@ -137,21 +218,67 @@ actor ArtworkCacheActor {
         let sorted = imageCache
             .filter { $0.key != protectedKey }
             .sorted { $0.value.lastAccessTick < $1.value.lastAccessTick }
+        var evictedKeys: [String] = []
         for (key, entry) in sorted {
             if currentImageCostBytes <= imageCostLimitBytes { break }
             imageCache.removeValue(forKey: key)
             currentImageCostBytes = max(0, currentImageCostBytes - entry.byteCost)
+            evictedKeys.append(key)
+        }
+        if !evictedKeys.isEmpty {
+            let keysToRemove = evictedKeys
+            syncMirrorLock.withLock { state in
+                for k in keysToRemove {
+                    state.images.removeValue(forKey: k)
+                }
+            }
+        }
+    }
+
+    private func cachedRawData(for rawKey: String) -> Data? {
+        guard var entry = rawDataCache[rawKey] else { return nil }
+        accessTick &+= 1
+        entry.lastAccessTick = accessTick
+        rawDataCache[rawKey] = entry
+        return entry.data
+    }
+
+    private func storeRawData(_ data: Data, for rawKey: String) {
+        guard !data.isEmpty, data.count <= Self.maxSingleRawDataBytes else { return }
+        if let existing = rawDataCache[rawKey] {
+            currentRawDataBytes = max(0, currentRawDataBytes - existing.data.count)
+        }
+        accessTick &+= 1
+        rawDataCache[rawKey] = CachedRawDataEntry(data: data, lastAccessTick: accessTick)
+        currentRawDataBytes += data.count
+        guard currentRawDataBytes > rawDataCostLimitBytes else { return }
+        let sorted = rawDataCache
+            .filter { $0.key != rawKey }
+            .sorted { $0.value.lastAccessTick < $1.value.lastAccessTick }
+        for (key, entry) in sorted {
+            if currentRawDataBytes <= rawDataCostLimitBytes { break }
+            rawDataCache.removeValue(forKey: key)
+            currentRawDataBytes = max(0, currentRawDataBytes - entry.data.count)
         }
     }
 
     private func storePalette(_ palette: AlbumPalette, for key: String) {
         accessTick &+= 1
         paletteCache[key] = CachedPaletteEntry(palette: palette, lastAccessTick: accessTick)
+        var evictedKeys: [String] = []
         if paletteCache.count > Self.maxPaletteEntries {
             let overflow = paletteCache.count - Self.maxPaletteEntries
             let victims = paletteCache.sorted { $0.value.lastAccessTick < $1.value.lastAccessTick }.prefix(overflow)
             for (k, _) in victims where k != key {
                 paletteCache.removeValue(forKey: k)
+                evictedKeys.append(k)
+            }
+        }
+        let keysToRemove = evictedKeys
+        syncMirrorLock.withLock { state in
+            state.palettes[key] = palette
+            for k in keysToRemove {
+                state.palettes.removeValue(forKey: k)
             }
         }
     }
@@ -353,12 +480,17 @@ actor ArtworkCacheActor {
             return (nil, nil, .defaultDarkVelvet)
         }
 
-        // 1) 按最终 URL 共享原图下载，避免 900px 大图与 320px 取色并发发起两份重复网络请求
+        // 1) 优先复用内存压缩原图字节 LRU（列表 320px 升播放页 800/1024px 零重复拉网），其次合并并发下载
         let rawKey = url.absoluteString
         let dataTask: Task<Data?, Never>
-        if let existingData = inflightDataDownloads[rawKey] {
+        var usedCachedRawData = false
+        if let localRaw = cachedRawData(for: rawKey) {
+            usedCachedRawData = true
+            dataTask = Task { localRaw }
+        } else if let existingData = inflightDataDownloads[rawKey] {
             dataTask = existingData
         } else {
+            let session = self.urlSession
             let task = Task.detached(priority: .userInitiated) { () -> Data? in
                 do {
                     var req = URLRequest(url: url, timeoutInterval: 10)
@@ -369,7 +501,7 @@ actor ArtworkCacheActor {
                     } else if host.contains("126.net") || host.contains("163.com") {
                         req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
                     }
-                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    let (data, resp) = try await session.data(for: req)
                     guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
                         return nil
                     }
@@ -402,10 +534,13 @@ actor ArtworkCacheActor {
         }
 
         let (img, maybePal, isFullSource) = await sharedTask.value
+        if !usedCachedRawData, let downloaded = await dataTask.value {
+            storeRawData(downloaded, for: rawKey)
+        }
         if inflightLoads[inflightKey] == sharedTask {
             inflightLoads.removeValue(forKey: inflightKey)
         }
-        if inflightDataDownloads[rawKey] == dataTask {
+        if !usedCachedRawData, inflightDataDownloads[rawKey] == dataTask {
             inflightDataDownloads.removeValue(forKey: rawKey)
         }
         guard let img else {

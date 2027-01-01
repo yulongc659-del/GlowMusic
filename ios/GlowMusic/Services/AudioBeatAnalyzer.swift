@@ -435,9 +435,14 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
     }
 
     /// 为当前 `AVPlayerItem` 挂载非破坏性 `MTAudioProcessingTap`（仅分析 PCM，不修改音量与输出信号）；
-    /// 若调用方已预加载 `preloadedAudioTrack`，则同步挂载，避免跳转/起播中途二次重建音频渲染管线
+    /// 若调用方已预加载 `preloadedAudioTrack`，则同步挂载，避免跳转/起播中途二次重建音频渲染管线；
+    /// `mediaTimeOffsetSec` 用于帧切片虚拟流的时间轴对齐，确保 1.6s 环形缓冲与全曲时间轴毫秒对齐
     @MainActor
-    func attachTap(to item: AVPlayerItem, preloadedAudioTrack: AVAssetTrack? = nil) {
+    func attachTap(
+        to item: AVPlayerItem,
+        preloadedAudioTrack: AVAssetTrack? = nil,
+        mediaTimeOffsetSec: Double = 0
+    ) {
         let gen: UInt64 = stateLock.withLock { st in
             st.activeGeneration &+= 1
             st.bass = 0
@@ -449,7 +454,7 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
         }
 
         if let preloadedAudioTrack {
-            applyTap(to: item, audioTrack: preloadedAudioTrack, generation: gen)
+            applyTap(to: item, audioTrack: preloadedAudioTrack, generation: gen, mediaTimeOffsetSec: mediaTimeOffsetSec)
             return
         }
 
@@ -461,16 +466,21 @@ final class AudioBeatAnalyzer: @unchecked Sendable {
                   let item else {
                 return
             }
-            self.applyTap(to: item, audioTrack: audioTrack, generation: gen)
+            self.applyTap(to: item, audioTrack: audioTrack, generation: gen, mediaTimeOffsetSec: mediaTimeOffsetSec)
         }
     }
 
     @MainActor
-    private func applyTap(to item: AVPlayerItem, audioTrack: AVAssetTrack, generation gen: UInt64) {
+    private func applyTap(
+        to item: AVPlayerItem,
+        audioTrack: AVAssetTrack,
+        generation gen: UInt64,
+        mediaTimeOffsetSec: Double
+    ) {
         let stillActive = stateLock.withLock { $0.activeGeneration == gen }
         guard stillActive else { return }
 
-        let tapContext = AudioTapDSPContext(analyzer: self, generation: gen)
+        let tapContext = AudioTapDSPContext(analyzer: self, generation: gen, mediaTimeOffsetSec: mediaTimeOffsetSec)
         let retainedClientInfo = Unmanaged.passRetained(tapContext)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
@@ -1037,6 +1047,7 @@ final class AudioSpectrumBeatExtractor {
 final class AudioTapDSPContext {
     let analyzer: AudioBeatAnalyzer
     let generation: UInt64
+    let mediaTimeOffsetSec: Double
     let extractor = AudioSpectrumBeatExtractor()
 
     private var monoScratch: [Float] = [Float](repeating: 0, count: 4096)
@@ -1047,9 +1058,10 @@ final class AudioTapDSPContext {
     private(set) var analyzedBufferCount: Int = 0
     private(set) var skippedBufferCount: Int = 0
 
-    init(analyzer: AudioBeatAnalyzer, generation: UInt64) {
+    init(analyzer: AudioBeatAnalyzer, generation: UInt64, mediaTimeOffsetSec: Double = 0) {
         self.analyzer = analyzer
         self.generation = generation
+        self.mediaTimeOffsetSec = mediaTimeOffsetSec.isFinite ? max(0, mediaTimeOffsetSec) : 0
     }
 
     func prepare(maxFrames: Int, sampleRate: Double) {
@@ -1122,12 +1134,13 @@ final class AudioTapDSPContext {
         }
 
         guard actualFrames > 0 else { return }
+        let adjustedStartSec = startMediaTimeSec.map { $0 + mediaTimeOffsetSec }
         let nowPerf = CACurrentMediaTime()
         var batchCount = 0
         let batchCap = batchBuffer.count
         let fallbackBands = monoScratch.withUnsafeBufferPointer { buf -> AudioBeatAnalyzer.Bands in
             guard let base = buf.baseAddress else { return .zero }
-            return extractor.processMonoSamples(base, count: actualFrames, startMediaTimeSec: startMediaTimeSec) { frameTime, frameBands in
+            return extractor.processMonoSamples(base, count: actualFrames, startMediaTimeSec: adjustedStartSec) { frameTime, frameBands in
                 if batchCount < batchCap {
                     self.batchBuffer[batchCount] = (frameTime, frameBands.bass, frameBands.mid, frameBands.hi)
                     batchCount += 1
@@ -1142,7 +1155,7 @@ final class AudioTapDSPContext {
         if batchCount > 0 {
             analyzer.pushTimedLiveBatch(generation: generation, frames: batchBuffer, count: batchCount, nowSec: nowPerf)
         } else {
-            batchBuffer[0] = (startMediaTimeSec, fallbackBands.bass, fallbackBands.mid, fallbackBands.hi)
+            batchBuffer[0] = (adjustedStartSec, fallbackBands.bass, fallbackBands.mid, fallbackBands.hi)
             analyzer.pushTimedLiveBatch(generation: generation, frames: batchBuffer, count: 1, nowSec: nowPerf)
         }
     }

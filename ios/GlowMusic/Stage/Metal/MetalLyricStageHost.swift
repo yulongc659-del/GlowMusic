@@ -127,6 +127,8 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     private var rightInsetPx: Double = 0
     private var widescreenLayout: Bool = false
     private var pausedVisual: Bool = true
+    /// 播放页下拉收起 / 液态玻璃融汇转场期间冻结 Metal 重绘（保留最后一帧画面零 GPU 竞争，松手取消立即恢复）
+    private var isTransitionFrozen: Bool = false
     /// 缓存系统「减弱动态效果」状态，开启时背景流体自动降速 10×
     private var isReduceMotionEnabled: Bool = UIAccessibility.isReduceMotionEnabled
     /// 缓存系统「增强对比度」状态，开启时歌词景深模糊归零保持全行锐利可读
@@ -261,7 +263,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
             renderer?.handleForegroundResume()
         }
         lastFramePerfSec = nil
-        if !pausedVisual {
+        if !pausedVisual && !isTransitionFrozen {
             mtkView?.isPaused = false
             wakeInteractive(duration: 1.5)
         }
@@ -283,7 +285,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         view.backgroundColor = UIColor(red: 0.06, green: 0.06, blue: 0.09, alpha: 1.0)
         view.clearColor = MTLClearColor(red: 0.06, green: 0.06, blue: 0.09, alpha: 1.0)
         view.enableSetNeedsDisplay = false
-        view.isPaused = pausedVisual || !isAppActiveForGPU
+        view.isPaused = pausedVisual || isTransitionFrozen || !isAppActiveForGPU
         view.preferredFramesPerSecond = targetActiveFps()
         view.contentScaleFactor = targetContentScale()
         view.delegate = self
@@ -384,10 +386,26 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
         updatePreferredFrameRate(nowPerfSec: CACurrentMediaTime())
     }
 
+    /// 转场期（手动下拉收起与液态玻璃融汇）冻结 Metal 渲染循环以让出 100% GPU 给系统实时玻璃折射；
+    /// 仅暂停 MTKView 提交，不销毁或清空当前已呈现的最后一帧画面。
+    func setTransitionFrozen(_ frozen: Bool) {
+        guard isTransitionFrozen != frozen else { return }
+        isTransitionFrozen = frozen
+        if frozen {
+            stopInertia()
+            mtkView?.isPaused = true
+            lastFramePerfSec = nil
+        } else if !pausedVisual && isAppActiveForGPU {
+            mtkView?.isPaused = false
+            lastFramePerfSec = nil
+            wakeInteractive(duration: 0.9)
+        }
+    }
+
     private func wakeInteractive(duration: Double = 1.8) {
         let now = CACurrentMediaTime()
         interactiveBoostUntil = max(interactiveBoostUntil, now + duration)
-        if !pausedVisual && isAppActiveForGPU {
+        if !pausedVisual && !isTransitionFrozen && isAppActiveForGPU {
             mtkView?.isPaused = false
             mtkView?.preferredFramesPerSecond = 120
         }
@@ -395,7 +413,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
 
     private func updatePreferredFrameRate(nowPerfSec: Double) {
         guard let view = mtkView else { return }
-        if pausedVisual || !isAppActiveForGPU {
+        if pausedVisual || isTransitionFrozen || !isAppActiveForGPU {
             if !view.isPaused {
                 view.isPaused = true
             }
@@ -772,7 +790,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
                 stopInertia()
                 mtkView?.isPaused = true
                 lastFramePerfSec = nil
-            } else if isAppActiveForGPU {
+            } else if isAppActiveForGPU && !isTransitionFrozen {
                 mtkView?.isPaused = false
                 wakeInteractive(duration: 1.2)
             }
@@ -961,7 +979,7 @@ final class MetalLyricStageController: NSObject, MTKViewDelegate, UIGestureRecog
     }
 
     func draw(in view: MTKView) {
-        guard !pausedVisual, isAppActiveForGPU, UIApplication.shared.applicationState != .background, let r = renderer else { return }
+        guard !pausedVisual, !isTransitionFrozen, isAppActiveForGPU, UIApplication.shared.applicationState != .background, let r = renderer else { return }
         let nowPerfSec = CACurrentMediaTime()
         let dtSec = min(0.05, max(0.0005, nowPerfSec - (lastFramePerfSec ?? (nowPerfSec - (1.0 / 120.0)))))
         lastFramePerfSec = nowPerfSec

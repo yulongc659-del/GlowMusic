@@ -13,6 +13,7 @@
 		CE70D2BF7FF35F2C550F14D1 /* TrackModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 136ECDEDC929907DF482F30C /* TrackModels.swift */; };
 		217611DE7ECE302A1A012335 /* ArtworkPaletteExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 934E91B929DE5F9A955CB18D /* ArtworkPaletteExtractor.swift */; };
 		8D871AA54ECCC1C1121908E3 /* AudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C516DE05A03B6A00A7FC4C91 /* AudioEngine.swift */; };
+		A1B2C3D45E6F708192A3B441 /* RemoteAudioRangeProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B440 /* RemoteAudioRangeProxy.swift */; };
 		A1B2C3D45E6F708192A3B401 /* AudioBeatAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B400 /* AudioBeatAnalyzer.swift */; };
 		A1B2C3D45E6F708192A3B421 /* HapticsManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B420 /* HapticsManager.swift */; };
 		A1B2C3D45E6F708192A3B431 /* SystemVolumeController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B430 /* SystemVolumeController.swift */; };
@@ -58,6 +59,7 @@
 		605A737002F1A6A37C7B0EFB /* TrackModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 136ECDEDC929907DF482F30C /* TrackModels.swift */; };
 		E72AAEE91575AD7304D55465 /* ArtworkPaletteExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 934E91B929DE5F9A955CB18D /* ArtworkPaletteExtractor.swift */; };
 		61B59DAE65516CC721CE4798 /* AudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C516DE05A03B6A00A7FC4C91 /* AudioEngine.swift */; };
+		A1B2C3D45E6F708192A3B442 /* RemoteAudioRangeProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B440 /* RemoteAudioRangeProxy.swift */; };
 		A1B2C3D45E6F708192A3B402 /* AudioBeatAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B400 /* AudioBeatAnalyzer.swift */; };
 		A1B2C3D45E6F708192A3B422 /* HapticsManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B420 /* HapticsManager.swift */; };
 		A1B2C3D45E6F708192A3B432 /* SystemVolumeController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D45E6F708192A3B430 /* SystemVolumeController.swift */; };
@@ -106,6 +108,7 @@
 		136ECDEDC929907DF482F30C /* TrackModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Models/TrackModels.swift"; sourceTree = "<group>"; };
 		934E91B929DE5F9A955CB18D /* ArtworkPaletteExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/ArtworkPaletteExtractor.swift"; sourceTree = "<group>"; };
 		C516DE05A03B6A00A7FC4C91 /* AudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/AudioEngine.swift"; sourceTree = "<group>"; };
+		A1B2C3D45E6F708192A3B440 /* RemoteAudioRangeProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/RemoteAudioRangeProxy.swift"; sourceTree = "<group>"; };
 		A1B2C3D45E6F708192A3B400 /* AudioBeatAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/AudioBeatAnalyzer.swift"; sourceTree = "<group>"; };
 		A1B2C3D45E6F708192A3B420 /* HapticsManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/HapticsManager.swift"; sourceTree = "<group>"; };
 		A1B2C3D45E6F708192A3B430 /* SystemVolumeController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlowMusic/Services/SystemVolumeController.swift"; sourceTree = "<group>"; };
@@ -244,6 +247,7 @@
 			children = (
 				934E91B929DE5F9A955CB18D /* ArtworkPaletteExtractor.swift */,
 				C516DE05A03B6A00A7FC4C91 /* AudioEngine.swift */,
+				A1B2C3D45E6F708192A3B440 /* RemoteAudioRangeProxy.swift */,
 				A1B2C3D45E6F708192A3B400 /* AudioBeatAnalyzer.swift */,
 				A1B2C3D45E6F708192A3B420 /* HapticsManager.swift */,
 				A1B2C3D45E6F708192A3B430 /* SystemVolumeController.swift */,
@@ -475,6 +479,7 @@
 				CE70D2BF7FF35F2C550F14D1 /* TrackModels.swift in Sources */,
 				217611DE7ECE302A1A012335 /* ArtworkPaletteExtractor.swift in Sources */,
 				8D871AA54ECCC1C1121908E3 /* AudioEngine.swift in Sources */,
+				A1B2C3D45E6F708192A3B441 /* RemoteAudioRangeProxy.swift in Sources */,
 				A1B2C3D45E6F708192A3B401 /* AudioBeatAnalyzer.swift in Sources */,
 				A1B2C3D45E6F708192A3B421 /* HapticsManager.swift in Sources */,
 				A1B2C3D45E6F708192A3B431 /* SystemVolumeController.swift in Sources */,
@@ -531,6 +536,7 @@
 				605A737002F1A6A37C7B0EFB /* TrackModels.swift in Sources */,
 				E72AAEE91575AD7304D55465 /* ArtworkPaletteExtractor.swift in Sources */,
 				61B59DAE65516CC721CE4798 /* AudioEngine.swift in Sources */,
+				A1B2C3D45E6F708192A3B442 /* RemoteAudioRangeProxy.swift in Sources */,
 				A1B2C3D45E6F708192A3B402 /* AudioBeatAnalyzer.swift in Sources */,
 				A1B2C3D45E6F708192A3B422 /* HapticsManager.swift in Sources */,
 				A1B2C3D45E6F708192A3B432 /* SystemVolumeController.swift in Sources */,
@@ -610,7 +616,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 43;
+				CURRENT_PROJECT_VERSION = 44;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = GlowMusic/Info.plist;
@@ -619,7 +625,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 4.1.1;
+				MARKETING_VERSION = 4.1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.glowmusic.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -634,7 +640,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 43;
+				CURRENT_PROJECT_VERSION = 44;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = GlowMusic/Info.plist;
@@ -643,7 +649,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 4.1.1;
+				MARKETING_VERSION = 4.1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.glowmusic.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

@@ -87,20 +87,19 @@ struct RootTabView: View {
                 player: player,
                 library: library
             )
-            if !expanded {
-                zoomPresenter.scheduleMiniSnapshotPrewarm(
-                    player: player,
-                    isDarkMode: colorScheme == .dark
-                )
-            }
+            // 展开与收起后都在空闲窗口预热同尺寸迷你条快照，保证下拉松手帧 0ms 内存命中不触发同步 ImageRenderer
+            zoomPresenter.scheduleMiniSnapshotPrewarm(
+                player: player,
+                isDarkMode: colorScheme == .dark,
+                delayMs: expanded ? 480 : 180
+            )
         }
         .onChange(of: miniSnapshotPrewarmToken) { _, _ in
-            if !player.isPlayerExpanded {
-                zoomPresenter.scheduleMiniSnapshotPrewarm(
-                    player: player,
-                    isDarkMode: colorScheme == .dark
-                )
-            }
+            zoomPresenter.scheduleMiniSnapshotPrewarm(
+                player: player,
+                isDarkMode: colorScheme == .dark,
+                delayMs: 180
+            )
         }
         .task {
             guard !hasRunStartupBootstrap else { return }
@@ -508,6 +507,7 @@ private final class NowPlayingHostingController<Content: View>: UIHostingControl
     private var usesDarkStatusBarDuringDrag: Bool = false
     private weak var dragScrimView: UIView?
     private weak var hiddenDragPillHostView: UIView?
+    private var cachedDragPillGeometry: (pillFrame: CGRect, contentInsetRect: CGRect, hostView: UIView?)?
     private var snapBackAnimator: UIViewPropertyAnimator?
 
     init(
@@ -578,6 +578,8 @@ private final class NowPlayingHostingController<Content: View>: UIHostingControl
         hiddenDragPillHostView = nil
         isInteractivelyDragging = false
         currentDragOffsetY = 0
+        cachedDragPillGeometry = nil
+        player?.stage.setTransitionFrozen(false)
         transitionCoordinatorDelegate?.isInteractivelyDraggingSheet = false
         transitionCoordinatorDelegate?.artworkBridge.unlockSafeArea()
         if usesDarkStatusBarDuringDrag {
@@ -688,8 +690,11 @@ private final class NowPlayingHostingController<Content: View>: UIHostingControl
                 dragStartOffsetY = 0
                 let stableInsets = view.window?.safeAreaInsets ?? container.safeAreaInsets
                 delegate.artworkBridge.lockSafeArea(using: stableInsets)
+                // 手指刚落下开始下拉时立即冻结 Metal 后台重绘（保留最后一帧清晰画面），让出全部 GPU 给 120Hz 跟手拖拽与底层液态玻璃合成
+                player?.stage.setTransitionFrozen(true)
                 cachedFullScreenCornerRadius = delegate.resolveFullScreenCornerRadius(in: container, frame: container.bounds)
                 let pillGeom = delegate.resolvePillGeometry(in: container)
+                cachedDragPillGeometry = pillGeom
                 cachedMaxFreeDragY = max(240, pillGeom.pillFrame.minY - 24)
                 hiddenDragPillHostView = pillGeom.hostView
                 hiddenDragPillHostView?.alpha = 0.0
@@ -736,12 +741,14 @@ private final class NowPlayingHostingController<Content: View>: UIHostingControl
             if shouldDismiss {
                 isInteractivelyDragging = false
                 delegate.isInteractivelyDraggingSheet = false
-                // 把当前拖拽位置、圆角、暗幕视图与手指松手速度无缝移交给二段式液态玻璃融汇转场
+                // 把当前拖拽位置、圆角、暗幕视图、已缓存迷你条几何与手指松手速度无缝移交给二段式液态玻璃融汇转场
                 delegate.pendingDragDismissOffsetY = offsetY
                 delegate.pendingDragDismissCornerRadius = view.layer.cornerRadius
                 delegate.pendingDragDismissVelocityY = max(0, velocityY)
                 delegate.pendingDragScrimView = dragScrimView
+                delegate.pendingDragPillGeometry = cachedDragPillGeometry
                 dragScrimView = nil
+                cachedDragPillGeometry = nil
                 // pillHostView 由转场 Animator 接管，落地后再恢复显示
                 hiddenDragPillHostView = nil
                 dismiss(animated: true)
@@ -767,12 +774,16 @@ private final class NowPlayingHostingController<Content: View>: UIHostingControl
                     self.dragScrimView = nil
                     self.hiddenDragPillHostView?.alpha = 1.0
                     self.hiddenDragPillHostView = nil
+                    self.cachedDragPillGeometry = nil
                     self.currentDragOffsetY = 0
                     self.view.transform = .identity
                     self.view.layer.cornerRadius = 0
                     self.view.clipsToBounds = false
                     self.transitionCoordinatorDelegate?.isInteractivelyDraggingSheet = false
                     self.transitionCoordinatorDelegate?.artworkBridge.unlockSafeArea()
+                    // 取消下拉回弹归位后立即恢复 Metal 渲染与权威歌词时钟锁相
+                    self.player?.stage.setTransitionFrozen(false)
+                    self.player?.sendClockSnapshotToStage(discontinuity: true)
                     if self.usesDarkStatusBarDuringDrag {
                         self.usesDarkStatusBarDuringDrag = false
                         self.setNeedsStatusBarAppearanceUpdate()
@@ -947,10 +958,10 @@ private final class ZoomPlayerPresenter {
         }
     }
 
-    func scheduleMiniSnapshotPrewarm(player: PlayerStore, isDarkMode: Bool) {
+    func scheduleMiniSnapshotPrewarm(player: PlayerStore, isDarkMode: Bool, delayMs: Int = 180) {
         transitionDelegate.player = player
         transitionDelegate.sourceView = sourceView
-        transitionDelegate.scheduleMiniSnapshotPrewarm(isDarkMode: isDarkMode)
+        transitionDelegate.scheduleMiniSnapshotPrewarm(isDarkMode: isDarkMode, delayMs: delayMs)
     }
 
     func dismissPresentedPlayer(player: PlayerStore? = nil) {
@@ -1008,6 +1019,7 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
     var cachedMiniSnapshotKey: String = ""
     weak var cachedMiniSnapshotArtwork: UIImage?
     private var miniSnapshotPrewarmTask: Task<Void, Never>?
+    private var miniSnapshotPrewarmGeneration: UInt64 = 0
     private var cachedFullScreenCornerKey: String = ""
     private var cachedFullScreenCornerRadius: CGFloat = 53
 
@@ -1017,11 +1029,13 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
     var pendingDragDismissCornerRadius: CGFloat? = nil
     var pendingDragDismissVelocityY: CGFloat = 0
     var pendingDragScrimView: UIView? = nil
+    var pendingDragPillGeometry: (pillFrame: CGRect, contentInsetRect: CGRect, hostView: UIView?)? = nil
 
     func clearPendingDragHandoff(removeScrim: Bool) {
         pendingDragDismissOffsetY = 0
         pendingDragDismissCornerRadius = nil
         pendingDragDismissVelocityY = 0
+        pendingDragPillGeometry = nil
         if removeScrim {
             pendingDragScrimView?.removeFromSuperview()
         }
@@ -1054,24 +1068,46 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
         return resolved
     }
 
-    /// 在迷你条状态稳定后的主线程空闲窗口提前预热同键快照，彻底消除首次展开同步 ImageRenderer 带来的首帧抖动
-    func scheduleMiniSnapshotPrewarm(isDarkMode: Bool) {
+    /// 在迷你条状态稳定后，再延后至主 RunLoop 处于 `.default` 空闲模式（避开列表滑动/手势跟踪 `.tracking` 窗口）才执行离屏快照预热；
+    /// 展开播放页期间同步追踪播放/暂停、切歌与浅深色变化，确保下拉收起松手帧 0ms 命中缓存而不在主线程同步执行 ImageRenderer。
+    func scheduleMiniSnapshotPrewarm(isDarkMode: Bool, delayMs: Int = 180) {
         miniSnapshotPrewarmTask?.cancel()
+        miniSnapshotPrewarmGeneration &+= 1
+        let gen = miniSnapshotPrewarmGeneration
+        let waitMs = max(60, delayMs)
         miniSnapshotPrewarmTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(180))
+            try? await Task.sleep(for: .milliseconds(waitMs))
             guard let self,
                   !Task.isCancelled,
-                  let player = self.player,
-                  !player.isPlayerExpanded,
-                  let source = self.sourceView,
-                  source.window != nil,
-                  source.bounds.width > 40,
-                  source.bounds.height > 20 else { return }
-            _ = self.captureOrReuseMiniBarImage(
-                targetSize: source.bounds.size,
-                isDarkMode: isDarkMode,
-                hideArtworkSlot: player.currentTrack != nil
-            )
+                  self.miniSnapshotPrewarmGeneration == gen else { return }
+            RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.miniSnapshotPrewarmGeneration == gen,
+                          !self.isInteractivelyDraggingSheet,
+                          let player = self.player,
+                          !player.isUserScrubbing else { return }
+                    let targetSize: CGSize = {
+                        if let source = self.sourceView,
+                           source.window != nil,
+                           source.bounds.width > 40,
+                           source.bounds.height > 20 {
+                            return source.bounds.size
+                        }
+                        if self.lastKnownContentInsetRect.width > 40,
+                           self.lastKnownContentInsetRect.height > 20 {
+                            return self.lastKnownContentInsetRect.size
+                        }
+                        return .zero
+                    }()
+                    guard targetSize.width > 40, targetSize.height > 20 else { return }
+                    _ = self.captureOrReuseMiniBarImage(
+                        targetSize: targetSize,
+                        isDarkMode: isDarkMode,
+                        hideArtworkSlot: player.currentTrack != nil
+                    )
+                }
+            }
         }
     }
 
@@ -1400,7 +1436,8 @@ private final class NowPlayingSheetTransitionDelegate: NSObject, UIViewControlle
     }
 }
 
-/// 转场期间的借调飞行专辑封面（独立悬浮于液态玻璃壳上方，连续插值几何尺寸、持续圆角与硬件投影，彻底杜绝裁剪与重影）
+/// 转场期间的借调飞行专辑封面（独立悬浮于液态玻璃壳上方，连续插值几何尺寸、持续圆角与显式 shadowPath 硬件投影，
+/// 与 `DonatableArtworkUIView` 100% 样式对齐，彻底消除展开期间投影消失与落位瞬间突跳）
 private final class DonatedFlyingArtworkView: UIView {
     private let shadowBackdrop = UIView()
     private let clipView = UIView()
@@ -1409,59 +1446,77 @@ private final class DonatedFlyingArtworkView: UIView {
     private let placeholderGradient = CAGradientLayer()
     private let placeholderIcon = UIImageView()
 
-    init(frame: CGRect, image: UIImage?, cornerRadius: CGFloat, displayScale: CGFloat) {
+    init(frame: CGRect, image: UIImage?, initialStyle: ArtworkVisualStyle, displayScale: CGFloat) {
         super.init(frame: frame)
         backgroundColor = .clear
         isOpaque = false
         clipsToBounds = false
         isUserInteractionEnabled = false
 
+        let safeCorner = max(0.5, initialStyle.cornerRadius)
         shadowBackdrop.frame = bounds
         shadowBackdrop.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        shadowBackdrop.backgroundColor = UIColor.black.withAlphaComponent(0.24)
+        // 显式 shadowPath + 透明底：按 100% 真实 shadowOpacity 硬件直出投影（避免无 shadowPath 时叠加底色 alpha 导致阴影仅剩 ~5% 且逐帧离屏重算）
+        shadowBackdrop.backgroundColor = .clear
         shadowBackdrop.layer.cornerCurve = .continuous
-        shadowBackdrop.layer.cornerRadius = cornerRadius
+        shadowBackdrop.layer.cornerRadius = safeCorner
         shadowBackdrop.layer.shadowColor = UIColor.black.cgColor
-        shadowBackdrop.layer.shadowOpacity = 0.24
-        shadowBackdrop.layer.shadowRadius = 10
-        shadowBackdrop.layer.shadowOffset = CGSize(width: 0, height: 4)
+        shadowBackdrop.layer.shadowOpacity = initialStyle.shadowOpacity
+        shadowBackdrop.layer.shadowRadius = initialStyle.shadowRadius
+        shadowBackdrop.layer.shadowOffset = CGSize(width: 0, height: initialStyle.shadowOffsetY)
+        if bounds.width > 1, bounds.height > 1 {
+            shadowBackdrop.layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: safeCorner).cgPath
+        }
         addSubview(shadowBackdrop)
 
         clipView.frame = bounds
         clipView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         clipView.clipsToBounds = true
         clipView.layer.cornerCurve = .continuous
-        clipView.layer.cornerRadius = cornerRadius
+        clipView.layer.cornerRadius = safeCorner
         clipView.layer.borderColor = UIColor.white.withAlphaComponent(0.08).cgColor
         clipView.layer.borderWidth = 1.0 / max(1.0, displayScale)
         addSubview(clipView)
 
+        placeholderContainer.frame = clipView.bounds
+        placeholderContainer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        placeholderGradient.colors = [
+            UIColor.white.withAlphaComponent(0.18).cgColor,
+            UIColor.white.withAlphaComponent(0.08).cgColor,
+        ]
+        placeholderGradient.startPoint = CGPoint(x: 0, y: 0)
+        placeholderGradient.endPoint = CGPoint(x: 1, y: 1)
+        placeholderContainer.layer.addSublayer(placeholderGradient)
+
+        let cfg = UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)
+        placeholderIcon.image = UIImage(systemName: "music.note", withConfiguration: cfg)
+        placeholderIcon.tintColor = UIColor.white.withAlphaComponent(0.60)
+        placeholderIcon.contentMode = .center
+        placeholderIcon.frame = placeholderContainer.bounds
+        placeholderIcon.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        placeholderContainer.addSubview(placeholderIcon)
+        clipView.addSubview(placeholderContainer)
+
+        imageView.contentMode = .scaleAspectFill
+        imageView.frame = clipView.bounds
+        imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        clipView.addSubview(imageView)
+
         if let image {
             imageView.image = image
-            imageView.contentMode = .scaleAspectFill
-            imageView.frame = clipView.bounds
-            imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            clipView.addSubview(imageView)
+            imageView.isHidden = false
+            placeholderContainer.isHidden = true
         } else {
-            placeholderContainer.frame = clipView.bounds
-            placeholderContainer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            placeholderGradient.colors = [
-                UIColor.white.withAlphaComponent(0.18).cgColor,
-                UIColor.white.withAlphaComponent(0.08).cgColor,
-            ]
-            placeholderGradient.startPoint = CGPoint(x: 0, y: 0)
-            placeholderGradient.endPoint = CGPoint(x: 1, y: 1)
-            placeholderContainer.layer.addSublayer(placeholderGradient)
-
-            let cfg = UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)
-            placeholderIcon.image = UIImage(systemName: "music.note", withConfiguration: cfg)
-            placeholderIcon.tintColor = UIColor.white.withAlphaComponent(0.60)
-            placeholderIcon.contentMode = .center
-            placeholderIcon.frame = placeholderContainer.bounds
-            placeholderIcon.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            placeholderContainer.addSubview(placeholderIcon)
-            clipView.addSubview(placeholderContainer)
+            imageView.isHidden = true
+            placeholderContainer.isHidden = false
         }
+    }
+
+    func updateImage(_ image: UIImage) {
+        guard imageView.image !== image else { return }
+        imageView.image = image
+        imageView.isHidden = false
+        placeholderContainer.isHidden = true
     }
 
     @available(*, unavailable)
@@ -1477,9 +1532,61 @@ private final class DonatedFlyingArtworkView: UIView {
         CATransaction.commit()
     }
 
-    func applyCornerRadius(_ radius: CGFloat) {
-        shadowBackdrop.layer.cornerRadius = radius
-        clipView.layer.cornerRadius = radius
+    /// 以与 `UIViewPropertyAnimator` 完全一致的弹簧物理同步过渡圆角、shadowPath 与三项阴影参数（零离屏 Alpha Mask、落地零阴影突跳）
+    func animateStyleTransition(
+        toSize targetSize: CGSize,
+        targetStyle: ArtworkVisualStyle,
+        stiffness: CGFloat,
+        damping: CGFloat
+    ) {
+        let fromBounds = CGRect(origin: .zero, size: bounds.size)
+        let toBounds = CGRect(origin: .zero, size: targetSize)
+        let fromCorner = max(0.5, clipView.layer.presentation()?.cornerRadius ?? clipView.layer.cornerRadius)
+        let toCorner = max(0.5, targetStyle.cornerRadius)
+        let fromShadowOpacity = shadowBackdrop.layer.presentation()?.shadowOpacity ?? shadowBackdrop.layer.shadowOpacity
+        let fromShadowRadius = shadowBackdrop.layer.presentation()?.shadowRadius ?? shadowBackdrop.layer.shadowRadius
+        let fromShadowOffset = shadowBackdrop.layer.presentation()?.shadowOffset ?? shadowBackdrop.layer.shadowOffset
+        let fromShadowPath = shadowBackdrop.layer.presentation()?.shadowPath
+            ?? shadowBackdrop.layer.shadowPath
+            ?? UIBezierPath(roundedRect: fromBounds, cornerRadius: fromCorner).cgPath
+        let toShadowPath = UIBezierPath(roundedRect: toBounds, cornerRadius: toCorner).cgPath
+
+        let spring = CASpringAnimation()
+        spring.mass = 1.0
+        spring.stiffness = stiffness
+        spring.damping = damping
+        spring.initialVelocity = 0.0
+        spring.duration = spring.settlingDuration
+
+        let addSpring: (CALayer, String, Any?, Any?) -> Void = { layer, keyPath, fromVal, toVal in
+            guard let anim = spring.copy() as? CASpringAnimation else { return }
+            anim.keyPath = keyPath
+            anim.fromValue = fromVal
+            anim.toValue = toVal
+            layer.add(anim, forKey: keyPath)
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        clipView.layer.cornerRadius = toCorner
+        shadowBackdrop.layer.cornerRadius = toCorner
+        shadowBackdrop.layer.shadowOpacity = targetStyle.shadowOpacity
+        shadowBackdrop.layer.shadowRadius = targetStyle.shadowRadius
+        shadowBackdrop.layer.shadowOffset = CGSize(width: 0, height: targetStyle.shadowOffsetY)
+        shadowBackdrop.layer.shadowPath = toShadowPath
+        CATransaction.commit()
+
+        addSpring(clipView.layer, "cornerRadius", fromCorner, toCorner)
+        addSpring(shadowBackdrop.layer, "cornerRadius", fromCorner, toCorner)
+        addSpring(shadowBackdrop.layer, "shadowOpacity", fromShadowOpacity, targetStyle.shadowOpacity)
+        addSpring(shadowBackdrop.layer, "shadowRadius", fromShadowRadius, targetStyle.shadowRadius)
+        addSpring(
+            shadowBackdrop.layer,
+            "shadowOffset",
+            NSValue(cgSize: fromShadowOffset),
+            NSValue(cgSize: CGSize(width: 0, height: targetStyle.shadowOffsetY))
+        )
+        addSpring(shadowBackdrop.layer, "shadowPath", fromShadowPath, toShadowPath)
     }
 }
 
@@ -1635,6 +1742,7 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
                 return reduceAnimator
             }
 
+            delegate?.player?.stage.setTransitionFrozen(false)
             let fromStyle = transitionContext.viewController(forKey: .from)?.traitCollection.userInterfaceStyle ?? .unspecified
             let geom = delegate?.resolvePillGeometry(in: container)
             let pillFrame = geom?.pillFrame ?? CGRect(x: 20, y: bounds.height - 150, width: bounds.width - 40, height: 56)
@@ -1707,13 +1815,32 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
             let flyingArtwork: DonatedFlyingArtworkView?
             if canDonateArtwork, let miniArt = miniArtGeom {
                 delegate?.artworkBridge.setSheetArtworkDonated(true)
-                let artImage = delegate?.player?.currentArtworkImage ?? delegate?.artworkBridge.sheetArtworkImage
+                let activeTrack = delegate?.player?.currentTrack
+                let syncArt = activeTrack.flatMap {
+                    ArtworkCacheActor.shared.bestAvailableCachedImageSync(for: $0.artworkUrl)?.image
+                }
+                let bridgeArt: UIImage? = {
+                    guard let bridge = delegate?.artworkBridge,
+                          let activeId = activeTrack?.id,
+                          bridge.sheetArtworkTrackId == activeId else { return nil }
+                    return bridge.sheetArtworkImage
+                }()
+                let artImage = delegate?.player?.currentArtworkImage ?? syncArt ?? bridgeArt
+                let miniStyle = ArtworkVisualStyle(
+                    cornerRadius: miniArt.cornerRadius,
+                    shadowOpacity: 0.16,
+                    shadowRadius: 4,
+                    shadowOffsetY: 2
+                )
                 let flying = DonatedFlyingArtworkView(
                     frame: miniArt.frame,
                     image: artImage,
-                    cornerRadius: miniArt.cornerRadius,
+                    initialStyle: miniStyle,
                     displayScale: displayScale
                 )
+                delegate?.artworkBridge.onFlyingArtworkImageUpdated = { [weak flying] img in
+                    flying?.updateImage(img)
+                }
                 container.addSubview(flying)
                 flyingArtwork = flying
             } else {
@@ -1735,8 +1862,13 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
                 toView.center = CGPoint(x: finalFrame.width * 0.5, y: finalFrame.height * 0.5)
                 miniImageView?.frame = miniEndRect
                 if let flyingArtwork, let sheetArt = sheetArtGeom {
+                    flyingArtwork.animateStyleTransition(
+                        toSize: sheetArt.frame.size,
+                        targetStyle: sheetArt.style,
+                        stiffness: Self.appleSheetStiffness,
+                        damping: Self.appleSheetCriticalDamping
+                    )
                     flyingArtwork.frame = sheetArt.frame
-                    flyingArtwork.applyCornerRadius(sheetArt.style.cornerRadius)
                 }
                 dimmingView.alpha = 1.0
 
@@ -1754,6 +1886,7 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
             animator.addCompletion { [weak self] _ in
                 let completed = !transitionContext.transitionWasCancelled
                 // 先在同一次渲染提交内同步恢复真实播放页封面，再移走飞行封面，彻底杜绝落地 1 帧白闪
+                self?.delegate?.artworkBridge.onFlyingArtworkImageUpdated = nil
                 self?.delegate?.artworkBridge.setSheetArtworkDonated(false)
                 self?.delegate?.artworkBridge.unlockSafeArea()
                 flyingArtwork?.removeFromSuperview()
@@ -1783,17 +1916,21 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
                 return fallback
             }
 
-            // 读取并消费手动下拉阶段交接的实时位移、圆角、暗幕与松手速度（点击顶部横条时 dragOffsetY == 0）
+            // 读取并消费手动下拉阶段交接的实时位移、圆角、暗幕、迷你条几何与松手速度（点击顶部横条时 dragOffsetY == 0）
             let dragOffsetY = max(0, delegate?.pendingDragDismissOffsetY ?? 0)
             let dragCornerRadius = delegate?.pendingDragDismissCornerRadius
             let releaseVelocityY = max(0, delegate?.pendingDragDismissVelocityY ?? 0)
             let inheritedScrim = delegate?.pendingDragScrimView
+            let cachedDragGeom = delegate?.pendingDragPillGeometry
             delegate?.clearPendingDragHandoff(removeScrim: false)
             let isFromManualDrag = dragOffsetY > 0.5
 
+            // 收起转场全程冻结 Metal 重绘（保留最后一帧清晰画面），消除与系统 iOS 26 实时 UIGlassEffect 折射的 GPU 竞争掉帧
+            delegate?.player?.stage.setTransitionFrozen(true)
+
             // 系统开启「减弱动态效果」且非手动拖拽释放时采用轻量淡出收起
             if UIAccessibility.isReduceMotionEnabled && !isFromManualDrag {
-                let geom = delegate?.resolvePillGeometry(in: container)
+                let geom = cachedDragGeom ?? delegate?.resolvePillGeometry(in: container)
                 geom?.hostView?.alpha = 1.0
                 let reduceAnimator = UIViewPropertyAnimator(duration: 0.20, curve: .easeInOut) {
                     fromView.alpha = 0.0
@@ -1805,9 +1942,13 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
                     self?.delegate?.artworkBridge.setSheetArtworkDonated(false)
                     self?.delegate?.artworkBridge.unlockSafeArea()
                     if completed {
+                        self?.delegate?.player?.setStageVisualVisible(false)
+                        self?.delegate?.player?.stage.setTransitionFrozen(false)
                         fromView.removeFromSuperview()
                     } else {
                         fromView.alpha = 1.0
+                        self?.delegate?.player?.stage.setTransitionFrozen(false)
+                        self?.delegate?.player?.sendClockSnapshotToStage(discontinuity: true)
                     }
                     self?.activeAnimator = nil
                     transitionContext.completeTransition(completed)
@@ -1820,14 +1961,19 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
             let toStyle = transitionContext.viewController(forKey: .to)?.traitCollection.userInterfaceStyle ?? .unspecified
             if let toVC = transitionContext.viewController(forKey: .to),
                let toView = transitionContext.view(forKey: .to) {
-                toView.frame = transitionContext.finalFrame(for: toVC)
+                let targetToFrame = transitionContext.finalFrame(for: toVC)
+                // shouldRemovePresentersView == false 时底层 Tab 页常驻容器且已完成布局，避免在松手首帧触发整树 layoutIfNeeded 卡顿
                 if toView.superview == nil {
+                    toView.frame = targetToFrame
                     container.insertSubview(toView, belowSubview: fromView)
+                    toView.layoutIfNeeded()
+                } else if toView.frame != targetToFrame {
+                    toView.frame = targetToFrame
+                    toView.layoutIfNeeded()
                 }
-                toView.layoutIfNeeded()
             }
 
-            let geom = delegate?.resolvePillGeometry(in: container)
+            let geom = cachedDragGeom ?? delegate?.resolvePillGeometry(in: container)
             let pillFrame = geom?.pillFrame ?? CGRect(x: 20, y: bounds.height - 150, width: bounds.width - 40, height: 56)
             let contentInsetRect = geom?.contentInsetRect ?? CGRect(origin: .zero, size: pillFrame.size)
             let pillHostView = geom?.hostView
@@ -1916,11 +2062,15 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
             let flyingArtwork: DonatedFlyingArtworkView?
             if canDonateArtwork, let sheetArt = sheetArtGeom {
                 delegate?.artworkBridge.setSheetArtworkDonated(true)
-                let artImage = delegate?.player?.currentArtworkImage ?? delegate?.artworkBridge.sheetArtworkImage
+                let activeTrack = delegate?.player?.currentTrack
+                let syncArt = activeTrack.flatMap {
+                    ArtworkCacheActor.shared.bestAvailableCachedImageSync(for: $0.artworkUrl)?.image
+                }
+                let artImage = delegate?.player?.currentArtworkImage ?? syncArt ?? delegate?.artworkBridge.sheetArtworkImage
                 let flying = DonatedFlyingArtworkView(
                     frame: sheetArt.frame,
                     image: artImage,
-                    cornerRadius: sheetArt.style.cornerRadius,
+                    initialStyle: sheetArt.style,
                     displayScale: displayScale
                 )
                 container.addSubview(flying)
@@ -1930,13 +2080,19 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
             }
 
             let timing: UISpringTimingParameters
+            let dismissStiffness: CGFloat
+            let dismissDamping: CGFloat
             if isFromManualDrag {
                 // 柔和承接手指下滑惯性但严格限幅，复刻原版松手后约 420ms 的从容缓落质感，彻底告别生硬猛砸
                 let remainingTravel = max(140.0, abs(pillFrame.minY - dragOffsetY))
-                let smoothInitialVelocity = min(1.85, max(0.0, releaseVelocityY / max(380.0, remainingTravel * 1.45)))
+                let smoothInitialVelocity = min(1.55, max(0.0, releaseVelocityY / max(420.0, remainingTravel * 1.55)))
                 timing = Self.makeManualReleaseSpring(initialVelocityY: smoothInitialVelocity)
+                dismissStiffness = Self.manualReleaseStiffness
+                dismissDamping = Self.manualReleaseDamping
             } else {
                 timing = Self.makeAppleSheetSpring(highSpeed: false, initialVelocityY: 0.14)
+                dismissStiffness = Self.appleSheetStiffness
+                dismissDamping = Self.appleSheetCriticalDamping
             }
             let animator = UIViewPropertyAnimator(duration: duration, timingParameters: timing)
 
@@ -1953,8 +2109,19 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
                 )
                 miniImageView?.frame = miniEndRect
                 if let flyingArtwork, let miniArt = miniArtGeom {
+                    let miniStyle = ArtworkVisualStyle(
+                        cornerRadius: miniArt.cornerRadius,
+                        shadowOpacity: 0.14,
+                        shadowRadius: 4,
+                        shadowOffsetY: 2
+                    )
+                    flyingArtwork.animateStyleTransition(
+                        toSize: miniArt.frame.size,
+                        targetStyle: miniStyle,
+                        stiffness: dismissStiffness,
+                        damping: dismissDamping
+                    )
                     flyingArtwork.frame = miniArt.frame
-                    flyingArtwork.applyCornerRadius(miniArt.cornerRadius)
                 }
                 dimmingView.alpha = 0.0
 
@@ -1985,6 +2152,9 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
                 dimmingView.removeFromSuperview()
                 miniImageView?.removeFromSuperview()
                 if completed {
+                    // 先暂停视觉再解除转场冻结，避免收起瞬间 MTKView 闪醒 1 帧
+                    self?.delegate?.player?.setStageVisualVisible(false)
+                    self?.delegate?.player?.stage.setTransitionFrozen(false)
                     fromView.removeFromSuperview()
                 } else {
                     fromView.alpha = 1.0
@@ -1992,6 +2162,8 @@ private final class NowPlayingSheetAnimator: NSObject, UIViewControllerAnimatedT
                     fromView.frame = fullFrame
                     fromView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                     container.addSubview(fromView)
+                    self?.delegate?.player?.stage.setTransitionFrozen(false)
+                    self?.delegate?.player?.sendClockSnapshotToStage(discontinuity: true)
                 }
                 glassShell.removeFromSuperview()
                 self?.activeAnimator = nil

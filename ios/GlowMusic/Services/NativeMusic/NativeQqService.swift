@@ -1715,11 +1715,54 @@ actor NativeQqService {
             chain = [("C400", "m4a", "M4A 标准", 96)]
         }
 
-        // 一次性批量查询当前画质及以下全部降级档位（由最多 8 次串行请求压缩为 1 次往返，显著降低起播首响延迟）
+        // 1) 一次性批量查询当前画质及以下全部降级档位（压缩为 1 次往返，显著降低起播首响延迟）
         if let batchStream = await requestBatchVkeyStream(songMid: songMid, mediaMid: mediaMid, uin: uinParam, tiers: chain, cookie: cookie) {
             return batchStream
         }
-        return await requestVkeyStream(songMid: songMid, uin: uinParam, filename: nil, ext: "m4a", label: "M4A 试听/标准", kbps: 96, cookie: cookie)
+
+        // 2) 若批量查询失败（例如收藏/歌单曲目缺失独立 media_mid，或个别节点不接受重复 songmid 批量数组）：
+        //    先通过无 filename 查询探测真实 media_mid，若与 songMid 不同且需要更高音质则自动按真实 media_mid 重试高音质档位
+        let probed = await requestVkeyStreamWithFilename(songMid: songMid, uin: uinParam, filename: nil, ext: "m4a", label: "M4A 试听/标准", kbps: 96, cookie: cookie)
+        if let discoveredMediaMid = probed.discoveredMediaMid,
+           !discoveredMediaMid.isEmpty,
+           discoveredMediaMid.caseInsensitiveCompare(mediaMid) != .orderedSame,
+           quality != .m4a {
+            if let upgraded = await requestBatchVkeyStream(songMid: songMid, mediaMid: discoveredMediaMid, uin: uinParam, tiers: chain, cookie: cookie) {
+                return upgraded
+            }
+        }
+
+        // 3) 若批量无命中且用户偏好高于 M4A，再用真实 media_mid 单档兜底查询一次（规避个别节点批量拒签）
+        if probed.stream == nil, let topTier = chain.first, quality != .m4a {
+            let effectiveMediaMid = probed.discoveredMediaMid ?? mediaMid
+            let singleFilename = "\(topTier.0)\(effectiveMediaMid).\(topTier.1)"
+            if let singleHit = await requestVkeyStream(
+                songMid: songMid,
+                uin: uinParam,
+                filename: singleFilename,
+                ext: topTier.1,
+                label: topTier.2,
+                kbps: topTier.3,
+                cookie: cookie
+            ) {
+                return singleHit
+            }
+        }
+
+        return probed.stream
+    }
+
+    private nonisolated static func extractMediaMid(fromQQFilename filename: String) -> String? {
+        let trimmed = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 8 else { return nil }
+        let upper = trimmed.uppercased()
+        let knownPrefixes = ["F000", "M800", "M500", "C400", "O600", "RS01", "AI00"]
+        guard let prefix = knownPrefixes.first(where: { upper.hasPrefix($0) }) else { return nil }
+        let afterPrefix = String(trimmed.dropFirst(prefix.count))
+        guard let dot = afterPrefix.lastIndex(of: ".") else { return nil }
+        let body = String(afterPrefix[..<dot])
+        guard body.count >= 8, body.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        return body
     }
 
     private func requestBatchVkeyStream(
@@ -1759,36 +1802,57 @@ actor NativeQqService {
                   let infos = data["midurlinfo"] as? [[String: Any]],
                   !infos.isEmpty else { continue }
 
-            let sip = ((data["sip"] as? [String])?.first { $0.hasPrefix("http") }) ?? "https://ws.stream.qqmusic.qq.com/"
+            let validSips = ((data["sip"] as? [String]) ?? []).filter { $0.hasPrefix("http") }
+            let primarySip = validSips.first ?? "https://ws.stream.qqmusic.qq.com/"
+            let backupSips = Array(validSips.dropFirst())
             var purlByFile: [String: String] = [:]
+            var purlByTierPrefix: [String: String] = [:]
             for info in infos {
                 let fn = ((info["filename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let purl = ((info["purl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !fn.isEmpty && !purl.isEmpty {
-                    purlByFile[fn.lowercased()] = purl
+                    let lowerFn = fn.lowercased()
+                    purlByFile[lowerFn] = purl
+                    if lowerFn.count >= 4 {
+                        let pfx = String(lowerFn.prefix(4))
+                        if purlByTierPrefix[pfx] == nil {
+                            purlByTierPrefix[pfx] = purl
+                        }
+                    }
                 }
             }
 
-            // 按音质从高到低挑选首个可用直链（严格校验 filename 归属，避免响应乱序或省略缺档时把 MP3/M4A 误标为 FLAC MIME）
+            // 按音质从高到低挑选首个可用直链：支持精确 filename 与同档前缀（兼容服务端纠正真实 media_mid），
+            // 同时严格禁止跨档错配（如 M500 MP3 绝不误标为 F000 FLAC）
             for (idx, tier) in tiers.enumerated() {
                 let fn = filenames[idx]
+                let tierPrefix = tier.0.lowercased()
                 let fallbackPurl: String = {
                     guard idx < infos.count else { return "" }
                     let rowFn = ((infos[idx]["filename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard rowFn.isEmpty || rowFn.caseInsensitiveCompare(fn) == .orderedSame else { return "" }
+                    let matchesTier = rowFn.isEmpty
+                        || rowFn.caseInsensitiveCompare(fn) == .orderedSame
+                        || rowFn.lowercased().hasPrefix(tierPrefix)
+                    guard matchesTier else { return "" }
                     return ((infos[idx]["purl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 }()
-                let purl = purlByFile[fn.lowercased()] ?? fallbackPurl
+                let purl = purlByFile[fn.lowercased()] ?? purlByTierPrefix[tierPrefix] ?? fallbackPurl
                 guard !purl.isEmpty else { continue }
-                let full = (purl.hasPrefix("http") ? purl : "\(sip)\(purl)")
+                let full = (purl.hasPrefix("http") ? purl : "\(primarySip)\(purl)")
                     .replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
                 guard let url = URL(string: full) else { continue }
+                let backups: [URL] = purl.hasPrefix("http")
+                    ? []
+                    : backupSips.compactMap { sip in
+                        let alt = "\(sip)\(purl)".replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
+                        return URL(string: alt)
+                    }
                 let urlExt = url.pathExtension.lowercased()
                 let resolvedExt = ["flac", "mp3", "m4a", "ogg", "wav"].contains(urlExt) ? urlExt : tier.1
                 var hdrs = ["User-Agent": Self.defaultUA, "Referer": Self.referer]
                 if !normCookie.isEmpty { hdrs["Cookie"] = normCookie }
                 return NativeNeteaseService.DirectStream(
-                    url: url, ext: resolvedExt, qualityLabel: tier.2, bitrateKbps: tier.3, isTrial: false, headers: hdrs
+                    url: url, ext: resolvedExt, qualityLabel: tier.2, bitrateKbps: tier.3, isTrial: false, headers: hdrs, backupUrls: backups
                 )
             }
         }
@@ -1798,6 +1862,12 @@ actor NativeQqService {
     private func requestVkeyStream(
         songMid: String, uin: String, filename: String?, ext: String, label: String, kbps: Int, cookie: String
     ) async -> NativeNeteaseService.DirectStream? {
+        await requestVkeyStreamWithFilename(songMid: songMid, uin: uin, filename: filename, ext: ext, label: label, kbps: kbps, cookie: cookie).stream
+    }
+
+    private func requestVkeyStreamWithFilename(
+        songMid: String, uin: String, filename: String?, ext: String, label: String, kbps: Int, cookie: String
+    ) async -> (stream: NativeNeteaseService.DirectStream?, discoveredMediaMid: String?) {
         let normCookie = Self.normalizedCookieHeader(cookie)
         let fields = Self.parseCookieFields(normCookie)
         var param: [String: Any] = [
@@ -1818,26 +1888,42 @@ actor NativeQqService {
             makeComm(fields: fields, webMode: true),
             makeComm(fields: fields, webMode: false),
         ]
+        var discoveredMediaMid: String?
         for comm in candidates {
             var payload = reqBody
             payload["comm"] = comm
             guard let vj = try? await rawPostJSON(Self.musicuURL, body: payload, cookie: normCookie, timeout: 8),
                   let data = (vj["req_0"] as? [String: Any])?["data"] as? [String: Any],
-                  let info = (data["midurlinfo"] as? [[String: Any]])?.first,
-                  let purl = (info["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let info = (data["midurlinfo"] as? [[String: Any]])?.first else { continue }
+
+            if discoveredMediaMid == nil, let rowFn = info["filename"] as? String {
+                discoveredMediaMid = Self.extractMediaMid(fromQQFilename: rowFn)
+            }
+            guard let purl = (info["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !purl.isEmpty else { continue }
 
-            let sip = ((data["sip"] as? [String])?.first { $0.hasPrefix("http") }) ?? "https://ws.stream.qqmusic.qq.com/"
-            let full = (purl.hasPrefix("http") ? purl : "\(sip)\(purl)")
+            let validSips = ((data["sip"] as? [String]) ?? []).filter { $0.hasPrefix("http") }
+            let primarySip = validSips.first ?? "https://ws.stream.qqmusic.qq.com/"
+            let backupSips = Array(validSips.dropFirst())
+            let full = (purl.hasPrefix("http") ? purl : "\(primarySip)\(purl)")
                 .replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
             guard let url = URL(string: full) else { continue }
+            let backups: [URL] = purl.hasPrefix("http")
+                ? []
+                : backupSips.compactMap { sip in
+                    let alt = "\(sip)\(purl)".replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
+                    return URL(string: alt)
+                }
             var hdrs = ["User-Agent": Self.defaultUA, "Referer": Self.referer]
             if !normCookie.isEmpty { hdrs["Cookie"] = normCookie }
-            return NativeNeteaseService.DirectStream(
-                url: url, ext: ext, qualityLabel: label, bitrateKbps: kbps, isTrial: false, headers: hdrs
+            let urlExt = url.pathExtension.lowercased()
+            let resolvedExt = ["flac", "mp3", "m4a", "ogg", "wav"].contains(urlExt) ? urlExt : ext
+            let stream = NativeNeteaseService.DirectStream(
+                url: url, ext: resolvedExt, qualityLabel: label, bitrateKbps: kbps, isTrial: false, headers: hdrs, backupUrls: backups
             )
+            return (stream, discoveredMediaMid)
         }
-        return nil
+        return (nil, discoveredMediaMid)
     }
 
     // MARK: - Helpers
