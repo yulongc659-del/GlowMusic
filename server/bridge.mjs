@@ -215,6 +215,7 @@ const sseClients = new Set();
 // Short-lived cache & in-flight coalescing map for resolved audio stream URLs
 const streamUrlCache = new Map();
 const inFlightStreamResolves = new Map();
+const streamKeyGeneration = new Map();
 const platformSessionEpoch = { netease: 0, qq: 0, kugou: 0 };
 // Short-lived verified account cache
 let accountStatusCache = {
@@ -527,6 +528,7 @@ function invalidatePlatformSession(platform) {
   // Clear stream cache across platforms because cross-source fallbacks can also depend on account state
   streamUrlCache.clear();
   inFlightStreamResolves.clear();
+  streamKeyGeneration.clear();
 }
 
 function readJsonBody(req, maxBytes = 262144) {
@@ -659,7 +661,14 @@ async function getAccountStatuses(forceRefresh = false) {
   return statuses;
 }
 
-async function resolveCachedStream(backend, id, mediaMid = '', forceRefresh = false, extraOpts = {}) {
+export async function resolveCachedStream(
+  backend,
+  id,
+  mediaMid = '',
+  forceRefresh = false,
+  extraOpts = {},
+  resolverOverride = null
+) {
   const settings = loadSettings();
   const epochAtStart = platformSessionEpoch[backend] || 0;
   const quality =
@@ -680,35 +689,45 @@ async function resolveCachedStream(backend, id, mediaMid = '', forceRefresh = fa
     }
   } else {
     streamUrlCache.delete(key);
+    inFlightStreamResolves.delete(key);
   }
 
-  const resolvePromise = (async () => {
-    const stream =
-      backend === 'qq'
-        ? await resolveQqStream(id, mediaMid, quality, settings.qqCookie)
-        : backend === 'kugou'
-          ? await resolveKugouStream(id, extraOpts, quality, getKugouSessionFromSettings(settings))
-          : await resolveNeteaseStream(id, quality, settings.neteaseCookie);
+  const nextGen = forceRefresh
+    ? (streamKeyGeneration.get(key) || 0) + 1
+    : streamKeyGeneration.get(key) || 0;
+  streamKeyGeneration.set(key, nextGen);
 
-    // Only populate cache if the platform account session has not changed while resolving
-    if ((platformSessionEpoch[backend] || 0) === epochAtStart) {
-      streamUrlCache.set(key, { stream, expiresAt: Date.now() + 8 * 60 * 1000 });
-      if (streamUrlCache.size > 60) {
-        const oldest = streamUrlCache.keys().next().value;
-        if (oldest) streamUrlCache.delete(oldest);
+  let resolvePromise;
+  resolvePromise = (async () => {
+    try {
+      const stream = resolverOverride
+        ? await resolverOverride()
+        : backend === 'qq'
+          ? await resolveQqStream(id, mediaMid, quality, settings.qqCookie, Number(extraOpts.durationSec || 0))
+          : backend === 'kugou'
+            ? await resolveKugouStream(id, extraOpts, quality, getKugouSessionFromSettings(settings))
+            : await resolveNeteaseStream(id, quality, settings.neteaseCookie);
+
+      // Only populate cache if both platform account session AND per-key refresh generation still match
+      if (
+        (platformSessionEpoch[backend] || 0) === epochAtStart &&
+        (streamKeyGeneration.get(key) || 0) === nextGen
+      ) {
+        streamUrlCache.set(key, { stream, expiresAt: Date.now() + 8 * 60 * 1000 });
+        if (streamUrlCache.size > 60) {
+          const oldest = streamUrlCache.keys().next().value;
+          if (oldest) streamUrlCache.delete(oldest);
+        }
       }
-    }
-    return stream;
-  })();
-
-  if (!forceRefresh) {
-    inFlightStreamResolves.set(key, resolvePromise);
-    resolvePromise.finally(() => {
+      return stream;
+    } finally {
       if (inFlightStreamResolves.get(key) === resolvePromise) {
         inFlightStreamResolves.delete(key);
       }
-    });
-  }
+    }
+  })();
+
+  inFlightStreamResolves.set(key, resolvePromise);
   return resolvePromise;
 }
 
@@ -730,7 +749,7 @@ function normalizeAppleMusicDeepLink(rawUrl, targetStorefront = 'cn') {
 
 const UNOFFICIAL_UPLOAD_TAGS = ['正式版', '完整版', '纯享版', '热播', '抖音', '原版', '高音质', '0.8', '1.2'];
 
-function scoreTrackCandidate(cand, refTitle, refArtist, refAlbum, refDurSec) {
+export function scoreTrackCandidate(cand, refTitle, refArtist, refAlbum, refDurSec) {
   const refT = normalizeMatchKey(refTitle);
   const candT = normalizeMatchKey(cand?.title || '');
   if (!refT || !candT) return -1e9;
@@ -767,19 +786,29 @@ function scoreTrackCandidate(cand, refTitle, refArtist, refAlbum, refDurSec) {
   const refAFull = normalizeMatchKey(refArtist);
   const candAFull = normalizeMatchKey(cand?.artist || '');
 
-  if (refTokens.length > 0 && candTokens.length > 0) {
+  let artistVerified = false;
+  if (refTokens.length > 0) {
+    // Reference has explicit artist -> candidate MUST corroborate artist, never let title/duration override a different singer!
+    if (candTokens.length === 0) {
+      return -300;
+    }
     if (candAFull === refAFull) {
       score += 125;
+      artistVerified = true;
     } else {
       let hits = 0;
       for (const tok of refTokens) {
-        if (candTokens.some((c) => c === tok || (tok.length >= 2 && c.includes(tok)))) hits += 1;
+        if (candTokens.some((c) => c === tok || (tok.length >= 2 && (c.includes(tok) || tok.includes(c))))) {
+          hits += 1;
+        }
       }
       if (hits > 0) {
         const extraArtists = Math.max(0, candTokens.length - refTokens.length);
         score += 70 + Math.min(25, hits * 10) - extraArtists * 40;
+        artistVerified = true;
       } else {
-        score -= 80;
+        // Explicit artist conflict: hard veto so same-title + same-duration different artist NEVER auto-substitutes
+        return -300;
       }
     }
     // Slight penalty for spammy artist spoofing like "周杰伦."
@@ -799,9 +828,20 @@ function scoreTrackCandidate(cand, refTitle, refArtist, refAlbum, refDurSec) {
 
   const refAlb = normalizeMatchKey(refAlbum);
   const candAlb = normalizeMatchKey(cand?.album || '');
+  let albumVerified = false;
   if (refAlb && candAlb) {
-    if (candAlb === refAlb) score += 45;
-    else if (candAlb.includes(refAlb) || refAlb.includes(candAlb)) score += 25;
+    if (candAlb === refAlb) {
+      score += 45;
+      albumVerified = true;
+    } else if (candAlb.includes(refAlb) || refAlb.includes(candAlb)) {
+      score += 25;
+      albumVerified = true;
+    }
+  }
+
+  // Missing artist identity: unless album explicitly corroborates the recording, keep score below automatic threshold (120)
+  if (!artistVerified && !albumVerified) {
+    return Math.min(score, 95);
   }
 
   return score;
@@ -865,8 +905,9 @@ async function resolveCrossPlatformFallback({
               sqHash: song.kugouSqHash || '',
               albumId: song.kugouAlbumId || song.albumId || '',
               albumAudioId: song.kugouAlbumAudioId || '',
+              durationSec: Number(song.durationSec || durationSec || 0),
             }
-          : {};
+          : { durationSec: Number(song.durationSec || durationSec || 0) };
       const stream = await resolveCachedStream(target, song.rawId, song.mediaMid || '', false, extraOpts);
       if (stream?.url) {
         const payload = {
@@ -879,6 +920,9 @@ async function resolveCrossPlatformFallback({
           albumAudioId: extraOpts.albumAudioId || '',
           matchedTitle: song.title,
           matchedArtist: song.artist,
+          matchedAlbum: song.album || '',
+          matchedDurationSec: Number(song.durationSec || 0) || 0,
+          matchedQqSongId: song.qqSongId || '',
           stream,
         };
         if (!stream.isTrial) {
@@ -1963,6 +2007,9 @@ const server = http.createServer(async (req, res) => {
             fallbackUsed: true,
             resolvedBackend: fb.backend,
             resolvedId: fb.id,
+            matchedAlbum: fb.matchedAlbum || '',
+            matchedDurationSec: fb.matchedDurationSec || 0,
+            matchedQqSongId: fb.matchedQqSongId || '',
             fallbackReason:
               excludeSet.size > 0
                 ? `原播放节点异常，已自动切换 ${srcName} 音源继续播放`
@@ -1983,7 +2030,10 @@ const server = http.createServer(async (req, res) => {
       let primaryStream = null;
       let primaryErr = null;
       try {
-        primaryStream = await resolveCachedStream(backend, id, mediaMid, false, extraOpts);
+        primaryStream = await resolveCachedStream(backend, id, mediaMid, false, {
+          ...extraOpts,
+          durationSec,
+        });
       } catch (err) {
         primaryErr = err;
       }
@@ -2023,6 +2073,9 @@ const server = http.createServer(async (req, res) => {
             fallbackUsed: true,
             resolvedBackend: fb.backend,
             resolvedId: fb.id,
+            matchedAlbum: fb.matchedAlbum || '',
+            matchedDurationSec: fb.matchedDurationSec || 0,
+            matchedQqSongId: fb.matchedQqSongId || '',
             fallbackReason: primaryStream?.isTrial
               ? `${fromName}仅限试听，已自动切换 ${toName} 完整音源`
               : `${fromName}版权/VIP 受限，已自动切换 ${toName} 同名音源`,
@@ -2123,17 +2176,33 @@ const server = http.createServer(async (req, res) => {
         throw lastErr || new Error('Upstream audio fetch failed');
       };
 
-      let stream = await resolveCachedStream(backend, id, mediaMid, false, extraOpts);
-      let fetched = await fetchUpstreamWithMirrors(stream);
+      const forceInitialRefresh = Number(url.searchParams.get('_retry') || '0') > 0;
+      const shouldRefreshStatus = (status) =>
+        status === 401 || status === 403 || status === 404 || status === 410 || status >= 500;
 
-      // If cached signed CDN URL expired (403/410), refresh stream URL once cleanly
-      if (fetched.resp.status === 403 || fetched.resp.status === 410) {
-        try {
-          await fetched.resp.body?.cancel();
-        } catch {}
-        req.off('close', fetched.onClientClose);
+      let stream = await resolveCachedStream(backend, id, mediaMid, forceInitialRefresh, extraOpts);
+      let fetched = null;
+      let fetchErr = null;
+      try {
+        fetched = await fetchUpstreamWithMirrors(stream);
+      } catch (err) {
+        fetchErr = err;
+      }
+
+      // If cached signed CDN URL expired/failed (401/403/404/410/5xx or network error), refresh stream URL once cleanly
+      if (!forceInitialRefresh && (!fetched || shouldRefreshStatus(fetched.resp.status))) {
+        if (fetched) {
+          try {
+            await fetched.resp.body?.cancel();
+          } catch {}
+          req.off('close', fetched.onClientClose);
+        }
         stream = await resolveCachedStream(backend, id, mediaMid, true, extraOpts);
         fetched = await fetchUpstreamWithMirrors(stream);
+        fetchErr = null;
+      }
+      if (!fetched) {
+        throw fetchErr || new Error('Upstream audio fetch failed');
       }
 
       const { resp: upstream, controller, onClientClose } = fetched;
@@ -2156,9 +2225,14 @@ const server = http.createServer(async (req, res) => {
         // 网易云等 CDN 常对 FLAC 文件错误返回 audio/mpeg，必须优先按真实格式声明 MIME，
         // 否则 AVPlayer 会把无损 FLAC 当作 MP3 做线性字节估算导致跳转严重错位
         'Content-Type': extMimeMap[extKey] || upstream.headers.get('content-type') || 'audio/mpeg',
-        'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
-        'Cache-Control': 'private, max-age=300',
+        'Cache-Control': 'no-store',
       };
+      const upstreamAcceptRanges = upstream.headers.get('accept-ranges');
+      if (upstreamAcceptRanges) {
+        respHeaders['Accept-Ranges'] = upstreamAcceptRanges;
+      } else if (upstream.status === 206) {
+        respHeaders['Accept-Ranges'] = 'bytes';
+      }
       const contentLen = upstream.headers.get('content-length');
       if (contentLen) respHeaders['Content-Length'] = contentLen;
       const contentRange = upstream.headers.get('content-range');

@@ -247,6 +247,9 @@ export interface ResolvedStreamInfo {
   fallbackUsed?: boolean;
   resolvedBackend?: 'netease' | 'qq' | 'kugou';
   resolvedId?: string;
+  matchedAlbum?: string;
+  matchedDurationSec?: number;
+  matchedQqSongId?: string;
   fallbackReason?: string;
   error?: string;
 }
@@ -762,13 +765,17 @@ export async function resolveTrackStream(
   const key = qs.toString();
   const existing = inFlightStreamResolveMap.get(key);
   if (existing) return existing;
-  const req = reqJson<ResolvedStreamInfo>(`/api/stream/resolve?${key}`);
-  inFlightStreamResolveMap.set(key, req);
-  req.finally(() => {
-    if (inFlightStreamResolveMap.get(key) === req) {
-      inFlightStreamResolveMap.delete(key);
+  let req!: Promise<ResolvedStreamInfo>;
+  req = (async (): Promise<ResolvedStreamInfo> => {
+    try {
+      return await reqJson<ResolvedStreamInfo>(`/api/stream/resolve?${key}`);
+    } finally {
+      if (inFlightStreamResolveMap.get(key) === req) {
+        inFlightStreamResolveMap.delete(key);
+      }
     }
-  });
+  })();
+  inFlightStreamResolveMap.set(key, req);
   return req;
 }
 

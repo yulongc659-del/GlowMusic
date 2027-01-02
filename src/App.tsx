@@ -741,10 +741,41 @@ export const App: React.FC = () => {
     []
   );
 
+  const activeStreamRecordingRef = useRef<{
+    sourceId: string;
+    trackId: string;
+    qqSongId: string;
+    album: string;
+    durationSec: number;
+  } | null>(null);
+
   const loadLyricsForCatalogTrack = useCallback(
-    async (src: CatalogTrack, force = false, sourcePrefOverride?: LyricSourcePref) => {
+    async (
+      src: CatalogTrack,
+      force = false,
+      sourcePrefOverride?: LyricSourcePref,
+      recordingOverride?: {
+        trackId?: string;
+        qqSongId?: string;
+        album?: string;
+        durationSec?: number;
+      }
+    ) => {
       const reqSeq = ++lyricRequestSeqRef.current;
       const pref = sourcePrefOverride || settingsRef.current.lyricSourcePref || 'auto';
+
+      const storedRec =
+        activeStreamRecordingRef.current?.sourceId === src.id ? activeStreamRecordingRef.current : null;
+      const defaultTrackId =
+        src.backend === 'netease' || src.backend === 'qq' || src.backend === 'kugou' ? src.id : '';
+      const effectiveTrackId =
+        recordingOverride?.trackId ?? storedRec?.trackId ?? defaultTrackId;
+      const effectiveQqSongId =
+        recordingOverride?.qqSongId ?? storedRec?.qqSongId ?? (src.qqSongId || '');
+      const effectiveAlbum =
+        recordingOverride?.album || storedRec?.album || src.album || '';
+      const effectiveDurationSec =
+        Number(recordingOverride?.durationSec || storedRec?.durationSec || src.durationSec || 0) || 0;
 
       setLiveStatus((prev) => ({
         ...prev,
@@ -759,13 +790,13 @@ export const App: React.FC = () => {
       const res = await fetchAutoLyrics({
         title: src.title,
         artist: src.artist,
-        album: src.album,
-        durationSec: src.durationSec || 210,
+        album: effectiveAlbum,
+        durationSec: effectiveDurationSec,
         force,
         sourcePref: pref,
         storefront: settingsRef.current.storefront,
-        trackId: src.backend === 'netease' || src.backend === 'qq' ? src.id : '',
-        qqSongId: src.qqSongId || '',
+        trackId: effectiveTrackId,
+        qqSongId: effectiveQqSongId,
         autoBackfillTranslation: settingsRef.current.autoBackfillTranslation,
       });
       if (reqSeq !== lyricRequestSeqRef.current) return;
@@ -928,6 +959,18 @@ export const App: React.FC = () => {
       let qualityLabel = '';
       let fallbackNote = '';
       let resolvedBackend = src.backend;
+      let resolvedRecording: {
+        trackId: string;
+        qqSongId: string;
+        album: string;
+        durationSec: number;
+      } = {
+        trackId:
+          src.backend === 'netease' || src.backend === 'qq' || src.backend === 'kugou' ? src.id : '',
+        qqSongId: src.qqSongId || '',
+        album: src.album || '',
+        durationSec: Number(src.durationSec || 0) || 0,
+      };
 
       try {
         const stream = await resolveTrackStream(src.backend, src.rawId, {
@@ -948,6 +991,20 @@ export const App: React.FC = () => {
         if (stream.ok && stream.audioUrl) {
           audioUrl = stream.audioUrl;
           resolvedBackend = (stream.resolvedBackend as typeof src.backend) || src.backend;
+          if (stream.fallbackUsed && stream.resolvedBackend && stream.resolvedId) {
+            const prefix =
+              stream.resolvedBackend === 'netease'
+                ? 'ne'
+                : stream.resolvedBackend === 'qq'
+                  ? 'qq'
+                  : 'kugou';
+            resolvedRecording = {
+              trackId: `${prefix}:${stream.resolvedId}`,
+              qqSongId: stream.matchedQqSongId || '',
+              album: stream.matchedAlbum || src.album || '',
+              durationSec: Number(stream.matchedDurationSec || src.durationSec || 0) || 0,
+            };
+          }
           qualityLabel =
             stream.qualityLabel ||
             (src.backend === 'qq'
@@ -957,6 +1014,9 @@ export const App: React.FC = () => {
                 : src.backend === 'itunes'
                   ? '跨源音频'
                   : '网易云音频');
+          if (stream.isTrial && !qualityLabel.includes('试听')) {
+            qualityLabel = `${qualityLabel} · 试听`;
+          }
           if (stream.fallbackUsed && stream.fallbackReason) {
             fallbackNote = stream.fallbackReason;
           }
@@ -991,6 +1051,10 @@ export const App: React.FC = () => {
       if (requestSeq !== playRequestSeqRef.current) return;
 
       activeStreamBackendRef.current = resolvedBackend;
+      activeStreamRecordingRef.current = {
+        sourceId: src.id,
+        ...resolvedRecording,
+      };
 
       const coverDataUrl =
         getArtworkProxyUrl(src.artworkUrl) ||
@@ -1074,7 +1138,7 @@ export const App: React.FC = () => {
       void recordRecentTrackApi(recentItem).then((res) => {
         if (res.ok && res.recent) setRecentTracks(res.recent);
       });
-      void loadLyricsForCatalogTrack(src, false);
+      void loadLyricsForCatalogTrack(src, false, undefined, resolvedRecording);
     },
     [handleOpenInAppleMusic, loadLyricsForCatalogTrack, showHintBriefly]
   );

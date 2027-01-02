@@ -1244,7 +1244,29 @@ export function extractMediaMidFromQqFilename(filename) {
   return body;
 }
 
-function buildQqDirectStreamResult({ purl, validSips, fallbackExt, qualityLabel, bitrateKbps, cookie }) {
+export function isQqTrialStreamIndicator(purl, filename = '', info = null, { fallbackProbeWithoutCookie = false } = {}) {
+  const p = String(purl || '').trim();
+  const fn = String(filename || '').trim();
+  if (/^(?:RS02|O400)/i.test(fn)) return true;
+  if (/(?:^|\/)(?:RS02|O400)[A-Za-z0-9]+\./i.test(p)) return true;
+  if (/[?&](?:is_try=1|try=1|trial=1|free_try=1)/i.test(p)) return true;
+  if (Number(info?.is_try) === 1 || Number(info?.trial) === 1 || Number(info?.free_try) === 1) return true;
+  // Unauthenticated filename-less fallback (usually C400 30s VIP preview) when requested quality was higher
+  if (fallbackProbeWithoutCookie && /^C400/i.test(fn)) return true;
+  return false;
+}
+
+function buildQqDirectStreamResult({
+  purl,
+  validSips,
+  fallbackExt,
+  qualityLabel,
+  bitrateKbps,
+  cookie,
+  filename = '',
+  info = null,
+  fallbackProbeWithoutCookie = false,
+}) {
   const primarySip = validSips[0] || 'https://ws.stream.qqmusic.qq.com/';
   const backupSips = validSips.slice(1);
   const full = (purl.startsWith('http') ? purl : `${primarySip}${purl}`).replace(/^http:\/\//i, 'https://');
@@ -1259,15 +1281,16 @@ function buildQqDirectStreamResult({ purl, validSips, fallbackExt, qualityLabel,
     const urlExt = extMatch ? extMatch[1].toLowerCase() : '';
     if (QQ_KNOWN_AUDIO_EXTS.has(urlExt)) resolvedExt = urlExt;
   } catch {}
+  const isTrial = isQqTrialStreamIndicator(purl, filename, info, { fallbackProbeWithoutCookie });
   return {
     url: full,
     backupUrls,
     referer: QQ_REFERER,
     cookie: String(cookie || '').trim(),
     ext: resolvedExt,
-    qualityLabel,
+    qualityLabel: isTrial ? 'M4A 试听' : qualityLabel,
     bitrateKbps,
-    isTrial: false,
+    isTrial,
   };
 }
 
@@ -1341,6 +1364,8 @@ async function requestBatchVkeyStream(songMid, mediaMid, uinParam, tiers, cookie
       }
       const purl = purlByFile.get(fn.toLowerCase()) || purlByTierPrefix.get(tierPrefix) || fallbackPurl;
       if (!purl) continue;
+      const matchedInfo =
+        infos.find((i) => String(i?.purl || '').trim() === purl) || infos[idx] || null;
       return buildQqDirectStreamResult({
         purl,
         validSips,
@@ -1348,6 +1373,8 @@ async function requestBatchVkeyStream(songMid, mediaMid, uinParam, tiers, cookie
         qualityLabel,
         bitrateKbps,
         cookie,
+        filename: String(matchedInfo?.filename || fn),
+        info: matchedInfo,
       });
     }
   }
@@ -1402,6 +1429,9 @@ async function requestVkeyStreamWithFilename(songMid, uinParam, filename, ext, q
         qualityLabel,
         bitrateKbps,
         cookie,
+        filename: String(info.filename || filename || ''),
+        info,
+        fallbackProbeWithoutCookie: !filename && !String(cookie || '').trim(),
       }),
       discoveredMediaMid,
     };
@@ -1409,7 +1439,13 @@ async function requestVkeyStreamWithFilename(songMid, uinParam, filename, ext, q
   return { stream: null, discoveredMediaMid };
 }
 
-export async function resolveQqStream(rawSongMid, mediaMidOpt = '', quality = 'mp3_320', cookie = '') {
+export async function resolveQqStream(
+  rawSongMid,
+  mediaMidOpt = '',
+  quality = 'mp3_320',
+  cookie = '',
+  _expectedDurationSec = 0
+) {
   const songMid = stripQqId(rawSongMid);
   if (!songMid) throw new Error('无效的 QQ 音乐 songmid');
   const mediaMid = String(mediaMidOpt || songMid).trim() || songMid;

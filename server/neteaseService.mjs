@@ -708,6 +708,7 @@ export async function resolveNeteaseStream(rawSongId, quality = 'lossless', cook
 
   for (const level of levels) {
     const encodeType = level === 'lossless' || level === 'hires' ? 'flac' : 'mp3';
+    let hardBlocked = false;
     for (const endpoint of [
       'https://interface3.music.163.com/api/song/enhance/player/url/v1',
       'https://music.163.com/api/song/enhance/player/url/v1',
@@ -742,10 +743,20 @@ export async function resolveNeteaseStream(rawSongId, quality = 'lossless', cook
             isTrial,
           };
         }
+        // Authoritative response from primary NetEase API with explicit no-rights/copyright code -> short-circuit immediately!
+        if (json?.code === 200 && d) {
+          const itemCode = Number(d.code ?? 200);
+          const itemFee = Number(d.fee ?? 0);
+          if (itemCode === -110 || itemFee === 4) {
+            hardBlocked = true;
+          }
+          break;
+        }
       } catch {
         // try next endpoint/level
       }
     }
+    if (hardBlocked) break;
   }
 
   throw new Error('该曲目在网易云需要黑胶 VIP 或受版权限制（可在设置中扫码登录解锁）');

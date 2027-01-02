@@ -122,50 +122,61 @@ export function getKugouSessionFromSettings(settings = loadSettings()) {
   };
 }
 
+let dfidInitPromise = null;
+
 async function ensureDeviceDfid(sess = getKugouSessionFromSettings()) {
   const current = String(sess?.dfid || loadSettings()?.kugouDfid || '').trim();
   if (current && current !== '-') return current;
+  if (dfidInitPromise) return dfidInitPromise;
 
-  const ts = Math.floor(Date.now() / 1000);
-  const mid = ensureDeviceMid();
-  const userid = sess?.userid || '0';
-  const bodyObj = { mid, uuid: '', appid: String(LITE_APPID), userid };
-  const b64Body = Buffer.from(JSON.stringify(bodyObj), 'utf8').toString('base64');
-  const params = {
-    mid,
-    uuid: '',
-    appid: '1014',
-    'p.token': '',
-    platid: '4',
-    clientver: '0',
-    clienttime: String(ts),
-    userid,
-    dfid: '-',
-  };
-  params.signature = signatureWeb(params, b64Body);
+  dfidInitPromise = (async () => {
+    try {
+      const ts = Math.floor(Date.now() / 1000);
+      const mid = ensureDeviceMid();
+      const userid = sess?.userid || '0';
+      const bodyObj = { mid, uuid: '', appid: String(LITE_APPID), userid };
+      const b64Body = Buffer.from(JSON.stringify(bodyObj), 'utf8').toString('base64');
+      const params = {
+        mid,
+        uuid: '',
+        appid: '1014',
+        'p.token': '',
+        platid: '4',
+        clientver: '0',
+        clienttime: String(ts),
+        userid,
+        dfid: '-',
+      };
+      params.signature = signatureWeb(params, b64Body);
+
+      const resp = await fetch(buildUrl('https://userservice.kugou.com/risk/v1/r_register_dev', params), {
+        method: 'POST',
+        headers: {
+          'User-Agent': DEFAULT_UA,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: b64Body,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.ok) {
+        const json = await resp.json();
+        const newDfid = String(json?.data?.dfid || '').trim();
+        if (newDfid && newDfid !== '-') {
+          try {
+            saveSettings({ kugouDfid: newDfid });
+          } catch {}
+          return newDfid;
+        }
+      }
+    } catch {}
+    return '-';
+  })();
 
   try {
-    const resp = await fetch(buildUrl('https://userservice.kugou.com/risk/v1/r_register_dev', params), {
-      method: 'POST',
-      headers: {
-        'User-Agent': DEFAULT_UA,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: b64Body,
-      signal: AbortSignal.timeout(8000),
-    });
-    if (resp.ok) {
-      const json = await resp.json();
-      const newDfid = String(json?.data?.dfid || '').trim();
-      if (newDfid && newDfid !== '-') {
-        try {
-          saveSettings({ kugouDfid: newDfid });
-        } catch {}
-        return newDfid;
-      }
-    }
-  } catch {}
-  return '-';
+    return await dfidInitPromise;
+  } finally {
+    dfidInitPromise = null;
+  }
 }
 
 /**
@@ -1241,10 +1252,13 @@ export async function fetchKugouDetail(kind, id, titleHint = '', sess = getKugou
   throw new Error(`暂不支持的酷狗详情类型: ${kind}`);
 }
 
-async function requestV5Url(sess, { hash, qualityParam, albumId = 0, albumAudioId = 0, freePart = false, defaultExt, label, kbps }) {
+async function requestV5Url(
+  sess,
+  { hash, qualityParam, albumId = 0, albumAudioId = 0, freePart = false, defaultExt, label, kbps, expectedDurationSec = 0 }
+) {
   const ts = Math.floor(Date.now() / 1000);
   const mid = ensureDeviceMid();
-  const dfid = sess?.dfid || String(loadSettings()?.kugouDfid || '-').trim() || '-';
+  const dfid = await ensureDeviceDfid(sess);
   const uidStr = sess?.userid || '0';
 
   const params = {
@@ -1299,7 +1313,21 @@ async function requestV5Url(sess, { hash, qualityParam, albumId = 0, albumAudioI
     if (!validUrls.length) return null;
     const ext = String(json?.extName || defaultExt || 'mp3').toLowerCase();
     if (UNPLAYABLE_EXTS.has(ext)) return null;
-    const isTrial = freePart || (json?.hash_offset != null && Number(json?.priv_status) === 0);
+    const nestedOffset = json?.trans_param?.hash_offset;
+    const hasNestedOffset = Boolean(
+      nestedOffset && (Number(nestedOffset.end_ms) > 0 || Number(nestedOffset.end_byte) > 0 || nestedOffset.clip_hash)
+    );
+    const returnedSec = Number(json?.timeLength || 0);
+    const isShortClip =
+      expectedDurationSec > 90 &&
+      returnedSec > 0 &&
+      returnedSec <= 65 &&
+      returnedSec < expectedDurationSec * 0.55;
+    const isTrial =
+      freePart ||
+      isShortClip ||
+      (json?.hash_offset != null && Number(json?.priv_status) === 0) ||
+      (hasNestedOffset && (Number(json?.priv_status) === 0 || Boolean(nestedOffset?.clip_hash)));
     return {
       url: validUrls[0],
       backupUrls: validUrls.slice(1),
@@ -1323,6 +1351,8 @@ export async function resolveKugouStream(rawHash, opts = {}, quality = 'flac', s
   const sqHash = stripKugouHash(opts.sqHash || '');
   const albumId = Number(opts.albumId || 0) || 0;
   const albumAudioId = Number(opts.albumAudioId || 0) || 0;
+  const expectedDurationSec = Number(opts.durationSec || 0) || 0;
+  await ensureDeviceDfid(sess);
 
   const candidates = [];
   if (quality === 'flac') {
@@ -1337,7 +1367,14 @@ export async function resolveKugouStream(rawHash, opts = {}, quality = 'flac', s
   }
 
   for (const c of candidates) {
-    const stream = await requestV5Url(sess, { ...c, albumId, albumAudioId, freePart: false, defaultExt: c.ext });
+    const stream = await requestV5Url(sess, {
+      ...c,
+      albumId,
+      albumAudioId,
+      freePart: false,
+      defaultExt: c.ext,
+      expectedDurationSec,
+    });
     if (stream) return stream;
   }
 
@@ -1350,6 +1387,7 @@ export async function resolveKugouStream(rawHash, opts = {}, quality = 'flac', s
     defaultExt: 'mp3',
     label: '概念版 试听',
     kbps: 128,
+    expectedDurationSec,
   });
   if (trial) return trial;
   throw new Error('该曲目在酷狗需要概念版 VIP 或暂不可播（可在设置中扫码登录酷狗概念版）');
@@ -1360,7 +1398,7 @@ export async function resolveKugouStream(rawHash, opts = {}, quality = 'flac', s
 async function searchKugouSongsGateway(query, sess, limit = 20) {
   const ts = Math.floor(Date.now() / 1000);
   const mid = ensureDeviceMid();
-  const dfid = sess?.dfid || String(loadSettings()?.kugouDfid || '-').trim() || '-';
+  const dfid = await ensureDeviceDfid(sess);
   const params = {
     dfid,
     mid,
@@ -1400,7 +1438,7 @@ async function searchKugouSongsGateway(query, sess, limit = 20) {
 async function searchKugouPlaylistsGateway(query, sess, limit = 10) {
   const ts = Math.floor(Date.now() / 1000);
   const mid = ensureDeviceMid();
-  const dfid = sess?.dfid || String(loadSettings()?.kugouDfid || '-').trim() || '-';
+  const dfid = await ensureDeviceDfid(sess);
   const params = {
     dfid,
     mid,

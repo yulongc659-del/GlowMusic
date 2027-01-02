@@ -431,10 +431,21 @@ export class PlaybackClock {
       if (this.audioEl !== audio) return;
       if (this.playing && this.stallRetryCount < 2 && this.audioSrc) {
         this.stallRetryCount++;
+        const attempt = this.stallRetryCount;
         const resumeAt = Math.max(0, this.currentSec);
         window.setTimeout(() => {
           if (this.audioEl !== audio || !this.playing) return;
           try {
+            // Append _retry query param for local audio proxy URLs so Chromium bypasses any cached error
+            // and bridge.mjs force-refreshes expired signed CDN links.
+            if (this.audioSrc.includes('/api/stream/audio')) {
+              const sep = this.audioSrc.includes('?') ? '&' : '?';
+              const stripped = this.audioSrc.replace(/([?&])_retry=\d+(&?)/, (_, p1, p2) =>
+                p1 === '?' && p2 ? '?' : p2 ? p1 : ''
+              );
+              const nextUrl = `${stripped}${stripped.includes('?') ? '&' : sep}_retry=${attempt}`;
+              audio.src = nextUrl;
+            }
             audio.load();
             audio.currentTime = resumeAt;
             void audio.play().catch(() => {});
