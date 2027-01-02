@@ -3,7 +3,7 @@
   "productName": "Glow Music",
   "description": "Glow Music — 次世代 WebGL2 逐字歌词引擎与 Windows 桌面音乐播放器",
   "private": true,
-  "version": "4.0.1",
+  "version": "4.1.2",
   "type": "module",
   "main": "electron/main.mjs",
   "scripts": {
@@ -24,6 +24,11 @@
     "appId": "com.glowmusic.desktop",
     "productName": "Glow Music",
     "copyright": "Copyright © 2026 Glow Music",
+    "compression": "maximum",
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -34,6 +39,10 @@
       "server/**/*",
       "build/icon.ico",
       "build/icon.png",
+      "!server/.*",
+      "!server/.*/**/*",
+      "!server/**/*.bak",
+      "!server/**/*.tmp",
       "!server/.app-settings.json",
       "!server/.library-state.json",
       "!server/.lyrics-cache/**",
@@ -75,11 +84,8 @@
     }
   },
   "dependencies": {
-    "lucide-react": "^0.511.0",
     "opencc-js": "^1.4.2",
-    "qrcode": "^1.5.4",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@types/react": "^19.1.2",
@@ -88,6 +94,9 @@
     "electron": "^45.7.0",
     "electron-builder": "^26.18.0",
     "jsdom": "^26.1.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
     "typescript": "^5.8.3",
     "vite": "^6.3.5",
     "vitest": "^3.2.7"
