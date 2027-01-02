@@ -545,28 +545,34 @@ export const GlassControls = React.memo(
               </span>
             </div>
 
-            {onChangeLyricSourcePref && (
-              <div className="am-popover-source-wrap">
-                <div className="am-popover-subhead">
-                  <span>手动切换词源</span>
+            {onChangeLyricSourcePref && (() => {
+              const effectiveSelectedSource =
+                liveStatus.lyricSourcePref === 'auto' && liveStatus.matchedLyricSource
+                  ? liveStatus.matchedLyricSource
+                  : liveStatus.lyricSourcePref;
+              return (
+                <div className="am-popover-source-wrap">
+                  <div className="am-popover-subhead">
+                    <span>手动切换词源</span>
+                  </div>
+                  <div className="am-popover-source-chips">
+                    {LYRIC_SOURCE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`am-preset-chip ${effectiveSelectedSource === opt.id ? 'active' : ''}`}
+                        onClick={() => {
+                          onUserActivity();
+                          onChangeLyricSourcePref(opt.id);
+                        }}
+                      >
+                        {opt.shortLabel}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <div className="am-popover-source-chips">
-                  {LYRIC_SOURCE_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={`am-preset-chip ${liveStatus.lyricSourcePref === opt.id ? 'active' : ''}`}
-                      onClick={() => {
-                        onUserActivity();
-                        onChangeLyricSourcePref(opt.id);
-                      }}
-                    >
-                      {opt.shortLabel}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div className="am-popover-row">
               <span className="am-popover-label">
@@ -722,8 +728,17 @@ export const GlassControls = React.memo(
           Boolean(cleanAlbum) &&
           cleanAlbum !== 'SMTC Live Sync' &&
           cleanAlbum !== '等待媒体会话';
+        const matchedSourceShort = liveStatus.matchedLyricSource
+          ? LYRIC_SOURCE_OPTIONS.find((o) => o.id === liveStatus.matchedLyricSource)?.shortLabel || ''
+          : '';
         const activeSourceShort =
-          LYRIC_SOURCE_OPTIONS.find((o) => o.id === liveStatus.lyricSourcePref)?.shortLabel || '自动';
+          liveStatus.lyricSourcePref === 'auto' && matchedSourceShort
+            ? `自动 · ${matchedSourceShort}`
+            : LYRIC_SOURCE_OPTIONS.find((o) => o.id === liveStatus.lyricSourcePref)?.shortLabel || '自动';
+        const effectiveSelectedSource =
+          liveStatus.lyricSourcePref === 'auto' && liveStatus.matchedLyricSource
+            ? liveStatus.matchedLyricSource
+            : liveStatus.lyricSourcePref;
         const scriptActionLabel =
           chineseScriptMode === 'traditional'
             ? '切换为简体'
@@ -1008,7 +1023,7 @@ export const GlassControls = React.memo(
                                       key={opt.id}
                                       type="button"
                                       className={`dual-menu-src-chip ${
-                                        liveStatus.lyricSourcePref === opt.id ? 'active' : ''
+                                        effectiveSelectedSource === opt.id ? 'active' : ''
                                       }`}
                                       onClick={() => {
                                         onUserActivity();

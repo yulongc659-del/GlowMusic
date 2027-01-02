@@ -719,6 +719,8 @@ export async function openInAppleMusic(opts: {
   });
 }
 
+const inFlightStreamResolveMap = new Map<string, Promise<ResolvedStreamInfo>>();
+
 export async function resolveTrackStream(
   backend: 'netease' | 'qq' | 'kugou' | 'itunes',
   rawId: string,
@@ -735,9 +737,13 @@ export async function resolveTrackStream(
         album?: string;
         durationSec?: number;
         allowFallback?: boolean;
+        excludeBackends?: string[];
       }
 ): Promise<ResolvedStreamInfo> {
   const normalized = typeof opts === 'string' ? { mediaMid: opts } : opts || {};
+  const excludeList = Array.isArray(normalized.excludeBackends)
+    ? normalized.excludeBackends.map((b) => String(b || '').trim().toLowerCase()).filter(Boolean)
+    : [];
   const qs = new URLSearchParams({
     backend,
     id: rawId,
@@ -751,8 +757,19 @@ export async function resolveTrackStream(
     ...(normalized.album ? { album: normalized.album } : {}),
     ...(normalized.durationSec ? { duration: String(Math.round(normalized.durationSec)) } : {}),
     ...(normalized.allowFallback === false ? { fallback: '0' } : {}),
+    ...(excludeList.length ? { excludeBackends: excludeList.join(',') } : {}),
   });
-  return reqJson(`/api/stream/resolve?${qs.toString()}`);
+  const key = qs.toString();
+  const existing = inFlightStreamResolveMap.get(key);
+  if (existing) return existing;
+  const req = reqJson<ResolvedStreamInfo>(`/api/stream/resolve?${key}`);
+  inFlightStreamResolveMap.set(key, req);
+  req.finally(() => {
+    if (inFlightStreamResolveMap.get(key) === req) {
+      inFlightStreamResolveMap.delete(key);
+    }
+  });
+  return req;
 }
 
 export interface LibraryTrackItem {

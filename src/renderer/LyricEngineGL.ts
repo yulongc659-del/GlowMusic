@@ -41,6 +41,29 @@ import upFragSrc from './shaders/kawaseUp.frag.glsl?raw';
 import glowBlurFragSrc from './shaders/glowGaussianBlur.frag.glsl?raw';
 import bloomCompFragSrc from './shaders/bloomComposite.frag.glsl?raw';
 import { buildLyricSweep, updateLyricSweep, type LyricSweep, type SweepSpan } from './lyricSweep';
+import {
+  BACKDROP_CROSSFADE_DURATION_SEC,
+  BACKDROP_MODE_DURATION_SEC,
+  BACKDROP_WARP_TIMING_SPEED,
+  BACKDROP_WHITE_SCRIM_ALPHA,
+  INTERLUDE_CLOSE_SEC,
+  INTERLUDE_EXIT_LEAD_SEC,
+  INTERLUDE_FOCUS_RELEASE_SEC,
+  INTERLUDE_OPEN_SEC,
+  INTERLUDE_THRESHOLD_SEC,
+  LYRICS_ENTER_DELAY_SEC,
+  LYRICS_ENTER_FADE_DURATION_SEC,
+  LYRICS_ENTER_INITIAL_OFFSET_Y,
+  LYRICS_ENTER_OFFSET_DURATION_SEC,
+  LYRICS_EXIT_FADE_DURATION_SEC,
+  backdropEnvironmentTargets,
+  clamp01,
+  evalCubicBezier,
+  sampleInterludeDots,
+  sampleLyricsLayerTransition,
+  smoothstep01,
+  type InterludeSegment,
+} from './backdropInterludeMath';
 
 interface LaidOutChar {
   char: string;
@@ -710,12 +733,7 @@ function longNoteLayoutSignature(config: EngineConfig): string {
   ].join('|');
 }
 
-interface Interlude {
-  previousLineIndex: number;
-  nextLineIndex: number;
-  showStart: number;
-  showEnd: number;
-}
+type Interlude = InterludeSegment;
 
 interface PlaybackLyricLayout {
   lineYs: number[];
@@ -762,20 +780,8 @@ const MAX_INSTANCES = 4096;
 const DOF_PX_PER_LEVEL = 2.0;
 const MIN_EDGE_FADE_SPAN = 0.0001;
 const VOCAL_FOCUS_LEAD_SEC = 0.12;
-const VOCAL_FOCUS_RELEASE_SEC = 0.22;
-const INTERLUDE_OPEN_SEC = 0.46;
-const INTERLUDE_CLOSE_SEC = 0.48;
-const INTERLUDE_EXIT_LEAD_SEC = 0.34;
-const INTERLUDE_FOCUS_RELEASE_SEC = 0.55;
-
-function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value));
-}
-
-function smoothstep01(value: number): number {
-  const t = clamp01(value);
-  return t * t * (3 - 2 * t);
-}
+const BACKDROP_KAWASE_DOWN_OFFSETS = [2.0, 2.6, 3.2, 3.8] as const;
+const BACKDROP_KAWASE_UP_OFFSETS = [3.2, 2.6, 2.0, 1.4] as const;
 
 function edgeMaskPosition(override: number | undefined, fallback: number): number {
   return override === undefined || Number.isNaN(override) ? fallback : clamp01(override);
@@ -807,24 +813,32 @@ function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string
   return prog;
 }
 
-function createLinearTex(gl: WebGL2RenderingContext, w: number, h: number): WebGLTexture {
+function createFluidTarget(
+  gl: WebGL2RenderingContext,
+  width: number,
+  height: number,
+  preferFloat: boolean
+): MipTarget & { isFloat: boolean } {
   const tex = gl.createTexture()!;
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-  return tex;
-}
-
-function createTarget(gl: WebGL2RenderingContext, width: number, height: number): MipTarget {
-  const tex = createLinearTex(gl, width, height);
   const fbo = gl.createFramebuffer()!;
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  let isFloat = false;
+  if (preferFloat) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    isFloat = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  }
+  if (!isFloat) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  }
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  return { fbo, tex, width, height };
+  return { fbo, tex, width, height, isFloat };
 }
 
 function createR8Target(gl: WebGL2RenderingContext, width: number, height: number): MipTarget {
@@ -887,6 +901,8 @@ export class LyricEngineGL {
   private uFluidRes: WebGLUniformLocation | null;
   private uFluidFallbackColors: WebGLUniformLocation | null;
   private uFluidTransitionMix: WebGLUniformLocation | null;
+  private uFluidScrim: WebGLUniformLocation | null;
+  private uFluidSaturation: WebGLUniformLocation | null;
   private uFluidHasArtwork: WebGLUniformLocation | null;
   private uFluidAudioBands: WebGLUniformLocation | null;
 
@@ -894,10 +910,10 @@ export class LyricEngineGL {
   private uFluidBackground: WebGLUniformLocation | null;
   private uFluidCompRes: WebGLUniformLocation | null;
   private uFluidCompTime: WebGLUniformLocation | null;
-  private uFluidCompScrim: WebGLUniformLocation | null;
-  private uFluidCompSaturation: WebGLUniformLocation | null;
   private uFluidCompContrast: WebGLUniformLocation | null;
   private uFluidCompLyricsMode: WebGLUniformLocation | null;
+  private uFluidCompWhiteScrim: WebGLUniformLocation | null;
+  private uFluidCompWarpMix: WebGLUniformLocation | null;
 
   // Uniforms: Glyph
   private uGlyphViewport: WebGLUniformLocation | null;
@@ -931,15 +947,34 @@ export class LyricEngineGL {
   private lastMeasuredFrameSec?: number;
   private sourceArtBytes = 0;
   private destArtBytes = 0;
-  private fluidTarget: MipTarget | null = null;
-  private fluidBlurPyr: MipTarget[] = [];
+  private fluidTarget: (MipTarget & { isFloat: boolean }) | null = null;
+  private fluidBlurPyr: Array<MipTarget & { isFloat: boolean }> = [];
+  private supportsFloatFluid = false;
   private fluidDirty = true;
   private lastFluidTime = -Infinity;
   private lastFluidMix = -1;
   private lastFluidBass = 0;
   private lastFluidMid = 0;
   private lastFluidHi = 0;
+  private lastFluidBlurRadius = NaN;
+  private lastFluidLyricsMode = -1;
+  private lastFluidLandscape = false;
+  private lastFluidScrim = NaN;
+  private lastFluidSaturation = NaN;
+  private lastFluidContrast = NaN;
   private backdropTimeSec = 0;
+  private currentBackdropBlurRadius = 160.0;
+  private hasInitializedBackdropBlur = false;
+  private lyricsLayerAlpha = 1.0;
+  private lyricsLayerOffsetY = 0.0;
+  private targetLyricsLayerVisible = true;
+  private lyricsTransitionInitialized = false;
+  private lyricsTransitionElapsed = 1.0;
+  private lyricsTransitionStartAlpha = 1.0;
+  private lyricsTransitionStartOffsetY = 0.0;
+  private backdropLyricsMode = 1.0;
+  private backdropLyricsModeElapsed = BACKDROP_MODE_DURATION_SEC;
+  private backdropLyricsModeStart = 1.0;
 
   private fallbackArtTex: WebGLTexture;
   private sourceArtTex: WebGLTexture | null = null;
@@ -1008,6 +1043,9 @@ export class LyricEngineGL {
     });
     if (!gl) throw new Error('WebGL2 context unavailable');
     this.gl = gl;
+    this.supportsFloatFluid = Boolean(
+      gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')
+    );
 
     const scratch = document.createElement('canvas');
     scratch.width = 16;
@@ -1072,16 +1110,18 @@ export class LyricEngineGL {
     this.uFluidRes = gl.getUniformLocation(this.fluidProg, 'uResolution');
     this.uFluidFallbackColors = gl.getUniformLocation(this.fluidProg, 'uFallbackColors[0]');
     this.uFluidTransitionMix = gl.getUniformLocation(this.fluidProg, 'uTransitionMix');
+    this.uFluidScrim = gl.getUniformLocation(this.fluidProg, 'uScrimStrength');
+    this.uFluidSaturation = gl.getUniformLocation(this.fluidProg, 'uBgSaturation');
     this.uFluidHasArtwork = gl.getUniformLocation(this.fluidProg, 'uHasArtwork');
     this.uFluidAudioBands = gl.getUniformLocation(this.fluidProg, 'uAudioBands');
 
     this.uFluidBackground = gl.getUniformLocation(this.fluidCompositeProg, 'uBackground');
     this.uFluidCompRes = gl.getUniformLocation(this.fluidCompositeProg, 'uResolution');
     this.uFluidCompTime = gl.getUniformLocation(this.fluidCompositeProg, 'uTime');
-    this.uFluidCompScrim = gl.getUniformLocation(this.fluidCompositeProg, 'uScrimStrength');
-    this.uFluidCompSaturation = gl.getUniformLocation(this.fluidCompositeProg, 'uBgSaturation');
     this.uFluidCompContrast = gl.getUniformLocation(this.fluidCompositeProg, 'uBgContrast');
     this.uFluidCompLyricsMode = gl.getUniformLocation(this.fluidCompositeProg, 'uLyricsMode');
+    this.uFluidCompWhiteScrim = gl.getUniformLocation(this.fluidCompositeProg, 'uWhiteScrimAlpha');
+    this.uFluidCompWarpMix = gl.getUniformLocation(this.fluidCompositeProg, 'uWarpMix');
 
     gl.useProgram(this.glyphProg);
     gl.uniform1f(gl.getUniformLocation(this.glyphProg, 'uPerspectiveDistance'), GLYPH_PERSPECTIVE_PX);
@@ -1250,7 +1290,7 @@ export class LyricEngineGL {
     layout.lineYs = this.lineDocYs;
     layout.focus = undefined;
 
-    const interlude = this.interludes.find(({ showStart, showEnd }) => nowSec > showStart && nowSec < showEnd);
+    const interlude = this.interludes.find(({ showStart, showEnd }) => nowSec >= showStart && nowSec < showEnd);
     layout.interlude = interlude;
     if (!interlude) return layout;
 
@@ -1260,7 +1300,7 @@ export class LyricEngineGL {
     const widescreen = this.stageLayout?.widescreen ?? false;
     const hasPreviousLine = previousLineIndex >= 0;
     const gapPx = hasPreviousLine
-      ? (widescreen ? 44 : 38) * smoothstep01(elapsed / INTERLUDE_OPEN_SEC) * smoothstep01(remaining / INTERLUDE_CLOSE_SEC)
+      ? (widescreen ? 46 : 40) * smoothstep01(elapsed / INTERLUDE_OPEN_SEC) * smoothstep01(remaining / INTERLUDE_CLOSE_SEC)
       : 0;
     if (gapPx > 0) {
       for (let i = 0; i < this.lineDocYs.length; i++) {
@@ -1362,13 +1402,14 @@ export class LyricEngineGL {
     this.fluidDirty = true;
     if (this.fluidTarget?.width === width && this.fluidTarget.height === height && this.fluidBlurPyr.length === 4) return;
     this.destroyFluidTarget();
-    this.fluidTarget = createTarget(this.gl, width, height);
+    this.fluidTarget = createFluidTarget(this.gl, width, height, this.supportsFloatFluid);
+    const useFloat = this.fluidTarget.isFloat;
     let pw = width;
     let ph = height;
     for (let i = 0; i < 4; i++) {
       pw = Math.max(4, Math.floor(pw * 0.5));
       ph = Math.max(4, Math.floor(ph * 0.5));
-      this.fluidBlurPyr.push(createTarget(this.gl, pw, ph));
+      this.fluidBlurPyr.push(createFluidTarget(this.gl, pw, ph, useFloat));
     }
   }
 
@@ -1389,7 +1430,9 @@ export class LyricEngineGL {
   private drawFluidBackground(
     elapsedPerfSec: number,
     config: EngineConfig,
-    audioBands: AudioSpectrumBands = ZERO_AUDIO_BANDS
+    audioBands: AudioSpectrumBands = ZERO_AUDIO_BANDS,
+    envSatScale = 1.0,
+    isLandscapeViewport = false
   ): void {
     if (!this.fluidTarget || this.fluidBlurPyr.length < 4) this.resizeFluidTarget();
     const target = this.fluidTarget!;
@@ -1397,8 +1440,13 @@ export class LyricEngineGL {
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.fullscreenVao);
 
-    const tClamped = Math.max(0, Math.min(1, this.artworkTransitionMix));
-    const smoothMix = tClamped * tClamped * (3 - 2 * tClamped);
+    // 切歌 Crossfade 强缓出曲线 cubic-bezier(0.0, 0.0, 0.3, 1.0)
+    const tClamped = clamp01(this.artworkTransitionMix);
+    const crossfadeMix = evalCubicBezier(0.0, 0.0, 0.3, 1.0, tClamped);
+    // 形态扭曲节拍 warpMix = (sin(t / 3.5) + 1) * 0.5（完整周期 ≈ 22.0s）
+    const warpMix = (Math.sin(this.backdropTimeSec / BACKDROP_WARP_TIMING_SPEED) + 1.0) * 0.5;
+    // 模糊前饱和度：按 2×2 环境（竖屏封面 2.4 / 竖屏歌词 2.0 / 横屏封面 2.9 / 横屏歌词 2.4）× 用户滑块
+    const effectiveSaturation = config.bgSaturation * 2.4 * envSatScale;
 
     const beatActive =
       audioBands.isLive &&
@@ -1413,7 +1461,13 @@ export class LyricEngineGL {
       this.fluidDirty ||
       elapsedPerfSec < this.lastFluidTime ||
       elapsedPerfSec - this.lastFluidTime >= fluidInterval - 0.0001 ||
-      Math.abs(smoothMix - this.lastFluidMix) > 0.0005;
+      Math.abs(crossfadeMix - this.lastFluidMix) > 0.0005 ||
+      Math.abs(this.backdropLyricsMode - this.lastFluidLyricsMode) > 0.001 ||
+      Math.abs(this.currentBackdropBlurRadius - this.lastFluidBlurRadius) > 0.25 ||
+      isLandscapeViewport !== this.lastFluidLandscape ||
+      config.scrimStrength !== this.lastFluidScrim ||
+      config.bgSaturation !== this.lastFluidSaturation ||
+      config.bgDepthContrast !== this.lastFluidContrast;
 
     if (needsBlurRefresh) {
       for (let i = 0; i < 4; i++) {
@@ -1422,7 +1476,7 @@ export class LyricEngineGL {
         this.fallbackColorUniformBuf[i * 3 + 2] = this.currentColors[i][2];
       }
 
-      // Pass 0a: 4-layer rotating real album artwork into target
+      // Pass 0a: 3-layer parent-child nested orbital album artwork into RGBA16F target
       gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
       gl.viewport(0, 0, target.width, target.height);
       gl.useProgram(this.fluidProg);
@@ -1435,14 +1489,16 @@ export class LyricEngineGL {
       gl.uniform1f(this.uFluidTime, this.backdropTimeSec);
       gl.uniform2f(this.uFluidRes, this.fbWidth, this.fbHeight);
       gl.uniform3fv(this.uFluidFallbackColors, this.fallbackColorUniformBuf);
-      gl.uniform1f(this.uFluidTransitionMix, smoothMix);
+      gl.uniform1f(this.uFluidTransitionMix, crossfadeMix);
+      gl.uniform1f(this.uFluidScrim, config.scrimStrength);
+      gl.uniform1f(this.uFluidSaturation, effectiveSaturation);
       gl.uniform1f(this.uFluidHasArtwork, this.hasArtworkTexture ? 1.0 : 0.0);
       gl.uniform3f(this.uFluidAudioBands, audioBands.bass, audioBands.mid, audioBands.hi);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       const blurStart = beginStageMeasure('blur.backdrop.submit');
-      // Pass 0b: 4-level Dual-Kawase silk blur (~300pt equivalent smooth radius)
-      const downOffsets = [1.5, 2.0, 2.5, 3.0];
+      // Pass 0b: 4-level Dual-Kawase silk blur scaled by smooth 2x2 target blur radius
+      const blurOffsetScale = 0.72 + clamp01((this.currentBackdropBlurRadius - 85.0) / 115.0) * 0.46;
       gl.useProgram(this.downProg);
       gl.uniform1i(this.uDownTex, 0);
       gl.activeTexture(gl.TEXTURE0);
@@ -1453,12 +1509,11 @@ export class LyricEngineGL {
         gl.viewport(0, 0, dst.width, dst.height);
         gl.bindTexture(gl.TEXTURE_2D, srcTex);
         gl.uniform2f(this.uDownHalfPixel, 0.5 / dst.width, 0.5 / dst.height);
-        gl.uniform1f(this.uDownOffset, downOffsets[i]);
+        gl.uniform1f(this.uDownOffset, BACKDROP_KAWASE_DOWN_OFFSETS[i] * blurOffsetScale);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         srcTex = dst.tex;
       }
 
-      const upOffsets = [2.5, 2.0, 1.5, 1.0];
       gl.useProgram(this.upProg);
       gl.uniform1i(this.uUpTex, 0);
       for (let i = 3; i >= 0; i--) {
@@ -1467,7 +1522,7 @@ export class LyricEngineGL {
         gl.viewport(0, 0, dst.width, dst.height);
         gl.bindTexture(gl.TEXTURE_2D, srcTex);
         gl.uniform2f(this.uUpHalfPixel, 0.5 / dst.width, 0.5 / dst.height);
-        gl.uniform1f(this.uUpOffset, upOffsets[3 - i]);
+        gl.uniform1f(this.uUpOffset, BACKDROP_KAWASE_UP_OFFSETS[3 - i] * blurOffsetScale);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         srcTex = dst.tex;
       }
@@ -1475,13 +1530,19 @@ export class LyricEngineGL {
       endStageMeasure('blur.backdrop.submit', blurStart);
       this.fluidDirty = false;
       this.lastFluidTime = elapsedPerfSec;
-      this.lastFluidMix = smoothMix;
+      this.lastFluidMix = crossfadeMix;
+      this.lastFluidLyricsMode = this.backdropLyricsMode;
+      this.lastFluidBlurRadius = this.currentBackdropBlurRadius;
+      this.lastFluidLandscape = isLandscapeViewport;
+      this.lastFluidScrim = config.scrimStrength;
+      this.lastFluidSaturation = config.bgSaturation;
+      this.lastFluidContrast = config.bgDepthContrast;
       this.lastFluidBass = audioBands.bass;
       this.lastFluidMid = audioBands.mid;
       this.lastFluidHi = audioBands.hi;
     }
 
-    // Pass 2a: Pinch swirl + Vibrance/BackdropLUT color grading + adaptive linear scrim + dither
+    // Pass 2a: Pinch mesh warp + 10% soft white veil + linear velvet gamut convergence + dither
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.fbWidth, this.fbHeight);
     gl.useProgram(this.fluidCompositeProg);
@@ -1490,10 +1551,10 @@ export class LyricEngineGL {
     gl.uniform1i(this.uFluidBackground, 0);
     gl.uniform2f(this.uFluidCompRes, this.fbWidth, this.fbHeight);
     gl.uniform1f(this.uFluidCompTime, this.backdropTimeSec);
-    gl.uniform1f(this.uFluidCompScrim, config.scrimStrength);
-    gl.uniform1f(this.uFluidCompSaturation, config.bgSaturation);
     gl.uniform1f(this.uFluidCompContrast, config.bgDepthContrast);
-    gl.uniform1f(this.uFluidCompLyricsMode, 1.0);
+    gl.uniform1f(this.uFluidCompLyricsMode, this.backdropLyricsMode);
+    gl.uniform1f(this.uFluidCompWhiteScrim, BACKDROP_WHITE_SCRIM_ALPHA);
+    gl.uniform1f(this.uFluidCompWarpMix, warpMix);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
@@ -1836,12 +1897,17 @@ export class LyricEngineGL {
       const vocalEndSec = sweepSpans.reduce((end, span) => Math.max(end, span.endTime), line.endTime);
       const lineIndex = results.length;
       const isIntro = lineIndex === 0;
-      if (vocalStartSec - latestVocalEndSec >= (isIntro ? 4 : 5)) {
+      const gapBeforeLine = vocalStartSec - latestVocalEndSec;
+      if (gapBeforeLine > INTERLUDE_THRESHOLD_SEC) {
+        const startTime = isIntro ? 0.0 : latestVocalEndSec + 0.1;
+        const endTime = vocalStartSec;
         interludes.push({
           previousLineIndex: lineIndex - 1,
           nextLineIndex: lineIndex,
-          showStart: isIntro ? 0.35 : latestVocalEndSec + 0.65,
-          showEnd: vocalStartSec - INTERLUDE_EXIT_LEAD_SEC,
+          startTime,
+          endTime,
+          showStart: startTime,
+          showEnd: Math.max(startTime + 0.5, endTime - INTERLUDE_EXIT_LEAD_SEC),
         });
       }
       latestVocalEndSec = Math.max(latestVocalEndSec, vocalEndSec);
@@ -2175,9 +2241,15 @@ export class LyricEngineGL {
     config: EngineConfig;
     manualGlowGlyphs?: ManualGlowGlyphs;
     audioBands?: AudioSpectrumBands;
+    showLyricsLayer?: boolean;
+    isPlayingBackdrop?: boolean;
+    isReduceMotion?: boolean;
   }): { activeBloomCount: number; bloomSkipped: boolean } {
     const { nowSec, elapsedPerfSec, dtSec, activeLineIndex, scrollEngine, config } = params;
     const audioBands = params.audioBands ?? ZERO_AUDIO_BANDS;
+    const showLyricsLayer = params.showLyricsLayer ?? true;
+    const isPlayingBackdrop = params.isPlayingBackdrop ?? true;
+    const isReduceMotion = params.isReduceMotion ?? false;
     const gl = this.gl;
 
     const frameStart = beginStageMeasure('frame.cpu');
@@ -2186,12 +2258,76 @@ export class LyricEngineGL {
       scrollEngine.updateLayoutMetrics(this.getLineDocYs(), this.cssHeight, this.getTotalContentHeight());
     }
 
-    // Advance backdrop time & smooth artwork crossfade
+    // 0. 推进封面⇄歌词非对称交错转场、背景模式过渡（0.8s）、切歌封面 crossfade（0.8s）与背景呼吸时间
     const safeDt = Math.min(0.05, Math.max(0.001, dtSec));
-    this.backdropTimeSec += safeDt;
+    if (!this.lyricsTransitionInitialized) {
+      this.lyricsTransitionInitialized = true;
+      this.targetLyricsLayerVisible = showLyricsLayer;
+      this.lyricsLayerAlpha = showLyricsLayer ? 1.0 : 0.0;
+      this.lyricsLayerOffsetY = 0.0;
+      this.lyricsTransitionElapsed = 1.0;
+      this.backdropLyricsMode = showLyricsLayer ? 1.0 : 0.0;
+      this.backdropLyricsModeElapsed = BACKDROP_MODE_DURATION_SEC;
+    } else {
+      if (this.targetLyricsLayerVisible !== showLyricsLayer) {
+        this.targetLyricsLayerVisible = showLyricsLayer;
+        this.lyricsTransitionStartAlpha = this.lyricsLayerAlpha;
+        this.lyricsTransitionStartOffsetY =
+          showLyricsLayer && this.lyricsLayerAlpha <= 0.004
+            ? LYRICS_ENTER_INITIAL_OFFSET_Y
+            : this.lyricsLayerOffsetY;
+        this.lyricsTransitionElapsed = 0.0;
+        this.backdropLyricsModeStart = this.backdropLyricsMode;
+        this.backdropLyricsModeElapsed = 0.0;
+      }
+      this.lyricsTransitionElapsed += safeDt;
+      const sampled = sampleLyricsLayerTransition(
+        this.targetLyricsLayerVisible,
+        this.lyricsTransitionElapsed,
+        this.lyricsTransitionStartAlpha,
+        this.lyricsTransitionStartOffsetY
+      );
+      this.lyricsLayerAlpha = sampled.alpha;
+      this.lyricsLayerOffsetY = sampled.offsetY;
+      if (
+        this.targetLyricsLayerVisible &&
+        this.lyricsTransitionElapsed >=
+          Math.max(LYRICS_ENTER_DELAY_SEC + LYRICS_ENTER_FADE_DURATION_SEC, LYRICS_ENTER_OFFSET_DURATION_SEC)
+      ) {
+        this.lyricsLayerAlpha = 1.0;
+        this.lyricsLayerOffsetY = 0.0;
+      } else if (!this.targetLyricsLayerVisible && this.lyricsTransitionElapsed >= LYRICS_EXIT_FADE_DURATION_SEC) {
+        this.lyricsLayerAlpha = 0.0;
+        this.lyricsLayerOffsetY = 0.0;
+      }
+
+      this.backdropLyricsModeElapsed = Math.min(BACKDROP_MODE_DURATION_SEC, this.backdropLyricsModeElapsed + safeDt);
+      const modeU = this.backdropLyricsModeElapsed / BACKDROP_MODE_DURATION_SEC;
+      const modeEase = evalCubicBezier(0.42, 0.0, 0.58, 1.0, modeU);
+      const modeTarget = this.targetLyricsLayerVisible ? 1.0 : 0.0;
+      this.backdropLyricsMode = this.backdropLyricsModeStart + (modeTarget - this.backdropLyricsModeStart) * modeEase;
+    }
+
     if (this.artworkTransitionMix < 1.0) {
-      this.artworkTransitionMix = Math.min(1.0, this.artworkTransitionMix + safeDt / 0.72);
+      this.artworkTransitionMix = Math.min(1.0, this.artworkTransitionMix + safeDt / BACKDROP_CROSSFADE_DURATION_SEC);
       this.fluidDirty = true;
+    }
+    const backdropTimeRate = isReduceMotion ? 0.1 : isPlayingBackdrop ? 1.0 : 0.22;
+    this.backdropTimeSec += safeDt * backdropTimeRate;
+
+    const isLandscapeViewport = this.cssWidth > this.cssHeight * 1.05;
+    const envTargets = backdropEnvironmentTargets(isLandscapeViewport, this.backdropLyricsMode);
+    if (!this.hasInitializedBackdropBlur) {
+      this.currentBackdropBlurRadius = envTargets.blurRadius;
+      this.hasInitializedBackdropBlur = true;
+    } else {
+      const maxBlurStep = 60.0 * safeDt;
+      const blurDiff = envTargets.blurRadius - this.currentBackdropBlurRadius;
+      if (Math.abs(blurDiff) <= maxBlurStep) {
+        this.currentBackdropBlurRadius = envTargets.blurRadius;
+      } else {
+        this.currentBackdropBlurRadius += blurDiff > 0 ? maxBlurStep : -maxBlurStep;
+      }
     }
 
     // Advance interactive tap press-feedback pill (~85ms press-in, ~190ms release)
@@ -2234,19 +2370,30 @@ export class LyricEngineGL {
     const backingX = this.contentLeftPx + this.contentWidthPx - paddingX;
     const transOpacity = this.stageLayout?.widescreen ? 0.50 : 0.52;
 
+    const drawLyrics = this.lyricsLayerAlpha > 0.002;
+    const layerAlphaScale = this.lyricsLayerAlpha;
+    const lyricShiftY = this.lyricsLayerOffsetY;
+
     let mainCount = 0;
     let emissiveCount = 0;
 
     // 1. Build GPU instance buffers (pure floating-point math, zero DOM/Canvas text calls!)
     const playbackLayout = this.getPlaybackLayout(nowSec);
-    if (playbackLayout.interlude) {
-      mainCount = this.appendInterludeDots(mainCount, nowSec, playbackLayout.interlude, states);
+    if (drawLyrics && playbackLayout.interlude) {
+      mainCount = this.appendInterludeDots(
+        mainCount,
+        nowSec,
+        playbackLayout.interlude,
+        states,
+        layerAlphaScale,
+        lyricShiftY
+      );
     }
 
-    const bloomEnabled = config.bloomIntensity > 0.005;
+    const bloomEnabled = drawLyrics && config.bloomIntensity > 0.005;
     const wordSpringTuning = createWordSpringTuning(config);
 
-    for (let i = 0; i < lineCount; i++) {
+    for (let i = 0; drawLyrics && i < lineCount; i++) {
       const item = this.laidOut[i];
       const st = states[i];
       if (!st) continue;
@@ -2255,7 +2402,8 @@ export class LyricEngineGL {
       const isLineSelectedForLift =
         !isInterludePastLine &&
         (i === activeLineIndex || (nowSec >= item.vocalStartSec && nowSec <= item.vocalEndSec));
-      const isOffscreen = st.y + item.height < -90 || st.y > this.cssHeight + 100;
+      const lineTopY = st.y + lyricShiftY;
+      const isOffscreen = lineTopY + item.height < -90 || lineTopY > this.cssHeight + 100;
 
       // 长音词失焦/进入间奏回落门控弹簧：与普通音节共用完全一致的 Apple (mass=1, k=14, c=7) 弹簧，杜绝回落后高度差
       if (isLineSelectedForLift) {
@@ -2293,7 +2441,7 @@ export class LyricEngineGL {
       if (isOffscreen) continue;
 
       const linePivotX = item.isRightAligned ? backingX : leadX;
-      const lineCenterY = st.y + item.height * 0.5;
+      const lineCenterY = lineTopY + item.height * 0.5;
       // 1:1 对齐原版 Apple Music：只有已换行到焦点上方（或退居间奏点上方）的歌词才失焦模糊；
       // 只要尚未换行（i >= activeLineIndex），已开唱的歌词即使唱完也保持纯白扫光高亮与清晰无模糊。
       const isScrolledAboveFocus =
@@ -2310,14 +2458,14 @@ export class LyricEngineGL {
       const isLineNearPlayback =
         i === activeLineIndex ||
         (nowSec >= item.vocalStartSec - 0.3 && nowSec <= item.vocalEndSec + releaseWindow);
-      const lineAlpha = Math.max(st.opacity + (1 - st.opacity) * vocalFocus, 0.86 * pressAmt);
+      const lineAlpha = Math.max(st.opacity + (1 - st.opacity) * vocalFocus, 0.86 * pressAmt) * layerAlphaScale;
       const lineScale = (st.scale + (1 - st.scale) * vocalFocus) * (1 - 0.045 * pressAmt);
       if (pressAmt > 0.01) {
         const padH = 16;
         const padV = 10;
         const rawPillX = this.contentLeftPx + Math.max(4, paddingX - padH);
         const rawPillW = Math.max(48, this.contentWidthPx - Math.max(8, (paddingX - padH) * 2));
-        const rawPillY = st.y - padV;
+        const rawPillY = lineTopY - padV;
         const rawPillH = item.height + padV * 2;
         const pillW = rawPillW * lineScale;
         const pillH = rawPillH * lineScale;
@@ -2335,7 +2483,7 @@ export class LyricEngineGL {
           pillW * 0.5,
           pillH * 0.5,
           0,
-          0.08 * pressAmt,
+          0.08 * pressAmt * layerAlphaScale,
           0,
           0,
           0,
@@ -2346,16 +2494,16 @@ export class LyricEngineGL {
       }
       const showGlow = bloomEnabled && (isLineNearPlayback || isBrowsing || st.blur < DOF_PX_PER_LEVEL * 0.25);
 
-      const baseAlpha = Math.min(0.52 * lineAlpha, 0.175 + 0.175 * lineAlpha);
+      const baseAlpha = Math.min(0.52 * lineAlpha, (0.175 + 0.175 * lineAlpha) * layerAlphaScale);
       const releaseFade = smoothstep01((nowSec - item.vocalEndSec) / releaseWindow);
-      const focusHold = Math.min(1, Math.max(0, (lineAlpha - 0.76) / 0.24));
+      const focusHold = Math.min(1, Math.max(0, (lineAlpha / Math.max(0.01, layerAlphaScale) - 0.76) / 0.24));
       const sweepWeight = 1 - releaseFade * (1 - focusHold);
       const showSweep = nowSec >= item.sweep.startTime && sweepWeight > 0;
       if (showSweep) updateLyricSweep(item.sweep, nowSec);
       const hiAlpha = baseAlpha + (1.0 * lineAlpha - baseAlpha) * sweepWeight;
 
       for (const s of item.syllables) {
-        const baseBaselineY = st.y + s.rowY;
+        const baseBaselineY = lineTopY + s.rowY;
 
         for (const ch of s.chars) {
           const g = this.atlas.get(ch.char, item.fontSize, item.fontWeight);
@@ -2472,7 +2620,7 @@ export class LyricEngineGL {
         for (const tc of item.transChars) {
           const g = this.atlas.get(tc.char, item.transFontSize, 600);
           if (!g) continue;
-          const ty = st.y + tc.y;
+          const ty = lineTopY + tc.y;
           mainCount = this.emitGlyphQuad(
             this.mainInstances,
             mainCount,
@@ -2498,7 +2646,7 @@ export class LyricEngineGL {
     }
 
     // Slim translucent right-edge browse scrollbar pill
-    if (isBrowsing && lineCount > 0 && states.length > 0) {
+    if (drawLyrics && isBrowsing && lineCount > 0 && states.length > 0) {
       mainCount = this.appendBrowseScrollbar(mainCount, states, playbackLayout.focus?.gapPx ?? 0);
     }
 
@@ -2575,8 +2723,8 @@ export class LyricEngineGL {
     // =========================================================================
     // PASS 2: Single Synchronized Main Screen Composition
     // =========================================================================
-    // 2a. Composite the Apple Music real-artwork fluid backdrop before bloom and lyrics.
-    this.drawFluidBackground(elapsedPerfSec, config, audioBands);
+    // 2a. Composite the Apple Music v4.1 3-layer orbital real-artwork fluid backdrop before bloom and lyrics.
+    this.drawFluidBackground(elapsedPerfSec, config, audioBands, envTargets.satScale, isLandscapeViewport);
 
     // 2b. Additive Apple 5pt Contour Glow Composite
     if (!bloomSkipped && this.glowBlurTarget) {
@@ -2589,7 +2737,7 @@ export class LyricEngineGL {
       gl.bindTexture(gl.TEXTURE_2D, this.glowBlurTarget.tex);
       gl.uniform1i(this.uCompGlowTex, 0);
 
-      gl.uniform1f(this.uCompIntensity, Math.min(1.5, wordSpringTuning.glowOpacityMax));
+      gl.uniform1f(this.uCompIntensity, Math.min(1.5, wordSpringTuning.glowOpacityMax) * layerAlphaScale);
       gl.uniform3f(
         this.uCompHighlight,
         this.currentHighlight[0],
@@ -2632,9 +2780,10 @@ export class LyricEngineGL {
     if (nowSec - this.lastMemorySampleSec < 1) return;
     this.lastMemorySampleSec = nowSec;
     const pixels = (target: MipTarget | null) => target ? target.width * target.height : 0;
+    const fluidBytesPerPixel = this.fluidTarget?.isFloat ? 8 : 4;
     const rgbaTargets = pixels(this.fluidTarget) + this.fluidBlurPyr.reduce((total, target) => total + pixels(target), 0);
     const r8Targets = pixels(this.emissiveTarget) + pixels(this.glowBlurTempTarget) + pixels(this.glowBlurTarget);
-    const gpuBytes = 4 * rgbaTargets + r8Targets + this.atlas.estimatedTextureBytes
+    const gpuBytes = fluidBytesPerPixel * rgbaTargets + r8Targets + this.atlas.estimatedTextureBytes
       + this.sourceArtBytes + this.destArtBytes + this.mainInstances.byteLength;
     recordStageSample('memory.webglEstimated', gpuBytes, 'bytes');
     const memory = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
@@ -2677,106 +2826,40 @@ export class LyricEngineGL {
     count: number,
     nowSec: number,
     interlude: Interlude,
-    states: readonly LineSpringState[]
+    states: readonly LineSpringState[],
+    layerAlpha = 1.0,
+    layerOffsetY = 0.0
   ): number {
     const dot = this.atlas.getSpecial('__DOT__');
     if (!dot) return count;
-    const { previousLineIndex, nextLineIndex, showStart, showEnd } = interlude;
+    const { previousLineIndex, nextLineIndex } = interlude;
     const nextLine = states[nextLineIndex];
     if (!nextLine) return count;
-
-    const elapsed = Math.max(0, nowSec - showStart);
-    const remaining = Math.max(0, showEnd - nowSec);
-    const span = Math.max(0.01, showEnd - showStart);
-    const progress = clamp01(elapsed / span);
-
-    // 1. 退场编排：前 35% 克制蓄力微膨（1.00 -> 1.08），后 65% 利落收束至 0
-    const exitDuration = Math.min(0.52, span * 0.30);
-    let exitScale = 1.0;
-    let exitAlpha = 1.0;
-    if (remaining < exitDuration) {
-      const u = clamp01(1.0 - remaining / Math.max(1e-4, exitDuration));
-      if (u < 0.35) {
-        const swellT = u / 0.35;
-        exitScale = 1.0 + 0.08 * Math.sin(swellT * Math.PI * 0.5);
-        exitAlpha = 1.0 - 0.12 * smoothstep01((u - 0.25) / 0.10);
-      } else {
-        const shrinkT = (u - 0.35) / 0.65;
-        exitScale = 1.08 * (1.0 - smoothstep01(shrinkT));
-        exitAlpha = 1.0 - smoothstep01((u - 0.25) / 0.75);
-      }
-    }
-    if (exitAlpha <= 0.004 || exitScale <= 0.004) return count;
-
-    // 2. 入场轻弹：克制微过冲弹簧（0 -> 1.02 -> 1.0）
-    let enterSpring = 1.0;
-    if (elapsed <= 0) {
-      enterSpring = 0.0;
-    } else if (elapsed < 0.78) {
-      const decay = Math.exp(-8.8 * elapsed);
-      enterSpring = Math.max(
-        0.0,
-        1.0 - decay * (Math.cos(6.4 * elapsed) + 0.85 * Math.sin(6.4 * elapsed))
-      );
-    }
-    const enterAlpha = smoothstep01(elapsed / 0.32);
-    if (enterAlpha <= 0.004 || enterSpring <= 0.004) return count;
-
-    // 3. 克制舒缓的呼吸脉冲 + 纯垂直微悬浮（周期 ~4.25s，零左右位移）
-    const breathEnvelope = smoothstep01(elapsed / 0.55) * smoothstep01(remaining / 0.32);
-    const breathPhase = elapsed * 1.48;
-    const groupBreathScale = 1.0 + 0.032 * Math.sin(breathPhase) * breathEnvelope;
-    const groupFloatY = -0.65 * Math.sin(breathPhase - 0.55) * breathEnvelope;
-    const layoutScale = enterSpring * exitScale;
-    const visualScale = layoutScale * groupBreathScale;
 
     const widescreen = this.stageLayout?.widescreen ?? false;
     const previousLine = states[previousLineIndex];
     const anchorY = previousLine
-      ? (previousLine.y + this.laidOut[previousLineIndex].height + nextLine.y) * 0.5
-      : nextLine.y - (widescreen ? 58 : 48);
+      ? (previousLine.y + this.laidOut[previousLineIndex].height + nextLine.y) * 0.5 + layerOffsetY
+      : nextLine.y - (widescreen ? 58 : 48) + layerOffsetY;
 
-    const baseSize = widescreen ? 14.8 : 13.4;
-    const dotSpacing = widescreen ? 25.4 : 22.8;
     const startX = this.contentLeftPx + this.paddingX;
-    const pivotX = startX + baseSize * 0.5;
-
+    const samples = sampleInterludeDots(nowSec, interlude, startX, anchorY, widescreen, layerAlpha);
     let c = count;
-    for (let d = 0; d < 3; d++) {
-      const dotEnter = smoothstep01((elapsed - d * 0.045) / 0.30);
-      if (dotEnter <= 0.004) continue;
-
-      // 4. 逐点三分段充能：未亮较小较暗 (0.78x, 0.24) -> 充能中柔和微膨 (1.055x) -> 点亮后饱满稳定 (1.00x, 0.95)
-      const localP = clamp01((progress - d / 3) * 3);
-      const lit = smoothstep01(localP);
-      const activeSwell = Math.sin(localP * Math.PI);
-      const waveBreath = Math.sin(breathPhase - d * 0.55) * breathEnvelope;
-
-      const perDotScale = 0.78 + 0.22 * lit + 0.055 * activeSwell + 0.016 * waveBreath;
-      const size = baseSize * Math.max(0.0, visualScale * perDotScale);
-      if (size <= 0.2) continue;
-
-      const baseDotAlpha = Math.min(1.0, 0.24 + 0.71 * lit + 0.03 * activeSwell + 0.018 * waveBreath);
-      const alpha = baseDotAlpha * dotEnter * enterAlpha * exitAlpha;
-      if (alpha <= 0.004) continue;
-
-      // 呼吸仅缩放尺寸与垂直悬浮，水平间距仅跟入场/退场，杜绝左右晃动
-      const centerX = pivotX + d * dotSpacing * layoutScale;
-      const centerY = anchorY + groupFloatY + (1 - dotEnter) * 3.2;
+    for (const sample of samples) {
       c = this.pushInstance(
         this.mainInstances,
         c,
-        centerX - size * 0.5,
-        centerY - size * 0.5,
-        size,
-        size,
+        sample.centerX - sample.size * 0.5,
+        sample.centerY - sample.size * 0.5,
+        sample.size,
+        sample.size,
         dot.inkU0,
         dot.inkV0,
         dot.inkU1,
         dot.inkV1,
         0,
-        alpha,
-        alpha,
+        sample.alpha,
+        sample.alpha,
         0,
         0,
         0,

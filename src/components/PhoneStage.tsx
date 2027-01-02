@@ -88,6 +88,7 @@ interface PhoneStageProps {
   onPlaybackStateChange?: (playing: boolean) => void;
   onClockTick?: (nowSec: number, duration: number) => void;
   onTrackEnded?: () => void;
+  onAudioError?: (audioUrl: string) => void;
   onRequestResumeTrack?: () => boolean;
   onDropFiles: (files: FileList) => void;
   onTelemetry: (t: RenderTelemetry) => void;
@@ -198,6 +199,7 @@ export const PhoneStage = React.memo(
         onPlaybackStateChange,
         onClockTick,
         onTrackEnded,
+        onAudioError,
         onRequestResumeTrack,
         onDropFiles,
         onTelemetry,
@@ -300,6 +302,9 @@ export const PhoneStage = React.memo(
 
       const onTrackEndedRef = useRef(onTrackEnded);
       onTrackEndedRef.current = onTrackEnded;
+
+      const onAudioErrorRef = useRef(onAudioError);
+      onAudioErrorRef.current = onAudioError;
 
       const onRequestResumeTrackRef = useRef(onRequestResumeTrack);
       onRequestResumeTrackRef.current = onRequestResumeTrack;
@@ -468,6 +473,11 @@ export const PhoneStage = React.memo(
           },
           (nextPlaying) => {
             updatePlayingState(nextPlaying);
+          },
+          (failedSrc) => {
+            if (!liveModeRef.current && failedSrc) {
+              onAudioErrorRef.current?.(failedSrc);
+            }
           }
         );
         clockRef.current = clock;
@@ -501,6 +511,16 @@ export const PhoneStage = React.memo(
         let lastActiveLine = -1;
         let lastBloomState = true;
         let lastConfigSig = '';
+
+        const reduceMotionMq =
+          typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+            ? window.matchMedia('(prefers-reduced-motion: reduce)')
+            : null;
+        let isReduceMotion = Boolean(reduceMotionMq?.matches);
+        const onReduceMotionChange = (e: MediaQueryListEvent) => {
+          isReduceMotion = e.matches;
+        };
+        reduceMotionMq?.addEventListener?.('change', onReduceMotionChange);
 
         const frame = (nowMs: number) => {
           const dtSec = Math.min(0.05, Math.max(0.0005, (nowMs - lastPerfMs) * 0.001));
@@ -563,6 +583,8 @@ export const PhoneStage = React.memo(
               config: cfg,
               manualGlowGlyphs: manualGlowGlyphsRef.current,
               audioBands,
+              isPlayingBackdrop: clock.isPlaying(),
+              isReduceMotion,
             });
           }
 
@@ -596,6 +618,7 @@ export const PhoneStage = React.memo(
 
         return () => {
           window.cancelAnimationFrame(rafId);
+          reduceMotionMq?.removeEventListener?.('change', onReduceMotionChange);
           ro.disconnect();
           if (idleTimerRef.current !== null) window.clearTimeout(idleTimerRef.current);
           clock.destroy();

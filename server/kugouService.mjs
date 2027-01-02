@@ -1527,9 +1527,13 @@ export async function fetchKugouArtistProfile(id, nameHint = '') {
   const cleanName = String(nameHint || '').trim();
   if ((!resolvedId || resolvedId === '0') && cleanName) {
     const songs = await searchKugouSongsPublic(cleanName, 12);
+    const normQ = normalizeMatchToken(cleanName);
     const hit =
-      songs.find((s) => s.artistId && s.artist.toLowerCase().includes(cleanName.toLowerCase())) ||
-      songs.find((s) => s.artistId);
+      songs.find((s) => {
+        if (!s.artistId) return false;
+        const normArtist = normalizeMatchToken(s.artist);
+        return normQ && (normArtist === normQ || normArtist.includes(normQ));
+      }) || songs.find((s) => s.artistId);
     if (hit?.artistId) resolvedId = hit.artistId;
   }
 

@@ -1,8 +1,10 @@
 import {
   classifyArtistReleases,
   cleanEditorialText,
+  fallbackAppleStorefronts,
   formatChineseDate,
   normalizeMatchToken,
+  selectBestItunesArtistCandidate,
 } from './catalogProfileHelpers.mjs';
 import { fetchKugouAlbumProfile, fetchKugouArtistProfile } from './kugouService.mjs';
 import { fetchNeteaseAlbumProfile, fetchNeteaseArtistProfile } from './neteaseService.mjs';
@@ -84,11 +86,9 @@ async function fetchAppleArtistProfile(id, nameHint = '', storefront = 'cn') {
 
   if (!/^\d+$/.test(resolvedId) && cleanHint) {
     const found = await fetchItunesJson(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(cleanHint)}&media=music&entity=musicArtist&limit=5&country=${cc}`
+      `https://itunes.apple.com/search?term=${encodeURIComponent(cleanHint)}&media=music&entity=musicArtist&limit=8&country=${cc}`
     );
-    const normQ = normalizeMatchToken(cleanHint);
-    const best =
-      found.find((r) => normalizeMatchToken(r?.artistName) === normQ) || found[0];
+    const best = selectBestItunesArtistCandidate(found, cleanHint, { allowUnrelatedFallback: true });
     if (best?.artistId) resolvedId = String(best.artistId);
   }
   if (!/^\d+$/.test(resolvedId)) {
@@ -155,60 +155,106 @@ async function fetchAppleArtistProfile(id, nameHint = '', storefront = 'cn') {
   };
 }
 
+async function resolveAppleArtistName(id, storefront = 'cn') {
+  const cleanId = String(id || '').trim().replace(/^(?:itunes|apple):/i, '');
+  if (!/^\d+$/.test(cleanId)) return null;
+  for (const sf of fallbackAppleStorefronts(storefront).slice(0, 3)) {
+    try {
+      const rows = await fetchItunesJson(
+        `https://itunes.apple.com/lookup?id=${cleanId}&entity=album&limit=1&country=${sf}`,
+        4500
+      );
+      const name = String(rows.find((r) => r?.wrapperType === 'artist')?.artistName || '').trim();
+      if (name) return name;
+    } catch {}
+  }
+  return null;
+}
+
 async function fetchAppleAlbumProfile(id, titleHint = '', artistHint = '', storefront = 'cn') {
   const cc = String(storefront || 'cn').toLowerCase();
+  const candidateStorefronts = fallbackAppleStorefronts(cc);
   let resolvedId = String(id || '').trim().replace(/^(?:itunes|apple):/i, '');
+  let matchedStorefront = cc;
   const cleanTitle = String(titleHint || '').trim();
   const cleanArtist = String(artistHint || '').trim();
 
   if (!/^\d+$/.test(resolvedId)) {
-    const q = `${cleanTitle} ${cleanArtist}`.trim();
-    if (q) {
-      const found = await fetchItunesJson(
-        `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&entity=album&limit=8&country=${cc}`
-      );
-      const normTitle = normalizeMatchToken(cleanTitle);
-      const normArtist = normalizeMatchToken(cleanArtist);
-      const best =
-        found.find((row) => {
-          const cn = normalizeMatchToken(row?.collectionName);
-          const an = normalizeMatchToken(row?.artistName);
-          const titleOk = normTitle && (cn === normTitle || cn.includes(normTitle) || normTitle.includes(cn));
-          const artistOk = !normArtist || an === normArtist || an.includes(normArtist) || normArtist.includes(an);
-          return titleOk && artistOk;
-        }) || found[0];
-      if (best?.collectionId) resolvedId = String(best.collectionId);
+    const qOrig = `${cleanTitle} ${cleanArtist}`.trim();
+    const qSimp = toSimplifiedChinese(qOrig).trim();
+    const queries = qSimp && qSimp !== qOrig ? [qOrig, qSimp] : [qOrig];
+    const normTitle = normalizeMatchToken(cleanTitle);
+    const normArtist = normalizeMatchToken(cleanArtist);
+
+    outer: for (const sf of candidateStorefronts.slice(0, 4)) {
+      for (const q of queries) {
+        if (!q) continue;
+        let found = [];
+        try {
+          found = await fetchItunesJson(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&entity=album&limit=8&country=${sf}`,
+            5500
+          );
+        } catch {
+          continue;
+        }
+        const best =
+          found.find((row) => {
+            const cn = normalizeMatchToken(row?.collectionName);
+            const an = normalizeMatchToken(row?.artistName);
+            const titleOk = normTitle && (cn === normTitle || cn.includes(normTitle) || normTitle.includes(cn));
+            const artistOk = !normArtist || an === normArtist || an.includes(normArtist) || normArtist.includes(an);
+            return titleOk && artistOk;
+          }) ||
+          (!normArtist
+            ? found.find((row) => {
+                const cn = normalizeMatchToken(row?.collectionName);
+                return normTitle && (cn === normTitle || cn.includes(normTitle));
+              })
+            : null);
+        if (best?.collectionId) {
+          resolvedId = String(best.collectionId);
+          matchedStorefront = sf;
+          break outer;
+        }
+      }
     }
   }
   if (!/^\d+$/.test(resolvedId)) {
     throw new Error('未找到该专辑的目录信息');
   }
 
-  let rows = await fetchItunesJson(
-    `https://itunes.apple.com/lookup?id=${resolvedId}&entity=song&limit=200&country=${cc}`
-  );
-  if (!rows.some((r) => r?.wrapperType === 'track')) {
-    // Some Apple Music collections are catalogued under a sibling storefront (e.g. tw/hk/us vs cn)
-    for (const altCc of ['tw', 'hk', 'us', 'cn'].filter((c) => c !== cc)) {
-      try {
-        const altRows = await fetchItunesJson(
-          `https://itunes.apple.com/lookup?id=${resolvedId}&entity=song&limit=200&country=${altCc}`,
-          5000
-        );
-        if (altRows.some((r) => r?.wrapperType === 'track')) {
-          rows = altRows;
-          break;
-        }
-        if (!rows.length && altRows.length) rows = altRows;
-      } catch {}
+  // 若主区服只返回了 collection 壳（tracks 为空，常见于美区/国区查港台发行专辑如《太陽之子》），自动跨区拉取真实曲目列表
+  const lookupOrder = fallbackAppleStorefronts(matchedStorefront).slice(0, 5);
+  let rows = [];
+  let resolvedStorefront = matchedStorefront;
+  let lastErr = null;
+  for (const sf of lookupOrder) {
+    try {
+      const candidateRows = await fetchItunesJson(
+        `https://itunes.apple.com/lookup?id=${resolvedId}&entity=song&limit=200&country=${sf}`,
+        5500
+      );
+      if (!candidateRows.length) continue;
+      if (candidateRows.some((r) => r?.wrapperType === 'track' && (!r?.kind || r?.kind === 'song'))) {
+        rows = candidateRows;
+        resolvedStorefront = sf;
+        break;
+      }
+      if (!rows.length) {
+        rows = candidateRows;
+        resolvedStorefront = sf;
+      }
+    } catch (err) {
+      lastErr = err;
     }
   }
-  if (!rows.length) throw new Error('未能加载专辑曲目');
+  if (!rows.length) throw lastErr || new Error('未能加载专辑曲目');
 
   const col = rows.find((r) => r?.wrapperType === 'collection') || {};
   const tracks = rows
     .filter((r) => r?.wrapperType === 'track' && (!r?.kind || r?.kind === 'song'))
-    .map((r) => parseItunesSong(r, cc))
+    .map((r) => parseItunesSong(r, resolvedStorefront))
     .filter(Boolean);
   const releaseRaw = String(col.releaseDate || '');
 
@@ -239,14 +285,10 @@ async function enrichArtistProfileWithItunes(profile, storefront) {
   try {
     const cc = String(storefront || 'cn').toLowerCase();
     const rows = await fetchItunesJson(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(profile.name)}&media=music&entity=musicArtist&limit=5&country=${cc}`,
+      `https://itunes.apple.com/search?term=${encodeURIComponent(profile.name)}&media=music&entity=musicArtist&limit=8&country=${cc}`,
       4500
     );
-    const normTarget = normalizeMatchToken(profile.name);
-    const hit = rows.find((r) => {
-      const cand = normalizeMatchToken(r?.artistName);
-      return cand && (cand === normTarget || cand.includes(normTarget) || normTarget.includes(cand));
-    });
+    const hit = selectBestItunesArtistCandidate(rows, profile.name, { allowUnrelatedFallback: false });
     if (hit?.primaryGenreName && !profile.genre) {
       return { ...profile, genre: String(hit.primaryGenreName).trim() };
     }
@@ -323,44 +365,41 @@ export async function fetchUnifiedArtistProfile(
   } else if (b === 'kugou') {
     profile = await fetchKugouArtistProfile(id, cleanName);
   } else if (b === 'itunes' || b === 'apple_music') {
-    const simplifiedName = toSimplifiedChinese(cleanName) || cleanName;
-    try {
-      profile = await fetchAppleArtistProfile(id, cleanName, storefront);
-      // Enrich Apple Music artist with studio hero portrait & biography from NetEase / QQ (using Simplified Chinese query)
-      const lookupName = toSimplifiedChinese(profile.name || simplifiedName) || simplifiedName;
-      if (lookupName) {
-        let enriched = null;
-        try {
-          const neRes = await fetchNeteaseArtistProfile('', lookupName, neCookie);
-          if (neRes && (neRes.artworkUrl || neRes.biography)) enriched = neRes;
-        } catch {}
-        if (!enriched || !enriched.biography || !enriched.artworkUrl) {
+    // 1:1 对齐 iOS v4.1 (ef72bc5)：Apple 公开 iTunes Lookup 缺少艺人真人头像、简介与真实热度排行，
+    // 先按繁简/英文别名可靠对齐 QQ 音乐完整档案，未收录的小众艺人再平滑回退 Apple 原目录
+    let lookupName = cleanName;
+    if (!lookupName && id) {
+      lookupName = (await resolveAppleArtistName(id, storefront)) || '';
+    }
+    const simplifiedName = toSimplifiedChinese(lookupName) || lookupName;
+    let unified = null;
+    if (lookupName) {
+      try {
+        const qqRes = await fetchQqArtistProfile('', lookupName, qqCookie, { requireReliableMatch: true });
+        if (qqRes && (qqRes.topSongs?.length || qqRes.albums?.length)) {
+          unified = qqRes;
+        }
+      } catch {}
+    }
+    if (unified) {
+      profile = unified;
+    } else {
+      try {
+        profile = await fetchAppleArtistProfile(id, lookupName || cleanName, storefront);
+        const enrichName = toSimplifiedChinese(profile.name || simplifiedName) || simplifiedName;
+        if (enrichName) {
           try {
-            const qqRes = await fetchQqArtistProfile('', lookupName, qqCookie);
-            if (qqRes) {
-              enriched = {
-                artworkUrl: enriched?.artworkUrl || qqRes.artworkUrl,
-                biography: enriched?.biography || qqRes.biography,
-                originPlace: enriched?.originPlace || qqRes.originPlace,
-                birthDate: enriched?.birthDate || qqRes.birthDate,
-              };
-            }
+            const neRes = await fetchNeteaseArtistProfile('', enrichName, neCookie);
+            if (neRes?.artworkUrl) profile.artworkUrl = neRes.artworkUrl;
+            if (neRes?.biography && !profile.biography) profile.biography = neRes.biography;
           } catch {}
         }
-        if (enriched?.artworkUrl) profile.artworkUrl = enriched.artworkUrl;
-        if (enriched?.biography && !profile.biography) profile.biography = enriched.biography;
-        if (enriched?.originPlace && !profile.originPlace) profile.originPlace = enriched.originPlace;
-        if (enriched?.birthDate && !profile.birthDate) profile.birthDate = enriched.birthDate;
-      }
-    } catch (err) {
-      if (simplifiedName) {
-        try {
+      } catch (err) {
+        if (simplifiedName) {
           profile = await fetchNeteaseArtistProfile('', simplifiedName, neCookie);
-        } catch {
-          profile = await fetchQqArtistProfile('', simplifiedName, qqCookie);
+        } else {
+          throw err;
         }
-      } else {
-        throw err;
       }
     }
   } else {

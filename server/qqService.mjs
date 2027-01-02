@@ -1227,6 +1227,188 @@ const QQ_QUALITY_CHAINS = {
   m4a: [['C400', 'm4a', 'M4A 标准', 96]],
 };
 
+const QQ_KNOWN_FILE_PREFIXES = ['F000', 'M800', 'M500', 'C400', 'O600', 'RS01', 'AI00'];
+const QQ_KNOWN_AUDIO_EXTS = new Set(['flac', 'mp3', 'm4a', 'ogg', 'wav']);
+
+export function extractMediaMidFromQqFilename(filename) {
+  const trimmed = String(filename || '').trim();
+  if (trimmed.length <= 8) return null;
+  const upper = trimmed.toUpperCase();
+  const prefix = QQ_KNOWN_FILE_PREFIXES.find((p) => upper.startsWith(p));
+  if (!prefix) return null;
+  const afterPrefix = trimmed.slice(prefix.length);
+  const dot = afterPrefix.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const body = afterPrefix.slice(0, dot);
+  if (body.length < 8 || !/^[A-Za-z0-9]+$/.test(body)) return null;
+  return body;
+}
+
+function buildQqDirectStreamResult({ purl, validSips, fallbackExt, qualityLabel, bitrateKbps, cookie }) {
+  const primarySip = validSips[0] || 'https://ws.stream.qqmusic.qq.com/';
+  const backupSips = validSips.slice(1);
+  const full = (purl.startsWith('http') ? purl : `${primarySip}${purl}`).replace(/^http:\/\//i, 'https://');
+  const backupUrls = purl.startsWith('http')
+    ? []
+    : backupSips
+        .map((sip) => `${sip}${purl}`.replace(/^http:\/\//i, 'https://'))
+        .filter((u) => u && u !== full);
+  let resolvedExt = fallbackExt;
+  try {
+    const extMatch = new URL(full).pathname.match(/\.([a-z0-9]+)$/i);
+    const urlExt = extMatch ? extMatch[1].toLowerCase() : '';
+    if (QQ_KNOWN_AUDIO_EXTS.has(urlExt)) resolvedExt = urlExt;
+  } catch {}
+  return {
+    url: full,
+    backupUrls,
+    referer: QQ_REFERER,
+    cookie: String(cookie || '').trim(),
+    ext: resolvedExt,
+    qualityLabel,
+    bitrateKbps,
+    isTrial: false,
+  };
+}
+
+async function requestBatchVkeyStream(songMid, mediaMid, uinParam, tiers, cookie) {
+  if (!tiers.length) return null;
+  const filenames = tiers.map(([prefix, ext]) => `${prefix}${mediaMid}.${ext}`);
+  const reqBody = {
+    req_0: {
+      module: 'vkey.GetVkeyServer',
+      method: 'CgiGetVkey',
+      param: {
+        guid: '542516244',
+        songmid: Array(tiers.length).fill(songMid),
+        songtype: Array(tiers.length).fill(0),
+        uin: uinParam,
+        loginflag: 1,
+        platform: '20',
+        filename: filenames,
+      },
+    },
+  };
+
+  for (const webMode of [true, false]) {
+    let vj;
+    try {
+      vj = await qqMusicu(reqBody, cookie, 8000, webMode);
+    } catch {
+      continue;
+    }
+    const data = vj?.req_0?.data;
+    const infos = Array.isArray(data?.midurlinfo) ? data.midurlinfo : [];
+    if (!infos.length) continue;
+
+    const validSips = (Array.isArray(data?.sip) ? data.sip : [])
+      .map((s) => String(s || '').trim())
+      .filter((s) => /^https?:\/\//i.test(s));
+
+    const purlByFile = new Map();
+    const purlByTierPrefix = new Map();
+    for (const info of infos) {
+      const fn = String(info?.filename || '').trim();
+      const purl = String(info?.purl || '').trim();
+      if (fn && purl) {
+        const lowerFn = fn.toLowerCase();
+        purlByFile.set(lowerFn, purl);
+        if (lowerFn.length >= 4) {
+          const pfx = lowerFn.slice(0, 4);
+          if (!purlByTierPrefix.has(pfx)) {
+            purlByTierPrefix.set(pfx, purl);
+          }
+        }
+      }
+    }
+
+    // 按音质从高到低挑选首个可用直链：支持精确 filename 与同档前缀（兼容服务端纠正真实 media_mid），
+    // 同时严格禁止跨档错配（如 M500 MP3 绝不误标为 F000 FLAC）
+    for (let idx = 0; idx < tiers.length; idx += 1) {
+      const [prefix, ext, qualityLabel, bitrateKbps] = tiers[idx];
+      const fn = filenames[idx];
+      const tierPrefix = prefix.toLowerCase();
+      let fallbackPurl = '';
+      if (idx < infos.length) {
+        const rowFn = String(infos[idx]?.filename || '').trim();
+        const matchesTier =
+          !rowFn ||
+          rowFn.toLowerCase() === fn.toLowerCase() ||
+          rowFn.toLowerCase().startsWith(tierPrefix);
+        if (matchesTier) {
+          fallbackPurl = String(infos[idx]?.purl || '').trim();
+        }
+      }
+      const purl = purlByFile.get(fn.toLowerCase()) || purlByTierPrefix.get(tierPrefix) || fallbackPurl;
+      if (!purl) continue;
+      return buildQqDirectStreamResult({
+        purl,
+        validSips,
+        fallbackExt: ext,
+        qualityLabel,
+        bitrateKbps,
+        cookie,
+      });
+    }
+  }
+  return null;
+}
+
+async function requestVkeyStreamWithFilename(songMid, uinParam, filename, ext, qualityLabel, bitrateKbps, cookie) {
+  const param = {
+    guid: '542516244',
+    songmid: [songMid],
+    songtype: [0],
+    uin: uinParam,
+    loginflag: 1,
+    platform: '20',
+  };
+  if (filename) param.filename = [filename];
+  const reqBody = {
+    req_0: {
+      module: 'vkey.GetVkeyServer',
+      method: 'CgiGetVkey',
+      param,
+    },
+  };
+
+  let discoveredMediaMid = null;
+  for (const webMode of [true, false]) {
+    let vj;
+    try {
+      vj = await qqMusicu(reqBody, cookie, 8000, webMode);
+    } catch {
+      continue;
+    }
+    const data = vj?.req_0?.data;
+    const info = Array.isArray(data?.midurlinfo) ? data.midurlinfo[0] : null;
+    if (!info) continue;
+
+    if (!discoveredMediaMid && info.filename) {
+      discoveredMediaMid = extractMediaMidFromQqFilename(info.filename);
+    }
+    const purl = String(info.purl || '').trim();
+    if (!purl) continue;
+
+    const validSips = (Array.isArray(data?.sip) ? data.sip : [])
+      .map((s) => String(s || '').trim())
+      .filter((s) => /^https?:\/\//i.test(s));
+
+    return {
+      stream: buildQqDirectStreamResult({
+        purl,
+        validSips,
+        fallbackExt: ext,
+        qualityLabel,
+        bitrateKbps,
+        cookie,
+      }),
+      discoveredMediaMid,
+    };
+  }
+  return { stream: null, discoveredMediaMid };
+}
+
 export async function resolveQqStream(rawSongMid, mediaMidOpt = '', quality = 'mp3_320', cookie = '') {
   const songMid = stripQqId(rawSongMid);
   if (!songMid) throw new Error('无效的 QQ 音乐 songmid');
@@ -1235,79 +1417,39 @@ export async function resolveQqStream(rawSongMid, mediaMidOpt = '', quality = 'm
   const uinParam = uin || '0';
   const chain = QQ_QUALITY_CHAINS[quality] || QQ_QUALITY_CHAINS.mp3_320;
 
-  for (const [prefix, ext, qualityLabel, bitrateKbps] of chain) {
-    try {
-      const filename = `${prefix}${mediaMid}.${ext}`;
-      const vj = await qqMusicu(
-        {
-          req_0: {
-            module: 'vkey.GetVkeyServer',
-            method: 'CgiGetVkey',
-            param: {
-              guid: '542516244',
-              songmid: [songMid],
-              songtype: [0],
-              uin: uinParam,
-              loginflag: 1,
-              platform: '20',
-              filename: [filename],
-            },
-          },
-        },
-        cookie,
-        8000
-      );
-      const purl = String(vj?.req_0?.data?.midurlinfo?.[0]?.purl || '').trim();
-      if (purl) {
-        const sip = vj?.req_0?.data?.sip?.find((s) => String(s).startsWith('http')) || 'https://ws.stream.qqmusic.qq.com/';
-        const url = purl.startsWith('http') ? purl : `${sip}${purl}`;
-        return {
-          url: url.replace(/^http:\/\//i, 'https://'),
-          referer: QQ_REFERER,
-          cookie: String(cookie || '').trim(),
-          ext,
-          qualityLabel,
-          bitrateKbps,
-          isTrial: false,
-        };
-      }
-    } catch {
-      // try next quality
-    }
+  // 1) 一次性批量查询当前音质及以下全部降级档位（由串行多次压缩为 1 次往返，显著降低起播首响延迟）
+  const batchStream = await requestBatchVkeyStream(songMid, mediaMid, uinParam, chain, cookie);
+  if (batchStream) return batchStream;
+
+  // 2) 若批量查询失败（例如收藏/歌单曲目缺失独立 media_mid，或个别节点不接受重复 songmid 批量数组）：
+  //    先通过无 filename 查询探测真实 media_mid，若与当前 mediaMid 不同且需要更高音质则自动重试高音质档位
+  const probed = await requestVkeyStreamWithFilename(songMid, uinParam, null, 'm4a', 'M4A 试听/标准', 96, cookie);
+  if (
+    probed.discoveredMediaMid &&
+    probed.discoveredMediaMid.toLowerCase() !== mediaMid.toLowerCase() &&
+    quality !== 'm4a'
+  ) {
+    const upgraded = await requestBatchVkeyStream(songMid, probed.discoveredMediaMid, uinParam, chain, cookie);
+    if (upgraded) return upgraded;
   }
 
-  // Final fallback without explicit filename
-  const vj = await qqMusicu(
-    {
-      req_0: {
-        module: 'vkey.GetVkeyServer',
-        method: 'CgiGetVkey',
-        param: {
-          guid: '542516244',
-          songmid: [songMid],
-          songtype: [0],
-          uin: uinParam,
-          loginflag: 1,
-          platform: '20',
-        },
-      },
-    },
-    cookie,
-    8000
-  );
-  const purl = String(vj?.req_0?.data?.midurlinfo?.[0]?.purl || '').trim();
-  if (purl) {
-    const sip = vj?.req_0?.data?.sip?.find((s) => String(s).startsWith('http')) || 'https://ws.stream.qqmusic.qq.com/';
-    return {
-      url: (purl.startsWith('http') ? purl : `${sip}${purl}`).replace(/^http:\/\//i, 'https://'),
-      referer: QQ_REFERER,
-      cookie: String(cookie || '').trim(),
-      ext: 'm4a',
-      qualityLabel: 'M4A 试听/标准',
-      bitrateKbps: 96,
-      isTrial: false,
-    };
+  // 3) 若批量无命中且用户偏好高于 M4A，再用真实 media_mid 单档兜底查询一次（规避个别节点批量拒签）
+  if (!probed.stream && quality !== 'm4a' && chain.length > 0) {
+    const [prefix, ext, qualityLabel, bitrateKbps] = chain[0];
+    const effectiveMediaMid = probed.discoveredMediaMid || mediaMid;
+    const single = await requestVkeyStreamWithFilename(
+      songMid,
+      uinParam,
+      `${prefix}${effectiveMediaMid}.${ext}`,
+      ext,
+      qualityLabel,
+      bitrateKbps,
+      cookie
+    );
+    if (single.stream) return single.stream;
   }
+
+  if (probed.stream) return probed.stream;
 
   throw new Error('该曲目在 QQ 音乐需要绿钻 VIP 或受版权限制（可在设置粘贴 QQ 音乐 Cookie 解锁）');
 }
@@ -1317,60 +1459,88 @@ export async function resolveQqStream(rawSongMid, mediaMidOpt = '', quality = 'm
 async function fetchQqPlaylistTracksPaginated(disstid, cookie, maxTracks = 5000) {
   const all = [];
   let begin = 0;
-  const pageSize = 100;
+  let pageSize = Math.max(1, Math.min(300, maxTracks));
   let totalExpected = null;
   let completedCleanly = true;
   let exhausted = false;
 
   while (begin < maxTracks) {
-    let json;
-    try {
-      json = await qqMusicu(
-        {
-          pl: {
-            module: 'music.srfDissInfo.aiDissInfo',
-            method: 'uniform_get_Dissinfo',
-            param: {
-              disstid: rawJsonUint(disstid),
-              userinfo: begin === 0 ? 1 : 0,
-              tag: begin === 0 ? 1 : 0,
-              song_begin: begin,
-              song_num: pageSize,
+    const requestNum = Math.max(1, Math.min(pageSize, maxTracks - begin));
+    let usedRequestNum = requestNum;
+    let json = null;
+    let lastErr = null;
+
+    // 每页最多 3 次尝试（首轮失败自动降至 100/页并退避重试），减少大歌单因瞬时抖动/限流误判残缺分页
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const attemptNum = attempt === 0 ? requestNum : Math.min(requestNum, 100);
+      try {
+        const res = await qqMusicu(
+          {
+            pl: {
+              module: 'music.srfDissInfo.aiDissInfo',
+              method: 'uniform_get_Dissinfo',
+              param: {
+                disstid: rawJsonUint(disstid),
+                userinfo: begin === 0 ? 1 : 0,
+                tag: begin === 0 ? 1 : 0,
+                onlysonglist: begin === 0 ? 0 : 1,
+                song_begin: begin,
+                song_num: attemptNum,
+              },
             },
           },
-        },
-        cookie,
-        10000
-      );
-    } catch (err) {
-      if (begin === 0) throw err;
+          cookie,
+          12000
+        );
+        const plObj = res?.pl || {};
+        if (typeof plObj.code === 'number' && plObj.code !== 0) {
+          const err = new Error(`读取 QQ 音乐喜欢列表失败 (code ${plObj.code})`);
+          err.statusCode = plObj.code;
+          lastErr = err;
+        } else {
+          json = res;
+          usedRequestNum = attemptNum;
+          if (attempt > 0 && pageSize > 100) {
+            pageSize = 100;
+          }
+          break;
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 250 : 600));
+      }
+    }
+
+    if (!json) {
+      if (begin === 0 && lastErr) throw lastErr;
       completedCleanly = false;
       break;
     }
 
-    const pl = json?.pl || {};
-    if (typeof pl.code === 'number' && pl.code !== 0) {
-      if (begin === 0) {
-        const err = new Error(`读取 QQ 音乐喜欢列表失败 (code ${pl.code})`);
-        err.statusCode = pl.code;
-        throw err;
-      }
-      completedCleanly = false;
-      break;
-    }
-    const plData = pl.data || {};
+    const plData = json?.pl?.data || {};
     const rawSongs = plData.songlist;
     if (!Array.isArray(rawSongs)) {
+      if (begin > 0 && (totalExpected == null || begin >= totalExpected)) {
+        // 尾页越界时服务端偶发省略 songlist 字段，按自然读完处理
+        exhausted = true;
+        break;
+      }
       throw new Error('QQ 音乐喜欢列表响应缺少 songlist');
     }
-    if (typeof plData.total_song_num === 'number' && plData.total_song_num >= 0) {
-      totalExpected = plData.total_song_num;
+
+    const totalCandidate =
+      typeof plData.total_song_num === 'number'
+        ? plData.total_song_num
+        : typeof plData.dirinfo?.songnum === 'number'
+          ? plData.dirinfo.songnum
+          : null;
+    if (totalCandidate != null && totalCandidate >= 0) {
+      totalExpected = totalCandidate;
     }
-    for (const v of rawSongs) {
-      if (all.length >= maxTracks) break;
-      const parsed = parseQqSong(v);
-      if (parsed) all.push(parsed);
-    }
+    const hasMore = typeof plData.hasmore === 'number' ? plData.hasmore : null;
+
     if (rawSongs.length === 0) {
       if (totalExpected != null && totalExpected > 0 && begin < totalExpected) {
         completedCleanly = false;
@@ -1379,12 +1549,20 @@ async function fetchQqPlaylistTracksPaginated(disstid, cookie, maxTracks = 5000)
       }
       break;
     }
+
+    for (const v of rawSongs) {
+      if (all.length >= maxTracks) break;
+      const parsed = parseQqSong(v);
+      if (parsed) all.push(parsed);
+    }
+
     begin += rawSongs.length;
-    if (totalExpected != null && begin >= totalExpected) {
+    const reachedExpected = totalExpected != null && begin >= totalExpected;
+    if (reachedExpected) {
       exhausted = true;
       break;
     }
-    if (rawSongs.length < pageSize) {
+    if (hasMore === 0 || (hasMore == null && rawSongs.length < usedRequestNum)) {
       // Allow a small discrepancy for removed/unavailable songs, but reject large contradictory short pages (e.g. 0/200 or 10/200)
       if (totalExpected != null && totalExpected - begin > Math.max(5, Math.floor(totalExpected * 0.1))) {
         completedCleanly = false;
@@ -1395,15 +1573,15 @@ async function fetchQqPlaylistTracksPaginated(disstid, cookie, maxTracks = 5000)
     }
   }
 
-  const capped = !exhausted || (begin >= maxTracks && (totalExpected == null || begin < totalExpected));
+  const capped = !exhausted && begin >= maxTracks && (totalExpected == null || begin < totalExpected);
   return {
     tracks: all,
-    isComplete: completedCleanly && !capped,
+    isComplete: completedCleanly && exhausted,
     isCapped: completedCleanly && capped,
   };
 }
 
-export async function fetchQqUserLibraryOverview(rawCookie = '', maxTracks = 5000) {
+export async function fetchQqUserLibraryOverview(rawCookie = '', maxTracks = 5000, fallbackLikedDisstid = '') {
   const cookie = String(rawCookie || '').trim();
   const fields = parseQqCookieFields(cookie);
   if (!fields.uin || !fields.keyst) {
@@ -1603,6 +1781,14 @@ export async function fetchQqUserLibraryOverview(rawCookie = '', maxTracks = 500
     }
   } catch {}
 
+  // 兜底：若老接口短时未返回 dirid=201，则复用同账号已缓存的 likedDisstid 直连 musicu 拉全量曲目
+  if (!likedDisstid) {
+    const cachedId = String(fallbackLikedDisstid || '').trim();
+    if (/^\d+$/.test(cachedId) && cachedId !== '0') {
+      likedDisstid = cachedId;
+    }
+  }
+
   // 4) 分页读取「我喜欢」全量曲目（取消 300 首限制，最多 5000 首）
   let likedTracks = [];
   let isComplete = false;
@@ -1736,17 +1922,54 @@ function parseQqWikiXml(xml) {
   return { desc, birthPlace, birthday };
 }
 
-export async function fetchQqArtistProfile(mid, nameHint = '', cookie = '') {
+/** 轻量智能联想（对繁体/英文别名如「周杰倫」「Jay Chou」「太阳之子」匹配度极高） */
+async function fetchQqSmartboxCards(query) {
+  const q = String(query || '').trim();
+  if (!q) return { artists: [], albums: [] };
+  const url = `https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?${new URLSearchParams({
+    format: 'json',
+    inCharset: 'utf8',
+    outCharset: 'utf-8',
+    key: q,
+  })}`;
+  const obj = await fetchQqPublicJson([url], 4500);
+  if (!obj) return { artists: [], albums: [] };
+  return {
+    artists: parseQqSearchArtistsPayload(obj),
+    albums: parseQqSearchAlbumsPayload(obj),
+  };
+}
+
+export async function fetchQqArtistProfile(
+  mid,
+  nameHint = '',
+  cookie = '',
+  { requireReliableMatch = false } = {}
+) {
   let resolvedMid = String(mid || '').trim().replace(/^qq-artist:|^qq:/i, '');
   const cleanHint = String(nameHint || '').trim();
   const simplifiedHint = toSimplifiedChinese(cleanHint) || cleanHint;
   if (!resolvedMid && simplifiedHint) {
-    const sr = await searchQqCatalog(simplifiedHint, cookie);
-    const normQ = normalizeMatchToken(simplifiedHint);
-    const hit =
-      (sr.artists || []).find((a) => normalizeMatchToken(toSimplifiedChinese(a.title)) === normQ) ||
-      (sr.artists || [])[0];
-    if (hit?.id) resolvedMid = String(hit.id).trim();
+    const normQ = normalizeMatchToken(cleanHint);
+    // 优先用轻量 smartbox_new.fcg（毫秒级命中繁简名与官方英文别名，如「周杰倫」「Jay Chou」-> 周杰伦）
+    const smart = await fetchQqSmartboxCards(simplifiedHint);
+    const exactSmart = (smart.artists || []).find((a) => normalizeMatchToken(a.title) === normQ);
+    if (exactSmart?.id) {
+      resolvedMid = String(exactSmart.id).trim();
+    } else if (smart.artists?.[0]?.id && /^[\x20-\x7E]+$/.test(cleanHint)) {
+      // 纯英文别名（如 Jay Chou）在 QQ smartbox 首位即官方对应艺人
+      resolvedMid = String(smart.artists[0].id).trim();
+    }
+
+    if (!resolvedMid) {
+      const sr = await searchQqCatalog(simplifiedHint, cookie);
+      const exact = (sr.artists || []).find((a) => normalizeMatchToken(a.title) === normQ);
+      if (exact?.id) {
+        resolvedMid = String(exact.id).trim();
+      } else if (!requireReliableMatch && sr.artists?.[0]?.id) {
+        resolvedMid = String(sr.artists[0].id).trim();
+      }
+    }
   }
   if (!resolvedMid) {
     throw new Error('未找到该 QQ 音乐艺人信息');
@@ -1863,22 +2086,33 @@ export async function fetchQqAlbumProfile(mid, titleHint = '', artistHint = '', 
   const simplifiedTitle = toSimplifiedChinese(cleanTitle) || cleanTitle;
   const simplifiedArtist = toSimplifiedChinese(cleanArtist) || cleanArtist;
   if (!resolvedMid) {
-    const q = `${simplifiedTitle} ${simplifiedArtist}`.trim();
-    if (q) {
-      const sr = await searchQqCatalog(q, cookie);
-      const normTitle = normalizeMatchToken(simplifiedTitle);
-      const normArtist = normalizeMatchToken(simplifiedArtist);
-      const hit =
-        (sr.albums || []).find((c) => {
-          const ct = normalizeMatchToken(toSimplifiedChinese(c.title));
-          const ca = normalizeMatchToken(toSimplifiedChinese(c.subtitle));
-          const titleOk = normTitle && (ct === normTitle || ct.includes(normTitle) || normTitle.includes(ct));
-          const artistOk = !normArtist || ca === normArtist || ca.includes(normArtist) || normArtist.includes(ca);
-          return titleOk && artistOk;
-        }) ||
-        (sr.albums || []).find((c) => normTitle && normalizeMatchToken(toSimplifiedChinese(c.title)).includes(normTitle)) ||
-        (sr.albums || [])[0];
+    const normTitle = normalizeMatchToken(cleanTitle);
+    const normArtist = normalizeMatchToken(cleanArtist);
+    const matchAlbum = (cards) =>
+      (cards || []).find((c) => {
+        const ct = normalizeMatchToken(c.title);
+        const ca = normalizeMatchToken(c.subtitle);
+        const titleOk = normTitle && (ct === normTitle || ct.includes(normTitle) || normTitle.includes(ct));
+        const artistOk = !normArtist || ca === normArtist || ca.includes(normArtist) || normArtist.includes(ca);
+        return titleOk && artistOk;
+      }) ||
+      (cards || []).find((c) => normTitle && normalizeMatchToken(c.title) === normTitle);
+
+    if (simplifiedTitle) {
+      const smart = await fetchQqSmartboxCards(simplifiedTitle);
+      const hit = matchAlbum(smart.albums);
       if (hit?.id) resolvedMid = String(hit.id).trim();
+    }
+    if (!resolvedMid) {
+      const q = `${simplifiedTitle} ${simplifiedArtist}`.trim();
+      if (q) {
+        const sr = await searchQqCatalog(q, cookie);
+        const hit =
+          matchAlbum(sr.albums) ||
+          (sr.albums || []).find((c) => normTitle && normalizeMatchToken(c.title).includes(normTitle)) ||
+          (!normArtist ? (sr.albums || [])[0] : null);
+        if (hit?.id) resolvedMid = String(hit.id).trim();
+      }
     }
   }
   if (!resolvedMid) {

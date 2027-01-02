@@ -75,10 +75,17 @@ export class PlaybackClock {
 
   private onEndedCb?: () => void;
   private onPlayingChangeCb?: (playing: boolean) => void;
+  private onAudioErrorCb?: (src: string) => void;
+  private audioErrorReported = false;
 
-  constructor(onEnded?: () => void, onPlayingChange?: (playing: boolean) => void) {
+  constructor(
+    onEnded?: () => void,
+    onPlayingChange?: (playing: boolean) => void,
+    onAudioError?: (src: string) => void
+  ) {
     this.onEndedCb = onEnded;
     this.onPlayingChangeCb = onPlayingChange;
+    this.onAudioErrorCb = onAudioError;
     this.lastTickPerfMs = performance.now();
   }
 
@@ -356,6 +363,7 @@ export class PlaybackClock {
     this.audioSrc = objectUrl;
     this.audioBuffering = false;
     this.stallRetryCount = 0;
+    this.audioErrorReported = false;
     this.playing = false;
     this.currentSec = 0;
     this.anchorMediaSec = 0;
@@ -432,6 +440,9 @@ export class PlaybackClock {
             void audio.play().catch(() => {});
           } catch {}
         }, 650);
+      } else if (!this.audioErrorReported && this.audioSrc) {
+        this.audioErrorReported = true;
+        this.onAudioErrorCb?.(this.audioSrc);
       }
     });
 

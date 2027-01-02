@@ -96,6 +96,29 @@ export interface AutoLyricsResponse {
   reason?: string;
 }
 
+export function inferMatchedLyricSource(
+  sourceId?: string | null,
+  sourceLabel?: string | null
+): LyricSourcePref | null {
+  const id = String(sourceId || '').trim().toLowerCase();
+  if (id === 'ttml' || id === 'amll' || id === 'lunabeat') return 'ttml';
+  if (id === 'qq' || id === 'qrc') return 'qq';
+  if (id === 'kugou' || id === 'krc') return 'kugou';
+  if (id === 'netease' || id === 'yrc') return 'netease';
+  if (id === 'soda' || id === 'qishui') return 'soda';
+  if (id === 'lrclib') return 'lrclib';
+
+  const label = String(sourceLabel || '').trim().toLowerCase();
+  if (!label) return null;
+  if (label.includes('ttml') || label.includes('amll') || label.includes('lunabeat')) return 'ttml';
+  if (label.includes('qq') || label.includes('qrc')) return 'qq';
+  if (label.includes('酷狗') || label.includes('kugou') || label.includes('krc')) return 'kugou';
+  if (label.includes('网易') || label.includes('netease') || label.includes('yrc')) return 'netease';
+  if (label.includes('汽水') || label.includes('soda') || label.includes('qishui')) return 'soda';
+  if (label.includes('lrclib')) return 'lrclib';
+  return null;
+}
+
 export interface LiveSyncStatus {
   enabled: boolean;
   bridgeOnline: boolean;
@@ -105,6 +128,8 @@ export interface LiveSyncStatus {
   lyricStatus: 'idle' | 'loading' | 'matched' | 'not_found' | 'instrumental';
   lyricSource: string;
   lyricSourcePref: LyricSourcePref;
+  /** 当前曲目实际命中的具体词源（自动匹配成功后更新，供播放页菜单自动勾选，1:1 iOS v4.1） */
+  matchedLyricSource?: LyricSourcePref | null;
   syllableSynced: boolean;
   translationBackfilled?: boolean;
   lyricOffsetSec: number;

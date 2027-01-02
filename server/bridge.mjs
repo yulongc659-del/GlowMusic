@@ -212,8 +212,9 @@ const pendingCmdAcks = new Map();
 
 const sseClients = new Set();
 
-// Short-lived cache for resolved audio stream URLs (key -> { stream, expiresAt })
+// Short-lived cache & in-flight coalescing map for resolved audio stream URLs
 const streamUrlCache = new Map();
+const inFlightStreamResolves = new Map();
 const platformSessionEpoch = { netease: 0, qq: 0, kugou: 0 };
 // Short-lived verified account cache
 let accountStatusCache = {
@@ -243,9 +244,14 @@ const platformSync = createPlatformSyncCoordinator({
     },
   },
   qq: {
-    fetchSnapshot: async () => {
+    fetchSnapshot: async (scope) => {
       const settings = loadSettings();
-      return fetchQqUserLibraryOverview(settings.qqCookie, 5000);
+      const prevSnap = platformSync.getSnapshot('qq');
+      const fallbackLikedDisstid =
+        prevSnap && prevSnap.accountKey && prevSnap.accountKey === scope?.accountKey
+          ? String(prevSnap.likedContainerId || '').trim()
+          : '';
+      return fetchQqUserLibraryOverview(settings.qqCookie, 5000, fallbackLikedDisstid);
     },
     setFavorite: async ({ track, desired, snapshot }) => {
       const settings = loadSettings();
@@ -520,6 +526,7 @@ function invalidatePlatformSession(platform) {
   }
   // Clear stream cache across platforms because cross-source fallbacks can also depend on account state
   streamUrlCache.clear();
+  inFlightStreamResolves.clear();
 }
 
 function readJsonBody(req, maxBytes = 262144) {
@@ -667,26 +674,42 @@ async function resolveCachedStream(backend, id, mediaMid = '', forceRefresh = fa
     if (cached && cached.expiresAt > Date.now()) {
       return cached.stream;
     }
+    const existing = inFlightStreamResolves.get(key);
+    if (existing) {
+      return existing;
+    }
   } else {
     streamUrlCache.delete(key);
   }
 
-  const stream =
-    backend === 'qq'
-      ? await resolveQqStream(id, mediaMid, quality, settings.qqCookie)
-      : backend === 'kugou'
-        ? await resolveKugouStream(id, extraOpts, quality, getKugouSessionFromSettings(settings))
-        : await resolveNeteaseStream(id, quality, settings.neteaseCookie);
+  const resolvePromise = (async () => {
+    const stream =
+      backend === 'qq'
+        ? await resolveQqStream(id, mediaMid, quality, settings.qqCookie)
+        : backend === 'kugou'
+          ? await resolveKugouStream(id, extraOpts, quality, getKugouSessionFromSettings(settings))
+          : await resolveNeteaseStream(id, quality, settings.neteaseCookie);
 
-  // Only populate cache if the platform account session has not changed while resolving
-  if ((platformSessionEpoch[backend] || 0) === epochAtStart) {
-    streamUrlCache.set(key, { stream, expiresAt: Date.now() + 8 * 60 * 1000 });
-    if (streamUrlCache.size > 60) {
-      const oldest = streamUrlCache.keys().next().value;
-      if (oldest) streamUrlCache.delete(oldest);
+    // Only populate cache if the platform account session has not changed while resolving
+    if ((platformSessionEpoch[backend] || 0) === epochAtStart) {
+      streamUrlCache.set(key, { stream, expiresAt: Date.now() + 8 * 60 * 1000 });
+      if (streamUrlCache.size > 60) {
+        const oldest = streamUrlCache.keys().next().value;
+        if (oldest) streamUrlCache.delete(oldest);
+      }
     }
+    return stream;
+  })();
+
+  if (!forceRefresh) {
+    inFlightStreamResolves.set(key, resolvePromise);
+    resolvePromise.finally(() => {
+      if (inFlightStreamResolves.get(key) === resolvePromise) {
+        inFlightStreamResolves.delete(key);
+      }
+    });
   }
-  return stream;
+  return resolvePromise;
 }
 
 function normalizeAppleMusicDeepLink(rawUrl, targetStorefront = 'cn') {
@@ -784,7 +807,14 @@ function scoreTrackCandidate(cand, refTitle, refArtist, refAlbum, refDurSec) {
   return score;
 }
 
-async function resolveCrossPlatformFallback({ title, artist, album = '', durationSec = 0, excludeBackend = '' }) {
+async function resolveCrossPlatformFallback({
+  title,
+  artist,
+  album = '',
+  durationSec = 0,
+  excludeBackend = '',
+  excludeBackends = [],
+}) {
   const cleanTitle = toSimplifiedChinese(String(title || '').trim());
   const cleanArtist = toSimplifiedChinese(String(artist || '').trim());
   if (!cleanTitle) return null;
@@ -793,7 +823,13 @@ async function resolveCrossPlatformFallback({ title, artist, album = '', duratio
   const kgSess = getKugouSessionFromSettings(settings);
   const query = cleanArtist ? `${cleanTitle} ${cleanArtist.split(/[/,&、，]/)[0].trim()}` : cleanTitle;
 
-  const targetBackends = ['qq', 'kugou', 'netease'].filter((b) => b !== excludeBackend);
+  const excluded = new Set(
+    [excludeBackend, ...(Array.isArray(excludeBackends) ? excludeBackends : [])]
+      .map((b) => String(b || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const targetBackends = ['qq', 'kugou', 'netease'].filter((b) => !excluded.has(b));
+  if (!targetBackends.length) return null;
 
   const searchResults = await Promise.allSettled(
     targetBackends.map(async (target) => {
@@ -1884,20 +1920,25 @@ const server = http.createServer(async (req, res) => {
       const album = url.searchParams.get('album') || '';
       const durationSec = Number(url.searchParams.get('duration') || '0') || 0;
       const allowFallback = url.searchParams.get('fallback') !== '0';
+      const excludeBackends = String(url.searchParams.get('excludeBackends') || '')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const excludeSet = new Set(excludeBackends);
 
       if (!id && !title) {
         sendJson(res, 400, { ok: false, error: 'Missing track id or title' });
         return;
       }
 
-      // Apple Music catalog tracks -> cross-platform smart audio match (NetEase / QQ full track)
-      if (backend === 'itunes' || backend === 'smtc') {
+      // Apple Music catalog tracks OR explicit primary-backend exclusion failover -> cross-platform smart audio match
+      if (backend === 'itunes' || backend === 'smtc' || excludeSet.has(backend.toLowerCase())) {
         const fb = await resolveCrossPlatformFallback({
           title,
           artist,
           album,
           durationSec,
-          excludeBackend: '',
+          excludeBackends,
         });
         if (fb) {
           const proxyParams = new URLSearchParams({
@@ -1915,18 +1956,27 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 200, {
             ok: true,
             audioUrl: `/api/stream/audio${extSuffix}?${proxyParams.toString()}`,
-            qualityLabel: `${srcName}跨源 · ${fb.stream.qualityLabel}`,
+            qualityLabel: `${srcName}${excludeSet.size > 0 ? '容灾' : '跨源'} · ${fb.stream.qualityLabel}`,
             bitrateKbps: fb.stream.bitrateKbps,
             ext: fb.stream.ext,
             isTrial: Boolean(fb.stream.isTrial),
             fallbackUsed: true,
             resolvedBackend: fb.backend,
             resolvedId: fb.id,
-            fallbackReason: `已跨源匹配 ${srcName} 同名音源（${fb.matchedTitle} - ${fb.matchedArtist}）`,
+            fallbackReason:
+              excludeSet.size > 0
+                ? `原播放节点异常，已自动切换 ${srcName} 音源继续播放`
+                : `已跨源匹配 ${srcName} 同名音源（${fb.matchedTitle} - ${fb.matchedArtist}）`,
           });
           return;
         }
-        sendJson(res, 404, { ok: false, error: '未在网易云/QQ/酷狗找到可播同名音源，请点击在 Apple Music 中播放' });
+        sendJson(res, 404, {
+          ok: false,
+          error:
+            excludeSet.size > 0
+              ? '其他平台也未找到可用备用音源'
+              : '未在网易云/QQ/酷狗找到可播同名音源，请点击在 Apple Music 中播放',
+        });
         return;
       }
 
@@ -1946,6 +1996,7 @@ const server = http.createServer(async (req, res) => {
           album,
           durationSec,
           excludeBackend: backend,
+          excludeBackends,
         });
         if (fb && (!primaryStream || !fb.stream.isTrial)) {
           const proxyParams = new URLSearchParams({
@@ -2023,7 +2074,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      const fetchUpstream = async (streamInfo) => {
+      const fetchUpstreamUrl = async (streamInfo, targetUrl) => {
         const headers = {
           'User-Agent': DEFAULT_UA,
           Referer: streamInfo.referer,
@@ -2037,7 +2088,7 @@ const server = http.createServer(async (req, res) => {
         const onClientClose = () => controller.abort();
         req.once('close', onClientClose);
         try {
-          const resp = await fetch(streamInfo.url, { headers, signal: controller.signal });
+          const resp = await fetch(targetUrl, { headers, signal: controller.signal });
           clearTimeout(connectTimer);
           return { resp, controller, onClientClose };
         } catch (err) {
@@ -2047,8 +2098,33 @@ const server = http.createServer(async (req, res) => {
         }
       };
 
+      const fetchUpstreamWithMirrors = async (streamInfo) => {
+        const urls = [streamInfo.url, ...(Array.isArray(streamInfo.backupUrls) ? streamInfo.backupUrls : [])].filter(
+          (u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx
+        );
+        let lastFetched = null;
+        let lastErr = null;
+        for (let i = 0; i < urls.length; i += 1) {
+          try {
+            const attempt = await fetchUpstreamUrl(streamInfo, urls[i]);
+            if (attempt.resp.ok || attempt.resp.status === 206 || i === urls.length - 1) {
+              return attempt;
+            }
+            try {
+              await attempt.resp.body?.cancel();
+            } catch {}
+            req.off('close', attempt.onClientClose);
+            lastFetched = attempt;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        if (lastFetched) return lastFetched;
+        throw lastErr || new Error('Upstream audio fetch failed');
+      };
+
       let stream = await resolveCachedStream(backend, id, mediaMid, false, extraOpts);
-      let fetched = await fetchUpstream(stream);
+      let fetched = await fetchUpstreamWithMirrors(stream);
 
       // If cached signed CDN URL expired (403/410), refresh stream URL once cleanly
       if (fetched.resp.status === 403 || fetched.resp.status === 410) {
@@ -2057,7 +2133,7 @@ const server = http.createServer(async (req, res) => {
         } catch {}
         req.off('close', fetched.onClientClose);
         stream = await resolveCachedStream(backend, id, mediaMid, true, extraOpts);
-        fetched = await fetchUpstream(stream);
+        fetched = await fetchUpstreamWithMirrors(stream);
       }
 
       const { resp: upstream, controller, onClientClose } = fetched;

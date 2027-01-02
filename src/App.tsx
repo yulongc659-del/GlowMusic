@@ -13,6 +13,7 @@ import { DEFAULT_ENGINE_CONFIG, type EngineConfig } from './core/config';
 import {
   fetchAutoLyrics,
   formatAppLabel,
+  inferMatchedLyricSource,
   sendSmtcControl,
   subscribeSmtc,
   type LiveSyncStatus,
@@ -641,6 +642,7 @@ export const App: React.FC = () => {
         lyricStatus: 'loading',
         lyricSource: '',
         lyricSourcePref: pref,
+        matchedLyricSource: null,
         syllableSynced: false,
         translationBackfilled: false,
       }));
@@ -684,10 +686,13 @@ export const App: React.FC = () => {
         }
 
         if (parsed.length > 0) {
+          const matchedSource =
+            inferMatchedLyricSource(res.sourceId, res.source) ?? (pref !== 'auto' ? pref : null);
           setLiveStatus((prev) => ({
             ...prev,
             lyricStatus: 'matched',
             lyricSource: `${res.source || '在线歌词'}${res.fromCache ? ' · 缓存' : ''}`,
+            matchedLyricSource: matchedSource,
             syllableSynced: Boolean(res.syllableSynced),
             translationBackfilled: Boolean(res.translationBackfilled),
           }));
@@ -708,6 +713,7 @@ export const App: React.FC = () => {
         ...prev,
         lyricStatus: res.instrumental ? 'instrumental' : 'not_found',
         lyricSource: res.instrumental ? '纯音乐' : '',
+        matchedLyricSource: null,
         syllableSynced: false,
       }));
       setLiveTrack((prev) =>
@@ -737,6 +743,7 @@ export const App: React.FC = () => {
         lyricStatus: 'loading',
         lyricSource: '',
         lyricSourcePref: pref,
+        matchedLyricSource: null,
         syllableSynced: false,
         translationBackfilled: false,
       }));
@@ -761,10 +768,13 @@ export const App: React.FC = () => {
           parsed = attachTranslationLrc(parsed, res.translationLrc);
         }
         if (parsed.length > 0) {
+          const matchedSource =
+            inferMatchedLyricSource(res.sourceId, res.source) ?? (pref !== 'auto' ? pref : null);
           setLiveStatus((prev) => ({
             ...prev,
             lyricStatus: 'matched',
             lyricSource: `${res.source || '在线歌词'}${res.fromCache ? ' · 缓存' : ''}`,
+            matchedLyricSource: matchedSource,
             syllableSynced: Boolean(res.syllableSynced),
             translationBackfilled: Boolean(res.translationBackfilled),
           }));
@@ -785,6 +795,7 @@ export const App: React.FC = () => {
         ...prev,
         lyricStatus: res.instrumental ? 'instrumental' : 'not_found',
         lyricSource: res.instrumental ? '纯音乐' : '',
+        matchedLyricSource: null,
         syllableSynced: false,
       }));
       setCatalogTrack((prev) =>
@@ -861,17 +872,32 @@ export const App: React.FC = () => {
   const playRequestSeqRef = useRef(0);
   const searchRequestSeqRef = useRef(0);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const activeStreamBackendRef = useRef<string>('');
+  const failedBackendsForTrackRef = useRef<{ trackId: string; backends: Set<string> }>({
+    trackId: '',
+    backends: new Set(),
+  });
+  const prefetchedNextKeyRef = useRef<string>('');
 
   const handlePlayCatalogTrack = useCallback(
-    async (src: CatalogTrack, queue?: CatalogTrack[], opts?: { forceCrossSource?: boolean }) => {
+    async (
+      src: CatalogTrack,
+      queue?: CatalogTrack[],
+      opts?: { forceCrossSource?: boolean; excludeBackends?: string[] }
+    ) => {
       const requestSeq = ++playRequestSeqRef.current;
       if (queue && queue.length > 0) {
         setCatalogQueue(queue);
       }
 
+      const excludeBackends = opts?.excludeBackends || [];
+      if (excludeBackends.length === 0) {
+        failedBackendsForTrackRef.current = { trackId: src.id, backends: new Set() };
+      }
+
       // Apple Music catalog tracks play DIRECTLY via Windows Apple Music lossless client by default
       // (unless user explicitly requests cross-platform NetEase/QQ fallback playback).
-      if (src.backend === 'itunes' && !opts?.forceCrossSource) {
+      if (src.backend === 'itunes' && !opts?.forceCrossSource && excludeBackends.length === 0) {
         await handleOpenInAppleMusic({
           appleMusicUrl: src.appleMusicUrl,
           trackId: src.rawId,
@@ -884,11 +910,16 @@ export const App: React.FC = () => {
         return;
       }
 
-      showHintBriefly(`正在解析音源：${src.title}…`);
+      showHintBriefly(
+        excludeBackends.length > 0
+          ? `原播放节点异常，正在自动切换备用音源：${src.title}…`
+          : `正在解析音源：${src.title}…`
+      );
 
       let audioUrl = '';
       let qualityLabel = '';
       let fallbackNote = '';
+      let resolvedBackend = src.backend;
 
       try {
         const stream = await resolveTrackStream(src.backend, src.rawId, {
@@ -902,11 +933,13 @@ export const App: React.FC = () => {
           album: src.album,
           durationSec: src.durationSec,
           allowFallback: true,
+          excludeBackends,
         });
         if (requestSeq !== playRequestSeqRef.current) return;
 
         if (stream.ok && stream.audioUrl) {
           audioUrl = stream.audioUrl;
+          resolvedBackend = (stream.resolvedBackend as typeof src.backend) || src.backend;
           qualityLabel =
             stream.qualityLabel ||
             (src.backend === 'qq'
@@ -948,6 +981,8 @@ export const App: React.FC = () => {
         }
       }
       if (requestSeq !== playRequestSeqRef.current) return;
+
+      activeStreamBackendRef.current = resolvedBackend;
 
       const coverDataUrl =
         getArtworkProxyUrl(src.artworkUrl) ||
@@ -1035,6 +1070,62 @@ export const App: React.FC = () => {
     },
     [handleOpenInAppleMusic, loadLyricsForCatalogTrack, showHintBriefly]
   );
+
+  // 播放节点运行时失败容灾（1:1 iOS v4.1.2）：排除故障平台后自动切换至其他可用平台续播
+  const handleAudioPlaybackError = useCallback(
+    (failedUrl: string) => {
+      if (liveEnabledRef.current || !activeCatalogSource) return;
+      const cur = activeCatalogSource;
+      const failedBackend = activeStreamBackendRef.current || cur.backend;
+      if (!failedBackend || failedBackend === 'itunes') return;
+      if (failedBackendsForTrackRef.current.trackId !== cur.id) {
+        failedBackendsForTrackRef.current = { trackId: cur.id, backends: new Set() };
+      }
+      if (failedBackendsForTrackRef.current.backends.has(failedBackend)) return;
+      failedBackendsForTrackRef.current.backends.add(failedBackend);
+      if (failedBackendsForTrackRef.current.backends.size >= 3) {
+        showHintBriefly(`《${cur.title}》播放失败，所有平台音源均暂不可用`);
+        return;
+      }
+      console.warn('[App] Runtime audio error, failing over from', failedBackend, failedUrl);
+      void handlePlayCatalogTrack(cur, undefined, {
+        forceCrossSource: true,
+        excludeBackends: Array.from(failedBackendsForTrackRef.current.backends),
+      });
+    },
+    [activeCatalogSource, handlePlayCatalogTrack, showHintBriefly]
+  );
+
+  // 下一首音频直链后台预热（1:1 iOS v4.1 / v4.1.1：随机播放模式跳过盲目顺序预取）
+  useEffect(() => {
+    if (liveStatus.enabled || shuffleEnabled || repeatMode === 'one') return;
+    if (!activeCatalogSource || catalogQueue.length <= 1) return;
+    const idx = catalogQueue.findIndex((t) => t.id === activeCatalogSource.id);
+    if (idx < 0) return;
+    const isLast = idx === catalogQueue.length - 1;
+    if (isLast && repeatMode === 'off') return;
+    const nextTrack = catalogQueue[(idx + 1) % catalogQueue.length];
+    if (!nextTrack || nextTrack.id === activeCatalogSource.id || nextTrack.backend === 'itunes') return;
+    const prefetchKey = `${nextTrack.backend}|${nextTrack.rawId}|${nextTrack.mediaMid || ''}`;
+    if (prefetchedNextKeyRef.current === prefetchKey) return;
+
+    const timer = window.setTimeout(() => {
+      prefetchedNextKeyRef.current = prefetchKey;
+      void resolveTrackStream(nextTrack.backend, nextTrack.rawId, {
+        mediaMid: nextTrack.mediaMid,
+        hqHash: nextTrack.kugouHqHash,
+        sqHash: nextTrack.kugouSqHash,
+        albumId: nextTrack.kugouAlbumId,
+        albumAudioId: nextTrack.kugouAlbumAudioId,
+        title: nextTrack.title,
+        artist: nextTrack.artist,
+        album: nextTrack.album,
+        durationSec: nextTrack.durationSec,
+        allowFallback: true,
+      }).catch(() => {});
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [activeCatalogSource, catalogQueue, liveStatus.enabled, repeatMode, shuffleEnabled]);
 
   /* ==================== Subscribe to Windows SMTC & Per-App Mixer Bridge SSE ==================== */
 
@@ -2904,6 +2995,7 @@ export const App: React.FC = () => {
             onPlaybackStateChange={setIsPlaying}
             onClockTick={handleClockTick}
             onTrackEnded={handleTrackEnded}
+            onAudioError={handleAudioPlaybackError}
             onRequestResumeTrack={handleRequestResumeLastTrack}
             onDropFiles={handleDropFiles}
             onTelemetry={telemetryBus.publish}

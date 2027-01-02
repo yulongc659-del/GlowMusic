@@ -1,14 +1,62 @@
+import { toSimplifiedChinese } from './providers/tcrrryMatch.mjs';
+
 /**
  * Pure formatting, normalization, and release classification helpers
- * ported 1:1 from iOS AppleCatalogService.swift.
+ * ported 1:1 from iOS AppleCatalogService.swift (v4.1).
  */
 
 export function normalizeMatchToken(text) {
-  return String(text || '')
+  return toSimplifiedChinese(String(text || ''))
     .trim()
     .normalize('NFKC')
     .toLowerCase()
     .replace(/[\s\-_·•()[\]（）【】《》'".,!?:;]+/g, '');
+}
+
+const APPLE_STOREFRONT_FALLBACK_ORDER = ['hk', 'tw', 'cn', 'us', 'jp', 'kr', 'sg'];
+
+export function fallbackAppleStorefronts(primary = 'cn') {
+  const cleanPrimary = String(primary || 'cn').trim().toLowerCase() || 'cn';
+  const order = [cleanPrimary];
+  for (const sf of APPLE_STOREFRONT_FALLBACK_ORDER) {
+    if (!order.includes(sf)) order.push(sf);
+  }
+  return order;
+}
+
+/**
+ * 在 iTunes `musicArtist` 搜索结果中挑选最可信的官方艺人（1:1 对齐 iOS v4.1）：
+ * 先统一繁简体与符号再比对，并优先具备主音乐流派 (`primaryGenreName`) 的高热度条目，
+ * 避免简体查询「周杰伦」时跳过首位官方繁体「周杰倫」而误命中缺流派的山寨同名账号。
+ */
+export function selectBestItunesArtistCandidate(rows, query, { allowUnrelatedFallback = true } = {}) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const normQuery = normalizeMatchToken(query);
+  if (!normQuery) return allowUnrelatedFallback ? rows[0] : null;
+
+  const hasGenre = (row) => String(row?.primaryGenreName || '').trim().length > 0;
+
+  const exactWithGenre = rows.find(
+    (row) => normalizeMatchToken(row?.artistName) === normQuery && hasGenre(row)
+  );
+  if (exactWithGenre) return exactWithGenre;
+
+  const exactAny = rows.find((row) => normalizeMatchToken(row?.artistName) === normQuery);
+  if (exactAny) return exactAny;
+
+  const fuzzyWithGenre = rows.find((row) => {
+    const cand = normalizeMatchToken(row?.artistName);
+    return cand && (cand.includes(normQuery) || normQuery.includes(cand)) && hasGenre(row);
+  });
+  if (fuzzyWithGenre) return fuzzyWithGenre;
+
+  const fuzzyAny = rows.find((row) => {
+    const cand = normalizeMatchToken(row?.artistName);
+    return cand && (cand.includes(normQuery) || normQuery.includes(cand));
+  });
+  if (fuzzyAny) return fuzzyAny;
+
+  return allowUnrelatedFallback ? rows[0] : null;
 }
 
 export function cleanEditorialText(raw) {

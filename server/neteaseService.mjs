@@ -1043,8 +1043,8 @@ export async function fetchNeteaseArtistProfile(id, nameHint = '', cookie = '') 
   let resolvedId = String(id || '').trim().replace(/^ne-artist:|^ne:/i, '');
   const cleanHint = String(nameHint || '').trim();
   if (!/^\d+$/.test(resolvedId) && cleanHint) {
-    const sr = await searchNeteaseCatalog(cleanHint, cookie);
     const normQ = normalizeMatchToken(cleanHint);
+    const sr = await searchNeteaseCatalog(cleanHint, cookie);
     const hit =
       (sr.artists || []).find((a) => normalizeMatchToken(a.title) === normQ) ||
       (sr.artists || [])[0];
