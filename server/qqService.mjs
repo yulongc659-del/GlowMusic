@@ -3,6 +3,7 @@ import {
   classifyArtistReleases,
   cleanEditorialText,
   formatChineseDate,
+  isReliableArtistNameMatch,
   normalizeMatchToken,
 } from './catalogProfileHelpers.mjs';
 import { toSimplifiedChinese } from './providers/tcrrryMatch.mjs';
@@ -1984,27 +1985,34 @@ export async function fetchQqArtistProfile(
 ) {
   let resolvedMid = String(mid || '').trim().replace(/^qq-artist:|^qq:/i, '');
   const cleanHint = String(nameHint || '').trim();
-  const simplifiedHint = toSimplifiedChinese(cleanHint) || cleanHint;
-  if (!resolvedMid && simplifiedHint) {
-    const normQ = normalizeMatchToken(cleanHint);
-    // 优先用轻量 smartbox_new.fcg（毫秒级命中繁简名与官方英文别名，如「周杰倫」「Jay Chou」-> 周杰伦）
-    const smart = await fetchQqSmartboxCards(simplifiedHint);
-    const exactSmart = (smart.artists || []).find((a) => normalizeMatchToken(a.title) === normQ);
-    if (exactSmart?.id) {
-      resolvedMid = String(exactSmart.id).trim();
-    } else if (smart.artists?.[0]?.id && /^[\x20-\x7E]+$/.test(cleanHint)) {
-      // 纯英文别名（如 Jay Chou）在 QQ smartbox 首位即官方对应艺人
-      resolvedMid = String(smart.artists[0].id).trim();
-    }
+  const primaryHint =
+    cleanHint.split(/\s*(?:\/|、|&|,|\bfeat\.?|\bft\.?)\s*/i)[0]?.trim() || cleanHint;
+  const searchHints = [cleanHint, primaryHint]
+    .map((h) => toSimplifiedChinese(h) || h)
+    .filter((h, i, arr) => Boolean(h) && arr.indexOf(h) === i);
 
-    if (!resolvedMid) {
-      const sr = await searchQqCatalog(simplifiedHint, cookie);
-      const exact = (sr.artists || []).find((a) => normalizeMatchToken(a.title) === normQ);
-      if (exact?.id) {
-        resolvedMid = String(exact.id).trim();
-      } else if (!requireReliableMatch && sr.artists?.[0]?.id) {
-        resolvedMid = String(sr.artists[0].id).trim();
-      }
+  const pickArtistFromList = (artists, rawQuery, allowLooseFirst) => {
+    const list = Array.isArray(artists) ? artists : [];
+    const normQ = normalizeMatchToken(rawQuery);
+    const exact = list.find((a) => normalizeMatchToken(a.title) === normQ);
+    if (exact?.id) return String(exact.id).trim();
+    const aliasHit = list.find((a) => isReliableArtistNameMatch(rawQuery, a.title));
+    if (aliasHit?.id) return String(aliasHit.id).trim();
+    if (allowLooseFirst && list[0]?.id) return String(list[0].id).trim();
+    return '';
+  };
+
+  if (!resolvedMid && searchHints.length > 0) {
+    for (const hint of searchHints) {
+      // 优先用轻量 smartbox_new.fcg（毫秒级命中繁简名与官方英文别名，如「周杰倫」「Jay Chou」「邓紫棋」-> 官方艺人）
+      const smart = await fetchQqSmartboxCards(hint);
+      const isAsciiAlias = /^[\x20-\x7E]+$/.test(hint);
+      resolvedMid = pickArtistFromList(smart.artists, hint, isAsciiAlias);
+      if (resolvedMid) break;
+
+      const sr = await searchQqCatalog(hint, cookie);
+      resolvedMid = pickArtistFromList(sr.artists, hint, !requireReliableMatch);
+      if (resolvedMid) break;
     }
   }
   if (!resolvedMid) {

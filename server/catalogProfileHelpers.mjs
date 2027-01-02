@@ -13,6 +13,56 @@ export function normalizeMatchToken(text) {
     .replace(/[\s\-_·•()[\]（）【】《》'".,!?:;]+/g, '');
 }
 
+/**
+ * 提取艺人的精确规范化别名集合，用于在严格模式下可靠对齐跨平台名称差异：
+ * - 例如「G.E.M. 邓紫棋」-> { "gem邓紫棋", "邓紫棋", "gem" }
+ * - 例如「周杰伦 (Jay Chou)」-> { "周杰伦jaychou", "周杰伦", "jaychou" }
+ * 仅提取完整分段，绝不做任意子串匹配（避免「周」误命中「周杰伦」）。
+ */
+export function artistAliasTokens(raw) {
+  const simplified = toSimplifiedChinese(String(raw || '')).trim().normalize('NFKC');
+  const tokens = new Set();
+  const full = normalizeMatchToken(simplified);
+  if (!full) return tokens;
+  tokens.add(full);
+
+  // 括号内外拆分：如 "周杰伦 (Jay Chou)" -> "周杰伦" + "jaychou"
+  const parenRe = /[（(\[【]([^）)\]】]+)[）)\]】]/g;
+  let m;
+  let hasParen = false;
+  while ((m = parenRe.exec(simplified)) !== null) {
+    hasParen = true;
+    const inner = normalizeMatchToken(m[1]);
+    if (inner.length >= 2) tokens.add(inner);
+  }
+  if (hasParen) {
+    const outer = normalizeMatchToken(simplified.replace(parenRe, ' '));
+    if (outer.length >= 2) tokens.add(outer);
+  }
+
+  // 中英混排拆分：如 "G.E.M. 邓紫棋" -> "邓紫棋" + "gem"
+  const cjkOnly = simplified.replace(/[^\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]+/gu, '');
+  const latinOnly = simplified
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+  if (cjkOnly && latinOnly) {
+    if (cjkOnly.length >= 2) tokens.add(cjkOnly);
+    if (latinOnly.length >= 3) tokens.add(latinOnly);
+  }
+
+  return tokens;
+}
+
+export function isReliableArtistNameMatch(queryName, candidateName) {
+  const qTokens = artistAliasTokens(queryName);
+  const cTokens = artistAliasTokens(candidateName);
+  if (qTokens.size === 0 || cTokens.size === 0) return false;
+  for (const qt of qTokens) {
+    if (cTokens.has(qt)) return true;
+  }
+  return false;
+}
+
 const APPLE_STOREFRONT_FALLBACK_ORDER = ['hk', 'tw', 'cn', 'us', 'jp', 'kr', 'sg'];
 
 export function fallbackAppleStorefronts(primary = 'cn') {

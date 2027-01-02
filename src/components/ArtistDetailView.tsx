@@ -93,15 +93,21 @@ export const ArtistDetailView: React.FC<ArtistDetailViewProps> = ({
   const [heroImgIdx, setHeroImgIdx] = useState(0);
   const reqSeqRef = useRef(0);
 
-  const storageKey = `glow_starred_artist_${target.backend}_${(target.id || target.name).toLowerCase()}`;
+  const legacyStorageKey = `glow_starred_artist_${target.backend}_${(target.id || target.name).toLowerCase()}`;
+  const unifiedStorageKey = profile
+    ? `glow_starred_artist_${profile.backend}_${(profile.id || profile.name).toLowerCase()}`
+    : legacyStorageKey;
 
   useEffect(() => {
     try {
-      setArtistStarred(window.localStorage.getItem(storageKey) === '1');
+      const starred =
+        window.localStorage.getItem(unifiedStorageKey) === '1' ||
+        window.localStorage.getItem(legacyStorageKey) === '1';
+      setArtistStarred(starred);
     } catch {
       setArtistStarred(false);
     }
-  }, [storageKey]);
+  }, [unifiedStorageKey, legacyStorageKey]);
 
   const loadData = async (force = false) => {
     const seq = ++reqSeqRef.current;
@@ -187,7 +193,8 @@ export const ArtistDetailView: React.FC<ArtistDetailViewProps> = ({
     const next = !artistStarred;
     setArtistStarred(next);
     try {
-      window.localStorage.setItem(storageKey, next ? '1' : '0');
+      window.localStorage.setItem(unifiedStorageKey, next ? '1' : '0');
+      window.localStorage.setItem(legacyStorageKey, next ? '1' : '0');
     } catch {}
   };
 

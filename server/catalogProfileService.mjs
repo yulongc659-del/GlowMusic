@@ -329,6 +329,16 @@ async function enrichAlbumProfileWithItunes(profile, storefront) {
   return profile;
 }
 
+function isUsableArtistProfile(p) {
+  return Boolean(p && (p.topSongs?.length || p.albums?.length || p.biography));
+}
+
+/**
+ * 统一歌手资料解析（优先 QQ 音乐完整档案）：
+ * 无论从网易云、QQ、酷狗、Apple Music 还是 SMTC 联动点击艺人，
+ * 优先统一匹配 QQ 音乐档案（高清写真 / 出生地 / 生日 / 简介 / 完整专辑与热门排行），
+ * 仅当 QQ 未收录或无可靠匹配时，平滑回退原平台 → 网易云 → Apple 目录 → 酷狗。
+ */
 export async function fetchUnifiedArtistProfile(
   { backend = 'netease', id = '', name = '', storefront = 'cn' },
   settings = {}
@@ -337,101 +347,119 @@ export async function fetchUnifiedArtistProfile(
   const neCookie = settings.neteaseCookie || '';
   const qqCookie = settings.qqCookie || '';
   const cleanName = String(name || '').trim();
+  const isAppleOrigin = b === 'itunes' || b === 'apple_music';
 
-  // For SMTC / local tracks, prefer QQ or NetEase rich hero portraits + bio, falling back across platforms
-  if (b === 'smtc' || b === 'local' || b === 'unknown' || b === '') {
-    const attempts = [
-      () => fetchQqArtistProfile('', cleanName, qqCookie),
-      () => fetchNeteaseArtistProfile('', cleanName, neCookie),
-      () => fetchAppleArtistProfile('', cleanName, storefront),
-    ];
-    let lastErr = null;
-    for (const fn of attempts) {
-      try {
-        const res = await fn();
-        if (res && (res.topSongs?.length || res.albums?.length)) {
-          return await enrichArtistProfileWithItunes(res, storefront);
-        }
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    throw lastErr || new Error('未找到该艺人信息');
-  }
-
-  let profile;
+  // 1) 来源本身就是 QQ：直接按 mid / name 拉取 QQ 完整档案，失败再跨源兜底
   if (b === 'qq') {
-    profile = await fetchQqArtistProfile(id, cleanName, qqCookie);
-  } else if (b === 'kugou') {
     try {
-      profile = await fetchKugouArtistProfile(id, cleanName);
+      const qqDirect = await fetchQqArtistProfile(id, cleanName, qqCookie);
+      if (isUsableArtistProfile(qqDirect)) {
+        return await enrichArtistProfileWithItunes(qqDirect, storefront);
+      }
     } catch (err) {
-      if (cleanName) {
-        let recovered = null;
-        for (const fn of [
-          () => fetchQqArtistProfile('', cleanName, qqCookie, { requireReliableMatch: true }),
-          () => fetchNeteaseArtistProfile('', cleanName, neCookie),
-        ]) {
-          try {
-            const cand = await fn();
-            if (cand && (cand.topSongs?.length || cand.albums?.length)) {
-              recovered = cand;
-              break;
-            }
-          } catch {}
-        }
-        if (recovered) {
-          profile = recovered;
-        } else {
-          throw err;
-        }
-      } else {
-        throw err;
-      }
+      if (!cleanName) throw err;
     }
-  } else if (b === 'itunes' || b === 'apple_music') {
-    // 1:1 对齐 iOS v4.1 (ef72bc5)：Apple 公开 iTunes Lookup 缺少艺人真人头像、简介与真实热度排行，
-    // 先按繁简/英文别名可靠对齐 QQ 音乐完整档案，未收录的小众艺人再平滑回退 Apple 原目录
-    let lookupName = cleanName;
-    if (!lookupName && id) {
-      lookupName = (await resolveAppleArtistName(id, storefront)) || '';
-    }
-    const simplifiedName = toSimplifiedChinese(lookupName) || lookupName;
-    let unified = null;
-    if (lookupName) {
-      try {
-        const qqRes = await fetchQqArtistProfile('', lookupName, qqCookie, { requireReliableMatch: true });
-        if (qqRes && (qqRes.topSongs?.length || qqRes.albums?.length)) {
-          unified = qqRes;
-        }
-      } catch {}
-    }
-    if (unified) {
-      profile = unified;
-    } else {
-      try {
-        profile = await fetchAppleArtistProfile(id, lookupName || cleanName, storefront);
-        const enrichName = toSimplifiedChinese(profile.name || simplifiedName) || simplifiedName;
-        if (enrichName) {
-          try {
-            const neRes = await fetchNeteaseArtistProfile('', enrichName, neCookie);
-            if (neRes?.artworkUrl) profile.artworkUrl = neRes.artworkUrl;
-            if (neRes?.biography && !profile.biography) profile.biography = neRes.biography;
-          } catch {}
-        }
-      } catch (err) {
-        if (simplifiedName) {
-          profile = await fetchNeteaseArtistProfile('', simplifiedName, neCookie);
-        } else {
-          throw err;
-        }
-      }
-    }
-  } else {
-    profile = await fetchNeteaseArtistProfile(id, cleanName, neCookie);
   }
 
-  return await enrichArtistProfileWithItunes(profile, storefront);
+  // 2) 解析用于统一对齐的歌手名（若调用方仅传了非 QQ 的数字 ID 而未传 name，先反查一次原平台拿到名字）
+  let lookupName = cleanName;
+  let nativeProfile = null;
+  let nativeErr = null;
+
+  if (!lookupName && id) {
+    if (isAppleOrigin) {
+      lookupName = (await resolveAppleArtistName(id, storefront)) || '';
+    } else if (b === 'netease') {
+      try {
+        nativeProfile = await fetchNeteaseArtistProfile(id, '', neCookie);
+        lookupName = String(nativeProfile?.name || '').trim();
+      } catch (err) {
+        nativeErr = err;
+      }
+    } else if (b === 'kugou') {
+      try {
+        nativeProfile = await fetchKugouArtistProfile(id, '');
+        lookupName = String(nativeProfile?.name || '').trim();
+      } catch (err) {
+        nativeErr = err;
+      }
+    }
+  }
+
+  // 3) 统一优先匹配 QQ 音乐完整艺人档案（严格别名对齐，不误匹配同名无关艺人）
+  if (b !== 'qq' && lookupName) {
+    try {
+      const qqUnified = await fetchQqArtistProfile('', lookupName, qqCookie, {
+        requireReliableMatch: true,
+      });
+      if (isUsableArtistProfile(qqUnified)) {
+        if (nativeProfile) {
+          if (!qqUnified.artworkUrl && nativeProfile.artworkUrl) {
+            qqUnified.artworkUrl = nativeProfile.artworkUrl;
+          }
+          if (!qqUnified.biography && nativeProfile.biography) {
+            qqUnified.biography = nativeProfile.biography;
+          }
+        }
+        return await enrichArtistProfileWithItunes(qqUnified, storefront);
+      }
+    } catch {
+      // QQ 未收录该小众艺人或网络异常 -> 平滑回退原平台与其余音源
+    }
+  }
+
+  // 4) QQ 无可靠命中：优先使用原平台精确档案（保证网易云/酷狗/Apple 独占或小众艺人完整可用）
+  const simplifiedName = toSimplifiedChinese(lookupName) || lookupName;
+  if (isUsableArtistProfile(nativeProfile)) {
+    return await enrichArtistProfileWithItunes(nativeProfile, storefront);
+  }
+
+  const fallbackAttempts = [];
+  if (b === 'netease' && (id || cleanName)) {
+    fallbackAttempts.push(() => fetchNeteaseArtistProfile(id, cleanName || lookupName, neCookie));
+  } else if (b === 'kugou' && (id || cleanName)) {
+    fallbackAttempts.push(() => fetchKugouArtistProfile(id, cleanName || lookupName));
+  } else if (isAppleOrigin && (id || lookupName)) {
+    fallbackAttempts.push(async () => {
+      const appleRes = await fetchAppleArtistProfile(id, lookupName || cleanName, storefront);
+      const enrichName = toSimplifiedChinese(appleRes.name || simplifiedName) || simplifiedName;
+      if (enrichName && (!appleRes.artworkUrl || !appleRes.biography)) {
+        try {
+          const neRes = await fetchNeteaseArtistProfile('', enrichName, neCookie);
+          if (neRes?.artworkUrl) appleRes.artworkUrl = neRes.artworkUrl;
+          if (neRes?.biography && !appleRes.biography) appleRes.biography = neRes.biography;
+        } catch {}
+      }
+      return appleRes;
+    });
+  }
+
+  // 5) 最终跨源保底链：网易云 -> Apple 目录 -> 酷狗
+  if (simplifiedName) {
+    if (b !== 'netease') {
+      fallbackAttempts.push(() => fetchNeteaseArtistProfile('', simplifiedName, neCookie));
+    }
+    if (!isAppleOrigin) {
+      fallbackAttempts.push(() => fetchAppleArtistProfile('', lookupName || simplifiedName, storefront));
+    }
+    if (b !== 'kugou') {
+      fallbackAttempts.push(() => fetchKugouArtistProfile('', simplifiedName));
+    }
+  }
+
+  let lastErr = nativeErr;
+  for (const fn of fallbackAttempts) {
+    try {
+      const cand = await fn();
+      if (isUsableArtistProfile(cand)) {
+        return await enrichArtistProfileWithItunes(cand, storefront);
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr || new Error('未找到该艺人信息');
 }
 
 export async function fetchUnifiedAlbumProfile(
