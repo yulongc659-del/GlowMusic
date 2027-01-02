@@ -131,13 +131,13 @@ actor AppleCatalogService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let cc = storefront.rawValue.lowercased()
 
-        // 若没有纯数字 artistId，尝试按艺人名检索拿到最匹配的 artistId
+        // 若没有纯数字 artistId，尝试按艺人名检索拿到最匹配的 artistId（繁简归一化 + 优先有主音乐流派的高热度官方艺人）
         var resolvedId = cleanId
         if resolvedId.isEmpty || !resolvedId.allSatisfy(\.isNumber) {
             let q = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
             if !q.isEmpty {
-                let found = try await searchEntityThrowing(term: q, entity: "musicArtist", limit: 5, country: cc)
-                if let best = found.first(where: { (($0["artistName"] as? String) ?? "").caseInsensitiveCompare(q) == .orderedSame }) ?? found.first,
+                let found = try await searchEntityThrowing(term: q, entity: "musicArtist", limit: 8, country: cc)
+                if let best = Self.selectBestArtistCandidate(from: found, query: q),
                    let aid = best["artistId"] {
                     resolvedId = "\(aid)"
                 }
@@ -214,6 +214,29 @@ actor AppleCatalogService {
         )
     }
 
+    nonisolated static func fallbackStorefronts(startingWith primary: StorefrontCode) -> [StorefrontCode] {
+        var order: [StorefrontCode] = [primary]
+        for sf in [StorefrontCode.hk, .tw, .cn, .us, .jp, .kr, .sg] where !order.contains(sf) {
+            order.append(sf)
+        }
+        return order
+    }
+
+    /// 供无 nameHint 仅含数字 iTunes artistId 时快速反查艺人名
+    func resolveArtistName(id: String, storefront: StorefrontCode) async -> String? {
+        let cleanId = id.replacingOccurrences(of: #"^(?:itunes:|apple:)"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, cleanId.allSatisfy(\.isNumber) else { return nil }
+        for sf in Self.fallbackStorefronts(startingWith: storefront).prefix(3) {
+            let rows = await lookup(id: cleanId, entity: "album", limit: 1, country: sf.rawValue.lowercased())
+            if let name = rows.first(where: { ($0["wrapperType"] as? String) == "artist" })?["artistName"] as? String,
+               !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return name
+            }
+        }
+        return nil
+    }
+
     func fetchAlbumProfile(
         id: String,
         titleHint: String = "",
@@ -222,27 +245,36 @@ actor AppleCatalogService {
     ) async throws -> AlbumProfile {
         let cleanId = id.replacingOccurrences(of: #"^(?:itunes:|apple:)"#, with: "", options: [.regularExpression, .caseInsensitive])
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let cc = storefront.rawValue.lowercased()
+        let candidateStorefronts = Self.fallbackStorefronts(startingWith: storefront)
 
         var resolvedId = cleanId
+        var matchedStorefront = storefront
         if resolvedId.isEmpty || !resolvedId.allSatisfy(\.isNumber) {
-            let q = "\(titleHint) \(artistHint)".trimmingCharacters(in: .whitespacesAndNewlines)
-            if !q.isEmpty {
-                let found = try await searchEntityThrowing(term: q, entity: "album", limit: 8, country: cc)
-                let normTitle = Self.normalizeMatchToken(titleHint)
-                let normArtist = Self.normalizeMatchToken(artistHint)
-                let best = found.first(where: { row in
-                    let cn = Self.normalizeMatchToken((row["collectionName"] as? String) ?? "")
-                    let an = Self.normalizeMatchToken((row["artistName"] as? String) ?? "")
-                    let titleOk = !normTitle.isEmpty && (cn == normTitle || cn.contains(normTitle) || normTitle.contains(cn))
-                    let artistOk = normArtist.isEmpty || an == normArtist || an.contains(normArtist) || normArtist.contains(an)
-                    return titleOk && artistOk
-                }) ?? (normArtist.isEmpty ? found.first(where: {
-                    let cn = Self.normalizeMatchToken((($0["collectionName"] as? String) ?? ""))
-                    return !normTitle.isEmpty && (cn == normTitle || cn.contains(normTitle))
-                }) : nil)
-                if let cid = best?["collectionId"] {
-                    resolvedId = "\(cid)"
+            let qOrig = "\(titleHint) \(artistHint)".trimmingCharacters(in: .whitespacesAndNewlines)
+            let qSimp = NativeLyricsCrypto.convertChineseScript(qOrig, mode: .simplified, protectJapanese: false)
+            let queries = (qSimp != qOrig && !qSimp.isEmpty) ? [qOrig, qSimp] : [qOrig]
+            let normTitle = Self.normalizeMatchToken(titleHint)
+            let normArtist = Self.normalizeMatchToken(artistHint)
+
+            outer: for sf in candidateStorefronts.prefix(4) {
+                let cc = sf.rawValue.lowercased()
+                for q in queries where !q.isEmpty {
+                    let found = (try? await searchEntityThrowing(term: q, entity: "album", limit: 8, country: cc)) ?? []
+                    let best = found.first(where: { row in
+                        let cn = Self.normalizeMatchToken((row["collectionName"] as? String) ?? "")
+                        let an = Self.normalizeMatchToken((row["artistName"] as? String) ?? "")
+                        let titleOk = !normTitle.isEmpty && (cn == normTitle || cn.contains(normTitle) || normTitle.contains(cn))
+                        let artistOk = normArtist.isEmpty || an == normArtist || an.contains(normArtist) || normArtist.contains(an)
+                        return titleOk && artistOk
+                    }) ?? (normArtist.isEmpty ? found.first(where: {
+                        let cn = Self.normalizeMatchToken((($0["collectionName"] as? String) ?? ""))
+                        return !normTitle.isEmpty && (cn == normTitle || cn.contains(normTitle))
+                    }) : nil)
+                    if let cid = best?["collectionId"] {
+                        resolvedId = "\(cid)"
+                        matchedStorefront = sf
+                        break outer
+                    }
                 }
             }
         }
@@ -250,11 +282,35 @@ actor AppleCatalogService {
             throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该专辑的目录信息"])
         }
 
-        let rows = try await lookupThrowing(id: resolvedId, entity: "song", limit: 200, country: cc)
-        guard !rows.isEmpty else {
-            throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未能加载专辑曲目"])
+        // 若主区服只返回了 collection 壳（tracks 为空，常见于美区查港台发行专辑如《太陽之子》），自动跨区拉取真实曲目列表
+        let lookupOrder = Self.fallbackStorefronts(startingWith: matchedStorefront)
+        var lastError: Error?
+        for sf in lookupOrder.prefix(5) {
+            let cc = sf.rawValue.lowercased()
+            do {
+                let rows = try await lookupThrowing(id: resolvedId, entity: "song", limit: 200, country: cc)
+                guard !rows.isEmpty else { continue }
+                let profile = Self.parseAlbumProfile(
+                    fromLookupRows: rows,
+                    fallbackId: resolvedId,
+                    titleHint: titleHint,
+                    artistHint: artistHint,
+                    storefront: cc
+                )
+                if !profile.tracks.isEmpty {
+                    return profile
+                }
+            } catch {
+                if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
+                    throw error
+                }
+                lastError = error
+            }
         }
-        return Self.parseAlbumProfile(fromLookupRows: rows, fallbackId: resolvedId, titleHint: titleHint, artistHint: artistHint, storefront: cc)
+        if let lastError {
+            throw lastError
+        }
+        throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "未能加载专辑曲目"])
     }
 
     /// 供跨平台艺人页后台轻量补充流派与缺省头像（仅发 1 次 musicArtist 检索，绝不再跑整套 Apple 艺人主页）
@@ -269,11 +325,8 @@ actor AppleCatalogService {
         let normTarget = Self.normalizeMatchToken(q)
         guard !normTarget.isEmpty else { return nil }
 
-        let rows = await searchEntity(term: q, entity: "musicArtist", limit: 5, country: cc)
-        guard let hit = rows.first(where: { row in
-            let cand = Self.normalizeMatchToken((row["artistName"] as? String) ?? "")
-            return !cand.isEmpty && (cand == normTarget || cand.contains(normTarget) || normTarget.contains(cand))
-        }) else {
+        let rows = await searchEntity(term: q, entity: "musicArtist", limit: 8, country: cc)
+        guard let hit = Self.selectBestArtistCandidate(from: rows, query: q, allowUnrelatedFallback: false) else {
             return nil
         }
 
@@ -320,9 +373,52 @@ actor AppleCatalogService {
     }
 
     nonisolated static func normalizeMatchToken(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
+        NativeLyricsCrypto.convertChineseScript(text, mode: .simplified, protectJapanese: false)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.diacriticInsensitive, .widthInsensitive, .caseInsensitive], locale: .current)
             .replacingOccurrences(of: #"[\s\-_·•\(\)\[\]（）【】《》'\".,!?:;]+"#, with: "", options: .regularExpression)
+    }
+
+    /// 在 iTunes `musicArtist` 搜索结果中挑选最可信的官方艺人：
+    /// 先统一繁简体与符号再比对，并优先具备主音乐流派 (`primaryGenreName`) 的高热度条目，
+    /// 避免简体查询「周杰伦」时跳过首位官方繁体「周杰倫」而误命中缺流派的山寨同名账号。
+    nonisolated static func selectBestArtistCandidate(
+        from rows: [[String: Any]],
+        query: String,
+        allowUnrelatedFallback: Bool = true
+    ) -> [String: Any]? {
+        guard !rows.isEmpty else { return nil }
+        let normQuery = normalizeMatchToken(query)
+        guard !normQuery.isEmpty else { return allowUnrelatedFallback ? rows.first : nil }
+
+        let hasGenre: ([String: Any]) -> Bool = { row in
+            let g = ((row["primaryGenreName"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return !g.isEmpty
+        }
+
+        if let exactWithGenre = rows.first(where: {
+            normalizeMatchToken(($0["artistName"] as? String) ?? "") == normQuery && hasGenre($0)
+        }) {
+            return exactWithGenre
+        }
+        if let exactAny = rows.first(where: {
+            normalizeMatchToken(($0["artistName"] as? String) ?? "") == normQuery
+        }) {
+            return exactAny
+        }
+        if let fuzzyWithGenre = rows.first(where: {
+            let cand = normalizeMatchToken(($0["artistName"] as? String) ?? "")
+            return !cand.isEmpty && (cand.contains(normQuery) || normQuery.contains(cand)) && hasGenre($0)
+        }) {
+            return fuzzyWithGenre
+        }
+        if let fuzzyAny = rows.first(where: {
+            let cand = normalizeMatchToken(($0["artistName"] as? String) ?? "")
+            return !cand.isEmpty && (cand.contains(normQuery) || normQuery.contains(cand))
+        }) {
+            return fuzzyAny
+        }
+        return allowUnrelatedFallback ? rows.first : nil
     }
 
     // MARK: - Pure Parsers (Testable)

@@ -7,12 +7,17 @@ import SwiftUI
 struct MiniPlayerBarView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+    @Environment(\.displayScale) private var displayScale
 
     let isSystemDarkMode: Bool
     var isInlineCompactOverride: Bool? = nil
     var isRegularWide: Bool = false
     /// 供 ImageRenderer 离线截图使用：禁用原生 Menu（SwiftUI ImageRenderer 渲染 Menu 会绘制黄色禁止占位图标）
     var isSnapshotRender: Bool = false
+    /// 转场借调封面飞行期间将快照中的封面槽位透明留空（保持占位尺寸 0.0pt 不变），彻底消除飞行封面与静态封面重影
+    var hideArtworkSlot: Bool = false
+    /// 暴露真实封面 UIView 与圆角给转场协调器，用于像素级精准对接封面飞行起止坐标
+    var onArtworkAnchorChange: ((UIView?, CGFloat) -> Void)? = nil
     var onOpenQueue: (() -> Void)? = nil
 
     private var isInlineCompact: Bool {
@@ -122,11 +127,22 @@ struct MiniPlayerBarView: View {
                         ArtworkImageView(
                             urlString: track.artworkUrl,
                             preloadedImage: player.currentArtworkImage,
-                            cornerRadius: 9,
+                            cornerRadius: 7,
                             bridgeBaseURL: player.bridgeBaseURL
                         )
                         .frame(width: 46, height: 46)
-                        .shadow(color: .black.opacity(0.14), radius: 4, y: 1.5)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1.0 / max(1.0, displayScale))
+                                .allowsHitTesting(false)
+                        )
+                        .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+                        .opacity(hideArtworkSlot ? 0.0 : 1.0)
+                        .background {
+                            if !isSnapshotRender, let onArtworkAnchorChange {
+                                MiniPlayerArtworkAnchorProbe(cornerRadius: 7, onAttach: onArtworkAnchorChange)
+                            }
+                        }
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text(player.displayTitle(for: track))
@@ -166,7 +182,7 @@ struct MiniPlayerBarView: View {
             HStack(spacing: 6) {
                 if !isSnapshotRender, let track = player.currentTrack {
                     let scriptAction = player.chineseScriptToggleAction(for: track)
-                    let activeSourcePref = player.lyricSourcePref(for: track)
+                    let displayedSource = player.displayedLyricSource(for: track)
                     Menu {
                         Section {
                             if let scriptAction {
@@ -178,16 +194,24 @@ struct MiniPlayerBarView: View {
                             }
 
                             Picker(
-                                selection: Binding(
-                                    get: { activeSourcePref },
-                                    set: { player.setLyricSourcePref($0, for: track) }
+                                selection: Binding<LyricSourcePref?>(
+                                    get: { displayedSource },
+                                    set: { newPref in
+                                        if let newPref {
+                                            player.setLyricSourcePref(newPref, for: track)
+                                        }
+                                    }
                                 )
                             ) {
-                                ForEach(LyricSourcePref.allCases) { pref in
-                                    Text(pref.label).tag(pref)
+                                ForEach(LyricSourcePref.manualCases) { pref in
+                                    Text(pref.label).tag(Optional(pref))
                                 }
                             } label: {
-                                Label("本曲词源（\(activeSourcePref.shortLabel)）", systemImage: "text.quote")
+                                if let displayedSource {
+                                    Label("本曲词源（\(displayedSource.shortLabel)）", systemImage: "text.quote")
+                                } else {
+                                    Label("本曲词源", systemImage: "text.quote")
+                                }
                             }
                             .pickerStyle(.menu)
 
@@ -277,7 +301,18 @@ struct MiniPlayerBarView: View {
                             bridgeBaseURL: player.bridgeBaseURL
                         )
                         .frame(width: artSize, height: artSize)
-                        .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: artCorner, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1.0 / max(1.0, displayScale))
+                                .allowsHitTesting(false)
+                        )
+                        .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+                        .opacity(hideArtworkSlot ? 0.0 : 1.0)
+                        .background {
+                            if !isSnapshotRender, let onArtworkAnchorChange {
+                                MiniPlayerArtworkAnchorProbe(cornerRadius: artCorner, onAttach: onArtworkAnchorChange)
+                            }
+                        }
 
                         VStack(alignment: .leading, spacing: 1) {
                             Text(player.displayTitle(for: track))
@@ -358,5 +393,56 @@ struct MiniPlayerBarView: View {
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         }
+    }
+}
+
+/// 零布局干扰的迷你条封面坐标探针：仅向转场协调器暴露封面缩略图的实时 UIView 与圆角，严禁影响点击与玻璃形变。
+private struct MiniPlayerArtworkAnchorProbe: UIViewRepresentable {
+    let cornerRadius: CGFloat
+    let onAttach: (UIView?, CGFloat) -> Void
+
+    func makeUIView(context: Context) -> MiniArtworkAnchorUIView {
+        let view = MiniArtworkAnchorUIView()
+        view.cornerRadius = cornerRadius
+        view.onAttach = onAttach
+        return view
+    }
+
+    func updateUIView(_ uiView: MiniArtworkAnchorUIView, context: Context) {
+        uiView.cornerRadius = cornerRadius
+        uiView.onAttach = onAttach
+        uiView.reportIfReady()
+    }
+}
+
+private final class MiniArtworkAnchorUIView: UIView {
+    var cornerRadius: CGFloat = 7
+    var onAttach: ((UIView?, CGFloat) -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        reportIfReady()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        reportIfReady()
+    }
+
+    func reportIfReady() {
+        guard window != nil, bounds.width > 16, bounds.height > 16 else { return }
+        onAttach?(self, cornerRadius)
     }
 }

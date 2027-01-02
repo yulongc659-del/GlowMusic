@@ -74,7 +74,7 @@ final class HapticsManager {
     }
 
     @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private let isForegroundProvider: () -> Bool
+    @ObservationIgnored private let isForegroundProvider: @MainActor () -> Bool
     @ObservationIgnored private let eventSinkOverride: ((Event) -> Void)?
 
     @ObservationIgnored private let selectionGenerator = UISelectionFeedbackGenerator()
@@ -86,11 +86,11 @@ final class HapticsManager {
 
     init(
         defaults: UserDefaults = .standard,
-        isForegroundProvider: @escaping () -> Bool = { UIApplication.shared.applicationState == .active },
+        isForegroundProvider: (@MainActor () -> Bool)? = nil,
         eventSink: ((Event) -> Void)? = nil
     ) {
         self.defaults = defaults
-        self.isForegroundProvider = isForegroundProvider
+        self.isForegroundProvider = isForegroundProvider ?? { UIApplication.shared.applicationState == .active }
         self.eventSinkOverride = eventSink
         if let raw = defaults.string(forKey: Self.storageKey),
            let saved = HapticFeedbackMode(rawValue: raw) {

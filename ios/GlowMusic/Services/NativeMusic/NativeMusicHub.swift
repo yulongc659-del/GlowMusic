@@ -28,11 +28,89 @@ actor NativeMusicHub {
     private var failedArtworkLookupAt: [String: Date] = [:]
     private static let artworkLookupFailureCooldownSec: TimeInterval = 600
 
+    private struct CachedResolvedStream {
+        var playback: ResolvedDirectPlayback
+        var storedAt: Date
+    }
+    private struct InFlightStreamResolution {
+        let epoch: UInt64
+        let task: Task<ResolvedDirectPlayback?, Never>
+    }
+    typealias StreamResolverOverride = @Sendable (
+        TrackItem,
+        NetEaseQuality,
+        QQQuality,
+        KugouQuality,
+        Bool,
+        Bool
+    ) async -> ResolvedDirectPlayback?
+
+    private let streamResolverOverride: StreamResolverOverride?
+    private var streamCache: [String: CachedResolvedStream] = [:]
+    private var streamCacheOrder: [String] = []
+    private var streamCacheEpoch: UInt64 = 0
+    private var inflightStreamResolutions: [String: InFlightStreamResolution] = [:]
+    private static let streamCacheTTLSec: TimeInterval = 180
+    private static let streamCacheMaxEntries = 16
+
+    func clearStreamCache() {
+        streamCacheEpoch &+= 1
+        streamCache.removeAll()
+        streamCacheOrder.removeAll()
+        inflightStreamResolutions.removeAll()
+    }
+
+    func invalidateStreamCache(for trackCanonicalKey: String) {
+        let prefix = "\(trackCanonicalKey)|"
+        streamCache = streamCache.filter { !$0.key.hasPrefix(prefix) }
+        streamCacheOrder.removeAll { $0.hasPrefix(prefix) }
+        inflightStreamResolutions = inflightStreamResolutions.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    private func streamCacheKey(
+        track: TrackItem,
+        ne: NetEaseQuality,
+        qq: QQQuality,
+        kg: KugouQuality,
+        allowFallback: Bool,
+        skipOriginal: Bool
+    ) -> String {
+        "\(track.canonicalKey)|\(ne.rawValue)|\(qq.rawValue)|\(kg.rawValue)|fb:\(allowFallback ? 1 : 0)|so:\(skipOriginal ? 1 : 0)"
+    }
+
+    private func readCachedStream(for key: String) -> ResolvedDirectPlayback? {
+        guard let entry = streamCache[key] else { return nil }
+        if Date().timeIntervalSince(entry.storedAt) > Self.streamCacheTTLSec {
+            streamCache.removeValue(forKey: key)
+            streamCacheOrder.removeAll { $0 == key }
+            return nil
+        }
+        return entry.playback
+    }
+
+    private func writeCachedStream(_ playback: ResolvedDirectPlayback, for key: String, epoch: UInt64) {
+        guard streamCacheEpoch == epoch, !playback.isTrial else { return }
+        streamCache[key] = CachedResolvedStream(playback: playback, storedAt: Date())
+        streamCacheOrder.removeAll { $0 == key }
+        streamCacheOrder.append(key)
+        while streamCacheOrder.count > Self.streamCacheMaxEntries {
+            let victim = streamCacheOrder.removeFirst()
+            streamCache.removeValue(forKey: victim)
+        }
+    }
+
+    private func clearInFlightStreamResolution(for key: String, epoch: UInt64) {
+        if inflightStreamResolutions[key]?.epoch == epoch {
+            inflightStreamResolutions.removeValue(forKey: key)
+        }
+    }
+
     init(
         netease: NativeNeteaseService = .shared,
         qq: NativeQqService = .shared,
         kugou: NativeKugouService = .shared,
-        apple: AppleCatalogService = .shared
+        apple: AppleCatalogService = .shared,
+        streamResolverOverride: StreamResolverOverride? = nil
     ) {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
@@ -43,6 +121,7 @@ actor NativeMusicHub {
         self.qq = qq
         self.kugou = kugou
         self.apple = apple
+        self.streamResolverOverride = streamResolverOverride
     }
 
     static func mimeType(for ext: String) -> String? {
@@ -335,6 +414,9 @@ actor NativeMusicHub {
         title: String = "",
         storefront: StorefrontCode = .us
     ) async throws -> CatalogDetail {
+        if kind == "apple-library-playlist" {
+            return try await AppleMusicLibraryService.shared.fetchPlaylistDetail(persistentIDString: id, titleHint: title)
+        }
         if backend == "itunes" || backend == "apple_music" || kind.hasPrefix("itunes-") || kind.hasPrefix("apple-") {
             if kind.contains("artist") {
                 return try await apple.fetchArtistProfile(id: id, nameHint: title, storefront: storefront).toCatalogDetail()
@@ -364,7 +446,18 @@ actor NativeMusicHub {
         case "kugou":
             return try await kugou.fetchArtistProfile(id: id, nameHint: nameHint)
         case "itunes", "apple_music", "smtc":
-            return try await apple.fetchArtistProfile(id: id, nameHint: nameHint, storefront: storefront)
+            // Apple 公开 iTunes Lookup 缺少艺人真人头像、简介与真实热度排行，
+            // 先按繁简/别名归一化对齐完整档案（与 QQ 音乐音源体验一致），未收录的小众艺人再平滑回退 Apple 原目录
+            var lookupName = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if lookupName.isEmpty, !id.isEmpty {
+                lookupName = (await apple.resolveArtistName(id: id, storefront: storefront)) ?? ""
+            }
+            if !lookupName.isEmpty,
+               let unified = try? await qq.fetchArtistProfile(mid: "", nameHint: lookupName, requireReliableMatch: true),
+               (!unified.topSongs.isEmpty || !unified.albums.isEmpty) {
+                return unified
+            }
+            return try await apple.fetchArtistProfile(id: id, nameHint: lookupName.isEmpty ? nameHint : lookupName, storefront: storefront)
         default:
             return try await netease.fetchArtistProfile(id: id, nameHint: nameHint)
         }
@@ -414,7 +507,34 @@ actor NativeMusicHub {
         case "kugou":
             return try await kugou.fetchAlbumProfile(id: id, titleHint: titleHint, artistHint: artistHint)
         case "itunes", "apple_music", "smtc":
-            return try await apple.fetchAlbumProfile(id: id, titleHint: titleHint, artistHint: artistHint, storefront: storefront)
+            do {
+                let appleProfile = try await apple.fetchAlbumProfile(
+                    id: id,
+                    titleHint: titleHint,
+                    artistHint: artistHint,
+                    storefront: storefront
+                )
+                if !appleProfile.tracks.isEmpty {
+                    return appleProfile
+                }
+            } catch {
+                if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
+                    throw error
+                }
+            }
+            // 若 Apple 跨区仍无曲目（如地区版权限制或仅大陆上架专辑），自动回退 QQ / 网易云补齐完整曲目列表，杜绝空白专辑页
+            let cleanTitle = titleHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTitle.isEmpty {
+                if let qqProfile = try? await qq.fetchAlbumProfile(mid: "", titleHint: cleanTitle, artistHint: artistHint),
+                   !qqProfile.tracks.isEmpty {
+                    return qqProfile
+                }
+                if let neProfile = try? await netease.fetchAlbumProfile(id: "", titleHint: cleanTitle, artistHint: artistHint),
+                   !neProfile.tracks.isEmpty {
+                    return neProfile
+                }
+            }
+            throw NSError(domain: "GlowMusic", code: 404, userInfo: [NSLocalizedDescriptionKey: "暂未读取到该专辑的曲目列表"])
         default:
             return try await netease.fetchAlbumProfile(id: id, titleHint: titleHint, artistHint: artistHint)
         }
@@ -468,6 +588,71 @@ actor NativeMusicHub {
         kugouQuality: KugouQuality = .flac,
         allowFallback: Bool = true,
         skipOriginal: Bool = false
+    ) async -> ResolvedDirectPlayback? {
+        if Task.isCancelled { return nil }
+
+        let cacheKey = streamCacheKey(
+            track: track,
+            ne: neteaseQuality,
+            qq: qqQuality,
+            kg: kugouQuality,
+            allowFallback: allowFallback,
+            skipOriginal: skipOriginal
+        )
+        let cacheable = allowFallback && !skipOriginal
+        if cacheable, let cached = readCachedStream(for: cacheKey) {
+            return cached
+        }
+
+        let currentEpoch = streamCacheEpoch
+        if let existing = inflightStreamResolutions[cacheKey], existing.epoch == currentEpoch {
+            // 共享在途解析任务：单个订阅者（如预取）被取消时绝不打断已被点播复用的解析请求
+            let result = await existing.task.value
+            return Task.isCancelled ? nil : result
+        }
+
+        let overrideResolver = streamResolverOverride
+        let sharedTask = Task<ResolvedDirectPlayback?, Never> { [weak self] in
+            guard let self else { return nil }
+            let resolved: ResolvedDirectPlayback?
+            if let overrideResolver {
+                resolved = await overrideResolver(
+                    track,
+                    neteaseQuality,
+                    qqQuality,
+                    kugouQuality,
+                    allowFallback,
+                    skipOriginal
+                )
+            } else {
+                resolved = await self.resolveTrackStreamUncached(
+                    track: track,
+                    neteaseQuality: neteaseQuality,
+                    qqQuality: qqQuality,
+                    kugouQuality: kugouQuality,
+                    allowFallback: allowFallback,
+                    skipOriginal: skipOriginal
+                )
+            }
+            if cacheable, let resolved {
+                await self.writeCachedStream(resolved, for: cacheKey, epoch: currentEpoch)
+            }
+            await self.clearInFlightStreamResolution(for: cacheKey, epoch: currentEpoch)
+            return resolved
+        }
+
+        inflightStreamResolutions[cacheKey] = InFlightStreamResolution(epoch: currentEpoch, task: sharedTask)
+        let result = await sharedTask.value
+        return Task.isCancelled ? nil : result
+    }
+
+    private func resolveTrackStreamUncached(
+        track: TrackItem,
+        neteaseQuality: NetEaseQuality,
+        qqQuality: QQQuality,
+        kugouQuality: KugouQuality,
+        allowFallback: Bool,
+        skipOriginal: Bool
     ) async -> ResolvedDirectPlayback? {
         if Task.isCancelled { return nil }
 
@@ -610,6 +795,26 @@ actor NativeMusicHub {
             }
         }
         return nil
+    }
+
+    /// 供播放失败容灾精确指定单一目标平台救场（例如 QQ 切酷狗节点失效后自动补救切网易云）
+    func resolveFallbackPlatformStream(
+        track: TrackItem,
+        target: String,
+        neteaseQuality: NetEaseQuality,
+        qqQuality: QQQuality,
+        kugouQuality: KugouQuality = .flac,
+        reason: String
+    ) async -> ResolvedDirectPlayback? {
+        guard let cross = await resolveCrossPlatformMatch(
+            track: track,
+            target: target,
+            neQuality: neteaseQuality,
+            qqQuality: qqQuality,
+            kgQuality: kugouQuality
+        ) else { return nil }
+        if target == "kugou" && cross.isTrial { return nil }
+        return wrap(cross, fallbackUsed: true, reason: reason)
     }
 
     private func wrap(_ s: NativeNeteaseService.DirectStream, fallbackUsed: Bool, reason: String?) -> ResolvedDirectPlayback {

@@ -479,9 +479,10 @@ struct MetalLongNoteGlyphRef {
 
 enum MetalLongNoteEngine {
     private static let punctuationSplitChars = Set("，。！？、；：,.!?;:·—…()（）[]【】\"\"''「」『』")
-    private static let englishJoinerChars = Set("'’-")
-    /// 连字符集合（`-` / `‐` / `‑` / `–` / `－`）：用于拦截 `오-오-오-오`、`Eh-eh-eh` 等带连字符词组的自动长音特效（不含句读破折号 `—`）
-    private static let longNoteBlockingHyphenChars = Set("-\u{2010}\u{2011}\u{2013}\u{FF0D}")
+    /// 连字符集合（`-` / `‐` / `‑` / `–` / `－`，不含句读破折号 `—`）：
+    /// 允许连字符词参与高光特效，连字符本身不参与计算整词时长，但与字母/音节同样占位计入 7 字符上限
+    private static let hyphenChars = Set("-\u{2010}\u{2011}\u{2013}\u{FF0D}")
+    private static let englishJoinerChars = Set("'’-\u{2010}\u{2011}\u{2013}\u{FF0D}")
     private static let zhTokenizerLock = NSLock()
     private static let zhWordTokenizer = NLTokenizer(unit: .word)
 
@@ -495,6 +496,15 @@ enum MetalLongNoteEngine {
         let firstGlyph: Int
     }
 
+    private struct CharacterOccupancy {
+        var lyric: [MetalLangTag: Int]
+        var hyphens: [MetalLangTag: Int]
+
+        func occupiedCount(for lang: MetalLangTag) -> Int {
+            (lyric[lang] ?? 0) + (hyphens[lang] ?? 0)
+        }
+    }
+
     private static func glyphLanguage(_ glyph: String) -> MetalLangTag? {
         if MetalUnicode.containsHan(glyph) { return .zh }
         if MetalUnicode.containsLatinOrDigit(glyph) { return .en }
@@ -502,15 +512,107 @@ enum MetalLongNoteEngine {
         return .other
     }
 
-    private static func countLyricCharacters(_ syllables: [EffectSyllable]) -> [MetalLangTag: Int] {
-        let text = syllables.map(\.text).joined().precomposedStringWithCanonicalMapping
-        var counts: [MetalLangTag: Int] = [.zh: 0, .en: 0, .other: 0]
-        for ch in text {
-            if let lang = glyphLanguage(String(ch)) {
-                counts[lang, default: 0] += 1
+    private static func isHyphenChar(_ ch: Character) -> Bool {
+        hyphenChars.contains(ch)
+    }
+
+    private static func isHyphenOnly(_ text: String) -> Bool {
+        !text.isEmpty && text.allSatisfy { hyphenChars.contains($0) }
+    }
+
+    private static func countCharactersAndHyphens(_ syllables: [EffectSyllable]) -> CharacterOccupancy {
+        var lyric: [MetalLangTag: Int] = [.zh: 0, .en: 0, .other: 0]
+        var hyphens: [MetalLangTag: Int] = [.zh: 0, .en: 0, .other: 0]
+
+        for (idx, syl) in syllables.enumerated() {
+            let normalized = syl.text.precomposedStringWithCanonicalMapping
+            if isHyphenOnly(normalized) {
+                let targetLang: MetalLangTag = {
+                    if let prev = syllables[..<idx].last(where: { !isHyphenOnly($0.text) }) {
+                        return prev.lang
+                    }
+                    if let next = syllables[(idx + 1)...].first(where: { !isHyphenOnly($0.text) }) {
+                        return next.lang
+                    }
+                    return syl.lang
+                }()
+                let count = normalized.reduce(0) { $0 + (isHyphenChar($1) ? 1 : 0) }
+                hyphens[targetLang, default: 0] += count
+                continue
+            }
+
+            var firstLangInSyl: MetalLangTag?
+            var lastLangInSyl: MetalLangTag?
+            var leadingHyphens = 0
+            for ch in normalized {
+                if isHyphenChar(ch) {
+                    if let activeLang = lastLangInSyl {
+                        hyphens[activeLang, default: 0] += 1
+                    } else {
+                        leadingHyphens += 1
+                    }
+                } else if let lang = glyphLanguage(String(ch)) {
+                    lyric[lang, default: 0] += 1
+                    if firstLangInSyl == nil { firstLangInSyl = lang }
+                    lastLangInSyl = lang
+                }
+            }
+            if leadingHyphens > 0 {
+                let targetLang = firstLangInSyl ?? syl.lang
+                hyphens[targetLang, default: 0] += leadingHyphens
             }
         }
-        return counts
+        return CharacterOccupancy(lyric: lyric, hyphens: hyphens)
+    }
+
+    /// 计算词组有效演唱时长与内容起止区间：
+    /// - 无独立连字符音节时保持原有 `end - start` 跨度语义；
+    /// - 存在独立连字符音节（如 `<span ...>-</span>`）时，彻底剔除连字符本身的时间段，
+    ///   对所有含真实字母/音节的区间求并集总时长，既不让连字符白白拉长整词时长，也不因前后微重叠重复计数。
+    private static func computeEffectiveTiming(
+        for group: [EffectSyllable],
+        lang: MetalLangTag
+    ) -> (startTime: Double, endTime: Double, duration: Double) {
+        let contentSpans = group.filter { !isHyphenOnly($0.text) }
+        guard let firstContent = contentSpans.first, let lastContent = contentSpans.last else {
+            let st = group.first?.startTime ?? 0
+            return (st, st, 0)
+        }
+        let hasStandaloneHyphen = contentSpans.count < group.count
+        let startTime = contentSpans.reduce(firstContent.startTime) { min($0, $1.startTime) }
+        let endTime: Double = (lang == .en || lang == .other || hasStandaloneHyphen)
+            ? contentSpans.reduce(startTime) { max($0, $1.endTime) }
+            : lastContent.endTime
+
+        if !hasStandaloneHyphen {
+            return (startTime, endTime, max(0, endTime - startTime))
+        }
+
+        let intervals = contentSpans
+            .map { (start: $0.startTime, end: max($0.startTime, $0.endTime)) }
+            .filter { $0.end > $0.start }
+            .sorted { $0.start < $1.start }
+        var mergedDuration = 0.0
+        var curStart: Double?
+        var curEnd = 0.0
+        for iv in intervals {
+            if let cs = curStart {
+                if iv.start <= curEnd {
+                    curEnd = max(curEnd, iv.end)
+                } else {
+                    mergedDuration += curEnd - cs
+                    curStart = iv.start
+                    curEnd = iv.end
+                }
+            } else {
+                curStart = iv.start
+                curEnd = iv.end
+            }
+        }
+        if let cs = curStart {
+            mergedDuration += curEnd - cs
+        }
+        return (startTime, endTime, max(0, mergedDuration))
     }
 
     private static func splitEffectSyllable(_ syllable: MetalLyricSyllable) -> [EffectSyllable] {
@@ -616,12 +718,25 @@ enum MetalLongNoteEngine {
         text.contains { punctuationSplitChars.contains($0) }
     }
 
-    private static func containsBlockingHyphen(_ text: String) -> Bool {
-        text.contains { longNoteBlockingHyphenChars.contains($0) }
-    }
-
-    private static func isBlockingHyphenOnly(_ text: String) -> Bool {
-        !text.isEmpty && text.allSatisfy { longNoteBlockingHyphenChars.contains($0) }
+    private static func mergeHyphenLinkedGroups(_ rawGroups: [[EffectSyllable]]) -> [[EffectSyllable]] {
+        var merged: [[EffectSyllable]] = []
+        for grp in rawGroups {
+            guard !grp.isEmpty else { continue }
+            if !merged.isEmpty,
+               let prevLast = merged[merged.count - 1].last,
+               !prevLast.hasTrailingSpace,
+               let firstCur = grp.first {
+                let prevEndsHyphen = prevLast.text.last.map(isHyphenChar) ?? false
+                let curStartsHyphen = firstCur.text.first.map(isHyphenChar) ?? false
+                let curIsHyphenOnly = grp.allSatisfy { isHyphenOnly($0.text) }
+                if prevEndsHyphen || curStartsHyphen || curIsHyphenOnly {
+                    merged[merged.count - 1].append(contentsOf: grp)
+                    continue
+                }
+            }
+            merged.append(grp)
+        }
+        return merged
     }
 
     private static func groupEffectSyllables(_ syls: [EffectSyllable], mode: ZhTriggerMode) -> [[EffectSyllable]] {
@@ -630,12 +745,21 @@ enum MetalLongNoteEngine {
         while i < syls.count {
             let cur = syls[i]
 
-            if cur.lang == .en {
+            // 无空格前置独立连字符（如 `-` + `oh` / `-` + `오` / `-` + `啊`）直接并入后继词组，保持统一占位与视觉高光
+            let leadingHyphen = isHyphenOnly(cur.text) && !cur.hasTrailingSpace && (i + 1 < syls.count)
+            let anchor = leadingHyphen ? syls[i + 1] : cur
+
+            if anchor.lang == .en {
                 let start = i
-                i += 1
+                i = leadingHyphen ? (i + 2) : (i + 1)
                 while i < syls.count && canJoinEnglishSpans(syls[i - 1], syls[i]) {
                     let next = syls[i]
                     let after: EffectSyllable? = (i + 1 < syls.count) ? syls[i + 1] : nil
+                    if isHyphenOnly(next.text) {
+                        // 无空格连接的连字符（词中或词尾）统一归属本词组，确保 7 字符占位与视觉连续
+                        i += 1
+                        continue
+                    }
                     if isEnglishWordJoinerOnly(next.text) {
                         if after?.lang != .en || !canJoinEnglishSpans(next, after!) { break }
                     } else if next.lang != .en {
@@ -647,12 +771,16 @@ enum MetalLongNoteEngine {
                 continue
             }
 
-            if cur.lang == .other && MetalUnicode.containsSpaceDelimitedOther(cur.text) {
+            if anchor.lang == .other && MetalUnicode.containsSpaceDelimitedOther(anchor.text) {
                 let start = i
-                i += 1
+                i = leadingHyphen ? (i + 2) : (i + 1)
                 while i < syls.count && canJoinSpaceDelimitedOtherSpans(syls[i - 1], syls[i]) {
                     let next = syls[i]
                     let after: EffectSyllable? = (i + 1 < syls.count) ? syls[i + 1] : nil
+                    if isHyphenOnly(next.text) {
+                        i += 1
+                        continue
+                    }
                     if isEnglishWordJoinerOnly(next.text) {
                         guard let after,
                               after.lang == .other,
@@ -667,19 +795,31 @@ enum MetalLongNoteEngine {
                 continue
             }
 
-            if cur.lang != .zh || mode == .char {
-                groups.append([cur])
-                i += 1
+            if anchor.lang != .zh || mode == .char {
+                if anchor.lang == .zh && mode == .char {
+                    let start = i
+                    i = leadingHyphen ? (i + 2) : (i + 1)
+                    while i < syls.count && !syls[i - 1].hasTrailingSpace && isHyphenOnly(syls[i].text) {
+                        i += 1
+                    }
+                    groups.append(Array(syls[start..<i]))
+                } else {
+                    groups.append([cur])
+                    i += 1
+                }
                 continue
             }
 
             let runStart = i
+            if leadingHyphen { i += 1 }
             while i + 1 < syls.count {
                 let a = syls[i]
                 let b = syls[i + 1]
-                if b.lang != .zh { break }
+                let bIsAttachedHyphen = !a.hasTrailingSpace && isHyphenOnly(b.text)
+                let aIsAttachedHyphen = isHyphenOnly(a.text) && !a.hasTrailingSpace
+                if !bIsAttachedHyphen && b.lang != .zh { break }
                 if containsSplitPunctuation(a.text) || containsSplitPunctuation(b.text) { break }
-                if b.startTime - a.endTime > 0.36 { break }
+                if !bIsAttachedHyphen && !aIsAttachedHyphen && b.startTime - a.endTime > 0.36 { break }
                 i += 1
             }
             let cjkRun = Array(syls[runStart...i])
@@ -712,6 +852,7 @@ enum MetalLongNoteEngine {
                 zhTokenizerLock.unlock()
 
                 if !segEndOffsets.isEmpty {
+                    var rawGroups: [[EffectSyllable]] = []
                     var rangeIdx = 0
                     for segEnd in segEndOffsets {
                         var group: [EffectSyllable] = []
@@ -719,12 +860,13 @@ enum MetalLongNoteEngine {
                             group.append(sylCharRanges[rangeIdx].syl)
                             rangeIdx += 1
                         }
-                        if !group.isEmpty { groups.append(group) }
+                        if !group.isEmpty { rawGroups.append(group) }
                     }
                     while rangeIdx < sylCharRanges.count {
-                        groups.append([sylCharRanges[rangeIdx].syl])
+                        rawGroups.append([sylCharRanges[rangeIdx].syl])
                         rangeIdx += 1
                     }
+                    groups.append(contentsOf: mergeHyphenLinkedGroups(rawGroups))
                 } else {
                     groups.append(cjkRun)
                 }
@@ -799,29 +941,28 @@ enum MetalLongNoteEngine {
         for index in 0..<syllables.count {
             if !syllables[index].hasTrailingSpace && index < syllables.count - 1 { continue }
             let phrase = Array(syllables[phraseStart...index])
-            let phraseChars = countLyricCharacters(phrase)
+            let phraseCounts = countCharactersAndHyphens(phrase)
 
             let groups = groupEffectSyllables(phrase, mode: config.zhTriggerMode)
             let groupTexts = groups.map { $0.map(\.text).joined() }
 
             for (groupIdx, group) in groups.enumerated() {
-                guard let first = group.first, let last = group.last else { continue }
-                let lang = first.lang
-                let startTime = first.startTime
-                let endTime: Double = (lang == .en || lang == .other)
-                    ? group.reduce(startTime) { max($0, $1.endTime) }
-                    : last.endTime
-                let duration = max(0, endTime - startTime)
+                guard let first = group.first else { continue }
+                let lang = group.first(where: { !isHyphenOnly($0.text) })?.lang ?? first.lang
+                let timing = computeEffectiveTiming(for: group, lang: lang)
+                let startTime = timing.startTime
+                let endTime = timing.endTime
+                let duration = timing.duration
                 let unitText = groupTexts[groupIdx]
-                let prevIsHyphen = groupIdx > 0 && isBlockingHyphenOnly(groupTexts[groupIdx - 1])
-                let nextIsHyphen = groupIdx + 1 < groupTexts.count && isBlockingHyphenOnly(groupTexts[groupIdx + 1])
-                let blockedByHyphen = containsBlockingHyphen(unitText) || prevIsHyphen || nextIsHyphen
-                let lyricCharCount = countLyricCharacters(group)[lang] ?? 0
+                let groupCounts = countCharactersAndHyphens(group)
+                let lyricCharCount = groupCounts.lyric[lang] ?? 0
+                let limit = MetalLongNoteConstants.characterLimit(for: lang)
+                // 连字符本身不参与计算整词时长（门槛与实际时长均排除连字符），但和字母/音节同样占位计入 7 字符上限
                 let blocked = (lang == .zh && config.zhTriggerMode == .char)
-                    ? lyricCharCount > MetalLongNoteConstants.characterLimit(for: lang)
-                    : (phraseChars[lang] ?? 0) > MetalLongNoteConstants.characterLimit(for: lang)
+                    ? groupCounts.occupiedCount(for: lang) > limit
+                    : phraseCounts.occupiedCount(for: lang) > limit
                 let requiredThreshold = computeUnitThreshold(lang: lang, charCount: lyricCharCount, config: config)
-                let isLongNote = lyricCharCount > 0 && !blocked && !blockedByHyphen && duration >= requiredThreshold - 0.005
+                let isLongNote = lyricCharCount > 0 && !blocked && duration >= requiredThreshold - 0.005
                 let emphasisFactor = isLongNote
                     ? computeEmphasisFactor(lang: lang, duration: duration, threshold: requiredThreshold, config: config)
                     : 0.0

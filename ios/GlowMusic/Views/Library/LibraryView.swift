@@ -110,8 +110,8 @@ struct LibraryView: View {
                                 icon: "heart.text.square.fill",
                                 iconColor: .accentColor,
                                 title: "平台收藏",
-                                subtitle: loggedInPlatformCount > 0 ? "网易云 · QQ 音乐 · 酷狗" : "点击登录同步各平台收藏列表",
-                                trailingText: loggedInPlatformCount > 0 ? "\(loggedInPlatformCount)/3" : nil,
+                                subtitle: loggedInPlatformCount > 0 ? "Apple Music · 网易云 · QQ 音乐 · 酷狗" : "点击授权或登录同步各平台收藏列表",
+                                trailingText: loggedInPlatformCount > 0 ? "\(loggedInPlatformCount)/\(SyncPlatform.allCases.count)" : nil,
                                 isLoading: !player.mirrorStore.loadingPlatforms.isEmpty
                             )
                         }
@@ -305,6 +305,7 @@ struct LibraryView: View {
 
     private func isLoggedIn(_ platform: SyncPlatform) -> Bool {
         switch platform {
+        case .appleMusic: return player.appleMusicLibraryAuth.isAuthorized
         case .netease: return player.accounts.netease.loggedIn
         case .qq: return player.accounts.qq.loggedIn
         case .kugou: return player.accounts.kugou.loggedIn
@@ -434,7 +435,7 @@ struct PlatformLikedHubView: View {
                     .textCase(nil)
                     .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 10, trailing: 0))
             } footer: {
-                Text("＋ 只添加到本地资料库。开启对应平台同步后，星标会同步到该平台的喜欢列表。")
+                Text("＋ 只添加到本地资料库。网易云、QQ 音乐、酷狗支持双向星标同步；Apple Music 为系统资料库单向只读同步。")
             }
         }
         .listStyle(.insetGrouped)
@@ -451,7 +452,7 @@ struct PlatformLikedHubView: View {
                         .opacity(isRefreshing ? 0.35 : 1.0)
                 }
                 .disabled(isRefreshing)
-                .accessibilityLabel("刷新三平台收藏列表")
+                .accessibilityLabel("刷新平台收藏列表")
             }
         }
         .refreshable {
@@ -505,7 +506,11 @@ struct PlatformLikedHubView: View {
             }
         } else {
             Button {
-                showSettingsSheet = true
+                if platform == .appleMusic {
+                    handleAppleMusicAuthorizationTap()
+                } else {
+                    showSettingsSheet = true
+                }
             } label: {
                 HStack(spacing: 14) {
                     Image(systemName: platform.systemIcon)
@@ -517,14 +522,14 @@ struct PlatformLikedHubView: View {
                         Text(platform.likedListTitle)
                             .font(.body.weight(.medium))
                             .foregroundStyle(.primary)
-                        Text("未登录 · 点击前往扫码绑定")
+                        Text(unauthenticatedSubtitle(for: platform))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
 
                     Spacer()
 
-                    Text("去登录")
+                    Text(unauthenticatedActionTitle(for: platform))
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Color.accentColor)
                 }
@@ -534,8 +539,44 @@ struct PlatformLikedHubView: View {
         }
     }
 
+    private func handleAppleMusicAuthorizationTap() {
+        switch player.appleMusicLibraryAuth {
+        case .notDetermined:
+            Task { _ = await player.requestAppleMusicLibraryAccess() }
+        case .denied, .restricted:
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+            }
+        case .authorized:
+            Task { await player.mirrorStore.refresh(platform: .appleMusic, force: true) }
+        case .unavailable:
+            showSettingsSheet = true
+        }
+    }
+
+    private func unauthenticatedSubtitle(for platform: SyncPlatform) -> String {
+        guard platform == .appleMusic else {
+            return "未登录 · 点击前往扫码绑定"
+        }
+        switch player.appleMusicLibraryAuth {
+        case .notDetermined: return "未授权 · 点击读取系统音乐资料库与歌单"
+        case .denied, .restricted: return "未开启权限 · 点击前往系统设置允许访问"
+        case .unavailable: return "当前设备不支持读取系统音乐资料库"
+        case .authorized: return "点击同步系统音乐资料库"
+        }
+    }
+
+    private func unauthenticatedActionTitle(for platform: SyncPlatform) -> String {
+        guard platform == .appleMusic else { return "去登录" }
+        switch player.appleMusicLibraryAuth {
+        case .denied, .restricted: return "去设置"
+        default: return "去授权"
+        }
+    }
+
     private func isLoggedIn(_ platform: SyncPlatform) -> Bool {
         switch platform {
+        case .appleMusic: return player.appleMusicLibraryAuth.isAuthorized
         case .netease: return player.accounts.netease.loggedIn
         case .qq: return player.accounts.qq.loggedIn
         case .kugou: return player.accounts.kugou.loggedIn
@@ -544,6 +585,12 @@ struct PlatformLikedHubView: View {
 
     private func nickname(for platform: SyncPlatform) -> String {
         switch platform {
+        case .appleMusic:
+            let snap = player.mirrorStore.snapshot(for: .appleMusic)
+            if snap?.likedContainerId?.hasPrefix(AppleMusicLibraryService.favoritePlaylistContainerPrefix) == true {
+                return "系统喜爱歌曲 · 单向只读同步"
+            }
+            return "系统资料库歌曲 · 单向只读同步"
         case .netease: return player.accounts.netease.nickname
         case .qq: return player.accounts.qq.nickname
         case .kugou: return player.accounts.kugou.nickname
@@ -552,6 +599,7 @@ struct PlatformLikedHubView: View {
 
     private func platformAccentColor(_ platform: SyncPlatform) -> Color {
         switch platform {
+        case .appleMusic: return Color(hex: "#FA243C")
         case .netease: return Color(hex: "#E60026")
         case .qq: return Color(hex: "#12B76A")
         case .kugou: return Color(hex: "#2589FF")
@@ -574,12 +622,21 @@ struct PlatformPlaylistsHubView: View {
         Group {
             if !hasAnyLoggedIn {
                 ContentUnavailableView {
-                    Label("未登录音乐平台", systemImage: "music.note.list")
+                    Label("未连接音乐平台", systemImage: "music.note.list")
                 } description: {
-                    Text("登录后即可在此浏览并直接播放网易云、QQ 音乐、酷狗概念版的自建与收藏歌单。")
+                    Text("授权系统 Apple Music 资料库，或登录网易云、QQ 音乐、酷狗概念版后，即可在此浏览并直接播放个人歌单。")
                 } actions: {
-                    GlassCapsuleActionButton(title: "前往登录", systemImage: "qrcode", tint: .accentColor, prominent: true) {
-                        showSettingsSheet = true
+                    GlassEffectContainer(spacing: 10) {
+                        HStack(spacing: 10) {
+                            if player.appleMusicLibraryAuth == .notDetermined {
+                                GlassCapsuleActionButton(title: "授权 Apple Music", systemImage: "music.quarternote.3", tint: Color(hex: "#FA243C"), prominent: true) {
+                                    Task { _ = await player.requestAppleMusicLibraryAccess() }
+                                }
+                            }
+                            GlassCapsuleActionButton(title: "前往登录", systemImage: "qrcode", tint: .accentColor, prominent: player.appleMusicLibraryAuth != .notDetermined) {
+                                showSettingsSheet = true
+                            }
+                        }
                     }
                 }
             } else {
@@ -675,6 +732,7 @@ struct PlatformPlaylistsHubView: View {
 
     private func isLoggedIn(_ platform: SyncPlatform) -> Bool {
         switch platform {
+        case .appleMusic: return player.appleMusicLibraryAuth.isAuthorized
         case .netease: return player.accounts.netease.loggedIn
         case .qq: return player.accounts.qq.loggedIn
         case .kugou: return player.accounts.kugou.loggedIn
@@ -713,7 +771,13 @@ struct PlatformLikedTracksView: View {
                 ContentUnavailableView {
                     Label(platform.likedListTitle, systemImage: platform.systemIcon)
                 } description: {
-                    Text(errorMsg ?? "该账号下暂未读取到喜欢的歌曲，可下拉刷新重试。")
+                    if let errorMsg {
+                        Text(errorMsg)
+                    } else if platform == .appleMusic {
+                        Text("当前系统音乐资料库中暂未读取到歌曲，可在「音乐」App 开启同步资料库后下拉刷新。")
+                    } else {
+                        Text("该账号下暂未读取到喜欢的歌曲，可下拉刷新重试。")
+                    }
                 } actions: {
                     GlassCapsuleActionButton(title: "重新同步", systemImage: "arrow.clockwise") {
                         Task { await player.mirrorStore.refresh(platform: platform, force: true) }
@@ -753,20 +817,27 @@ struct PlatformLikedTracksView: View {
                             Text(platform.likedListTitle)
                                 .font(.system(size: 34, weight: .bold))
                                 .foregroundStyle(.primary)
-                            HStack {
-                                let sync = player.favoriteCoordinator.isSyncEnabled(for: platform)
-                                Text("\(tracks.count) 首歌曲 · \(sync ? "星标同步已开启" : "星标仅保存在本机")")
-                                if snapshot?.coverage == .capped || snapshot?.coverage == .partial {
-                                    Text("仅显示部分曲目").foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                if platform == .appleMusic {
+                                    let isFavFallback = snapshot?.likedContainerId?.hasPrefix(AppleMusicLibraryService.favoritePlaylistContainerPrefix) == true
+                                    Text(isFavFallback
+                                        ? "\(tracks.count) 首歌曲 · 喜爱歌曲 · 单向只读同步"
+                                        : "\(tracks.count) 首歌曲 · 单向只读同步")
+                                } else {
+                                    let sync = player.favoriteCoordinator.isSyncEnabled(for: platform)
+                                    Text("\(tracks.count) 首歌曲 · \(sync ? "星标同步已开启" : "星标仅保存在本机")")
                                 }
-                                if let err = errorMsg {
-                                    Spacer()
-                                    Text(err)
-                                        .foregroundStyle(.orange)
+                                if snapshot?.coverage == .capped || snapshot?.coverage == .partial {
+                                    Text("· 仅显示部分曲目").foregroundStyle(.secondary)
                                 }
                             }
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            if let err = errorMsg {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
                         }
                         .textCase(nil)
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 10, trailing: 0))
@@ -866,7 +937,7 @@ struct PlatformLikedTracksView: View {
             await player.mirrorStore.refresh(platform: platform, force: true)
         }
         .task {
-            if snapshot == nil {
+            if snapshot == nil || errorMsg != nil {
                 await player.mirrorStore.refresh(platform: platform, force: false)
             }
         }
@@ -1252,6 +1323,7 @@ struct IPadPlatformPlaylistHubView: View {
 
     private var isLoggedIn: Bool {
         switch platform {
+        case .appleMusic: return player.appleMusicLibraryAuth.isAuthorized
         case .netease: return player.accounts.netease.loggedIn
         case .qq: return player.accounts.qq.loggedIn
         case .kugou: return player.accounts.kugou.loggedIn
@@ -1260,6 +1332,11 @@ struct IPadPlatformPlaylistHubView: View {
 
     private var nickname: String {
         switch platform {
+        case .appleMusic:
+            let snap = player.mirrorStore.snapshot(for: .appleMusic)
+            return snap?.likedContainerId?.hasPrefix(AppleMusicLibraryService.favoritePlaylistContainerPrefix) == true
+                ? "系统喜爱歌曲 · 单向同步"
+                : "系统资料库歌曲 · 单向同步"
         case .netease: return player.accounts.netease.nickname
         case .qq: return player.accounts.qq.nickname
         case .kugou: return player.accounts.kugou.nickname
@@ -1268,6 +1345,7 @@ struct IPadPlatformPlaylistHubView: View {
 
     private var accentColor: Color {
         switch platform {
+        case .appleMusic: return Color(hex: "#FA243C")
         case .netease: return Color(hex: "#E60026")
         case .qq: return Color(hex: "#12B76A")
         case .kugou: return Color(hex: "#2589FF")
@@ -1290,19 +1368,41 @@ struct IPadPlatformPlaylistHubView: View {
                             Image(systemName: platform.systemIcon)
                                 .font(.system(size: 44))
                                 .foregroundStyle(accentColor)
-                            Text("尚未登录\(platform.displayName)")
-                                .font(.headline)
-                            Text("扫码或绑定账号后，即可在此直接浏览并播放\(platform.displayName)的「我喜欢」与个人歌单。")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                            GlassCapsuleActionButton(
-                                title: "前往登录",
-                                systemImage: "qrcode",
-                                tint: .accentColor,
-                                prominent: true
-                            ) {
-                                showSettingsSheet = true
+                            if platform == .appleMusic {
+                                Text("尚未授权访问 Apple Music 资料库")
+                                    .font(.headline)
+                                Text("开启媒体资料库访问权限后，即可单向同步系统「音乐」里的喜爱歌曲、自建歌单与订阅歌单，并直接无损播放。")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                let isDenied = (player.appleMusicLibraryAuth == .denied || player.appleMusicLibraryAuth == .restricted)
+                                GlassCapsuleActionButton(
+                                    title: isDenied ? "前往系统设置" : "授权访问资料库",
+                                    systemImage: isDenied ? "gearshape" : "music.quarternote.3",
+                                    tint: accentColor,
+                                    prominent: true
+                                ) {
+                                    if isDenied, let url = URL(string: UIApplication.openSettingsURLString) {
+                                        UIApplication.shared.open(url)
+                                    } else {
+                                        Task { _ = await player.requestAppleMusicLibraryAccess() }
+                                    }
+                                }
+                            } else {
+                                Text("尚未登录\(platform.displayName)")
+                                    .font(.headline)
+                                Text("扫码或绑定账号后，即可在此直接浏览并播放\(platform.displayName)的「我喜欢」与个人歌单。")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                GlassCapsuleActionButton(
+                                    title: "前往登录",
+                                    systemImage: "qrcode",
+                                    tint: .accentColor,
+                                    prominent: true
+                                ) {
+                                    showSettingsSheet = true
+                                }
                             }
                         }
                         .frame(maxWidth: .infinity)

@@ -17,8 +17,14 @@ function writeFileAtomicSync(targetPath, content, encoding = 'utf8') {
     if (err?.code === 'EISDIR') throw err;
   }
   const tmpPath = `${resolved}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+  const bakPath = `${resolved}.bak`;
   try {
     fs.writeFileSync(tmpPath, content, encoding);
+    if (fs.existsSync(resolved)) {
+      try {
+        fs.copyFileSync(resolved, bakPath);
+      } catch {}
+    }
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         fs.renameSync(tmpPath, resolved);

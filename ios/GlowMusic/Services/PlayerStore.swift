@@ -1,4 +1,5 @@
 import Foundation
+import MediaPlayer
 import Observation
 import SwiftUI
 import UIKit
@@ -63,6 +64,8 @@ final class PlayerStore {
     var isBrowsingLyrics: Bool = false
     var lyricStatusText: String = "等待歌词"
     var lyricSourceLabel: String = ""
+    /// 当前曲目实际命中的具体词源（自动匹配成功后更新，供播放页菜单自动勾选）
+    var currentMatchedLyricSource: LyricSourcePref? = nil
     var stageErrorCode: String? = nil
     var stageReady: Bool = false
     var statusBanner: String? = nil
@@ -101,6 +104,8 @@ final class PlayerStore {
     var bridgeSettings: BridgeAppSettings = .default
     var kugouQuality: KugouQuality = .flac
     var accounts: AccountsState = .empty
+    /// 系统 Apple Music 媒体资料库授权状态（免费证书通过 MediaPlayer 直接同步资料库与歌单）
+    var appleMusicLibraryAuth: AppleMusicLibraryAuthState = AppleMusicLibraryService.currentAuthorizationState()
     var appleMusicSyncEnabled: Bool = false
     var lyricEngineMode: LyricEngineMode = .auto
     var stageRendererBackend: StageRendererBackend = .metal
@@ -138,6 +143,8 @@ final class PlayerStore {
     @ObservationIgnored private var inflightEnrichKeys: Set<String> = []
     /// 启动恢复最近一次听的歌时为 true：仅展示封面/标题与歌词不自动出声，点播放时无缝走完整起播解析
     private(set) var isCurrentTrackPendingLoad: Bool = false
+    /// 绑定当前曲目会话的待生效跳转目标（覆盖冷启动恢复首点歌词、URL 解析中提前点词与连点只认最后一次）
+    @ObservationIgnored private var pendingSeekIntent: (sessionId: Int, trackKey: String, seconds: Double, autoPlay: Bool)?
 
     // MARK: - Monotonic Clock Calibration for Codex Stage
     private var timelineSeq: Int = 0
@@ -153,6 +160,8 @@ final class PlayerStore {
     private var pendingBackupStreamUrls: [URL] = []
     private var pendingBackupStreamHeaders: [String: String] = [:]
     private var pendingBackupStreamMime: String?
+    private var currentStreamHost: String = ""
+    private var triedSecondaryNeteaseRecovery: Bool = false
     private var isSwitchingTrack: Bool = false
     private var isPlayingAppQueue: Bool = false
     @ObservationIgnored private(set) var isUserScrubbing: Bool = false
@@ -163,6 +172,7 @@ final class PlayerStore {
     private(set) var activeLyricTask: Task<Void, Never>?
     private var activeArtworkTask: Task<Void, Never>?
     private var activePlayResolutionTask: Task<Void, Never>?
+    private var activeNextTrackPrefetchTask: Task<Void, Never>?
     private var activeBackgroundArtworkRepairTask: Task<Void, Never>?
     private let musicHub: NativeMusicHub
     private var currentLyricFormat: LyricFormat = .ttml
@@ -201,14 +211,15 @@ final class PlayerStore {
         library: LibraryStore,
         mirrorStore: LibraryMirrorStore? = nil,
         favoriteCoordinator: FavoriteCoordinator? = nil,
-        systemVolume: SystemVolumeController = .shared,
+        systemVolume: SystemVolumeController? = nil,
         defaults: UserDefaults = .standard,
         bridgeTransport: BridgeAPIClient.Transport? = nil,
         musicHub: NativeMusicHub = .shared
     ) {
+        let resolvedSystemVolume = systemVolume ?? .shared
         self.library = library
         self.musicHub = musicHub
-        self.systemVolume = systemVolume
+        self.systemVolume = resolvedSystemVolume
         let resolvedMirror = mirrorStore ?? LibraryMirrorStore()
         self.mirrorStore = resolvedMirror
         self.favoriteCoordinator = favoriteCoordinator ?? FavoriteCoordinator(
@@ -219,8 +230,8 @@ final class PlayerStore {
         self.defaults = defaults
         self.bridgeTransport = bridgeTransport
         self.bridgeBaseURL = defaults.string(forKey: "glowmusic.bridgeURL.v1") ?? BridgeAPIClient.defaultBaseURL
-        self.volume = systemVolume.volume
-        self.audioRouteName = systemVolume.routeName
+        self.volume = resolvedSystemVolume.volume
+        self.audioRouteName = resolvedSystemVolume.routeName
         loadPersistedPreferences()
         wireAudioCallbacks()
         wireStageCallbacks()
@@ -325,6 +336,9 @@ final class PlayerStore {
     }
 
     // 每个平台独立隔离凭据变更，旧扫码、旧校验和旧写入不能越过换号边界。
+    @ObservationIgnored private var activeAppleMusicLibraryDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var mediaLibraryChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private var isObservingMediaLibraryChanges: Bool = false
     @ObservationIgnored private var accountRevision: [SyncPlatform: UInt64] = [:]
     @ObservationIgnored private var changingAccounts: Set<SyncPlatform> = []
     @ObservationIgnored private var qrKeys: [SyncPlatform: String] = [:]
@@ -336,7 +350,10 @@ final class PlayerStore {
         qrKeys[platform] = nil
         favoriteCoordinator.cancelPendingTasks(for: platform)
         _ = mirrorStore.updateAccount(platform: platform, accountKey: nil)
+        Task { await musicHub.clearStreamCache() }
+        audio.clearLocalStreamCache()
         switch platform {
+        case .appleMusic: break
         case .netease: accounts.netease = .empty
         case .qq: accounts.qq = .empty
         case .kugou: accounts.kugou = .empty
@@ -363,11 +380,14 @@ final class PlayerStore {
         // 桥接端的登录凭据不能用于本机直连收藏。桥接离线也不阻塞本机镜像恢复。
         for platform in SyncPlatform.allCases where revisions[platform] == accountRevision[platform] && !changingAccounts.contains(platform) {
             switch platform {
+            case .appleMusic:
+                appleMusicLibraryAuth = AppleMusicLibraryService.currentAuthorizationState()
             case .netease: accounts.netease = ne
             case .qq: accounts.qq = qq
             case .kugou: accounts.kugou = kg
             }
         }
+        startObservingAppleMusicLibraryChangesIfAuthorized()
         syncAccountScopesAndRefreshMirrors(triggerRefresh: true)
         let health = await healthTask
         guard request == refreshRevision else { return }
@@ -381,8 +401,54 @@ final class PlayerStore {
 
     // MARK: - Account Scopes, Mirror Refresh & Unified Favorite Sync
 
-    /// 将当前三平台登录状态同步到 LibraryMirrorStore，登录/换号后自动拉取「我喜欢」与个人歌单镜像
+    /// 刷新系统 Apple Music 媒体资料库授权状态（如从系统设置返回前台后立即感知并自动拉取资料库与歌单）
+    func refreshAppleMusicLibraryAuthState(triggerRefresh: Bool = true) {
+        let next = AppleMusicLibraryService.currentAuthorizationState()
+        let becameAuthorized = !appleMusicLibraryAuth.isAuthorized && next.isAuthorized
+        appleMusicLibraryAuth = next
+        startObservingAppleMusicLibraryChangesIfAuthorized()
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: triggerRefresh || becameAuthorized)
+    }
+
+    /// 请求系统 Apple Music 媒体资料库访问权限；授权成功后立即自动同步「喜爱歌曲」与个人歌单
+    @discardableResult
+    func requestAppleMusicLibraryAccess() async -> AppleMusicLibraryAuthState {
+        let next = await AppleMusicLibraryService.requestAuthorization()
+        appleMusicLibraryAuth = next
+        startObservingAppleMusicLibraryChangesIfAuthorized()
+        syncAccountScopesAndRefreshMirrors(triggerRefresh: false)
+        if next.isAuthorized {
+            await mirrorStore.refresh(platform: .appleMusic, force: true)
+        }
+        return next
+    }
+
+    private func startObservingAppleMusicLibraryChangesIfAuthorized() {
+        #if !targetEnvironment(simulator)
+        guard appleMusicLibraryAuth.isAuthorized, !isObservingMediaLibraryChanges else { return }
+        isObservingMediaLibraryChanges = true
+        MPMediaLibrary.default().beginGeneratingLibraryChangeNotifications()
+        mediaLibraryChangeObserver = NotificationCenter.default.addObserver(
+            forName: .MPMediaLibraryDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.appleMusicLibraryAuth.isAuthorized else { return }
+                self.activeAppleMusicLibraryDebounceTask?.cancel()
+                self.activeAppleMusicLibraryDebounceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    guard !Task.isCancelled, let self, self.appleMusicLibraryAuth.isAuthorized else { return }
+                    await self.mirrorStore.refresh(platform: .appleMusic, force: true)
+                }
+            }
+        }
+        #endif
+    }
+
+    /// 将当前各平台登录/授权状态同步到 LibraryMirrorStore，绑定/换号后自动拉取喜欢列表与个人歌单镜像
     func syncAccountScopesAndRefreshMirrors(triggerRefresh: Bool) {
+        let amKey: String? = appleMusicLibraryAuth.isAuthorized ? "local-library" : nil
         let neKey: String? = (accounts.netease.loggedIn && accounts.netease.uid > 0) ? "\(accounts.netease.uid)" : nil
         let qqKey: String? = (accounts.qq.loggedIn && !accounts.qq.uin.isEmpty) ? accounts.qq.uin : nil
         let kgKey: String? = (accounts.kugou.loggedIn && !accounts.kugou.userid.isEmpty) ? accounts.kugou.userid : nil
@@ -395,6 +461,7 @@ final class PlayerStore {
         if prevQq != qqKey { favoriteCoordinator.cancelPendingTasks(for: .qq) }
         if prevKg != kgKey { favoriteCoordinator.cancelPendingTasks(for: .kugou) }
 
+        _ = mirrorStore.updateAccount(platform: .appleMusic, accountKey: amKey)
         _ = mirrorStore.updateAccount(platform: .netease, accountKey: neKey)
         _ = mirrorStore.updateAccount(platform: .qq, accountKey: qqKey)
         _ = mirrorStore.updateAccount(platform: .kugou, accountKey: kgKey)
@@ -466,7 +533,8 @@ final class PlayerStore {
     }
 
     private static func normalizedProfileToken(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
+        NativeLyricsCrypto.convertChineseScript(text, mode: .simplified, protectJapanese: false)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.diacriticInsensitive, .widthInsensitive, .caseInsensitive], locale: .current)
     }
 
@@ -1132,9 +1200,17 @@ final class PlayerStore {
         isPlayingAppQueue = queue.count > 1
     }
 
-    func playTrack(_ track: TrackItem, inQueue list: [TrackItem]? = nil, at index: Int? = nil, openFullPlayer: Bool = false) {
+    func playTrack(
+        _ track: TrackItem,
+        inQueue list: [TrackItem]? = nil,
+        at index: Int? = nil,
+        openFullPlayer: Bool = false,
+        initialSeekSec: Double? = nil
+    ) {
         activePlayResolutionTask?.cancel()
         activePlayResolutionTask = nil
+        activeNextTrackPrefetchTask?.cancel()
+        activeNextTrackPrefetchTask = nil
         playbackSessionId &+= 1
         recoveryStep = .original
         recovering = false
@@ -1161,18 +1237,37 @@ final class PlayerStore {
         }
         isPlayingAppQueue = (self.queue.count > 1)
 
+        let previousTrack = currentTrack
+        let previousArtwork = currentArtworkImage
+        let previousCoverDataUrl = currentCoverDataUrl
+
         isCurrentTrackPendingLoad = false
         currentTrack = track
-        currentTimeSec = 0
         durationSec = max(1, track.durationSec)
-        reconcileProgressAnchor(reportedPos: 0, durationSec: durationSec, isAdvancing: false, discontinuity: true)
+        let startSec: Double = {
+            guard let sec = initialSeekSec, sec.isFinite, sec > 0.05 else { return 0 }
+            return min(durationSec, sec)
+        }()
+        if startSec > 0.05 {
+            pendingSeekIntent = (sessionId: sessionId, trackKey: track.canonicalKey, seconds: startSec, autoPlay: true)
+        } else {
+            pendingSeekIntent = nil
+        }
+        currentTimeSec = startSec
+        reconcileProgressAnchor(reportedPos: startSec, durationSec: durationSec, isAdvancing: false, discontinuity: true)
         isPlaying = true
         stageErrorCode = nil
-        currentArtworkImage = nil
-        currentCoverDataUrl = nil
+        // 在展开全屏播放页前同步复用同曲/同专辑已显封面或内存缩略图镜像，杜绝重播与列表进播放页闪现灰占位或重新拉网
+        let needsArtworkLoad = seedArtworkSynchronously(
+            for: track,
+            previousTrack: previousTrack,
+            previousArtwork: previousArtwork,
+            previousCoverDataUrl: previousCoverDataUrl
+        )
         currentLyricContent = ""
         currentTranslationLrc = nil
         lyricSourceLabel = ""
+        currentMatchedLyricSource = nil
         playbackErrorText = nil
         library.recordRecent(track)
 
@@ -1194,10 +1289,17 @@ final class PlayerStore {
         }
 
         // 1. 立即清空上一首歌词并占位新曲目（遵守 Codex 协议）
-        pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: nil)
+        pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: currentCoverDataUrl)
 
-        // 2. 加载专辑封面并提取 6 色动态封面色
-        loadArtworkAndPalette(for: track)
+        // 2. 若已命中目标分辨率封面与调色板则直接完成，否则保持当前缩略图可见并在后台无感升级高清图与 6 色色盘
+        if needsArtworkLoad {
+            loadArtworkAndPalette(for: track)
+        } else {
+            activeArtworkTask?.cancel()
+            activeArtworkTask = nil
+            provideWebArtworkIfNeeded()
+            syncNowPlayingMetadata()
+        }
 
         // 3. 依据音源类型起播
         if track.backend == "local", let content = track.inlineLyricContent {
@@ -1205,12 +1307,16 @@ final class PlayerStore {
             qualityBadge = "TTML 演示"
             lyricStatusText = "内置逐字验收歌词"
             lyricSourceLabel = "内置 TTML"
+            currentMatchedLyricSource = (fmt == .ttml) ? .ttml : nil
             currentLyricFormat = fmt
             currentLyricContent = content
             currentTranslationLrc = track.inlineTranslationLrc
             pushTrackToStage(track: track, format: fmt, content: content, translation: track.inlineTranslationLrc, coverDataUrl: currentCoverDataUrl)
             audio.loadDemoTrack(durationSec: track.durationSec > 0 ? track.durationSec : 36, autoPlay: true)
             isSwitchingTrack = false
+            if let seekSec = consumePendingSeekSeconds(sessionId: sessionId, trackKey: track.canonicalKey) {
+                seek(to: seekSec, autoPlayIfPaused: true)
+            }
             return
         }
 
@@ -1232,12 +1338,17 @@ final class PlayerStore {
                 }
             }
 
-            // 3a. Apple Music / iTunes 曲目：已有 storeID 时立刻起播、缺图后台独立补齐，绝不因补图拖慢首响
+            // 3a. Apple Music / iTunes 曲目：已有本地 persistentID 或 storeID 时立刻起播，不等待联网反查；缺图后台异步补齐
             if isAppleMusicTrack {
+                let persistentIdHint: String? = {
+                    guard track.backend == "apple_music" else { return nil }
+                    let raw = track.rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (!raw.isEmpty && raw != "0" && UInt64(raw) != nil) ? raw : nil
+                }()
                 var storeId = Self.extractAppleMusicStoreId(from: track)
                 let needsArtwork = track.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-                if storeId == nil {
+                if storeId == nil && persistentIdHint == nil {
                     if let hit = await hub.lookupItunesTrack(
                         title: track.title,
                         artist: track.artist,
@@ -1258,7 +1369,7 @@ final class PlayerStore {
                         }
                     }
                 } else if needsArtwork {
-                    // 已有有效 storeId 仅缺图时，异步后台补图，零阻塞起播
+                    // 已有有效 persistentID / storeId 仅缺图时，异步后台补图，零阻塞起播
                     Task(priority: .utility) { @MainActor [weak self] in
                         guard let self else { return }
                         if let remoteArt = await hub.lookupItunesArtworkUrl(
@@ -1278,7 +1389,6 @@ final class PlayerStore {
                 }
 
                 guard !Task.isCancelled, sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
-                let persistentIdHint = track.backend == "apple_music" ? track.rawId : nil
                 let startedNativeAM = await audio.playAppleMusicTrack(
                     storeId: storeId,
                     persistentId: persistentIdHint,
@@ -1293,6 +1403,9 @@ final class PlayerStore {
                     isSwitchingTrack = false
                     lastSystemSnapshotAt = CACurrentMediaTime()
                     refreshSystemPollingProfile()
+                    if let seekSec = consumePendingSeekSeconds(sessionId: sessionId, trackKey: track.canonicalKey) {
+                        seek(to: seekSec, autoPlayIfPaused: true)
+                    }
                     return
                 } else {
                     // Apple Music 站内起播失败时自动关闭联动，平滑回退至网易云/QQ 跨源音源
@@ -1313,11 +1426,15 @@ final class PlayerStore {
                     showTransientBanner(reason)
                 }
                 let mime = resolved.ext.flatMap { NativeMusicHub.mimeType(for: $0) }
+                let streamCacheKey = "\(track.canonicalKey)|bridge|\(resolved.ext ?? "audio")|\(resolved.qualityLabel ?? "std")"
+                let pendingSec = consumePendingSeekSeconds(sessionId: sessionId, trackKey: track.canonicalKey)
                 audio.loadStream(
                     url: url,
                     fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
-                    autoPlay: true,
-                    overrideMIMEType: mime
+                    autoPlay: isPlaying,
+                    overrideMIMEType: mime,
+                    cacheKey: streamCacheKey,
+                    initialSeekSec: pendingSec
                 )
                 return
             }
@@ -1335,6 +1452,8 @@ final class PlayerStore {
             ) {
                 guard !Task.isCancelled, sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
                 if direct.fallbackUsed { recoveryStep = .crossPlatform }
+                triedSecondaryNeteaseRecovery = false
+                currentStreamHost = direct.url.host?.lowercased() ?? ""
                 qualityBadge = direct.qualityLabel
                 pendingBackupStreamUrls = direct.backupUrls
                 pendingBackupStreamHeaders = direct.headers
@@ -1342,23 +1461,40 @@ final class PlayerStore {
                 if direct.fallbackUsed, let reason = direct.fallbackReason, !reason.isEmpty {
                     showTransientBanner(reason)
                 }
+                let streamCacheKey: String? = direct.isTrial
+                    ? nil
+                    : "\(track.canonicalKey)|\(direct.ext)|\(direct.qualityLabel)"
+                let pendingSec = consumePendingSeekSeconds(sessionId: sessionId, trackKey: track.canonicalKey)
                 audio.loadStream(
                     url: direct.url,
                     fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
-                    autoPlay: true,
+                    autoPlay: isPlaying,
                     httpHeaders: direct.headers,
-                    overrideMIMEType: direct.mimeType
+                    overrideMIMEType: direct.mimeType,
+                    cacheKey: streamCacheKey,
+                    initialSeekSec: pendingSec
                 )
+                scheduleNextTrackStreamPrefetch(currentSessionId: sessionId)
                 return
             }
 
             guard sessionId == self.playbackSessionId, currentTrack?.canonicalKey == track.canonicalKey else { return }
+            let pendingSec = consumePendingSeekSeconds(sessionId: sessionId, trackKey: track.canonicalKey)
             if let preview = track.previewUrl, let previewURL = URL(string: preview) {
                 qualityBadge = "试听预览"
-                audio.loadStream(url: previewURL, fallbackDurationSec: 30, autoPlay: true)
+                audio.loadStream(
+                    url: previewURL,
+                    fallbackDurationSec: 30,
+                    autoPlay: isPlaying,
+                    initialSeekSec: pendingSec
+                )
             } else {
                 qualityBadge = "演示时钟"
-                audio.loadDemoTrack(durationSec: track.durationSec > 0 ? track.durationSec : 210, autoPlay: true)
+                audio.loadDemoTrack(durationSec: track.durationSec > 0 ? track.durationSec : 210, autoPlay: isPlaying)
+                if let pendingSec {
+                    isSwitchingTrack = false
+                    seek(to: pendingSec, autoPlayIfPaused: false)
+                }
                 let fallbackBanner: String
                 if isAppleMusicTrack {
                     fallbackBanner = "Apple Music 未能起播该曲目，请检查系统媒体库权限与账号地区"
@@ -1374,10 +1510,14 @@ final class PlayerStore {
         }
     }
 
-    private static func extractAppleMusicStoreId(from track: TrackItem) -> String? {
-        let raw = track.rawId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !raw.isEmpty && raw.allSatisfy(\.isNumber) && raw != "0" {
-            return raw
+    static func extractAppleMusicStoreId(from track: TrackItem) -> String? {
+        for candidate in [track.appleMusicUrl, track.trackViewUrl] {
+            guard let str = candidate, let url = URL(string: str),
+                  let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { continue }
+            if let iVal = comps.queryItems?.first(where: { $0.name == "i" })?.value,
+               !iVal.isEmpty, iVal.allSatisfy(\.isNumber), iVal != "0" {
+                return iVal
+            }
         }
         if track.id.hasPrefix("itunes:") {
             let tail = String(track.id.dropFirst("itunes:".count))
@@ -1385,19 +1525,70 @@ final class PlayerStore {
                 return tail
             }
         }
-        for candidate in [track.appleMusicUrl, track.trackViewUrl] {
-            guard let str = candidate, let url = URL(string: str),
-                  let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { continue }
-            if let iVal = comps.queryItems?.first(where: { $0.name == "i" })?.value,
-               !iVal.isEmpty, iVal.allSatisfy(\.isNumber) {
-                return iVal
+        // 对于 backend == "apple_music"，rawId 存放的是系统媒体库 persistentID，不可误当成 Apple Music 目录 storeID
+        if track.backend.lowercased() != "apple_music" {
+            let raw = track.rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty && raw.allSatisfy(\.isNumber) && raw != "0" {
+                return raw
             }
         }
         return nil
     }
 
+    private func consumePendingSeekSeconds(sessionId: Int, trackKey: String) -> Double? {
+        guard let intent = pendingSeekIntent,
+              intent.sessionId == sessionId,
+              intent.trackKey == trackKey else { return nil }
+        pendingSeekIntent = nil
+        return intent.seconds
+    }
+
+    /// 当前曲目起播后在后台低优先级预解析队列下一首的流媒体地址与高清封面（切下一首即刻边下边播且封面零闪占位）
+    private func scheduleNextTrackStreamPrefetch(currentSessionId: Int) {
+        activeNextTrackPrefetchTask?.cancel()
+        guard !isShuffled else { return }
+        let nextIdx = queueIndex + 1
+        guard queue.indices.contains(nextIdx) else { return }
+        let nextTrack = queue[nextIdx]
+        let shouldPrefetchStream = (nextTrack.backend == "netease" || nextTrack.backend == "qq" || nextTrack.backend == "kugou")
+        let nextArtUrl = nextTrack.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard shouldPrefetchStream || !nextArtUrl.isEmpty else { return }
+        let hub = self.musicHub
+        let neQ = bridgeSettings.neteaseQuality
+        let qqQ = bridgeSettings.qqQuality
+        let kgQ = self.kugouQuality
+        let base = bridgeBaseURL
+        let artworkTargetPx = UIDevice.current.userInterfaceIdiom == .pad ? 1024 : 800
+        activeNextTrackPrefetchTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, let self, self.playbackSessionId == currentSessionId else { return }
+            if !nextArtUrl.isEmpty {
+                _ = await ArtworkCacheActor.shared.loadArtwork(
+                    urlString: nextArtUrl,
+                    bridgeBaseURL: base,
+                    includeDataUrl: false,
+                    maxPixelSize: artworkTargetPx,
+                    includePalette: true
+                )
+            }
+            guard !Task.isCancelled, self.playbackSessionId == currentSessionId else { return }
+            if shouldPrefetchStream {
+                _ = await hub.resolveTrackStream(
+                    track: nextTrack,
+                    neteaseQuality: neQ,
+                    qqQuality: qqQ,
+                    kugouQuality: kgQ,
+                    allowFallback: true
+                )
+            }
+        }
+    }
+
     /// 冷启动恢复最近一次播放的歌曲（静默暂停态，不抢占音频焦点；加载封面与歌词以便随时展开或点击续播）
-    private func prepareRestoredTrackWithoutAutoplay(_ track: TrackItem) {
+    func prepareRestoredTrackWithoutAutoplay(_ track: TrackItem) {
+        let previousTrack = currentTrack
+        let previousArtwork = currentArtworkImage
+        let previousCoverDataUrl = currentCoverDataUrl
         currentTrack = track
         durationSec = max(1, track.durationSec)
         currentTimeSec = 0
@@ -1406,12 +1597,25 @@ final class PlayerStore {
         isCurrentTrackPendingLoad = true
         playbackErrorText = nil
         qualityBadge = track.backendBadge
-        loadArtworkAndPalette(for: track)
+        let needsArtworkLoad = seedArtworkSynchronously(
+            for: track,
+            previousTrack: previousTrack,
+            previousArtwork: previousArtwork,
+            previousCoverDataUrl: previousCoverDataUrl
+        )
+        if needsArtworkLoad {
+            loadArtworkAndPalette(for: track)
+        } else {
+            activeArtworkTask?.cancel()
+            activeArtworkTask = nil
+            syncNowPlayingMetadata()
+        }
 
         if track.backend == "local", let content = track.inlineLyricContent {
             let fmt = track.inlineLyricFormat ?? .ttml
             lyricStatusText = "内置歌词"
             lyricSourceLabel = "内置"
+            currentMatchedLyricSource = (fmt == .ttml) ? .ttml : nil
             currentLyricFormat = fmt
             currentLyricContent = content
             currentTranslationLrc = track.inlineTranslationLrc
@@ -1430,6 +1634,7 @@ final class PlayerStore {
 
         lyricStatusText = "点击播放继续聆听"
         lyricSourceLabel = ""
+        currentMatchedLyricSource = nil
         currentLyricContent = ""
         currentTranslationLrc = nil
         pushTrackToStage(track: track, format: .ttml, content: "", translation: nil, coverDataUrl: nil)
@@ -1439,6 +1644,9 @@ final class PlayerStore {
 
     func fetchLyricsForTrack(_ track: TrackItem, force: Bool) {
         activeLyricTask?.cancel()
+        if currentTrack?.canonicalKey == track.canonicalKey {
+            currentMatchedLyricSource = nil
+        }
         let mode = lyricEngineMode
         let useNativeDirectly = (mode == .nativeFirst) || (mode == .auto && !bridgeOnline)
         lyricStatusText = useNativeDirectly ? "原生直连匹配歌词中..." : "匹配逐字歌词中..."
@@ -1511,6 +1719,8 @@ final class PlayerStore {
                 currentLyricContent = content
                 currentTranslationLrc = res.translationLrc
                 lyricSourceLabel = res.source ?? fmt.rawValue.uppercased()
+                currentMatchedLyricSource = LyricSourcePref.fromMatched(sourceId: res.sourceId, sourceLabel: res.source)
+                    ?? (pref != .auto ? pref : nil)
                 lyricStatusText = res.syllableSynced == true ? "逐字同步 · \(lyricSourceLabel)" : "逐行同步 · \(lyricSourceLabel)"
                 pushTrackToStage(track: track, format: fmt, content: content, translation: res.translationLrc, coverDataUrl: currentCoverDataUrl)
                 // 歌词就绪瞬间用实时真实音频时钟（及真实出声状态）硬锁相，避免歌词晚到或音频尚在缓冲时错拍
@@ -1534,6 +1744,9 @@ final class PlayerStore {
                         currentLyricContent = newContent
                         currentTranslationLrc = updated.translationLrc
                         lyricSourceLabel = updated.source ?? lyricSourceLabel
+                        if let matched = LyricSourcePref.fromMatched(sourceId: updated.sourceId, sourceLabel: updated.source) {
+                            currentMatchedLyricSource = matched
+                        }
                         lyricStatusText = updated.syllableSynced == true ? "逐字同步 · \(lyricSourceLabel)" : "逐行同步 · \(lyricSourceLabel)"
                         pushTrackToStage(track: track, format: newFmt, content: newContent, translation: updated.translationLrc, coverDataUrl: currentCoverDataUrl)
                     }
@@ -1541,16 +1754,78 @@ final class PlayerStore {
             } else if res.instrumental == true {
                 lyricStatusText = "纯音乐，请欣赏"
                 lyricSourceLabel = "纯音乐"
+                currentMatchedLyricSource = nil
             } else {
                 lyricStatusText = "暂未找到匹配歌词"
                 lyricSourceLabel = ""
+                currentMatchedLyricSource = nil
             }
         }
+    }
+
+    /// 在切歌/重播/恢复的同步主线程帧内优先复用当前已显同源封面或内存缓存镜像（含列表 200/320px 缩略图），
+    /// 返回是否仍需后台异步补齐高清大图、调色板或 Web Data URL。
+    private func seedArtworkSynchronously(
+        for track: TrackItem,
+        previousTrack: TrackItem?,
+        previousArtwork: UIImage?,
+        previousCoverDataUrl: String?
+    ) -> Bool {
+        let artworkTargetPx = UIDevice.current.userInterfaceIdiom == .pad ? 1024 : 800
+        let prevUrl = previousTrack?.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let newUrl = track.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sameArtworkAsCurrent = previousArtwork != nil && (
+            (!newUrl.isEmpty && newUrl == prevUrl)
+                || (newUrl.isEmpty && previousTrack?.canonicalKey == track.canonicalKey)
+        )
+        let syncHit = newUrl.isEmpty
+            ? nil
+            : ArtworkCacheActor.shared.bestAvailableCachedImageSync(for: newUrl, targetPixelSize: artworkTargetPx)
+        let syncPalette = newUrl.isEmpty
+            ? nil
+            : ArtworkCacheActor.shared.cachedPaletteSync(for: newUrl)
+
+        if let syncHit {
+            if currentArtworkImage !== syncHit.image {
+                currentArtworkImage = syncHit.image
+            }
+            if !sameArtworkAsCurrent {
+                currentCoverDataUrl = nil
+            } else {
+                currentCoverDataUrl = previousCoverDataUrl
+            }
+            if let syncPalette {
+                albumPalette = syncPalette
+            }
+            let hasDataUrlIfNeeded = (stage.backend == .metal) || (currentCoverDataUrl != nil)
+            return !syncHit.meetsTarget || syncPalette == nil || !hasDataUrlIfNeeded
+        }
+
+        if sameArtworkAsCurrent, let previousArtwork {
+            if currentArtworkImage !== previousArtwork {
+                currentArtworkImage = previousArtwork
+            }
+            currentCoverDataUrl = previousCoverDataUrl
+            if let syncPalette {
+                albumPalette = syncPalette
+            }
+            let hasDataUrlIfNeeded = (stage.backend == .metal) || (currentCoverDataUrl != nil)
+            return !newUrl.isEmpty && (syncPalette == nil || !hasDataUrlIfNeeded)
+        }
+
+        currentArtworkImage = nil
+        currentCoverDataUrl = nil
+        if newUrl.isEmpty {
+            stage.updateArtwork(nil)
+            return false
+        }
+        return true
     }
 
     private func loadArtworkAndPalette(for track: TrackItem) {
         activeArtworkTask?.cancel()
         let urlStr = track.artworkUrl
+        let trimmedUrl = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = bridgeBaseURL
         let trackKey = track.canonicalKey
         let needsDataUrl = (stage.backend != .metal)
@@ -1563,15 +1838,26 @@ final class PlayerStore {
                 includeDataUrl: needsDataUrl,
                 maxPixelSize: artworkTargetPx
             )
-            guard !Task.isCancelled, currentTrack?.canonicalKey == trackKey else { return }
-            withAnimation(.easeInOut(duration: 0.55)) {
-                self.currentArtworkImage = result.image
-                self.albumPalette = result.palette
-            }
-            if result.image == nil {
+            guard !Task.isCancelled,
+                  currentTrack?.canonicalKey == trackKey,
+                  currentTrack?.artworkUrl.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedUrl else { return }
+            if let img = result.image {
+                // 直接替换高清纹理/图像，避免缩略图升级高清时叠加 0.55s SwiftUI 事务引起封面重绘闪烁；背景色盘仍平滑过渡
+                if self.currentArtworkImage !== img {
+                    self.currentArtworkImage = img
+                }
+                withAnimation(.easeInOut(duration: 0.55)) {
+                    self.albumPalette = result.palette
+                }
+            } else if self.currentArtworkImage == nil {
+                withAnimation(.easeInOut(duration: 0.55)) {
+                    self.albumPalette = result.palette
+                }
                 self.stage.updateArtwork(nil)
             }
-            self.currentCoverDataUrl = result.dataUrl
+            if let dataUrl = result.dataUrl {
+                self.currentCoverDataUrl = dataUrl
+            }
             self.provideWebArtworkIfNeeded()
             // Metal 后端已通过 currentArtworkImage / albumPalette 的 didSet 直接增量更新封面纹理与色盘，无需整曲重排；
             // 仅 WebGL2 兼容后端补发 coverDataUrl（且 WebGL2 侧会跳过歌词重排与滚动复位）(F18)
@@ -1581,7 +1867,7 @@ final class PlayerStore {
                     format: self.currentLyricFormat,
                     content: self.currentLyricContent,
                     translation: self.currentTranslationLrc,
-                    coverDataUrl: result.dataUrl
+                    coverDataUrl: self.currentCoverDataUrl
                 )
             }
             self.syncNowPlayingMetadata()
@@ -1600,11 +1886,13 @@ final class PlayerStore {
         }
         if isCurrentTrackPendingLoad {
             let activeQueue = queue.isEmpty ? library.recent : queue
-            playTrack(track, inQueue: activeQueue, at: queueIndex, openFullPlayer: false)
+            let savedSeek = (pendingSeekIntent?.trackKey == track.canonicalKey) ? pendingSeekIntent?.seconds : nil
+            playTrack(track, inQueue: activeQueue, at: queueIndex, openFullPlayer: false, initialSeekSec: savedSeek)
             return
         }
         if isPlaying {
             isPlaying = false
+            pendingSeekIntent = nil
             audio.pause()
         } else {
             isPlaying = true
@@ -1614,14 +1902,30 @@ final class PlayerStore {
     }
 
     func seek(to seconds: Double, autoPlayIfPaused: Bool = false) {
+        let clamped = max(0, min(durationSec > 0 ? durationSec : seconds, seconds))
         if isCurrentTrackPendingLoad, let track = currentTrack {
             let activeQueue = queue.isEmpty ? library.recent : queue
-            if autoPlayIfPaused {
-                playTrack(track, inQueue: activeQueue, at: queueIndex, openFullPlayer: false)
+            if autoPlayIfPaused || isPlaying {
+                playTrack(track, inQueue: activeQueue, at: queueIndex, openFullPlayer: false, initialSeekSec: clamped)
+            } else {
+                // 冷启动暂停态仅拖动进度条时记录目标秒数，后续点播放即从该秒数起播
+                pendingSeekIntent = (sessionId: playbackSessionId, trackKey: track.canonicalKey, seconds: clamped, autoPlay: false)
+                currentTimeSec = clamped
+                reconcileProgressAnchor(reportedPos: clamped, durationSec: durationSec, isAdvancing: false, discontinuity: true)
             }
             return
         }
-        let clamped = max(0, min(durationSec > 0 ? durationSec : seconds, seconds))
+        // 新歌正在解析直链 URL 尚未挂载音频流时点按歌词：记录最新目标秒数，等 loadStream 到达后一步精确落位，不被 0:00 覆盖
+        if isSwitchingTrack, let track = currentTrack {
+            let wantPlay = autoPlayIfPaused || isPlaying
+            if wantPlay {
+                isPlaying = true
+            }
+            pendingSeekIntent = (sessionId: playbackSessionId, trackKey: track.canonicalKey, seconds: clamped, autoPlay: wantPlay)
+            currentTimeSec = clamped
+            reconcileProgressAnchor(reportedPos: clamped, durationSec: durationSec, isAdvancing: false, discontinuity: true)
+            return
+        }
         currentTimeSec = clamped
         reconcileProgressAnchor(reportedPos: clamped, durationSec: durationSec, isAdvancing: false, discontinuity: true)
         let now = CACurrentMediaTime()
@@ -1765,14 +2069,19 @@ final class PlayerStore {
         audioRouteName = systemVolume.routeName
     }
 
-    /// 支持待播清单拖拽重排，同时保持当前播放曲目的 `queueIndex` 精准对齐
+    /// 支持待播清单拖拽重排，按原始槽位索引精确追踪当前播放曲目（队列含同名同曲重复项也不错位）
     func moveQueueItems(fromOffsets source: IndexSet, toOffset destination: Int) {
         guard !queue.isEmpty, !source.isEmpty else { return }
-        let playingKey = (queueIndex >= 0 && queueIndex < queue.count) ? queue[queueIndex].canonicalKey : currentTrack?.canonicalKey
+        let oldPlayingIndex = queueIndex
+        var trackedIndices = Array(queue.indices)
         queue.move(fromOffsets: source, toOffset: destination)
-        if let playingKey,
-           let newIdx = queue.firstIndex(where: { $0.canonicalKey == playingKey }) {
-            queueIndex = newIdx
+        trackedIndices.move(fromOffsets: source, toOffset: destination)
+        if oldPlayingIndex >= 0 && oldPlayingIndex < trackedIndices.count,
+           let movedPos = trackedIndices.firstIndex(of: oldPlayingIndex) {
+            queueIndex = movedPos
+        } else if let playingKey = currentTrack?.canonicalKey,
+                  let fallbackIdx = queue.firstIndex(where: { $0.canonicalKey == playingKey }) {
+            queueIndex = fallbackIdx
         }
         HapticsManager.shared.queueReordered()
     }
@@ -2024,6 +2333,23 @@ final class PlayerStore {
             return bridgeSettings.lyricSourcePref
         }
         return trackLyricSourcePrefs[key] ?? bridgeSettings.lyricSourcePref
+    }
+
+    /// 播放页「本曲词源」菜单展示与打勾的实际词源：
+    /// 优先显示当前实际命中的具体词源（自动最优命中哪家就勾选哪家）；尚未匹配完成时回退到单曲/全局手动指定词源
+    func displayedLyricSource(for track: TrackItem?) -> LyricSourcePref? {
+        guard let track else { return nil }
+        let key = track.canonicalKey
+        if currentTrack?.canonicalKey == key, let matched = currentMatchedLyricSource {
+            return matched
+        }
+        if let pinned = trackLyricSourcePrefs[key], pinned != .auto {
+            return pinned
+        }
+        if bridgeSettings.lyricSourcePref != .auto {
+            return bridgeSettings.lyricSourcePref
+        }
+        return nil
     }
 
     /// 仅针对单首歌曲独立切换词源，不影响其他歌曲（切到下一首歌自动恢复自动最优），并立即重新匹配本曲歌词
@@ -2381,14 +2707,18 @@ final class PlayerStore {
 
         audio.onPlaybackFailed = { [weak self] reason in
             guard let self else { return }
+            if let failedKey = self.currentTrack?.canonicalKey {
+                Task { await self.musicHub.invalidateStreamCache(for: failedKey) }
+            }
             guard !self.recovering else { return }
             let failedSession = self.playbackSessionId
-            // 1. 优先尝试同音质备用 CDN 节点（如酷狗 backupUrl），无损直切零降质
+            // 1. 优先尝试同音质备用 CDN 节点（如酷狗 backupUrl 或 QQ 备用 sip），无损直切零降质
             if !self.pendingBackupStreamUrls.isEmpty,
                let track = self.currentTrack {
                 let nextUrl = self.pendingBackupStreamUrls.removeFirst()
                 let headers = self.pendingBackupStreamHeaders
                 let mime = self.pendingBackupStreamMime
+                self.currentStreamHost = nextUrl.host?.lowercased() ?? ""
                 self.playbackErrorText = nil
                 self.audio.loadStream(
                     url: nextUrl,
@@ -2436,18 +2766,76 @@ final class PlayerStore {
                         self.pendingBackupStreamUrls = cross.backupUrls
                         self.pendingBackupStreamHeaders = cross.headers
                         self.pendingBackupStreamMime = cross.mimeType
+                        self.currentStreamHost = cross.url.host?.lowercased() ?? ""
                         self.recovering = false
                         self.qualityBadge = cross.qualityLabel
                         self.playbackErrorText = nil
                         if let r = cross.fallbackReason, !r.isEmpty {
                             self.showTransientBanner(r)
                         }
+                        let crossCacheKey: String? = cross.isTrial
+                            ? nil
+                            : "\(track.canonicalKey)|\(cross.ext)|\(cross.qualityLabel)"
                         self.audio.loadStream(
                             url: cross.url,
                             fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
                             autoPlay: true,
                             httpHeaders: cross.headers,
-                            overrideMIMEType: cross.mimeType
+                            overrideMIMEType: cross.mimeType,
+                            cacheKey: crossCacheKey
+                        )
+                        return
+                    }
+                    self.isPlaying = false
+                    self.playbackErrorText = reason
+                    self.showTransientBanner("音频播放失败：\(reason)")
+                    self.sendClockSnapshotToStage(discontinuity: false, explicitAdvancing: false)
+                }
+                return
+            }
+
+            // 3. 若 QQ / Apple Music 曲目在原节点或跨源酷狗节点全部失败，自动补救切至网易云音源（仅一次，绝不循环）
+            if let track = self.currentTrack,
+               track.backend != "netease",
+               !self.triedSecondaryNeteaseRecovery {
+                self.triedSecondaryNeteaseRecovery = true
+                self.recovering = true
+                let isKugouNode = self.currentStreamHost.contains("kugou")
+                self.showTransientBanner(isKugouNode ? "酷狗备用节点异常，正在切换网易云音源…" : "当前音频节点异常，正在尝试切换备用音源…")
+                self.activePlayResolutionTask = Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled, self.playbackSessionId == failedSession else { return }
+                    defer {
+                        if self.playbackSessionId == failedSession { self.recovering = false }
+                    }
+                    let fallback = await self.musicHub.resolveFallbackPlatformStream(
+                        track: track,
+                        target: "netease",
+                        neteaseQuality: self.bridgeSettings.neteaseQuality,
+                        qqQuality: self.bridgeSettings.qqQuality,
+                        kugouQuality: self.kugouQuality,
+                        reason: "已自动切换网易云音源继续播放"
+                    )
+                    guard !Task.isCancelled, self.playbackSessionId == failedSession,
+                          self.currentTrack?.canonicalKey == track.canonicalKey else { return }
+                    if let fallback, !fallback.isTrial {
+                        self.pendingBackupStreamUrls = fallback.backupUrls
+                        self.pendingBackupStreamHeaders = fallback.headers
+                        self.pendingBackupStreamMime = fallback.mimeType
+                        self.currentStreamHost = fallback.url.host?.lowercased() ?? ""
+                        self.recovering = false
+                        self.qualityBadge = fallback.qualityLabel
+                        self.playbackErrorText = nil
+                        if let r = fallback.fallbackReason, !r.isEmpty {
+                            self.showTransientBanner(r)
+                        }
+                        let cacheKey = "\(track.canonicalKey)|\(fallback.ext)|\(fallback.qualityLabel)"
+                        self.audio.loadStream(
+                            url: fallback.url,
+                            fallbackDurationSec: track.durationSec > 0 ? track.durationSec : 210,
+                            autoPlay: true,
+                            httpHeaders: fallback.headers,
+                            overrideMIMEType: fallback.mimeType,
+                            cacheKey: cacheKey
                         )
                         return
                     }
@@ -2561,10 +2949,12 @@ final class PlayerStore {
             if !isSameSong {
                 self.isPlayingAppQueue = false
                 self.audio.adoptSystemAppleMusicControl(snapshot: snap)
-                // 切歌瞬间清空上一首封面与背景数据，防止 MiniPlayer 残留旧曲（如 GLOW）封面
-                self.currentArtworkImage = nil
+                // 系统快照已自带原生封面时直接同步上屏，仅无图切歌时清旧图，避免切曲瞬间闪灰占位
+                self.currentArtworkImage = snap.artwork
                 self.currentCoverDataUrl = nil
-                self.albumPalette = .defaultDarkVelvet
+                if snap.artwork == nil {
+                    self.albumPalette = .defaultDarkVelvet
+                }
                 self.currentLyricContent = ""
                 self.currentTranslationLrc = nil
 
@@ -2606,8 +2996,10 @@ final class PlayerStore {
                             self.currentTrack?.artworkUrl = localSchemeUrl
                             self.library.updateArtwork(for: track, artworkUrl: localSchemeUrl)
                         }
-                        withAnimation(.easeInOut(duration: 0.5)) {
+                        if self.currentArtworkImage !== art {
                             self.currentArtworkImage = art
+                        }
+                        withAnimation(.easeInOut(duration: 0.5)) {
                             self.albumPalette = registered.palette
                         }
                         self.currentCoverDataUrl = registered.dataUrl
@@ -2635,8 +3027,8 @@ final class PlayerStore {
                                 includeDataUrl: needsDataUrl
                             )
                             guard self.currentTrack?.id == sysId, self.currentArtworkImage == nil, let img = loaded.image else { return }
+                            self.currentArtworkImage = img
                             withAnimation(.easeInOut(duration: 0.5)) {
-                                self.currentArtworkImage = img
                                 self.albumPalette = loaded.palette
                             }
                             self.currentCoverDataUrl = loaded.dataUrl

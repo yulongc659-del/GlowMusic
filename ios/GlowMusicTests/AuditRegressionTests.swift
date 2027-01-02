@@ -1,5 +1,6 @@
 import MediaPlayer
 import MetalKit
+import os
 import XCTest
 
 final class AuditRegressionTests: XCTestCase {
@@ -447,19 +448,55 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(kanaResolved.list.count, 5)
         XCTAssertFalse(kanaResolved.list.contains { $0.isLongNote })
 
-        // Hyphenated chants like "오-오-오-오" and "Eh-eh-eh" must NEVER trigger automatic long-note effects,
-        // while apostrophe contractions like "don't" remain unaffected.
+        // Hyphenated words are allowed to trigger long-note effects:
+        // - Hyphens occupy character slots toward the 7-char limit ("오-오-오-오" = 7 chars -> allowed; "Eh-eh-eh" = 8 chars -> blocked; "오-오-오-오-오" = 9 chars -> blocked)
+        // - Standalone hyphen spans do NOT contribute their own time to word duration (nor inflate Chinese threshold)
+        // - Apostrophe contractions like "don't" remain unaffected.
         let hyphenTtml = """
         <tt><body><div>
-          <p begin="0s" end="4.8s"><span begin="0.0s" end="0.4s">오-</span><span begin="0.4s" end="0.8s">오-</span><span begin="0.8s" end="1.2s">오-</span><span begin="1.2s" end="1.6s">오</span> <span begin="1.6s" end="2.1s">Eh-</span><span begin="2.1s" end="2.6s">eh-</span><span begin="2.6s" end="3.2s">eh</span> <span begin="3.2s" end="4.8s">don't</span></p>
+          <p begin="0s" end="13.5s"><span begin="0.0s" end="0.4s">오-</span><span begin="0.4s" end="0.8s">오-</span><span begin="0.8s" end="1.2s">오-</span><span begin="1.2s" end="1.6s">오</span> <span begin="1.6s" end="2.1s">Eh-</span><span begin="2.1s" end="2.6s">eh-</span><span begin="2.6s" end="3.2s">eh</span> <span begin="3.2s" end="4.8s">don't</span> <span begin="4.8s" end="5.2s">Oh</span><span begin="5.2s" end="5.8s">-</span><span begin="5.8s" end="6.2s">oh</span> <span begin="6.2s" end="6.8s">Oh</span><span begin="6.8s" end="7.2s">-</span><span begin="7.2s" end="7.8s">oh</span> <span begin="7.8s" end="8.4s">Oh</span><span begin="8.4s" end="9.2s">-</span> <span begin="9.2s" end="10.8s">crystal</span><span begin="10.8s" end="11.0s">-</span> <span begin="11.0s" end="11.4s">오-</span><span begin="11.4s" end="11.8s">오-</span><span begin="11.8s" end="12.2s">오-</span><span begin="12.2s" end="12.6s">오-</span><span begin="12.6s" end="13.0s">오</span> <span begin="13.0s" end="13.5s">---</span></p>
         </div></body></tt>
         """
         let hyphenLines = MetalLyricParser.parseTTML(hyphenTtml)
         let hyphenResolved = MetalLongNoteEngine.resolveLineLongNoteUnits(line: hyphenLines[0], config: .default)
-        XCTAssertEqual(hyphenResolved.list.map(\.text), ["오-오-오-오", "Eh-eh-eh", "don't"])
-        XCTAssertFalse(hyphenResolved.list[0].isLongNote)
-        XCTAssertFalse(hyphenResolved.list[1].isLongNote)
-        XCTAssertTrue(hyphenResolved.list[2].isLongNote)
+        XCTAssertEqual(hyphenResolved.list.map(\.text), ["오-오-오-오", "Eh-eh-eh", "don't", "Oh-oh", "Oh-oh", "Oh-", "crystal-", "오-오-오-오-오", "---"])
+        XCTAssertTrue(hyphenResolved.list[0].isLongNote, "오-오-오-오 占 7 字符，应允许高光特效")
+        XCTAssertFalse(hyphenResolved.list[0].blockedByPhraseLength)
+        XCTAssertFalse(hyphenResolved.list[1].isLongNote, "Eh-eh-eh 占 8 字符（6 字母 + 2 连字符），应超过 7 字符被禁止")
+        XCTAssertTrue(hyphenResolved.list[1].blockedByPhraseLength)
+        XCTAssertTrue(hyphenResolved.list[2].isLongNote, "don't 正常触发")
+        XCTAssertEqual(hyphenResolved.list[3].duration, 0.8, accuracy: 1e-6, "独立连字符时长 0.6s 不应计入整词时长")
+        XCTAssertFalse(hyphenResolved.list[3].isLongNote, "剔除连字符后仅 0.8s，不应触发")
+        XCTAssertEqual(hyphenResolved.list[4].duration, 1.2, accuracy: 1e-6, "剔除连字符 0.4s 后有效时长 1.2s")
+        XCTAssertTrue(hyphenResolved.list[4].isLongNote, "Oh-oh 占 5 字符且有效时长 1.2s，应触发高光特效")
+        // 验证触发的 Oh-oh 中连字符 span 同样进入映射以便视觉占位与高光
+        let okHyphenSylId = hyphenLines[0].syllables[12].id // second "Oh" + "-" + "oh" -> "-"
+        XCTAssertEqual(hyphenLines[0].syllables[12].text, "-")
+        XCTAssertNotNil(hyphenResolved.map[okHyphenSylId]?[0], "连字符应和字母一样参与长音特效占位渲染")
+        XCTAssertEqual(hyphenResolved.list[5].duration, 0.6, accuracy: 1e-6, "尾随独立连字符不计入时长")
+        XCTAssertFalse(hyphenResolved.list[5].isLongNote)
+        XCTAssertTrue(hyphenResolved.list[6].blockedByPhraseLength, "crystal- 为 7 字母 + 1 连字符 = 8 字符，应禁止特效")
+        XCTAssertFalse(hyphenResolved.list[6].isLongNote)
+        XCTAssertTrue(hyphenResolved.list[7].blockedByPhraseLength, "오-오-오-오-오 为 9 字符，应禁止特效")
+        XCTAssertFalse(hyphenResolved.list[7].isLongNote)
+        XCTAssertFalse(hyphenResolved.list[8].isLongNote, "纯连字符永不触发特效")
+
+        // 中文带独立连字符：门槛仅按 2 汉字算（zhBase + zhStep）、连字符时长不计入，但占 1 字符位
+        let zhHyphenTtml = """
+        <tt><body><div>
+          <p begin="0s" end="5.0s"><span begin="0.0s" end="0.6s">啊</span><span begin="0.6s" end="1.4s">-</span><span begin="1.4s" end="2.0s">啊</span> <span begin="2.0s" end="2.9s">啊</span><span begin="2.9s" end="3.2s">-</span><span begin="3.2s" end="4.1s">啊</span></p>
+        </div></body></tt>
+        """
+        let zhHyphenLines = MetalLyricParser.parseTTML(zhHyphenTtml)
+        let zhHyphenResolved = MetalLongNoteEngine.resolveLineLongNoteUnits(line: zhHyphenLines[0], config: .default)
+        let expectedTwoZhThreshold = EngineConfigModel.default.zhBaseDurationSec + EngineConfigModel.default.zhStepDurationSec
+        XCTAssertEqual(zhHyphenResolved.list.map(\.text), ["啊-啊", "啊-啊"])
+        XCTAssertEqual(zhHyphenResolved.list[0].lyricCharCount, 2)
+        XCTAssertEqual(zhHyphenResolved.list[0].requiredThreshold, expectedTwoZhThreshold, accuracy: 1e-6)
+        XCTAssertEqual(zhHyphenResolved.list[0].duration, 1.2, accuracy: 1e-6)
+        XCTAssertFalse(zhHyphenResolved.list[0].isLongNote)
+        XCTAssertEqual(zhHyphenResolved.list[1].duration, 1.8, accuracy: 1e-6)
+        XCTAssertTrue(zhHyphenResolved.list[1].isLongNote)
     }
 
     // MARK: - F12 / F19 / F21 / F22 / F25 / F27 / F28 / F29 / F37 Regressions
@@ -1991,6 +2028,410 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertFalse(haptics.trigger(.actionError))
     }
 
+    /// 验证间奏三点严格 > 7.0s 门槛、±1.3 错位锚点弹性聚散、整数周期呼吸与人声前 1.8s 三段预热脉冲
+    func testInterludeStateMachineThresholdBreathingOffsetAnchorsAndPreVocalPulse() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("当前环境无 Metal 设备")
+        }
+
+        // 1. 验证 Metal 着色器运行时编译零报错（含新 3 层父子公转与双 Scrim uniform 布局）
+        let shaderLib = try MetalLyricShaderLibrary.makeLibrary(device: device)
+        XCTAssertNotNil(shaderLib.makeFunction(name: "fluidFragment"))
+        XCTAssertNotNil(shaderLib.makeFunction(name: "fluidCompositeFragment"))
+
+        // 2. 触发门槛验证：前奏 6.8s（不触发）、曲中间奏 7.0s（不触发）、曲中间奏 12.0s（触发）
+        let renderer = try MetalLyricRenderer(device: device)
+        let l1 = MetalLyricLine(
+            id: "l1", index: 0, startTime: 6.8, endTime: 10.0, role: .lead,
+            syllables: [MetalLyricSyllable(id: "s1", text: "第一句", startTime: 6.8, endTime: 10.0, lang: .zh, hasTrailingSpace: false)]
+        )
+        let l2 = MetalLyricLine(
+            id: "l2", index: 1, startTime: 17.0, endTime: 20.0, role: .lead,
+            syllables: [MetalLyricSyllable(id: "s2", text: "第二句", startTime: 17.0, endTime: 20.0, lang: .zh, hasTrailingSpace: false)]
+        )
+        let l3 = MetalLyricLine(
+            id: "l3", index: 2, startTime: 32.0, endTime: 35.0, role: .lead,
+            syllables: [MetalLyricSyllable(id: "s3", text: "第三句", startTime: 32.0, endTime: 35.0, lang: .zh, hasTrailingSpace: false)]
+        )
+        renderer.setLines([l1, l2, l3], config: .default, manualGlowGlyphs: [:], manualGlowVersion: 0)
+        XCTAssertEqual(renderer.interludes.count, 1, "仅严格大于 7.0s 的间奏段应插入三点")
+        let mid = try XCTUnwrap(renderer.interludes.first)
+        XCTAssertEqual(mid.previousLineIndex, 1)
+        XCTAssertEqual(mid.nextLineIndex, 2)
+        XCTAssertEqual(mid.startTime, 20.1, accuracy: 1e-6)
+        XCTAssertEqual(mid.endTime, 32.0, accuracy: 1e-6)
+
+        // 3. 整数呼吸周期应在 endTime - 1.8 精准收口至 0.9×，随后 1.0s 蓄力膨至 1.2×，再 0.3s 弹缩至 0.2× 并 0.5s 淡出
+        let cueStart = mid.endTime - 1.8 // 30.2s
+        let atCueStart = MetalLyricRenderer.sampleInterludeDots(
+            nowSec: cueStart - 0.001, interlude: mid, startX: 28, anchorY: 200, widescreen: false
+        )
+        XCTAssertEqual(atCueStart.count, 3)
+        XCTAssertEqual(atCueStart[1].scale, 0.90, accuracy: 0.015, "整数呼吸周期结束时应稳稳落回 0.9×")
+
+        // 蓄力峰值（endTime - 0.8 = 31.2s）：三点均膨胀至 1.2× 且左右点受 ±1.3 错位锚点向外张开（间距 > 20pt）
+        let atPeak = MetalLyricRenderer.sampleInterludeDots(
+            nowSec: cueStart + 0.999, interlude: mid, startX: 28, anchorY: 200, widescreen: false
+        )
+        XCTAssertEqual(atPeak.count, 3)
+        XCTAssertEqual(atPeak[1].scale, 1.20, accuracy: 0.01)
+        XCTAssertEqual(atPeak[1].alpha, 1.0, accuracy: 0.01)
+        let peakSpacing = atPeak[2].centerX - atPeak[1].centerX
+        XCTAssertEqual(peakSpacing, 20.0 + 1.3 * 12.0 * 0.2, accuracy: 0.15, "1.2× 时左右点应向外弹性张开")
+
+        // 弹缩落底（endTime - 0.5 = 31.5s）：缩至 0.2× 且左右点向中心显著聚拢，同时仍在 0.5s 淡出窗口内保留残余透明度
+        let atShrunk = MetalLyricRenderer.sampleInterludeDots(
+            nowSec: cueStart + 1.30, interlude: mid, startX: 28, anchorY: 200, widescreen: false
+        )
+        XCTAssertEqual(atShrunk.count, 3)
+        XCTAssertEqual(atShrunk[1].scale, 0.20, accuracy: 0.015)
+        XCTAssertGreaterThan(atShrunk[1].alpha, 0.15)
+        XCTAssertLessThan(atShrunk[1].alpha, 0.65)
+        let shrunkSpacing = atShrunk[2].centerX - atShrunk[1].centerX
+        XCTAssertEqual(shrunkSpacing, 20.0 - 1.3 * 12.0 * 0.8, accuracy: 0.15, "0.2× 退场时左右点应向几何中心聚拢")
+
+        // 淡出结束（endTime - 0.3 = 31.7s）：彻底退场
+        let afterFade = MetalLyricRenderer.sampleInterludeDots(
+            nowSec: mid.endTime - 0.29, interlude: mid, startX: 28, anchorY: 200, widescreen: false
+        )
+        XCTAssertTrue(afterFade.isEmpty)
+
+        // 4. 逐点充能顺序验证：开场 1.0s 缓冲后，第 1 点先于第 2、3 点点亮
+        let earlyCharge = MetalLyricRenderer.sampleInterludeDots(
+            nowSec: mid.startTime + 2.5, interlude: mid, startX: 28, anchorY: 200, widescreen: false
+        )
+        XCTAssertEqual(earlyCharge.count, 3)
+        XCTAssertGreaterThan(earlyCharge[0].alpha, earlyCharge[1].alpha + 0.15)
+        XCTAssertEqual(earlyCharge[2].alpha, 0.25, accuracy: 0.02)
+    }
+
+    /// 验证歌词层进慢出快非对称交错、切歌强缓出贝塞尔曲线与 2×2 环境饱和度/模糊度分级矩阵
+    func testLyricsLayerAsymmetricTransitionAndBackdropCurves() {
+        // 1. 歌词进场：0.05s 尚在 0.10s 延迟内保持 alpha=0（零撞车），同时位移已启动滑落；0.28s 淡入完成；0.30s 位移归零
+        let enterAtDelay = MetalLyricRenderer.sampleLyricsLayerTransition(
+            entering: true, elapsed: 0.05, startAlpha: 0.0, startOffsetY: 130.0
+        )
+        XCTAssertEqual(enterAtDelay.alpha, 0.0, accuracy: 1e-6)
+        XCTAssertLessThan(enterAtDelay.offsetY, 130.0)
+        XCTAssertGreaterThan(enterAtDelay.offsetY, 30.0)
+
+        let enterMid = MetalLyricRenderer.sampleLyricsLayerTransition(
+            entering: true, elapsed: 0.19, startAlpha: 0.0, startOffsetY: 130.0
+        )
+        XCTAssertEqual(enterMid.alpha, 0.50, accuracy: 0.05)
+
+        let enterEnd = MetalLyricRenderer.sampleLyricsLayerTransition(
+            entering: true, elapsed: 0.30, startAlpha: 0.0, startOffsetY: 130.0
+        )
+        XCTAssertEqual(enterEnd.alpha, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(enterEnd.offsetY, 0.0, accuracy: 1e-6)
+
+        // 2. 歌词退场：0.0s 零延迟，0.05s 已过半，0.10s 彻底清空
+        let exitMid = MetalLyricRenderer.sampleLyricsLayerTransition(
+            entering: false, elapsed: 0.05, startAlpha: 1.0, startOffsetY: 0.0
+        )
+        XCTAssertEqual(exitMid.alpha, 0.50, accuracy: 0.05)
+        let exitEnd = MetalLyricRenderer.sampleLyricsLayerTransition(
+            entering: false, elapsed: 0.10, startAlpha: 1.0, startOffsetY: 0.0
+        )
+        XCTAssertEqual(exitEnd.alpha, 0.0, accuracy: 1e-6)
+
+        // 3. 切歌 Crossfade 强缓出曲线 cubic-bezier(0.0, 0.0, 0.3, 1.0)
+        let crossfadeQuarter = MetalLyricRenderer.evalCubicBezier(x1: 0.0, y1: 0.0, x2: 0.3, y2: 1.0, t: 0.25)
+        let crossfadeHalf = MetalLyricRenderer.evalCubicBezier(x1: 0.0, y1: 0.0, x2: 0.3, y2: 1.0, t: 0.50)
+        XCTAssertGreaterThan(crossfadeQuarter, 0.50)
+        XCTAssertGreaterThan(crossfadeHalf, 0.80)
+
+        // 4. 2×2 环境分级矩阵（竖/横屏 × 封面/歌词）
+        let pCover = MetalLyricRenderer.backdropEnvironmentTargets(isLandscape: false, lyricsMode: 0.0)
+        let pLyrics = MetalLyricRenderer.backdropEnvironmentTargets(isLandscape: false, lyricsMode: 1.0)
+        let lCover = MetalLyricRenderer.backdropEnvironmentTargets(isLandscape: true, lyricsMode: 0.0)
+        let lLyrics = MetalLyricRenderer.backdropEnvironmentTargets(isLandscape: true, lyricsMode: 1.0)
+        XCTAssertEqual(pCover.satScale, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(pCover.blurRadius, 160.0, accuracy: 1e-6)
+        XCTAssertEqual(pLyrics.satScale, 2.0 / 2.4, accuracy: 1e-6)
+        XCTAssertEqual(pLyrics.blurRadius, 85.0, accuracy: 1e-6)
+        XCTAssertEqual(lCover.satScale, 2.9 / 2.4, accuracy: 1e-6)
+        XCTAssertEqual(lCover.blurRadius, 200.0, accuracy: 1e-6)
+        XCTAssertEqual(lLyrics.satScale, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(lLyrics.blurRadius, 120.0, accuracy: 1e-6)
+    }
+
+    /// 验证自由滑词 0.12s 去模糊/复模糊曲线、增强对比度零模糊、松手起算 3.0s（惯性不续命）与下次切行自然吸回（暂停不硬拽）
+    func testBrowseScrollUnblurTimingReleaseTimerAndNextLineSnapBack() {
+        let scroll = MetalCascadeSpringScrollEngine()
+        let lineYs = [0.0, 80, 160, 240, 320, 400, 480]
+        scroll.reset(lineLayoutYs: lineYs, viewportHeight: 800, totalContentHeight: 900)
+
+        // 首帧锚定在第 2 行，非当前行已进入 3/2/3/4pt 景深模糊
+        scroll.step(
+            dtSec: 1.0 / 60.0, nowPerfSec: 1.0, activeLineIndex: 2,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: true
+        )
+        XCTAssertEqual(scroll.states[4].blur, 3.0, accuracy: 1e-6)
+        XCTAssertEqual(scroll.states[5].blur, 4.0, accuracy: 1e-6)
+
+        // 1. t=2.00s 手指开始拖动：立即触发 0.12s 去模糊动画，0.06s 处在过渡中，0.12s 彻底归零
+        scroll.beginUserDrag(nowPerfSec: 2.00)
+        scroll.applyUserScroll(deltaY: 100, nowPerfSec: 2.00, direct: true, isInertia: false)
+        scroll.step(
+            dtSec: 1.0 / 120.0, nowPerfSec: 2.00, activeLineIndex: 2,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: true
+        )
+        scroll.step(
+            dtSec: 0.06, nowPerfSec: 2.06, activeLineIndex: 2,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: true
+        )
+        XCTAssertGreaterThan(scroll.states[5].blur, 0.2, "0.06s 时应在 0.12s 去模糊曲线中段")
+        XCTAssertLessThan(scroll.states[5].blur, 3.9)
+
+        scroll.step(
+            dtSec: 0.06, nowPerfSec: 2.12, activeLineIndex: 2,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: true
+        )
+        XCTAssertEqual(scroll.states[5].blur, 0.0, accuracy: 1e-6, "0.12s 后应彻底去模糊")
+        XCTAssertEqual(scroll.states[0].blur, 0.0, accuracy: 1e-6)
+
+        // 2. t=2.50s 松手，随后 t=3.80s 惯性仍在滑行（isInertia=true）：严禁重置松手 3.0s 计时器
+        scroll.endUserDrag(nowPerfSec: 2.50)
+        scroll.applyUserScroll(deltaY: 45, nowPerfSec: 3.80, direct: true, isInertia: true)
+        scroll.step(
+            dtSec: 1.0 / 60.0, nowPerfSec: 5.40, activeLineIndex: 3,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: true
+        )
+        XCTAssertTrue(scroll.isBrowsing, "松手 2.90s 时仍在冷却期内，即使切到第 3 行也不得吸回")
+        XCTAssertFalse(scroll.allowAnimateToNextLineAfterScroll)
+
+        // 3. t=5.55s（距松手 3.05s，虽距惯性仅 1.75s）：计时器解锁，但未切行前不硬拽；暂停态更永不硬拽
+        scroll.step(
+            dtSec: 1.0 / 60.0, nowPerfSec: 5.55, activeLineIndex: 3,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: false
+        )
+        XCTAssertTrue(scroll.allowAnimateToNextLineAfterScroll, "3.0s 严格从松手时刻起算，不受惯性滑行续命")
+        XCTAssertTrue(scroll.isBrowsing, "3.0s 到期瞬间若未发生切行，不强制硬拽")
+
+        scroll.step(
+            dtSec: 1.0 / 60.0, nowPerfSec: 9.00, activeLineIndex: 4,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: false
+        )
+        XCTAssertTrue(scroll.isBrowsing, "暂停浏览歌词时永不把用户硬拉回去")
+
+        // 4. 恢复播放且下一句切行到来（第 3 -> 第 4 行）：立即自然吸回并在 0.12s 内恢复景深模糊
+        scroll.step(
+            dtSec: 1.0 / 60.0, nowPerfSec: 9.10, activeLineIndex: 4,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: true
+        )
+        XCTAssertFalse(scroll.isBrowsing, "冷却解锁后播放态下次切行应自然吸回")
+        scroll.step(
+            dtSec: 0.12, nowPerfSec: 9.22, activeLineIndex: 4,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: true
+        )
+        XCTAssertEqual(scroll.states[4].blur, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(scroll.states[5].blur, 2.0, accuracy: 1e-6, "吸回后 0.12s 应恢复 2pt 景深模糊")
+        XCTAssertEqual(scroll.states[3].blur, 3.0, accuracy: 1e-6, "已唱行 0.12s 应恢复 3pt 景深模糊")
+
+        // 5. 开启系统「增强对比度」时，全行景深模糊在 0.12s 内平滑豁免归零
+        scroll.step(
+            dtSec: 1.0 / 60.0, nowPerfSec: 9.25, activeLineIndex: 4,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: true, isHighContrast: true
+        )
+        scroll.step(
+            dtSec: 0.12, nowPerfSec: 9.37, activeLineIndex: 4,
+            lineLayoutYs: lineYs, config: .default, interludeFocus: nil, isPlaying: true, isHighContrast: true
+        )
+        XCTAssertEqual(scroll.states[3].blur, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(scroll.states[5].blur, 0.0, accuracy: 1e-6)
+    }
+
+    /// 验证封面同步内存镜像与压缩原图字节 LRU：
+    /// 列表 320px 渲染后可零 await 同步拿到预览图；升级播放页 800px 复用本地原图字节零二次拉网；内存警告后同步镜像彻底清空。
+    func testArtworkSyncMirrorSupportsImmediateThumbnailAndZeroRefetchUpgrade() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("glow-art-sync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        let bigImg = UIGraphicsImageRenderer(size: CGSize(width: 1000, height: 1000), format: fmt).image { ctx in
+            UIColor.systemYellow.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1000, height: 1000))
+        }
+        let bigJpeg = try XCTUnwrap(bigImg.jpegData(compressionQuality: 0.88))
+
+        let fetchCounter = OSAllocatedUnfairLock(initialState: 0)
+        let testUrlStr = "https://mock-art.glowmusic.local/talking-to-the-moon-\(UUID().uuidString).jpg"
+
+        ArtworkTestURLProtocol.handler = { req in
+            fetchCounter.withLock { $0 += 1 }
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "image/jpeg",
+                    "Cache-Control": "no-store"
+                ]
+            )!
+            return (resp, bigJpeg)
+        }
+        defer { ArtworkTestURLProtocol.handler = nil }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [ArtworkTestURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        let cache = ArtworkCacheActor(cacheDirectory: tempDir, urlSession: mockSession)
+
+        // 1. 列表首屏按 320px 拉取
+        let listRes = await cache.loadArtwork(urlString: testUrlStr, bridgeBaseURL: "", maxPixelSize: 320, includePalette: false)
+        XCTAssertNotNil(listRes.image)
+        XCTAssertEqual(fetchCounter.withLock { $0 }, 1)
+
+        // 2. 同步镜像立即命中 320px 缩略图（meetsTarget == false 提示后台仍需升 800px 高清）
+        let thumbSync = try XCTUnwrap(cache.bestAvailableCachedImageSync(for: testUrlStr, targetPixelSize: 800))
+        XCTAssertFalse(thumbSync.meetsTarget)
+        XCTAssertLessThanOrEqual(ArtworkCacheActor.imagePixelMaxSide(of: thumbSync.image), 322)
+
+        // 3. 播放页按 800px 升级解码 + 取色：即使服务端下发 no-store，也必须命中内存 rawDataCache 零二次拉网
+        let hdRes = await cache.loadArtwork(urlString: testUrlStr, bridgeBaseURL: "", maxPixelSize: 800, includePalette: true)
+        XCTAssertGreaterThanOrEqual(ArtworkCacheActor.imagePixelMaxSide(of: try XCTUnwrap(hdRes.image)), 790)
+        XCTAssertEqual(fetchCounter.withLock { $0 }, 1, "列表缩略图升级播放页高清图不得二次发起网络下载")
+
+        let hdSync = try XCTUnwrap(cache.bestAvailableCachedImageSync(for: testUrlStr, targetPixelSize: 800))
+        XCTAssertTrue(hdSync.meetsTarget)
+        XCTAssertNotNil(cache.cachedPaletteSync(for: testUrlStr))
+
+        // 4. 内存警告必须同步清空只读镜像，避免残留悬挂引用
+        await cache.handleMemoryWarning()
+        XCTAssertNil(cache.bestAvailableCachedImageSync(for: testUrlStr, targetPixelSize: 800))
+    }
+
+    /// 验证 playTrack 切歌与重播封面零闪灰占位：
+    /// 1) 列表已加载 320px 缩略图时，playTrack 同步帧内立即保留缩略图上屏并在后台无感升 800px；
+    /// 2) 重播同曲或切换同专辑曲目时全程复用高清实例，绝不先置 nil 触发重新加载；
+    /// 3) 切换至冷缓存异曲时立即清旧图，避免错显上一首封面。
+    @MainActor
+    func testPlayTrackSeedsCachedThumbnailSynchronouslyAndPreservesSameCoverWithoutNilFlash() async throws {
+        try await withIsolatedStorage { directory, defaults in
+            let artDir = directory.appendingPathComponent("art-fixture", isDirectory: true)
+            try FileManager.default.createDirectory(at: artDir, withIntermediateDirectories: true)
+
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1.0
+            let goldImg = UIGraphicsImageRenderer(size: CGSize(width: 1000, height: 1000), format: fmt).image { ctx in
+                UIColor.systemOrange.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 1000, height: 1000))
+            }
+            let blueImg = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 600), format: fmt).image { ctx in
+                UIColor.systemBlue.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 600))
+            }
+            let goldUrl = artDir.appendingPathComponent("gold-\(UUID().uuidString).jpg")
+            let blueUrl = artDir.appendingPathComponent("blue-\(UUID().uuidString).jpg")
+            try XCTUnwrap(goldImg.jpegData(compressionQuality: 0.9)).write(to: goldUrl, options: .atomic)
+            try XCTUnwrap(blueImg.jpegData(compressionQuality: 0.9)).write(to: blueUrl, options: .atomic)
+
+            // 模拟列表页先按 320px 缓存封面
+            _ = await ArtworkCacheActor.shared.loadArtwork(
+                urlString: goldUrl.absoluteString,
+                bridgeBaseURL: "",
+                maxPixelSize: 320,
+                includePalette: false
+            )
+
+            let trackA = TrackItem(
+                id: "local:gold-1",
+                rawId: "gold-1",
+                backend: "local",
+                title: "Talking to the Moon",
+                artist: "Bruno Mars",
+                album: "Doo-Wops & Hooligans",
+                durationSec: 218,
+                artworkUrl: goldUrl.absoluteString,
+                inlineLyricFormat: .lrc,
+                inlineLyricContent: "[00:00.00]I know you're somewhere out there"
+            )
+            let trackB = TrackItem(
+                id: "local:gold-2",
+                rawId: "gold-2",
+                backend: "local",
+                title: "Grenade",
+                artist: "Bruno Mars",
+                album: "Doo-Wops & Hooligans",
+                durationSec: 222,
+                artworkUrl: goldUrl.absoluteString,
+                inlineLyricFormat: .lrc,
+                inlineLyricContent: "[00:00.00]Easy come, easy go"
+            )
+            let trackC = TrackItem(
+                id: "local:blue-cold",
+                rawId: "blue-cold",
+                backend: "local",
+                title: "Cold Track",
+                artist: "Other Artist",
+                album: "Other Album",
+                durationSec: 180,
+                artworkUrl: blueUrl.absoluteString,
+                inlineLyricFormat: .lrc,
+                inlineLyricContent: "[00:00.00]Cold line"
+            )
+
+            let player = PlayerStore(library: LibraryStore(storageDirectory: directory), defaults: defaults)
+            defer { player.audio.stopForTrackSwitch() }
+
+            // 1) 从列表点击播放：同步帧内（无需 await）即持有 320px 封面，零灰音符占位
+            player.playTrack(trackA, inQueue: [trackA, trackB, trackC], at: 0, openFullPlayer: true)
+            let immediateThumb = try XCTUnwrap(player.currentArtworkImage, "列表已缓存缩略图时，playTrack 同步帧内不得置 nil 闪占位")
+            XCTAssertLessThanOrEqual(ArtworkCacheActor.imagePixelMaxSide(of: immediateThumb), 322)
+
+            // 2) 等待后台无感升级为 800/1024px 高清图
+            var upgradedImage: UIImage?
+            for _ in 0..<40 {
+                if let img = player.currentArtworkImage, ArtworkCacheActor.imagePixelMaxSide(of: img) >= 790 {
+                    upgradedImage = img
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let hdImage = try XCTUnwrap(upgradedImage, "后台应将列表 320px 封面无感升级至高清分辨率")
+
+            // 3) 重播同一首歌：同步帧内保持同一高清封面实例，绝不清零重新加载
+            player.playTrack(trackA, inQueue: [trackA, trackB, trackC], at: 0, openFullPlayer: true)
+            XCTAssertTrue(player.currentArtworkImage === hdImage, "重播同一首歌不得清空或重新加载已有高清封面")
+
+            // 4) 切换至同专辑另一首歌（相同 artworkUrl）：同步帧内同样直接复用高清封面
+            player.playTrack(trackB, inQueue: [trackA, trackB, trackC], at: 1, openFullPlayer: true)
+            XCTAssertTrue(player.currentArtworkImage === hdImage, "切至同专辑曲目应直接复用当前高清封面")
+
+            // 5) 切换至未入内存的冷缓存新曲：同步帧内清空旧封面，避免错误沿用上一首封面
+            player.playTrack(trackC, inQueue: [trackA, trackB, trackC], at: 2, openFullPlayer: true)
+            XCTAssertNil(player.currentArtworkImage, "切至未缓存的不同封面新曲时应立即清空旧图")
+        }
+    }
+
+}
+
+private final class ArtworkTestURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }
 
 final class TestMemoryCredentialBackend: CredentialBackend, @unchecked Sendable {

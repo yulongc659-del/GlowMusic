@@ -100,7 +100,7 @@ interface LyricRow {
   totalWidth: number;
 }
 
-const ENGLISH_WRAP_WORD = /[\p{Script=Latin}\p{Decimal_Number}][\p{Script=Latin}\p{Decimal_Number}\p{Mark}]*(?:['’\u2010\u2011-][\p{Script=Latin}\p{Decimal_Number}][\p{Script=Latin}\p{Decimal_Number}\p{Mark}]*)*/gu;
+const ENGLISH_WRAP_WORD = /[\p{Script=Latin}\p{Decimal_Number}][\p{Script=Latin}\p{Decimal_Number}\p{Mark}]*(?:['’\u2010\u2011\u2013\uFF0D-][\p{Script=Latin}\p{Decimal_Number}][\p{Script=Latin}\p{Decimal_Number}\p{Mark}]*)*/gu;
 
 function sliceMeasuredLyricSpan(span: MeasuredLyricSpan, start: number, end: number): MeasuredLyricSpan {
   if (start === 0 && end === span.chars.length) return span;
@@ -592,6 +592,8 @@ function layoutLongNotes(
   interface Entry {
     english: boolean;
     emphasisFactor: number;
+    unitStartTime?: number;
+    unitEndTime?: number;
     glyphs: Array<{ char: LaidOutChar; x: number; rowY: number }>;
   }
 
@@ -614,6 +616,8 @@ function layoutLongNotes(
           existing = {
             english: effect.unit.lang === 'en',
             emphasisFactor: effect.unit.emphasisFactor,
+            unitStartTime: effect.unit.startTime,
+            unitEndTime: effect.unit.endTime,
             glyphs: [],
           };
           automaticUnits.set(effect.unit, existing);
@@ -640,12 +644,12 @@ function layoutLongNotes(
   }
 
   for (const entry of entries) {
-    let start = Infinity;
-    let end = -Infinity;
+    let glyphStart = Infinity;
+    let glyphEnd = -Infinity;
     const rowBounds = new Map<number, { left: number; right: number }>();
     for (const g of entry.glyphs) {
-      start = Math.min(start, g.char.startTime);
-      end = Math.max(end, g.char.endTime);
+      glyphStart = Math.min(glyphStart, g.char.startTime);
+      glyphEnd = Math.max(glyphEnd, g.char.endTime);
       const right = g.x + g.char.advance;
       const existing = rowBounds.get(g.rowY);
       if (existing) {
@@ -656,6 +660,8 @@ function layoutLongNotes(
       }
     }
 
+    const start = entry.unitStartTime ?? glyphStart;
+    const end = entry.unitEndTime ?? glyphEnd;
     const duration = end - start;
     if (!Number.isFinite(duration) || duration <= 0) continue;
     const timing = createWordSpringTiming(duration, entry.glyphs.length);

@@ -58,16 +58,23 @@ struct LibraryCapabilities: Hashable, Sendable {
     )
 }
 
-/// 支持的可同步国内平台枚举（资料库中三个平台独立分区展示）
+/// 支持的可同步平台枚举（资料库中各平台独立分区展示；Apple Music 为系统媒体资料库单向只读同步）
 enum SyncPlatform: String, CaseIterable, Identifiable, Codable, Sendable {
+    case appleMusic = "apple_music"
     case netease
     case qq
     case kugou
 
     var id: String { rawValue }
 
+    /// 是否支持从 Glow Music 反向写回星标/取消喜欢到原平台（Apple Music 受系统框架限制为单向只读同步）
+    var supportsBidirectionalFavoriteSync: Bool {
+        self != .appleMusic
+    }
+
     var displayName: String {
         switch self {
+        case .appleMusic: return "Apple Music"
         case .netease: return "网易云音乐"
         case .qq: return "QQ 音乐"
         case .kugou: return "酷狗概念版"
@@ -76,6 +83,7 @@ enum SyncPlatform: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var shortName: String {
         switch self {
+        case .appleMusic: return "Apple Music"
         case .netease: return "网易云"
         case .qq: return "QQ 音乐"
         case .kugou: return "酷狗"
@@ -84,6 +92,7 @@ enum SyncPlatform: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var likedListTitle: String {
         switch self {
+        case .appleMusic: return "Apple Music · 资料库歌曲"
         case .netease: return "网易云 · 我喜欢"
         case .qq: return "QQ 音乐 · 我喜欢"
         case .kugou: return "酷狗 · 我喜欢"
@@ -92,6 +101,7 @@ enum SyncPlatform: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var systemIcon: String {
         switch self {
+        case .appleMusic: return "music.quarternote.3"
         case .netease: return "heart.circle.fill"
         case .qq: return "music.note.list"
         case .kugou: return "headphones.circle.fill"
@@ -102,6 +112,13 @@ enum SyncPlatform: String, CaseIterable, Identifiable, Codable, Sendable {
 /// 平台个人资料库拉取协议（支持在单元测试中注入假服务，不访问真实账号）
 protocol AccountLibraryProvider: Sendable {
     func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot
+    func fetchSnapshot(for scope: AccountScope, knownLikedContainerId: String?) async throws -> PlatformLibrarySnapshot
+}
+
+extension AccountLibraryProvider {
+    func fetchSnapshot(for scope: AccountScope, knownLikedContainerId: String?) async throws -> PlatformLibrarySnapshot {
+        try await fetchSnapshot(for: scope)
+    }
 }
 
 /// 平台单曲喜欢状态读取与写入协议（支持单元测试注入假适配器验证 F01–F05）
@@ -162,7 +179,7 @@ actor LibraryMirrorPersistenceActor {
     private var pendingWrites: [String: (platform: SyncPlatform, snapshot: PlatformLibrarySnapshot)] = [:]
     private var debounceTasks: [String: Task<Void, Never>] = [:]
     private var newest: [String: (generation: UInt64, version: UInt64)] = [:]
-    private var minValidGeneration: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
+    private var minValidGeneration: [SyncPlatform: UInt64] = [.appleMusic: 0, .netease: 0, .qq: 0, .kugou: 0]
     private(set) var lastWriteError: String?
     private(set) var writeCount: Int = 0
 
@@ -289,10 +306,10 @@ final class LibraryMirrorStore {
         var mutationSeq: UInt64
     }
 
-    private var generations: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
-    private var refreshSeqCounter: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
-    private var lastCommittedRefreshSeq: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
-    private var mutationSeqCounter: [SyncPlatform: UInt64] = [.netease: 0, .qq: 0, .kugou: 0]
+    private var generations: [SyncPlatform: UInt64] = [.appleMusic: 0, .netease: 0, .qq: 0, .kugou: 0]
+    private var refreshSeqCounter: [SyncPlatform: UInt64] = [.appleMusic: 0, .netease: 0, .qq: 0, .kugou: 0]
+    private var lastCommittedRefreshSeq: [SyncPlatform: UInt64] = [.appleMusic: 0, .netease: 0, .qq: 0, .kugou: 0]
+    private var mutationSeqCounter: [SyncPlatform: UInt64] = [.appleMusic: 0, .netease: 0, .qq: 0, .kugou: 0]
     private var inFlightRefreshes: [SyncPlatform: (scope: AccountScope, seq: UInt64, task: Task<Void, Never>)] = [:]
     // 以主线程提交顺序串联操作。flush 必须等到尚未进入 actor 的请求也已入队。
     @ObservationIgnored private var persistenceTail: Task<Void, Never>?
@@ -317,6 +334,7 @@ final class LibraryMirrorStore {
         persistenceDebounceNs: UInt64 = 120_000_000
     ) {
         self.providers = providers ?? [
+            .appleMusic: LiveAppleMusicLibraryProvider(),
             .netease: LiveNeteaseLibraryProvider(),
             .qq: LiveQqLibraryProvider(),
             .kugou: LiveKugouLibraryProvider(),
@@ -540,7 +558,9 @@ final class LibraryMirrorStore {
                 await inFlight.task.value
                 return
             }
-            if let existing = snapshots[platform],
+            if platform != .appleMusic,
+               let existing = snapshots[platform],
+               lastErrors[platform] == nil,
                (existing.coverage == .complete || existing.coverage == .capped),
                Date().timeIntervalSince1970 - existing.lastSyncedAt < 90 {
                 return
@@ -550,9 +570,15 @@ final class LibraryMirrorStore {
         let seq = (refreshSeqCounter[platform] ?? 0) &+ 1
         refreshSeqCounter[platform] = seq
         let startMutationSeq = mutationSeqCounter[platform] ?? 0
+        let knownLikedId: String? = (snapshots[platform]?.accountKey == scope.accountKey)
+            ? snapshots[platform]?.likedContainerId
+            : nil
 
-        if force, let prior = inFlightRefreshes[platform] {
-            prior.task.cancel()
+        if force {
+            if let prior = inFlightRefreshes[platform] {
+                prior.task.cancel()
+            }
+            lastErrors.removeValue(forKey: platform)
         }
 
         loadingPlatforms.insert(platform)
@@ -567,7 +593,7 @@ final class LibraryMirrorStore {
             }
 
             do {
-                var fresh = try await provider.fetchSnapshot(for: scope)
+                var fresh = try await provider.fetchSnapshot(for: scope, knownLikedContainerId: knownLikedId)
                 // 提交前校验：1) 账号代次未变；2) 当前请求不旧于已提交的最新刷新序号，彻底防止慢响应回退覆盖新快照
                 guard !Task.isCancelled,
                       self.activeScopes[platform] == scope,
@@ -666,8 +692,9 @@ struct FavoriteSyncRecord: Equatable, Sendable {
 @Observable
 @MainActor
 final class FavoriteCoordinator {
-    /// 每个平台是否启用「点喜欢自动同步到原 App」（按平台独立控制，已登录默认开启，可随时关闭）
+    /// 每个平台是否启用「点喜欢自动同步到原 App」（按平台独立控制，已登录默认开启，Apple Music 为单向只读）
     var syncEnabledByPlatform: [SyncPlatform: Bool] = [
+        .appleMusic: false,
         .netease: true,
         .qq: true,
         .kugou: true,
@@ -709,11 +736,12 @@ final class FavoriteCoordinator {
         self.maxRetries = maxRetries
         self.retryBaseDelayNs = retryBaseDelayNs
         self.providers = providers ?? [
+            .appleMusic: LiveAppleMusicFavoriteProvider(),
             .netease: LiveNeteaseFavoriteProvider(mirrorStore: mirrorStore),
             .qq: LiveQqFavoriteProvider(mirrorStore: mirrorStore),
             .kugou: LiveKugouFavoriteProvider(mirrorStore: mirrorStore),
         ]
-        for p in SyncPlatform.allCases {
+        for p in SyncPlatform.allCases where p.supportsBidirectionalFavoriteSync {
             let k = Self.syncPrefKeyPrefix + p.rawValue
             if defaults.object(forKey: k) != nil {
                 syncEnabledByPlatform[p] = defaults.bool(forKey: k)
@@ -722,10 +750,15 @@ final class FavoriteCoordinator {
     }
 
     func isSyncEnabled(for platform: SyncPlatform) -> Bool {
-        syncEnabledByPlatform[platform] ?? true
+        guard platform.supportsBidirectionalFavoriteSync else { return false }
+        return syncEnabledByPlatform[platform] ?? true
     }
 
     func setSyncEnabled(_ enabled: Bool, for platform: SyncPlatform) {
+        guard platform.supportsBidirectionalFavoriteSync else {
+            syncEnabledByPlatform[platform] = false
+            return
+        }
         syncEnabledByPlatform[platform] = enabled
         defaults.set(enabled, forKey: Self.syncPrefKeyPrefix + platform.rawValue)
         if !enabled {
@@ -944,6 +977,54 @@ extension RemoteFavoriteState {
 
 // MARK: - Live Platform Providers (网易云 / QQ 音乐 / 酷狗概念版)
 
+private struct LiveAppleMusicLibraryProvider: AccountLibraryProvider {
+    func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
+        let payload = try await AppleMusicLibraryService.shared.fetchLibrarySnapshot(maxTracks: nil)
+        var likedKeys = Set<String>()
+        likedKeys.reserveCapacity(payload.likedTracks.count)
+        for t in payload.likedTracks {
+            likedKeys.insert(t.resolvedOrigin.strictKey)
+        }
+        let coverage: SyncCoverage = payload.isComplete ? .complete : (payload.isCapped ? .capped : .partial)
+        return PlatformLibrarySnapshot(
+            provider: SyncPlatform.appleMusic.rawValue,
+            accountKey: scope.accountKey,
+            generation: scope.generation,
+            snapshotVersion: 1,
+            likedContainerId: payload.likedContainerId,
+            likedDirId: nil,
+            likedTracks: payload.likedTracks,
+            createdPlaylists: payload.createdPlaylists,
+            collectedPlaylists: payload.collectedPlaylists,
+            likedSongKeys: likedKeys,
+            kugouFileIdByHash: [:],
+            coverage: coverage,
+            lastSyncedAt: Date().timeIntervalSince1970
+        )
+    }
+}
+
+private struct LiveAppleMusicFavoriteProvider: FavoriteSyncProvider {
+    func capabilities(in scope: AccountScope) async -> LibraryCapabilities {
+        LibraryCapabilities(
+            readFavorite: true,
+            listFavorites: true,
+            addFavorite: false,
+            removeFavorite: false,
+            listPlaylists: true,
+            listEntries: true
+        )
+    }
+
+    func status(of origin: TrackOrigin, in scope: AccountScope) async throws -> RemoteFavoriteState {
+        .unknown
+    }
+
+    func setFavorite(_ desired: Bool, track: TrackItem, origin: TrackOrigin, in scope: AccountScope) async throws -> FavoriteWriteReceipt {
+        throw NSError(domain: "GlowMusic", code: 501, userInfo: [NSLocalizedDescriptionKey: "Apple Music 资料库为单向只读同步"])
+    }
+}
+
 private struct LiveNeteaseLibraryProvider: AccountLibraryProvider {
     func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
         guard let uid = Int(scope.accountKey), uid > 0 else {
@@ -981,7 +1062,14 @@ private struct LiveNeteaseLibraryProvider: AccountLibraryProvider {
 
 private struct LiveQqLibraryProvider: AccountLibraryProvider {
     func fetchSnapshot(for scope: AccountScope) async throws -> PlatformLibrarySnapshot {
-        let payload = try await NativeQqService.shared.fetchUserLibraryOverview(expectedAccountKey: scope.accountKey)
+        try await fetchSnapshot(for: scope, knownLikedContainerId: nil)
+    }
+
+    func fetchSnapshot(for scope: AccountScope, knownLikedContainerId: String?) async throws -> PlatformLibrarySnapshot {
+        let payload = try await NativeQqService.shared.fetchUserLibraryOverview(
+            expectedAccountKey: scope.accountKey,
+            fallbackLikedDisstid: knownLikedContainerId
+        )
         var likedKeys = Set<String>()
         likedKeys.reserveCapacity(payload.likedTracks.count)
         for t in payload.likedTracks {

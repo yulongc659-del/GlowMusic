@@ -130,6 +130,56 @@ enum LyricSourcePref: String, Codable, CaseIterable, Identifiable {
         case .lrclib: return "LRC"
         }
     }
+
+    /// 单曲播放页菜单可选的具体词源（不含「自动最优」，由实际命中的词源自动打勾）
+    static var manualCases: [LyricSourcePref] {
+        [.ttml, .qq, .kugou, .netease, .soda, .lrclib]
+    }
+
+    /// 将多源歌词引擎返回的 sourceId / source 文案映射为对应具体词源
+    static func fromMatched(sourceId: String?, sourceLabel: String?) -> LyricSourcePref? {
+        if let rawId = sourceId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawId.isEmpty {
+            switch rawId {
+            case "ttml", "amll", "amll-ttml", "amll_ttml", "lunabeat", "am-lyrics", "am_lyrics", "apple", "apple_music":
+                return .ttml
+            case "qq", "qqmusic", "qrc":
+                return .qq
+            case "kugou", "kg", "krc":
+                return .kugou
+            case "netease", "ne", "ncm", "yrc":
+                return .netease
+            case "soda", "qishui":
+                return .soda
+            case "lrclib":
+                return .lrclib
+            default:
+                if let exact = LyricSourcePref(rawValue: rawId), exact != .auto {
+                    return exact
+                }
+            }
+        }
+        if let label = sourceLabel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !label.isEmpty {
+            if label.contains("ttml") || label.contains("lunabeat") || label.contains("am-lyrics") || label.contains("amll") {
+                return .ttml
+            }
+            if label.contains("qq") || label.contains("qrc") {
+                return .qq
+            }
+            if label.contains("酷狗") || label.contains("kugou") || label.contains("krc") {
+                return .kugou
+            }
+            if label.contains("网易云") || label.contains("netease") || label.contains("yrc") {
+                return .netease
+            }
+            if label.contains("汽水") || label.contains("soda") {
+                return .soda
+            }
+            if label.contains("lrclib") {
+                return .lrclib
+            }
+        }
+        return nil
+    }
 }
 
 enum LyricEngineMode: String, Codable, CaseIterable, Identifiable {

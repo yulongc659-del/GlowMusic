@@ -32,6 +32,10 @@ struct FluidUniforms {
     float audioBass;
     float audioMid;
     float audioHi;
+    float whiteScrimAlpha;
+    float warpMix;
+    float isLandscape;
+    float _pad0;
 };
 
 struct GlyphUniforms {
@@ -114,7 +118,8 @@ fragment float4 fluidFragment(
     constant FluidUniforms &u [[buffer(0)]]
 ) {
     float aspect = u.resolution.x / max(1.0, u.resolution.y);
-    float2 p = float2((in.uv.x - 0.5) * aspect, in.uv.y - 0.5);
+    float sAspect = sqrt(max(0.25, aspect));
+    float2 p = float2((in.uv.x - 0.5) * sAspect, (in.uv.y - 0.5) / sAspect);
     float t = u.time;
     float bass = clamp(u.audioBass, 0.0, 1.0);
     float mid = clamp(u.audioMid, 0.0, 1.0);
@@ -123,6 +128,9 @@ fragment float4 fluidFragment(
     float blobEnergy = mix(bass, mid, 0.10);
     float blobScale = 1.0 + 0.33 * (blobEnergy * blobEnergy);
     float2 ps = p / blobScale;
+
+    float blackScrim = clamp(0.50 + (clamp(u.scrimStrength, 0.0, 0.85) - 0.22) * 0.85, 0.12, 0.88);
+    float satMul = clamp(u.bgSaturation, 0.15, 4.5) * (1.0 + 0.166 * hi);
 
     if (u.hasArtwork < 0.5) {
         float2 q = rot2d(ps, t * 0.06);
@@ -133,41 +141,40 @@ fragment float4 fluidFragment(
         float3 fbCol = mix(cBot, cTop, wTop);
         fbCol = (fbCol - 0.5) * (1.0 + 0.076 * bass) + 0.5;
         float fbLuma = dot(fbCol, float3(0.2126, 0.7152, 0.0722));
-        fbCol = mix(float3(fbLuma), fbCol, 1.0 + 0.166 * hi);
-        return float4(clamp(fbCol, 0.0, 1.0), 1.0);
+        fbCol = mix(float3(fbLuma), fbCol, min(satMul, 1.8));
+        fbCol *= (1.0 - blackScrim * 0.65);
+        return float4(clamp(fbCol, -0.35, 2.0), 1.0);
     }
 
     float tMix = clamp(u.transitionMix, 0.0, 1.0);
+    const float kTwoPi = 6.28318530718;
 
-    float2 uv0 = rot2d(ps * 0.72, t * 0.065) + 0.5;
+    float angle0 = t * (kTwoPi / 120.0);
+    float2 p0 = rot2d(ps / 1.4, -angle0);
+    float2 uv0 = p0 + 0.5;
     float3 col = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv0, tMix);
 
-    float2 c1 = float2(sin(t * 0.11 + 0.4) * 0.18, cos(t * 0.09 + 1.1) * 0.24);
+    float2 c1 = float2(-0.125 * max(1.0, aspect * 0.85), 0.075);
     float2 d1 = ps - c1;
-    float2 uv1 = rot2d(d1 * 1.06, -t * 0.095 + 0.9) + 0.5;
-    float w1 = 0.64 * (1.0 - smoothstep(0.10, 0.92, length(d1)));
+    float angle1 = -t * (kTwoPi / 70.0);
+    float2 uv1 = rot2d(d1 / 0.7, -angle1) + 0.5;
+    float w1 = 0.66 * (1.0 - smoothstep(0.08, 0.78, length(d1)));
     float3 s1 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv1, tMix);
     col = mix(col, s1, w1);
 
-    float2 c2 = float2(cos(t * 0.14 + 2.1) * 0.25, sin(t * 0.12 + 0.7) * 0.30 - 0.06);
-    float2 d2 = ps - c2;
-    float2 uv2 = rot2d(d2 * 1.42, t * 0.13 + 2.4) + 0.5;
-    float w2 = 0.56 * (1.0 - smoothstep(0.06, 0.70, length(d2)));
+    float2 d2Local = p0 - float2(0.24, 0.24);
+    float angle2 = t * (kTwoPi / 90.0);
+    float2 uv2 = rot2d(d2Local / 0.7, -angle2) + 0.5;
+    float w2 = 0.62 * (1.0 - smoothstep(0.06, 0.58, length(d2Local)));
     float3 s2 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv2, tMix);
     col = mix(col, s2, w2);
 
-    float2 c3 = float2(sin(t * 0.16 + 3.9) * 0.23, cos(t * 0.13 + 2.7) * 0.28 + 0.10);
-    float2 d3 = ps - c3;
-    float2 uv3 = rot2d(d3 * 1.82, -t * 0.17 + 4.2) + 0.5;
-    float w3 = 0.45 * (1.0 - smoothstep(0.04, 0.56, length(d3)));
-    float3 s3 = sampleBlendedArtwork(sourceArtTex, destArtTex, linearSampler, uv3, tMix);
-    col = mix(col, s3, w3);
-
     col = (col - 0.5) * (1.0 + 0.076 * bass) + 0.5;
     float preLuma = dot(col, float3(0.2126, 0.7152, 0.0722));
-    col = mix(float3(preLuma), col, 1.0 + 0.166 * hi);
+    col = mix(float3(preLuma), col, satMul);
+    col *= (1.0 - blackScrim);
 
-    return float4(clamp(col, 0.0, 1.0), 1.0);
+    return float4(clamp(col, -0.35, 2.0), 1.0);
 }
 
 static inline float2 applyPinchSwirl(float2 p, float2 center, float radius, float twistRad, float pull) {
@@ -191,54 +198,48 @@ fragment float4 fluidCompositeFragment(
     constant FluidUniforms &u [[buffer(0)]]
 ) {
     float aspect = u.resolution.x / max(1.0, u.resolution.y);
-    float2 p = float2((in.uv.x - 0.5) * aspect, in.uv.y - 0.5);
+    float sAspect = sqrt(max(0.25, aspect));
+    float2 p = float2((in.uv.x - 0.5) * sAspect, (in.uv.y - 0.5) / sAspect);
     float t = u.time;
 
-    float2 pCenter1 = float2(sin(t * 0.15) * 0.18, cos(t * 0.12 + 0.8) * 0.26);
-    float2 pCenter2 = float2(cos(t * 0.13 + 2.6) * 0.20, sin(t * 0.16 + 1.9) * 0.28);
-    float2 pw = applyPinchSwirl(p, pCenter1, 0.73, sin(t * 0.18) * 0.42, 0.07);
-    pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(t * 0.15 + 1.4) * 0.36, -0.05);
-    float2 warpedUv = clamp(float2(pw.x / max(0.001, aspect) + 0.5, pw.y + 0.5), float2(0.015), float2(0.985));
+    float warpPhase = t / 3.5;
+    float warpWave = (clamp(u.warpMix, 0.0, 1.0) - 0.5) * 2.0;
+    float2 pCenter1 = float2(sin(warpPhase * 0.72) * 0.18, cos(warpPhase * 0.58 + 0.8) * 0.26);
+    float2 pCenter2 = float2(cos(warpPhase * 0.64 + 2.6) * 0.20, sin(warpPhase * 0.76 + 1.9) * 0.28);
+    float2 pw = applyPinchSwirl(p, pCenter1, 0.73, warpWave * 0.44, 0.075 * (0.65 + 0.35 * u.warpMix));
+    pw = applyPinchSwirl(pw, pCenter2, 0.65, cos(warpPhase + 1.1) * 0.38, -0.055 * (0.65 + 0.35 * (1.0 - u.warpMix)));
+    float2 warpedUv = clamp(float2(pw.x / max(0.001, sAspect) + 0.5, pw.y * sAspect + 0.5), float2(0.015), float2(0.985));
 
-    half3 c = half3(bgTex.sample(linearSampler, warpedUv).rgb);
+    half3 c = clamp(half3(bgTex.sample(linearSampler, warpedUv).rgb), 0.0h, 1.0h);
 
     const half3 kLumaW = half3(0.2126h, 0.7152h, 0.0722h);
-    half luma = dot(c, kLumaW);
-    half maxC = max(c.r, max(c.g, c.b));
-    half minC = min(c.r, min(c.g, c.b));
-    half chroma = maxC - minC;
-    half lowGate = smoothstep(0.008h, 0.068h, chroma);
-    half highCalm = 1.0h - smoothstep(0.45h, 0.88h, chroma);
-    half baseSatBoost = mix(1.04h, mix(1.10h, 1.72h, highCalm), lowGate);
-    half satFactor = half(clamp(u.bgSaturation, 0.15, 1.80)) * baseSatBoost;
-    c = clamp(mix(half3(luma), c, satFactor), 0.0h, 1.0h);
+
+    half wScrim = half(clamp(u.whiteScrimAlpha, 0.0, 0.25));
+    c = mix(c, half3(1.0h), wScrim);
 
     half excessR = max(0.0h, c.r - max(c.g, c.b));
-    half redPull = excessR * excessR * 0.30h;
-    c.r -= redPull;
-    c.gb += redPull * 0.20h;
+    c.r -= excessR * 0.305h;
+    c.gb += excessR * 0.055h;
 
     half excessB = max(0.0h, c.b - max(c.r, c.g));
-    half bluePull = excessB * excessB * 0.28h;
-    c.b -= bluePull;
-    c.rg += bluePull * 0.16h;
+    c.b -= excessB * 0.290h;
+    c.rg += excessB * 0.035h;
     c = clamp(c, 0.0h, 1.0h);
 
     half l2 = dot(c, kLumaW);
     half contrast = half(clamp(u.bgContrast, 0.50, 1.55));
-    half cAmt = clamp(contrast - 1.0h, -0.50h, 0.55h) * 1.15h;
-    half lScale = 1.0h + (l2 * (3.0h - 2.0h * l2) - 1.0h) * cAmt;
-    c = clamp(c * lScale, 0.0h, 1.0h);
+    half cAmt = clamp(contrast - 1.04h, -0.54h, 0.51h) * 0.90h;
+    if (abs(cAmt) > 0.001h) {
+        half lScale = 1.0h + (l2 * (3.0h - 2.0h * l2) - 1.0h) * cAmt;
+        c = clamp(c * lScale, 0.0h, 1.0h);
+    }
 
     half l3 = dot(c, kLumaW);
-    half userScrim = half(clamp(u.scrimStrength, 0.0, 0.85));
-    half baseScrim = clamp(userScrim * 0.90h + 0.16h, 0.04h, 0.86h);
     half lMode = half(clamp(u.lyricsMode, 0.0, 1.0));
-    half brightGuard = smoothstep(0.45h, 0.95h, l3) * mix(0.10h, 0.17h, lMode);
-    half totalBlackScrim = clamp(baseScrim + brightGuard + 0.02h * lMode, 0.04h, 0.88h);
-    c *= (1.0h - totalBlackScrim);
+    half brightGuard = smoothstep(0.50h, 0.92h, l3) * mix(0.04h, 0.14h, lMode);
+    c *= (1.0h - brightGuard);
 
-    half bottomShade = smoothstep(0.70h, 1.0h, half(in.uv.y)) * 0.08h;
+    half bottomShade = smoothstep(0.74h, 1.0h, half(in.uv.y)) * 0.06h;
     c *= (1.0h - bottomShade);
 
     float dither = fract(52.9829189 * fract(dot(in.position.xy, float2(0.06711056, 0.00583715)))) - 0.5;

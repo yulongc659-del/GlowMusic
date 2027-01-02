@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { test, vi } from 'vitest';
 import { withStore } from '../support/storage.mjs';
 
@@ -123,4 +124,24 @@ test('v4.0.1 decouples local library membership (+/✓) from star favorites (★
   assert.deepEqual(result.bundleStars, ['netease:ne:102']);
   assert.deepEqual(result.afterRemoveLibIds, []);
   assert.deepEqual(result.afterRemoveStars, ['netease:ne:102']);
+});
+
+test('v4.1.1 atomic persistence writes cleanly without leftover .tmp files and keeps .bak backup', async () => {
+  for (const kind of ['settings', 'library']) {
+    const { files, bakRaw } = await withStore(kind, async (store, filename) => {
+      if (kind === 'settings') {
+        store.saveSettings({ playbackVolume: 0.55 });
+        store.saveSettings({ playbackVolume: 0.75 });
+      } else {
+        store.setLocalLibraryTrack({ id: 'qq:a1', backend: 'qq', title: 'First', artist: 'A' }, true);
+        store.setLocalLibraryTrack({ id: 'qq:a2', backend: 'qq', title: 'Second', artist: 'B' }, true);
+      }
+      const dir = path.dirname(filename);
+      const entries = await readdir(dir);
+      const bak = await readFile(`${filename}.bak`, 'utf8');
+      return { files: entries, bakRaw: bak };
+    });
+    assert.equal(files.some((f) => f.endsWith('.tmp')), false, `${kind} atomic write must not leave stray .tmp files`);
+    assert.doesNotThrow(() => JSON.parse(bakRaw), `${kind}.bak must contain valid previous JSON snapshot`);
+  }
 });

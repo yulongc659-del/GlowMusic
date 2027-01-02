@@ -1031,18 +1031,57 @@ actor NativeQqService {
 
     // MARK: - Artist Profile, Album Profile & Account Library / Favorite Sync
 
-    func fetchArtistProfile(mid: String, nameHint: String = "") async throws -> ArtistProfile {
+    /// 轻量智能联想（对繁体/英文别名如「周杰倫」「Jay Chou」「太阳之子」匹配度极高）
+    private func fetchSmartboxCards(query: String) async -> (artists: [CatalogCard], albums: [CatalogCard]) {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty,
+              let smartURL = Self.buildSearchURL(host: "c.y.qq.com", path: "/splcloud/fcgi-bin/smartbox_new.fcg", query: [
+                  ("format", "json"), ("inCharset", "utf8"), ("outCharset", "utf-8"), ("key", q),
+              ]) else {
+            return ([], [])
+        }
+        guard case .success(let obj) = await fetchPublicJSONResult(url: smartURL, timeout: 4.5) else {
+            return ([], [])
+        }
+        return (Self.parseSearchArtistsPayload(obj), Self.parseSearchAlbumsPayload(obj))
+    }
+
+    func fetchArtistProfile(
+        mid: String,
+        nameHint: String = "",
+        requireReliableMatch: Bool = false
+    ) async throws -> ArtistProfile {
         let cookie = savedCookie()
         var resolvedMid = mid.trimmingCharacters(in: .whitespacesAndNewlines)
         if resolvedMid.isEmpty {
-            let q = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawQ = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            let q = NativeLyricsCrypto.convertChineseScript(rawQ, mode: .simplified, protectJapanese: false)
             if !q.isEmpty {
-                let outcome = await searchCatalogWithStatus(query: q, scope: .songsAndArtists)
-                if !outcome.succeeded {
-                    throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
+                let normQ = AppleCatalogService.normalizeMatchToken(rawQ)
+                // 优先用轻量 smartbox_new.fcg（毫秒级命中繁简名与官方英文别名，如「周杰倫」「Jay Chou」-> 周杰伦）
+                let smart = await fetchSmartboxCards(query: q)
+                if let exactSmart = smart.artists.first(where: {
+                    AppleCatalogService.normalizeMatchToken($0.title) == normQ
+                }) {
+                    resolvedMid = exactSmart.id
+                } else if let firstSmart = smart.artists.first,
+                          rawQ.unicodeScalars.allSatisfy({ $0.isASCII }) {
+                    // 纯英文别名（如 Jay Chou）在 QQ smartbox 首位即官方对应艺人
+                    resolvedMid = firstSmart.id
                 }
-                if let hit = outcome.bucket.artists?.first(where: { $0.title.caseInsensitiveCompare(q) == .orderedSame }) ?? outcome.bucket.artists?.first {
-                    resolvedMid = hit.id
+
+                if resolvedMid.isEmpty {
+                    let outcome = await searchCatalogWithStatus(query: q, scope: .songsAndArtists)
+                    if !outcome.succeeded {
+                        throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
+                    }
+                    if let exact = outcome.bucket.artists?.first(where: {
+                        AppleCatalogService.normalizeMatchToken($0.title) == normQ
+                    }) {
+                        resolvedMid = exact.id
+                    } else if !requireReliableMatch, let fallback = outcome.bucket.artists?.first {
+                        resolvedMid = fallback.id
+                    }
                 }
             }
         }
@@ -1064,9 +1103,9 @@ actor NativeQqService {
             "detail": [
                 "module": "music.musichallSinger.SingerInfoInter",
                 "method": "GetSingerDetail",
-                "param": ["singer_mids": [resolvedMid], "pic": 1, "group_singer": 1, "wiki_singer": 1, "ex_singer": 1],
+                "param": ["singer_mids": [resolvedMid], "pic": 1, "group_singer": 1, "wiki_singer": 1, "ex_singer": 1, "basic_singer": 1],
             ],
-        ], cookie: cookie)
+        ], cookie: cookie, webMode: true)
 
         let songList = (((json["songs"] as? [String: Any])?["data"] as? [String: Any])?["songList"] as? [[String: Any]]) ?? []
         let topSongs = songList.compactMap { Self.parseSong(($0["songInfo"] as? [String: Any]) ?? $0) }
@@ -1082,6 +1121,7 @@ actor NativeQqService {
                 ?? (nameHint.isEmpty ? (topSongs.first?.artist ?? "QQ 音乐艺人") : nameHint)
         )
         let heroPic = Self.upgradeHttps((picInfo["pic"] as? String) ?? "")
+            .replacingOccurrences(of: "T001R300x300", with: "T001R800x800")
         let finalHero = heroPic.isEmpty ? "https://y.gtimg.cn/music/photo_new/T001R800x800M000\(resolvedMid).jpg" : heroPic
         let desc = NativeLyricsCrypto.decodeEntities((exInfo["desc"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let birthPlace = NativeLyricsCrypto.decodeEntities((exInfo["birth_place"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1097,8 +1137,13 @@ actor NativeQqService {
             let pub = ((item["publishDate"] as? String) ?? (item["pub_time"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let year = pub.count >= 4 ? String(pub.prefix(4)) : nil
             let dateStr = AppleCatalogService.formatChineseDate(pub)
-            let songCount = (item["totalNum"] as? Int) ?? (item["song_count"] as? Int)
             let albumType = NativeLyricsCrypto.decodeEntities((item["albumType"] as? String) ?? "")
+            let rawSongCount = (item["totalNum"] as? Int) ?? (item["song_count"] as? Int)
+            let songCount: Int? = {
+                if let c = rawSongCount, c > 0 { return c }
+                if albumType.lowercased() == "single" { return 1 }
+                return nil
+            }()
             return CatalogCard(
                 id: amid,
                 kind: "qq-album",
@@ -1138,23 +1183,42 @@ actor NativeQqService {
         let cookie = savedCookie()
         var resolvedMid = mid.trimmingCharacters(in: .whitespacesAndNewlines)
         if resolvedMid.isEmpty {
-            let q = "\(titleHint) \(artistHint)".trimmingCharacters(in: .whitespacesAndNewlines)
-            if !q.isEmpty {
-                let outcome = await searchCatalogWithStatus(query: q, scope: .all)
-                if !outcome.succeeded {
-                    throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
-                }
-                let normTitle = AppleCatalogService.normalizeMatchToken(titleHint)
-                let normArtist = AppleCatalogService.normalizeMatchToken(artistHint)
-                let hit = outcome.bucket.albums?.first(where: { card in
+            let simpTitle = NativeLyricsCrypto.convertChineseScript(titleHint, mode: .simplified, protectJapanese: false)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let simpArtist = NativeLyricsCrypto.convertChineseScript(artistHint, mode: .simplified, protectJapanese: false)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normTitle = AppleCatalogService.normalizeMatchToken(titleHint)
+            let normArtist = AppleCatalogService.normalizeMatchToken(artistHint)
+
+            let matchAlbum: ([CatalogCard]) -> CatalogCard? = { cards in
+                cards.first(where: { card in
                     let ct = AppleCatalogService.normalizeMatchToken(card.title)
                     let ca = AppleCatalogService.normalizeMatchToken(card.subtitle)
                     let titleOk = !normTitle.isEmpty && (ct == normTitle || ct.contains(normTitle) || normTitle.contains(ct))
                     let artistOk = normArtist.isEmpty || ca == normArtist || ca.contains(normArtist) || normArtist.contains(ca)
                     return titleOk && artistOk
-                }) ?? (normArtist.isEmpty ? outcome.bucket.albums?.first(where: { $0.title.localizedCaseInsensitiveContains(titleHint) }) : nil)
-                if let hit {
+                }) ?? cards.first(where: { card in
+                    let ct = AppleCatalogService.normalizeMatchToken(card.title)
+                    return !normTitle.isEmpty && ct == normTitle
+                })
+            }
+
+            if !simpTitle.isEmpty {
+                let smart = await fetchSmartboxCards(query: simpTitle)
+                if let hit = matchAlbum(smart.albums) {
                     resolvedMid = hit.id
+                }
+            }
+            if resolvedMid.isEmpty {
+                let q = "\(simpTitle) \(simpArtist)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !q.isEmpty {
+                    let outcome = await searchCatalogWithStatus(query: q, scope: .all)
+                    if !outcome.succeeded {
+                        throw NSError(domain: "GlowMusic", code: 503, userInfo: [NSLocalizedDescriptionKey: outcome.errorMessage ?? "无法连接 QQ 音乐，请检查网络后重试"])
+                    }
+                    if let hit = matchAlbum(outcome.bucket.albums ?? []) {
+                        resolvedMid = hit.id
+                    }
                 }
             }
         }
@@ -1165,7 +1229,7 @@ actor NativeQqService {
         let json = try await qqMusicu([
             "info": ["module": "music.musichallAlbum.AlbumInfoServer", "method": "GetAlbumDetail", "param": ["albumMid": resolvedMid]],
             "songs": ["module": "music.musichallAlbum.AlbumSongList", "method": "GetAlbumSongList", "param": ["albumMid": resolvedMid, "begin": 0, "num": 100]],
-        ], cookie: cookie)
+        ], cookie: cookie, webMode: true)
 
         let infoData = ((json["info"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
         let basic = (infoData["basicInfo"] as? [String: Any]) ?? [:]
@@ -1217,7 +1281,10 @@ actor NativeQqService {
     }
 
     /// 读取 QQ 音乐用户「我喜欢」歌单及自建/收藏歌单
-    func fetchUserLibraryOverview(expectedAccountKey: String? = nil) async throws -> QQUserLibraryPayload {
+    func fetchUserLibraryOverview(
+        expectedAccountKey: String? = nil,
+        fallbackLikedDisstid: String? = nil
+    ) async throws -> QQUserLibraryPayload {
         let cookie = savedCookie()
         let normCookie = Self.normalizedCookieHeader(cookie)
         let fields = Self.parseCookieFields(normCookie)
@@ -1380,6 +1447,13 @@ actor NativeQqService {
             }
         }
 
+        // 兜底：若 c.y.qq.com 老接口短时未返回 dirid=201，则复用同账号已缓存的 likedDisstid 直连 musicu 拉全量曲目
+        if likedDisstid.isEmpty,
+           let cachedId = fallbackLikedDisstid?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let tidInt = Int64(cachedId), tidInt > 0 {
+            likedDisstid = cachedId
+        }
+
         try Task.checkCancellation()
         // 4) 拉取「我喜欢」全量曲目列表（分页读取，保留原序与重复项，取消 300 首限制，并精确记录分页完整度）
         var likedTracks: [TrackItem] = []
@@ -1420,60 +1494,104 @@ actor NativeQqService {
     private func fetchPlaylistTracksPaginated(disstid: Int64, cookie: String, maxTracks: Int) async throws -> (tracks: [TrackItem], isComplete: Bool, isCapped: Bool) {
         var all: [TrackItem] = []
         var begin = 0
-        let pageSize = 100
+        var pageSize = max(1, min(300, maxTracks))
         var totalExpected: Int?
         var completedCleanly = true
         var exhausted = false
         while begin < maxTracks {
             try Task.checkCancellation()
-            let json: [String: Any]
-            do {
-                json = try await qqMusicu([
-                    "pl": [
-                        "module": "music.srfDissInfo.aiDissInfo",
-                        "method": "uniform_get_Dissinfo",
-                        "param": [
-                            "disstid": disstid,
-                            "userinfo": 1,
-                            "tag": 1,
-                            "song_begin": begin,
-                            "song_num": pageSize,
+            let requestNum = max(1, min(pageSize, maxTracks - begin))
+            var usedRequestNum = requestNum
+            var pageJson: [String: Any]?
+            var lastPageError: Error?
+
+            // 每页最多 3 次尝试（首轮失败时自动回退至 100/页并退避重试），减少大歌单因瞬时抖动/限流误判为残缺分页
+            for attempt in 0..<3 {
+                try Task.checkCancellation()
+                let attemptNum = (attempt == 0) ? requestNum : min(requestNum, 100)
+                let param: [String: Any] = [
+                    "disstid": disstid,
+                    "userinfo": begin == 0 ? 1 : 0,
+                    "tag": begin == 0 ? 1 : 0,
+                    "onlysonglist": begin == 0 ? 0 : 1,
+                    "song_begin": begin,
+                    "song_num": attemptNum,
+                ]
+                do {
+                    let res = try await qqMusicu([
+                        "pl": [
+                            "module": "music.srfDissInfo.aiDissInfo",
+                            "method": "uniform_get_Dissinfo",
+                            "param": param,
                         ],
-                    ],
-                ], cookie: cookie)
-            } catch {
-                if begin == 0 || error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
-                    throw error
+                    ], cookie: cookie, timeout: 12)
+                    let pl = (res["pl"] as? [String: Any]) ?? [:]
+                    if let code = pl["code"] as? Int, code != 0 {
+                        lastPageError = NSError(domain: "GlowMusic", code: code, userInfo: [NSLocalizedDescriptionKey: "读取 QQ 音乐喜欢列表失败 (code \(code))"])
+                    } else {
+                        pageJson = res
+                        usedRequestNum = attemptNum
+                        if attempt > 0 && pageSize > 100 {
+                            pageSize = 100
+                        }
+                        break
+                    }
+                } catch {
+                    if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
+                        throw error
+                    }
+                    lastPageError = error
                 }
-                // 后续页网络中断：不把截断数据标记为 complete，防止误熄未覆盖曲目的红心
+                if attempt < 2 {
+                    let backoffMs: UInt64 = attempt == 0 ? 250 : 600
+                    try? await Task.sleep(nanoseconds: backoffMs * 1_000_000)
+                }
+            }
+
+            guard let json = pageJson else {
+                if begin == 0, let err = lastPageError {
+                    throw err
+                }
+                // 后续页多次重试仍中断：不把截断数据标记为 complete，防止误熄未覆盖曲目的红心
                 completedCleanly = false
                 break
             }
+
             let pl = (json["pl"] as? [String: Any]) ?? [:]
-            if let code = pl["code"] as? Int, code != 0 {
-                if begin == 0 {
-                    throw NSError(domain: "GlowMusic", code: code, userInfo: [NSLocalizedDescriptionKey: "读取 QQ 音乐喜欢列表失败 (code \(code))"])
-                }
-                completedCleanly = false
-                break
-            }
             let plData = (pl["data"] as? [String: Any]) ?? [:]
-            guard let rawSongs = plData["songlist"] as? [[String: Any]] else {
+            let rawSongs: [[String: Any]]
+            if let list = plData["songlist"] as? [[String: Any]] {
+                rawSongs = list
+            } else if begin > 0 {
+                // 尾页越界时服务端偶发省略 songlist 字段，按自然读完处理
+                exhausted = true
+                break
+            } else {
                 throw URLError(.cannotParseResponse)
             }
-            if let t = plData["total_song_num"] as? Int, t >= 0 { totalExpected = t }
+
+            if let t = (plData["total_song_num"] as? Int) ?? ((plData["dirinfo"] as? [String: Any])?["songnum"] as? Int), t >= 0 {
+                totalExpected = t
+            }
+            let hasMore = plData["hasmore"] as? Int
+            if rawSongs.isEmpty {
+                exhausted = true
+                break
+            }
+
             let parsed = rawSongs.compactMap { Self.parseSong($0) }
             all.append(contentsOf: parsed.prefix(maxTracks - all.count))
             begin += rawSongs.count
-            if rawSongs.count < pageSize || (totalExpected.map { begin >= $0 } ?? false) {
+            let reachedExpected = totalExpected.map { begin >= $0 } ?? false
+            if hasMore == 0 || reachedExpected || (hasMore == nil && rawSongs.count < usedRequestNum) {
                 exhausted = true
                 break
             }
         }
         try Task.checkCancellation()
-        // 仅当真正未读到末页或达到 maxTracks 上限时标为 capped；单页内跳过极个别下架/空 mid 占位条目属正常现象，不误判为分页失败
-        let capped = !exhausted || (begin >= maxTracks && (totalExpected.map { begin < $0 } ?? true))
-        return (all, completedCleanly && !capped, completedCleanly && capped)
+        // 仅当真正未读到末页且触及 maxTracks 上限时标为 capped；单页内跳过极个别下架/空 mid 占位条目属正常现象，不误判为分页失败
+        let capped = !exhausted && begin >= maxTracks && (totalExpected.map { begin < $0 } ?? true)
+        return (all, completedCleanly && exhausted, completedCleanly && capped)
     }
 
     /// 同步单曲红心到 QQ 音乐系统「我喜欢」(dirId = 201)
@@ -1597,18 +1715,159 @@ actor NativeQqService {
             chain = [("C400", "m4a", "M4A 标准", 96)]
         }
 
-        for (prefix, ext, label, kbps) in chain {
-            let filename = "\(prefix)\(mediaMid).\(ext)"
-            if let stream = await requestVkeyStream(songMid: songMid, uin: uinParam, filename: filename, ext: ext, label: label, kbps: kbps, cookie: cookie) {
-                return stream
+        // 1) 一次性批量查询当前画质及以下全部降级档位（压缩为 1 次往返，显著降低起播首响延迟）
+        if let batchStream = await requestBatchVkeyStream(songMid: songMid, mediaMid: mediaMid, uin: uinParam, tiers: chain, cookie: cookie) {
+            return batchStream
+        }
+
+        // 2) 若批量查询失败（例如收藏/歌单曲目缺失独立 media_mid，或个别节点不接受重复 songmid 批量数组）：
+        //    先通过无 filename 查询探测真实 media_mid，若与 songMid 不同且需要更高音质则自动按真实 media_mid 重试高音质档位
+        let probed = await requestVkeyStreamWithFilename(songMid: songMid, uin: uinParam, filename: nil, ext: "m4a", label: "M4A 试听/标准", kbps: 96, cookie: cookie)
+        if let discoveredMediaMid = probed.discoveredMediaMid,
+           !discoveredMediaMid.isEmpty,
+           discoveredMediaMid.caseInsensitiveCompare(mediaMid) != .orderedSame,
+           quality != .m4a {
+            if let upgraded = await requestBatchVkeyStream(songMid: songMid, mediaMid: discoveredMediaMid, uin: uinParam, tiers: chain, cookie: cookie) {
+                return upgraded
             }
         }
-        return await requestVkeyStream(songMid: songMid, uin: uinParam, filename: nil, ext: "m4a", label: "M4A 试听/标准", kbps: 96, cookie: cookie)
+
+        // 3) 若批量无命中且用户偏好高于 M4A，再用真实 media_mid 单档兜底查询一次（规避个别节点批量拒签）
+        if probed.stream == nil, let topTier = chain.first, quality != .m4a {
+            let effectiveMediaMid = probed.discoveredMediaMid ?? mediaMid
+            let singleFilename = "\(topTier.0)\(effectiveMediaMid).\(topTier.1)"
+            if let singleHit = await requestVkeyStream(
+                songMid: songMid,
+                uin: uinParam,
+                filename: singleFilename,
+                ext: topTier.1,
+                label: topTier.2,
+                kbps: topTier.3,
+                cookie: cookie
+            ) {
+                return singleHit
+            }
+        }
+
+        return probed.stream
+    }
+
+    private nonisolated static func extractMediaMid(fromQQFilename filename: String) -> String? {
+        let trimmed = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 8 else { return nil }
+        let upper = trimmed.uppercased()
+        let knownPrefixes = ["F000", "M800", "M500", "C400", "O600", "RS01", "AI00"]
+        guard let prefix = knownPrefixes.first(where: { upper.hasPrefix($0) }) else { return nil }
+        let afterPrefix = String(trimmed.dropFirst(prefix.count))
+        guard let dot = afterPrefix.lastIndex(of: ".") else { return nil }
+        let body = String(afterPrefix[..<dot])
+        guard body.count >= 8, body.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        return body
+    }
+
+    private func requestBatchVkeyStream(
+        songMid: String,
+        mediaMid: String,
+        uin: String,
+        tiers: [(String, String, String, Int)],
+        cookie: String
+    ) async -> NativeNeteaseService.DirectStream? {
+        guard !tiers.isEmpty else { return nil }
+        let normCookie = Self.normalizedCookieHeader(cookie)
+        let fields = Self.parseCookieFields(normCookie)
+        let filenames = tiers.map { "\($0.0)\(mediaMid).\($0.1)" }
+        let param: [String: Any] = [
+            "guid": fields.uin.isEmpty ? "542516244" : fields.uin,
+            "songmid": Array(repeating: songMid, count: filenames.count),
+            "songtype": Array(repeating: 0, count: filenames.count),
+            "filename": filenames,
+            "uin": uin,
+            "loginflag": 1,
+            "platform": "20",
+        ]
+        let reqBody: [String: Any] = [
+            "req_0": ["module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": param],
+        ]
+
+        // 优先走实测无 101404 限制的 ct=24/cv=0 通道；仅在无可用 purl 时再试一次 ct=11 通道
+        let candidates: [[String: Any]] = [
+            makeComm(fields: fields, webMode: true),
+            makeComm(fields: fields, webMode: false),
+        ]
+        for comm in candidates {
+            var payload = reqBody
+            payload["comm"] = comm
+            guard let vj = try? await rawPostJSON(Self.musicuURL, body: payload, cookie: normCookie, timeout: 8),
+                  let data = (vj["req_0"] as? [String: Any])?["data"] as? [String: Any],
+                  let infos = data["midurlinfo"] as? [[String: Any]],
+                  !infos.isEmpty else { continue }
+
+            let validSips = ((data["sip"] as? [String]) ?? []).filter { $0.hasPrefix("http") }
+            let primarySip = validSips.first ?? "https://ws.stream.qqmusic.qq.com/"
+            let backupSips = Array(validSips.dropFirst())
+            var purlByFile: [String: String] = [:]
+            var purlByTierPrefix: [String: String] = [:]
+            for info in infos {
+                let fn = ((info["filename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let purl = ((info["purl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fn.isEmpty && !purl.isEmpty {
+                    let lowerFn = fn.lowercased()
+                    purlByFile[lowerFn] = purl
+                    if lowerFn.count >= 4 {
+                        let pfx = String(lowerFn.prefix(4))
+                        if purlByTierPrefix[pfx] == nil {
+                            purlByTierPrefix[pfx] = purl
+                        }
+                    }
+                }
+            }
+
+            // 按音质从高到低挑选首个可用直链：支持精确 filename 与同档前缀（兼容服务端纠正真实 media_mid），
+            // 同时严格禁止跨档错配（如 M500 MP3 绝不误标为 F000 FLAC）
+            for (idx, tier) in tiers.enumerated() {
+                let fn = filenames[idx]
+                let tierPrefix = tier.0.lowercased()
+                let fallbackPurl: String = {
+                    guard idx < infos.count else { return "" }
+                    let rowFn = ((infos[idx]["filename"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let matchesTier = rowFn.isEmpty
+                        || rowFn.caseInsensitiveCompare(fn) == .orderedSame
+                        || rowFn.lowercased().hasPrefix(tierPrefix)
+                    guard matchesTier else { return "" }
+                    return ((infos[idx]["purl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }()
+                let purl = purlByFile[fn.lowercased()] ?? purlByTierPrefix[tierPrefix] ?? fallbackPurl
+                guard !purl.isEmpty else { continue }
+                let full = (purl.hasPrefix("http") ? purl : "\(primarySip)\(purl)")
+                    .replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
+                guard let url = URL(string: full) else { continue }
+                let backups: [URL] = purl.hasPrefix("http")
+                    ? []
+                    : backupSips.compactMap { sip in
+                        let alt = "\(sip)\(purl)".replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
+                        return URL(string: alt)
+                    }
+                let urlExt = url.pathExtension.lowercased()
+                let resolvedExt = ["flac", "mp3", "m4a", "ogg", "wav"].contains(urlExt) ? urlExt : tier.1
+                var hdrs = ["User-Agent": Self.defaultUA, "Referer": Self.referer]
+                if !normCookie.isEmpty { hdrs["Cookie"] = normCookie }
+                return NativeNeteaseService.DirectStream(
+                    url: url, ext: resolvedExt, qualityLabel: tier.2, bitrateKbps: tier.3, isTrial: false, headers: hdrs, backupUrls: backups
+                )
+            }
+        }
+        return nil
     }
 
     private func requestVkeyStream(
         songMid: String, uin: String, filename: String?, ext: String, label: String, kbps: Int, cookie: String
     ) async -> NativeNeteaseService.DirectStream? {
+        await requestVkeyStreamWithFilename(songMid: songMid, uin: uin, filename: filename, ext: ext, label: label, kbps: kbps, cookie: cookie).stream
+    }
+
+    private func requestVkeyStreamWithFilename(
+        songMid: String, uin: String, filename: String?, ext: String, label: String, kbps: Int, cookie: String
+    ) async -> (stream: NativeNeteaseService.DirectStream?, discoveredMediaMid: String?) {
         let normCookie = Self.normalizedCookieHeader(cookie)
         let fields = Self.parseCookieFields(normCookie)
         var param: [String: Any] = [
@@ -1629,26 +1888,42 @@ actor NativeQqService {
             makeComm(fields: fields, webMode: true),
             makeComm(fields: fields, webMode: false),
         ]
+        var discoveredMediaMid: String?
         for comm in candidates {
             var payload = reqBody
             payload["comm"] = comm
             guard let vj = try? await rawPostJSON(Self.musicuURL, body: payload, cookie: normCookie, timeout: 8),
                   let data = (vj["req_0"] as? [String: Any])?["data"] as? [String: Any],
-                  let info = (data["midurlinfo"] as? [[String: Any]])?.first,
-                  let purl = (info["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let info = (data["midurlinfo"] as? [[String: Any]])?.first else { continue }
+
+            if discoveredMediaMid == nil, let rowFn = info["filename"] as? String {
+                discoveredMediaMid = Self.extractMediaMid(fromQQFilename: rowFn)
+            }
+            guard let purl = (info["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !purl.isEmpty else { continue }
 
-            let sip = ((data["sip"] as? [String])?.first { $0.hasPrefix("http") }) ?? "https://ws.stream.qqmusic.qq.com/"
-            let full = (purl.hasPrefix("http") ? purl : "\(sip)\(purl)")
+            let validSips = ((data["sip"] as? [String]) ?? []).filter { $0.hasPrefix("http") }
+            let primarySip = validSips.first ?? "https://ws.stream.qqmusic.qq.com/"
+            let backupSips = Array(validSips.dropFirst())
+            let full = (purl.hasPrefix("http") ? purl : "\(primarySip)\(purl)")
                 .replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
             guard let url = URL(string: full) else { continue }
+            let backups: [URL] = purl.hasPrefix("http")
+                ? []
+                : backupSips.compactMap { sip in
+                    let alt = "\(sip)\(purl)".replacingOccurrences(of: "http://", with: "https://", options: [.anchored, .caseInsensitive])
+                    return URL(string: alt)
+                }
             var hdrs = ["User-Agent": Self.defaultUA, "Referer": Self.referer]
             if !normCookie.isEmpty { hdrs["Cookie"] = normCookie }
-            return NativeNeteaseService.DirectStream(
-                url: url, ext: ext, qualityLabel: label, bitrateKbps: kbps, isTrial: false, headers: hdrs
+            let urlExt = url.pathExtension.lowercased()
+            let resolvedExt = ["flac", "mp3", "m4a", "ogg", "wav"].contains(urlExt) ? urlExt : ext
+            let stream = NativeNeteaseService.DirectStream(
+                url: url, ext: resolvedExt, qualityLabel: label, bitrateKbps: kbps, isTrial: false, headers: hdrs, backupUrls: backups
             )
+            return (stream, discoveredMediaMid)
         }
-        return nil
+        return (nil, discoveredMediaMid)
     }
 
     // MARK: - Helpers
@@ -1672,11 +1947,11 @@ actor NativeQqService {
         return comm
     }
 
-    private func qqMusicu(_ bodyObj: [String: Any], cookie: String, timeout: TimeInterval = 10) async throws -> [String: Any] {
+    private func qqMusicu(_ bodyObj: [String: Any], cookie: String, timeout: TimeInterval = 10, webMode: Bool = false) async throws -> [String: Any] {
         let normCookie = Self.normalizedCookieHeader(cookie)
         let fields = Self.parseCookieFields(normCookie)
         var payload = bodyObj
-        payload["comm"] = makeComm(fields: fields, webMode: false)
+        payload["comm"] = makeComm(fields: fields, webMode: webMode)
         return try await rawPostJSON(Self.musicuURL, body: payload, cookie: normCookie, timeout: timeout)
     }
 

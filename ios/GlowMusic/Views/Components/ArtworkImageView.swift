@@ -10,12 +10,19 @@ struct ArtworkImageView: View {
     var bridgeBaseURL: String = BridgeAPIClient.defaultBaseURL
     var maxPixelSize: Int = 320
 
-    @State private var loadedImage: UIImage?
+    @State private var loadedArt: (url: String, image: UIImage)?
 
     var body: some View {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchedLoaded = (loadedArt?.url == trimmed) ? loadedArt?.image : nil
+        let syncCached = (preloadedImage == nil && matchedLoaded == nil && !trimmed.isEmpty)
+            ? ArtworkCacheActor.shared.bestAvailableCachedImageSync(for: trimmed, targetPixelSize: maxPixelSize)?.image
+            : nil
+        let resolvedImage = preloadedImage ?? matchedLoaded ?? syncCached
+
         Color.clear
             .overlay {
-                if let img = preloadedImage ?? loadedImage {
+                if let img = resolvedImage {
                     Image(uiImage: img)
                         .resizable()
                         .scaledToFill()
@@ -38,23 +45,31 @@ struct ArtworkImageView: View {
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .task(id: "\(urlString)|\(bridgeBaseURL)|\(preloadedImage != nil)|\(maxPixelSize)") {
-                // F30: 纳入 bridgeBaseURL / preloadedImage / maxPixelSize 状态；切 URL 立即清旧图，并在每次 await 后校验取消避免高速滚动闪图
+                // F30: 纳入 bridgeBaseURL / preloadedImage / maxPixelSize 状态；
+                // 已命中同 URL 内存缩略图时保留当前可见图并后台无感升高清，仅切到未缓存新 URL 时清除旧图
                 guard preloadedImage == nil else {
-                    loadedImage = nil
+                    loadedArt = nil
                     return
                 }
                 let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else {
-                    loadedImage = nil
+                    loadedArt = nil
                     return
+                }
+                if let syncHit = ArtworkCacheActor.shared.bestAvailableCachedImageSync(for: trimmed, targetPixelSize: maxPixelSize) {
+                    loadedArt = (trimmed, syncHit.image)
+                    if syncHit.meetsTarget {
+                        return
+                    }
+                } else if loadedArt?.url != trimmed {
+                    loadedArt = nil
                 }
                 if let cached = await ArtworkCacheActor.shared.cachedImage(for: trimmed, minPixelSize: maxPixelSize) {
                     guard !Task.isCancelled else { return }
-                    loadedImage = cached
+                    loadedArt = (trimmed, cached)
                     return
                 }
                 guard !Task.isCancelled else { return }
-                loadedImage = nil
                 let result = await ArtworkCacheActor.shared.loadArtwork(
                     urlString: trimmed,
                     bridgeBaseURL: bridgeBaseURL,
@@ -63,7 +78,11 @@ struct ArtworkImageView: View {
                     includePalette: false
                 )
                 guard !Task.isCancelled else { return }
-                loadedImage = result.image
+                if let img = result.image {
+                    loadedArt = (trimmed, img)
+                } else if loadedArt?.url != trimmed {
+                    loadedArt = nil
+                }
             }
     }
 }

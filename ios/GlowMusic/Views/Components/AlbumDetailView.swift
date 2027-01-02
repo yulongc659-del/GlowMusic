@@ -110,6 +110,19 @@ struct AlbumDetailView: View {
                         }
                         trackListSection(allTracks: p.tracks)
                         albumFooterSection(p)
+                    } else if !isLoading {
+                        VStack(spacing: 14) {
+                            Image(systemName: "opticaldisc")
+                                .font(.largeTitle)
+                                .foregroundStyle(.white.opacity(0.65))
+                            Text("暂未加载到该专辑曲目")
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.75))
+                            GlassCapsuleActionButton(title: "重新加载", systemImage: "arrow.clockwise", foreground: .white) {
+                                Task { await loadProfile(force: true) }
+                            }
+                        }
+                        .padding(.top, 24)
                     }
                 }
                 .frame(maxWidth: isRegularWidth ? 960 : .infinity)

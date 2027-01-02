@@ -411,6 +411,11 @@ final class LyricStageController {
         metalStage.setScrubbing(scrubbing)
     }
 
+    /// 播放页下拉收起与液态玻璃融汇期间冻结 Metal 重绘，保留最后一帧画面并让出全部 GPU 给系统转场
+    func setTransitionFrozen(_ frozen: Bool) {
+        metalStage.setTransitionFrozen(frozen)
+    }
+
     func applyRenderProfile(_ profile: StageRenderProfile) {
         renderProfile = profile
         metalStage.applyRenderProfile(profile)

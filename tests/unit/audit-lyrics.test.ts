@@ -140,9 +140,10 @@ test('Hangul syllable-by-syllable words merge within spaces and accumulate total
   assert.equal(kanaResolved.list.length, 5);
   assert.equal(kanaResolved.list.some((u) => u.isLongNote), false);
 
-  // Hyphenated chants like "오-오-오-오" and "Eh-eh-eh" must NEVER trigger automatic long-note effects
+  // Hyphenated words are allowed up to 7 occupied characters (hyphens count as occupied slots,
+  // but standalone hyphen spans do not contribute duration or inflate Chinese thresholds)
   const hyphenXml = ttml(
-    '<p begin="0s" end="4.8s">' +
+    '<p begin="0s" end="13.5s">' +
       '<span begin="0.0s" end="0.4s">오-</span>' +
       '<span begin="0.4s" end="0.8s">오-</span>' +
       '<span begin="0.8s" end="1.2s">오-</span>' +
@@ -150,17 +151,48 @@ test('Hangul syllable-by-syllable words merge within spaces and accumulate total
       '<span begin="1.6s" end="2.1s">Eh-</span>' +
       '<span begin="2.1s" end="2.6s">eh-</span>' +
       '<span begin="2.6s" end="3.2s">eh</span> ' +
-      '<span begin="3.2s" end="4.8s">don\'t</span>' +
+      '<span begin="3.2s" end="4.8s">don\'t</span> ' +
+      '<span begin="4.8s" end="5.2s">Oh</span><span begin="5.2s" end="5.8s">-</span><span begin="5.8s" end="6.2s">oh</span> ' +
+      '<span begin="6.2s" end="6.8s">Oh</span><span begin="6.8s" end="7.2s">-</span><span begin="7.2s" end="7.8s">oh</span> ' +
+      '<span begin="7.8s" end="8.4s">Oh</span><span begin="8.4s" end="9.2s">-</span> ' +
+      '<span begin="9.2s" end="10.8s">crystal</span><span begin="10.8s" end="11.0s">-</span> ' +
+      '<span begin="11.0s" end="11.4s">오-</span><span begin="11.4s" end="11.8s">오-</span><span begin="11.8s" end="12.2s">오-</span><span begin="12.2s" end="12.6s">오-</span><span begin="12.6s" end="13.0s">오</span> ' +
+      '<span begin="13.0s" end="13.5s">---</span>' +
     '</p>'
   );
   const [hyphenLine] = parseTTML(hyphenXml);
   const hyphenResolved = resolveLineLongNoteUnits(hyphenLine, DEFAULT_ENGINE_CONFIG);
   assert.deepEqual(
-    hyphenResolved.list.map((u) => [u.text, u.isLongNote]),
+    hyphenResolved.list.map((u) => [u.text, Number(u.duration.toFixed(2)), u.blockedByPhraseLength, u.isLongNote]),
     [
-      ['오-오-오-오', false],
-      ['Eh-eh-eh', false],
-      ["don't", true],
+      ['오-오-오-오', 1.6, false, true],
+      ['Eh-eh-eh', 1.6, true, false],
+      ["don't", 1.6, false, true],
+      ['Oh-oh', 0.8, false, false],
+      ['Oh-oh', 1.2, false, true],
+      ['Oh-', 0.6, false, false],
+      ['crystal-', 1.6, true, false],
+      ['오-오-오-오-오', 2.0, true, false],
+      ['---', 0, false, false],
+    ]
+  );
+
+  const zhHyphenXml = ttml(
+    '<p begin="0s" end="5.0s">' +
+      '<span begin="0.0s" end="0.6s">啊</span><span begin="0.6s" end="1.4s">-</span><span begin="1.4s" end="2.0s">啊</span> ' +
+      '<span begin="2.0s" end="3.1s">啊</span><span begin="3.1s" end="3.4s">-</span><span begin="3.4s" end="4.5s">啊</span>' +
+    '</p>'
+  );
+  const [zhHyphenLine] = parseTTML(zhHyphenXml);
+  const zhHyphenResolved = resolveLineLongNoteUnits(zhHyphenLine, DEFAULT_ENGINE_CONFIG);
+  const expectedTwoZhThreshold = Number(
+    (DEFAULT_ENGINE_CONFIG.zhBaseDurationSec + DEFAULT_ENGINE_CONFIG.zhStepDurationSec).toFixed(2)
+  );
+  assert.deepEqual(
+    zhHyphenResolved.list.map((u) => [u.text, u.lyricCharCount, Number(u.requiredThreshold.toFixed(2)), Number(u.duration.toFixed(2)), u.isLongNote]),
+    [
+      ['啊-啊', 2, expectedTwoZhThreshold, 1.2, false],
+      ['啊-啊', 2, expectedTwoZhThreshold, 2.2, true],
     ]
   );
 });

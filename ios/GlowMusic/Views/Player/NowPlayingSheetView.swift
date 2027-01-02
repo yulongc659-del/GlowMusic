@@ -1,5 +1,75 @@
 import AVFoundation
 import SwiftUI
+import UIKit
+
+/// 封面视觉外观参数（屏幕真实坐标系下的视觉圆角与投影参数）
+struct ArtworkVisualStyle: Equatable {
+    var cornerRadius: CGFloat
+    var shadowOpacity: Float
+    var shadowRadius: CGFloat
+    var shadowOffsetY: CGFloat
+}
+
+/// 播放页转场封面借调桥接器（对应原生 Apple Music `PresentationDonationTarget`）：
+/// 直接持有播放页真实专辑封面的原生 UIView 引用，在转场第 0 帧与落位终帧同步隐藏/恢复，
+/// 彻底消除 SwiftUI 异步重绘引发的 1 帧白闪或双封面重影。
+@MainActor
+final class NowPlayingArtworkBridge {
+    weak var sheetArtworkView: UIView?
+    weak var sheetArtworkImage: UIImage?
+    var sheetArtworkTrackId: String?
+    /// 若冷启动/冷缓存新曲在 680ms 展开飞行期间异步完成封面解码，实时回填给飞行视图
+    var onFlyingArtworkImageUpdated: ((UIImage) -> Void)?
+    var sheetVisualStyle: ArtworkVisualStyle = ArtworkVisualStyle(
+        cornerRadius: 10,
+        shadowOpacity: 0.45,
+        shadowRadius: 32,
+        shadowOffsetY: 16
+    )
+    private(set) var isSheetArtworkDonated: Bool = false
+    /// 锁定的全屏硬件安全区（来自静止 UIWindow）：在下拉拖拽、回弹、展开与收起期间禁止 `safeAreaInsets` 随卡片离开灵动岛归零，
+    /// 彻底根治顶部抓手/封面/歌词 59pt 上跳与松手下砸。
+    var lockedSafeAreaInsets: UIEdgeInsets?
+    var isSafeAreaLocked: Bool = false
+
+    func lockSafeArea(using insets: UIEdgeInsets) {
+        if !isSafeAreaLocked || lockedSafeAreaInsets == nil {
+            lockedSafeAreaInsets = insets
+        }
+        isSafeAreaLocked = true
+    }
+
+    func unlockSafeArea() {
+        isSafeAreaLocked = false
+    }
+
+    func registerSheetArtwork(
+        view: UIView,
+        image: UIImage?,
+        trackId: String?,
+        visualStyle: ArtworkVisualStyle
+    ) {
+        sheetArtworkView = view
+        sheetArtworkImage = image
+        sheetArtworkTrackId = trackId
+        sheetVisualStyle = visualStyle
+        view.alpha = isSheetArtworkDonated ? 0.0 : 1.0
+        if isSheetArtworkDonated, let image {
+            onFlyingArtworkImageUpdated?(image)
+        }
+    }
+
+    func unregisterSheetArtwork(view: UIView) {
+        if sheetArtworkView === view {
+            sheetArtworkView = nil
+        }
+    }
+
+    func setSheetArtworkDonated(_ donated: Bool) {
+        isSheetArtworkDonated = donated
+        sheetArtworkView?.alpha = donated ? 0.0 : 1.0
+    }
+}
 
 /// 全屏沉浸式播放页（像素级对齐原版 Apple Music 比例与三段录屏动效）：
 /// 1) 色彩：100% 跟随当前专辑封面 6 色动态提取背景与高光
@@ -10,8 +80,10 @@ import SwiftUI
 struct NowPlayingSheetView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(LibraryStore.self) private var library
+    @Environment(\.displayScale) private var displayScale
 
     let onDismiss: () -> Void
+    var artworkBridge: NowPlayingArtworkBridge? = nil
 
     @State private var isScrubbing: Bool = false
     @State private var showQueueSheet: Bool = false
@@ -30,13 +102,13 @@ struct NowPlayingSheetView: View {
     @State private var isLyricOverlayMounted: Bool = true
     @State private var lyricOverlayAlpha: Double = 1.0
     @State private var overlayUnmountTask: Task<Void, Never>?
-    // 展开入场柔性阻尼落位：承接 Zoom 转场初段，消除展开过快与生硬感
-    @State private var hasSettledEntrance: Bool = false
 
-    /// 原版 Apple Music Spring A（0x1001bb8c0 / 0x10029acc0）：位移、展开淡入、布局重排（mass=1, stiffness=300, damping=40，过阻尼零回弹）
+    /// 原版 Spring A（位移、展开淡入、封面/标题几何变形：mass=1, stiffness=300, damping=40，过阻尼零回弹）
     private static let appleControlsSpringA = Animation.interpolatingSpring(mass: 1.0, stiffness: 300.0, damping: 40.0)
-    /// 原版 Apple Music Spring B（0x1001bb900 / 0x10029ad04）：收起快速淡出（mass=1, stiffness=986, damping=62，临界阻尼干净消隐）
+    /// 原版 Spring B（收起快速淡出：mass=1, stiffness=986, damping=62，临界阻尼干净消隐）
     private static let appleControlsSpringB = Animation.interpolatingSpring(mass: 1.0, stiffness: 986.0, damping: 62.0)
+    /// 播放/暂停封面弹性缩放弹簧（1.0× ⇄ 0.73×）
+    private static let appleArtworkPlayPauseSpring = Animation.spring(response: 0.50, dampingFraction: 0.78)
 
     private var isSplitLandscape: Bool {
         PlayerLayout.tabletSplit(currentStageSize) || PlayerLayout.shortLandscape(currentStageSize)
@@ -65,8 +137,9 @@ struct NowPlayingSheetView: View {
 
     var body: some View {
         GeometryReader { safeGeo in
-            let safeTop = safeGeo.safeAreaInsets.top
-            let safeBottom = safeGeo.safeAreaInsets.bottom
+            let lockedInsets = (artworkBridge?.isSafeAreaLocked == true) ? artworkBridge?.lockedSafeAreaInsets : nil
+            let safeTop = lockedInsets?.top ?? safeGeo.safeAreaInsets.top
+            let safeBottom = lockedInsets?.bottom ?? safeGeo.safeAreaInsets.bottom
 
             Color.clear
                 .ignoresSafeArea()
@@ -99,8 +172,18 @@ struct NowPlayingSheetView: View {
                         let compactCenterX = compactArtLeftResolved + compactArtSide * 0.5
                         let compactCenterY = compactArtY + compactArtSide * 0.5
                         let compactScale = compactArtSide / max(1, largeArtSide)
-                        let artScale: CGFloat = player.showLyrics ? compactScale : (player.isPlaying ? 1.0 : 0.85)
-                        let artCornerRadius: CGFloat = player.showLyrics ? (11.0 / max(0.1, compactScale)) : 12.0
+                        let artScale: CGFloat = player.showLyrics ? compactScale : (player.isPlaying ? 1.0 : 0.73)
+                        let artCornerRadius: CGFloat = player.showLyrics
+                            ? (8.0 / max(0.1, compactScale))
+                            : (regularPortrait ? 12.0 : 10.0)
+                        let artShadowOpacity: Double = player.showLyrics ? 0.30 : (player.isPlaying ? 0.45 : 0.15)
+                        let artShadowRadius: CGFloat = player.showLyrics
+                            ? min(36.0, 8.0 / max(0.18, compactScale))
+                            : (player.isPlaying ? 32.0 : (8.0 / 0.73))
+                        let artShadowY: CGFloat = player.showLyrics
+                            ? min(10.0, 2.0 / max(0.18, compactScale))
+                            : (player.isPlaying ? 16.0 : (4.0 / 0.73))
+                        let artInnerStrokeWidth: CGFloat = (1.0 / max(1.0, displayScale)) / max(0.18, artScale)
 
                         let compactMetaX = compactArtLeftResolved + compactArtSide + 14
                         let compactMetaW = max(120, (regularPortrait ? (portraitSidePad + portraitColW) : (screenW - 20)) - compactMetaX)
@@ -135,7 +218,12 @@ struct NowPlayingSheetView: View {
                                 .frame(width: screenW, height: screenH)
                                 .opacity((player.stageRendererBackend == .metal || player.showLyrics) ? 1.0 : 0.0)
                                 .allowsHitTesting(player.showLyrics)
-                                .animation(.easeInOut(duration: 0.28), value: player.showLyrics)
+                                .animation(
+                                    player.showLyrics
+                                        ? .timingCurve(0.42, 0.0, 0.58, 1.0, duration: 0.18).delay(0.10)
+                                        : .timingCurve(0.42, 0.0, 0.58, 1.0, duration: 0.10),
+                                    value: player.showLyrics
+                                )
 
                             if PlayerLayout.shortLandscape(fullGeo.size) {
                                 shortLandscapeChrome(size: fullGeo.size, safeBottom: safeBottom)
@@ -176,10 +264,8 @@ struct NowPlayingSheetView: View {
                                                             syncStageLayoutInsets()
                                                         }
                                                     }
-                                                    .offset(y: hasSettledEntrance ? 0 : 24)
-                                                    .opacity(hasSettledEntrance ? lyricOverlayAlpha : 0.0)
+                                                    .opacity(lyricOverlayAlpha)
                                                     .allowsHitTesting(!controlsCurrentlyHidden)
-                                                    .animation(.spring(duration: 0.56, bounce: 0.05), value: hasSettledEntrance)
                                             }
 
                                             bottomControlsPanel
@@ -192,10 +278,7 @@ struct NowPlayingSheetView: View {
                                                         syncStageLayoutInsets()
                                                     }
                                                 }
-                                                .offset(y: hasSettledEntrance ? 0 : 34)
-                                                .opacity(hasSettledEntrance ? 1.0 : 0.0)
                                                 .allowsHitTesting(!controlsCurrentlyHidden)
-                                                .animation(.spring(duration: 0.58, bounce: 0.05), value: hasSettledEntrance)
                                         }
                                         .contentShape(Rectangle())
                                         .onTapGesture {
@@ -208,43 +291,52 @@ struct NowPlayingSheetView: View {
                                     .frame(width: screenW, height: screenH)
 
                                     // 单一常驻专辑封面：居中大封面 ⇄ 左上角 76pt（纯 GPU scale + position 过渡，零重影零抽搐；
-                                    // 轻点切换封面/歌词，向下滑动不拦截、直接触发系统原生 Zoom 缩回底部液态玻璃条）
+                                    // 原生 UIView 容器同步承接展开/收起封面借调飞行，零 1 帧白闪）
                                     if let track = player.currentTrack {
-                                        ArtworkImageView(
+                                        let visualCornerRadius: CGFloat = player.showLyrics
+                                            ? 8.0
+                                            : ((regularPortrait ? 12.0 : 10.0) * (player.isPlaying ? 1.0 : 0.73))
+                                        let visualShadowRadius: CGFloat = player.showLyrics
+                                            ? 8.0
+                                            : (player.isPlaying ? 32.0 : 8.0)
+                                        let visualShadowY: CGFloat = player.showLyrics
+                                            ? 2.0
+                                            : (player.isPlaying ? 16.0 : 4.0)
+
+                                        NowPlayingDonatableArtwork(
+                                            trackId: track.id,
                                             urlString: track.artworkUrl,
                                             preloadedImage: player.currentArtworkImage,
-                                            cornerRadius: 0,
                                             bridgeBaseURL: player.bridgeBaseURL,
-                                            maxPixelSize: regularPortrait ? 1024 : 640
+                                            maxPixelSize: regularPortrait ? 1024 : 800,
+                                            cornerRadius: artCornerRadius,
+                                            borderWidth: artInnerStrokeWidth,
+                                            shadowOpacity: Float(artShadowOpacity),
+                                            shadowRadius: artShadowRadius,
+                                            shadowOffsetY: artShadowY,
+                                            visualStyle: ArtworkVisualStyle(
+                                                cornerRadius: visualCornerRadius,
+                                                shadowOpacity: Float(artShadowOpacity),
+                                                shadowRadius: visualShadowRadius,
+                                                shadowOffsetY: visualShadowY
+                                            ),
+                                            artworkBridge: artworkBridge
                                         )
                                         .frame(width: largeArtSide, height: largeArtSide)
-                                        .clipShape(RoundedRectangle(cornerRadius: artCornerRadius, style: .continuous))
-                                        // 将阴影挂在底层几何形状上走硬件 shadowPath，避免在 1050×1050 裁剪图上触发高开销离屏阴影光栅化
-                                        .background(
-                                            RoundedRectangle(cornerRadius: artCornerRadius, style: .continuous)
-                                                .fill(Color.black.opacity(0.24))
-                                                .shadow(
-                                                    color: Color.black.opacity(player.showLyrics ? 0.28 : (player.isPlaying ? 0.42 : 0.22)),
-                                                    radius: player.showLyrics ? 14 : (player.isPlaying ? 22 : 14),
-                                                    y: player.showLyrics ? 6 : (player.isPlaying ? 12 : 5)
-                                                )
-                                        )
                                         .contentShape(Rectangle())
                                         .onTapGesture {
                                             HapticsManager.shared.toggleSwitch()
-                                            withAnimation(.spring(duration: 0.44, bounce: 0.04)) {
+                                            withAnimation(Self.appleControlsSpringA) {
                                                 player.showLyrics.toggle()
                                             }
                                         }
-                                        .scaleEffect(artScale * (hasSettledEntrance ? 1.0 : 0.90), anchor: .center)
-                                        .opacity(hasSettledEntrance ? 1.0 : 0.72)
+                                        .scaleEffect(artScale, anchor: .center)
                                         .position(
                                             x: player.showLyrics ? compactCenterX : largeCenterX,
-                                            y: (player.showLyrics ? compactCenterY : largeCenterY) + (hasSettledEntrance ? 0 : 28)
+                                            y: player.showLyrics ? compactCenterY : largeCenterY
                                         )
-                                        .animation(.spring(duration: 0.44, bounce: 0.04), value: player.showLyrics)
-                                        .animation(.spring(duration: 0.42, bounce: 0.14), value: player.isPlaying)
-                                        .animation(.spring(duration: 0.58, bounce: 0.07), value: hasSettledEntrance)
+                                        .animation(Self.appleControlsSpringA, value: player.showLyrics)
+                                        .animation(Self.appleArtworkPlayPauseSpring, value: player.isPlaying)
 
                                         // 单一常驻歌名 + 歌手 + ★ / … 抬头行（轻点歌名/艺人弹出原版「前往艺人 / 前往专辑」液态玻璃菜单）
                                         HStack(alignment: .center, spacing: 8) {
@@ -255,10 +347,8 @@ struct NowPlayingSheetView: View {
                                             headerAccessoryButtons(track: track)
                                         }
                                         .frame(width: metaW, height: expandedMetaH)
-                                        .opacity(hasSettledEntrance ? 1.0 : 0.0)
-                                        .position(x: metaCenterX, y: metaCenterY + (hasSettledEntrance ? 0 : 22))
-                                        .animation(.spring(duration: 0.44, bounce: 0.04), value: player.showLyrics)
-                                        .animation(.spring(duration: 0.56, bounce: 0.05), value: hasSettledEntrance)
+                                        .position(x: metaCenterX, y: metaCenterY)
+                                        .animation(Self.appleControlsSpringA, value: player.showLyrics)
                                     }
                                     // 顶部横条抓手置顶最前层，放大命中区（140×28pt）且不受底层手势拦截，轻点即刻平滑收回播放页
                                     topGrabberBar
@@ -346,18 +436,14 @@ struct NowPlayingSheetView: View {
                     currentSafeTop = safeTop
                     currentSafeBottom = safeBottom
                     areLyricControlsHidden = false
-                    isLyricOverlayMounted = true
-                    lyricOverlayAlpha = 1.0
-                    hasSettledEntrance = false
+                    isLyricOverlayMounted = player.showLyrics
+                    lyricOverlayAlpha = player.showLyrics ? 1.0 : 0.0
                     wireCanvasTapInteraction()
                     player.stage.setLyricsLayerVisible(player.showLyrics)
                     player.setStageVisualVisible(player.shouldStageVisualBeActive)
                     syncStageLayoutInsets()
                     refreshAutoHideState()
-                    withAnimation(.spring(duration: 0.58, bounce: 0.06)) {
-                        hasSettledEntrance = true
-                    }
-                    // 避免在 Zoom 展开动画第 1 帧查询音频路由引起掉帧
+                    // 避免在展开动画第 1 帧查询音频路由引起掉帧
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(180))
                         guard player.isPlayerExpanded else { return }
@@ -371,9 +457,8 @@ struct NowPlayingSheetView: View {
                     overlayUnmountTask?.cancel()
                     overlayUnmountTask = nil
                     areLyricControlsHidden = false
-                    isLyricOverlayMounted = true
-                    lyricOverlayAlpha = 1.0
-                    hasSettledEntrance = false
+                    isLyricOverlayMounted = player.showLyrics
+                    lyricOverlayAlpha = player.showLyrics ? 1.0 : 0.0
                 }
                 .onChange(of: safeTop) { _, newTop in
                     if abs(newTop - currentSafeTop) >= 1 {
@@ -394,10 +479,22 @@ struct NowPlayingSheetView: View {
                         overlayUnmountTask?.cancel()
                         overlayUnmountTask = nil
                         areLyricControlsHidden = false
-                        isLyricOverlayMounted = true
-                        lyricOverlayAlpha = 1.0
+                        isLyricOverlayMounted = false
+                        lyricOverlayAlpha = 0.0
                     } else {
-                        revealControlsAndResetTimer()
+                        cancelAutoHideTask()
+                        overlayUnmountTask?.cancel()
+                        areLyricControlsHidden = false
+                        isLyricOverlayMounted = true
+                        lyricOverlayAlpha = 0.0
+                        overlayUnmountTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(100))
+                            guard !Task.isCancelled, player.showLyrics, !areLyricControlsHidden else { return }
+                            withAnimation(Self.appleControlsSpringA) {
+                                lyricOverlayAlpha = 1.0
+                            }
+                        }
+                        refreshAutoHideState()
                     }
                     syncStageLayoutInsets()
                 }
@@ -422,6 +519,11 @@ struct NowPlayingSheetView: View {
                 }
                 .onChange(of: areLyricControlsHidden) { _, _ in
                     syncStageLayoutInsets()
+                }
+                .onChange(of: player.isPlayerExpanded) { _, expanded in
+                    if !expanded {
+                        dismissWithFluidAnimation()
+                    }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in
                     // 原版 VoiceOver 守卫（0x1005c5388）：旁白开启时永不隐藏播控
@@ -484,11 +586,41 @@ struct NowPlayingSheetView: View {
             .frame(width: width)
             .position(x: pad + width / 2, y: (size.height + 28 - safeBottom) / 2)
             if !player.showLyrics, let track = player.currentTrack {
-                ArtworkImageView(urlString: track.artworkUrl, preloadedImage: player.currentArtworkImage,
-                                 cornerRadius: 12, bridgeBaseURL: player.bridgeBaseURL, maxPixelSize: 640)
-                    .frame(width: art, height: art)
-                    .position(x: (start + size.width - pad) / 2, y: size.height / 2)
-                    .onTapGesture { player.showLyrics = true }
+                let compactPlayScale: CGFloat = player.isPlaying ? 1.0 : 0.73
+                let pixelStroke: CGFloat = (1.0 / max(1.0, displayScale)) / compactPlayScale
+                let shadowOpacity: Float = player.isPlaying ? 0.45 : 0.15
+                let shadowRadius: CGFloat = player.isPlaying ? 24 : (6.0 / 0.73)
+                let shadowY: CGFloat = player.isPlaying ? 10 : (1.0 / 0.73)
+                NowPlayingDonatableArtwork(
+                    trackId: track.id,
+                    urlString: track.artworkUrl,
+                    preloadedImage: player.currentArtworkImage,
+                    bridgeBaseURL: player.bridgeBaseURL,
+                    maxPixelSize: 800,
+                    cornerRadius: 10,
+                    borderWidth: pixelStroke,
+                    shadowOpacity: shadowOpacity,
+                    shadowRadius: shadowRadius,
+                    shadowOffsetY: shadowY,
+                    visualStyle: ArtworkVisualStyle(
+                        cornerRadius: 10 * compactPlayScale,
+                        shadowOpacity: shadowOpacity,
+                        shadowRadius: player.isPlaying ? 24 : 6,
+                        shadowOffsetY: player.isPlaying ? 10 : 1
+                    ),
+                    artworkBridge: artworkBridge
+                )
+                .frame(width: art, height: art)
+                .contentShape(Rectangle())
+                .scaleEffect(compactPlayScale, anchor: .center)
+                .position(x: (start + size.width - pad) / 2, y: size.height / 2)
+                .animation(Self.appleArtworkPlayPauseSpring, value: player.isPlaying)
+                .onTapGesture {
+                    HapticsManager.shared.toggleSwitch()
+                    withAnimation(Self.appleControlsSpringA) {
+                        player.showLyrics = true
+                    }
+                }
             }
         }
         .frame(width: size.width, height: size.height)
@@ -507,7 +639,8 @@ struct NowPlayingSheetView: View {
         let activeColW = player.showLyrics ? colW : coverOnlyColW
         let verticalBudget = screenH - safeTop - safeBottom - 54.0
         let artSide = min(activeColW, max(1.0, verticalBudget - 300.0))
-        let artScale: CGFloat = player.isPlaying ? 1.0 : 0.90
+        let artScale: CGFloat = player.isPlaying ? 1.0 : 0.73
+        let ipadInnerStrokeWidth: CGFloat = (1.0 / max(1.0, displayScale)) / artScale
         let leftColCenterX = player.showLyrics ? (leftMargin + colW * 0.5) : (screenW * 0.5)
         let colCenterY = safeTop + 26.0 + (screenH - safeTop - safeBottom - 36.0) * 0.5
 
@@ -520,33 +653,38 @@ struct NowPlayingSheetView: View {
             // 左侧（纯封面模式自动平滑居中）：大封面 + 歌名歌手 + 进度条 + 完整 5 键播控 + 音量条 + AirPlay 路由
             VStack(spacing: 0) {
                 if let track = player.currentTrack {
-                    ArtworkImageView(
+                    let ipadShadowOpacity: Float = player.isPlaying ? 0.45 : 0.15
+                    let ipadShadowRadius: CGFloat = player.isPlaying ? 24 : (6.0 / 0.73)
+                    let ipadShadowY: CGFloat = player.isPlaying ? 10 : (1.0 / 0.73)
+                    NowPlayingDonatableArtwork(
+                        trackId: track.id,
                         urlString: track.artworkUrl,
                         preloadedImage: player.currentArtworkImage,
-                        cornerRadius: 0,
                         bridgeBaseURL: player.bridgeBaseURL,
-                        maxPixelSize: 1024
+                        maxPixelSize: 1024,
+                        cornerRadius: 12,
+                        borderWidth: ipadInnerStrokeWidth,
+                        shadowOpacity: ipadShadowOpacity,
+                        shadowRadius: ipadShadowRadius,
+                        shadowOffsetY: ipadShadowY,
+                        visualStyle: ArtworkVisualStyle(
+                            cornerRadius: 12 * artScale,
+                            shadowOpacity: ipadShadowOpacity,
+                            shadowRadius: player.isPlaying ? 24 : 6,
+                            shadowOffsetY: player.isPlaying ? 10 : 1
+                        ),
+                        artworkBridge: artworkBridge
                     )
                     .frame(width: artSide, height: artSide)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color.black.opacity(0.24))
-                            .shadow(
-                                color: Color.black.opacity(player.isPlaying ? 0.42 : 0.24),
-                                radius: player.isPlaying ? 26 : 16,
-                                y: player.isPlaying ? 14 : 6
-                            )
-                    )
-                    .scaleEffect(artScale * (hasSettledEntrance ? 1.0 : 0.92), anchor: .center)
+                    .scaleEffect(artScale, anchor: .center)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         HapticsManager.shared.toggleSwitch()
-                        withAnimation(.spring(duration: 0.46, bounce: 0.05)) {
+                        withAnimation(Self.appleControlsSpringA) {
                             player.showLyrics.toggle()
                         }
                     }
-                    .animation(.spring(duration: 0.42, bounce: 0.14), value: player.isPlaying)
+                    .animation(Self.appleArtworkPlayPauseSpring, value: player.isPlaying)
 
                     HStack(alignment: .center, spacing: 10) {
                         trackTitleArtistMenu(track: track, artistFontSize: 16.5)
@@ -650,10 +788,8 @@ struct NowPlayingSheetView: View {
             }
             .frame(width: activeColW)
             .background(Color.clear.contentShape(Rectangle()))
-            .opacity(hasSettledEntrance ? 1.0 : 0.0)
-            .position(x: leftColCenterX, y: colCenterY + (hasSettledEntrance ? 0 : 20))
-            .animation(.spring(duration: 0.46, bounce: 0.05), value: player.showLyrics)
-            .animation(.spring(duration: 0.56, bounce: 0.06), value: hasSettledEntrance)
+            .position(x: leftColCenterX, y: colCenterY)
+            .animation(Self.appleControlsSpringA, value: player.showLyrics)
 
             // 右上角悬浮圆形快捷按钮（歌词模式：仅保留简洁译文开关，更多选项统一收纳在封面下方「…」菜单）
             if player.showLyrics {
@@ -681,29 +817,12 @@ struct NowPlayingSheetView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 .padding(.top, max(32, safeTop + 28))
                 .padding(.trailing, 32)
-                .opacity(hasSettledEntrance ? 1.0 : 0.0)
                 .transition(.opacity.combined(with: .scale(scale: 0.92)))
-                .animation(.spring(duration: 0.36, bounce: 0.04), value: player.showLyrics)
+                .animation(player.showLyrics ? Self.appleControlsSpringA : Self.appleControlsSpringB, value: player.showLyrics)
             }
 
-            // 右下角悬浮功能键（词源标识 + 歌词开关 + 待播队列）
+            // 右下角悬浮功能键（歌词开关 + 待播队列）
             HStack(spacing: 14) {
-                if player.showLyrics, !player.lyricSourceLabel.isEmpty {
-                    Text(player.lyricSourceLabel)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.72))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.12))
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                                )
-                        )
-                }
-
                 AppleMusicCleanIconButton(
                     systemImage: "quote.bubble.fill",
                     iconFont: .system(size: 19, weight: .medium),
@@ -712,7 +831,7 @@ struct NowPlayingSheetView: View {
                     isSolidPillActive: player.showLyrics
                 ) {
                     HapticsManager.shared.toggleSwitch()
-                    withAnimation(.spring(duration: 0.46, bounce: 0.05)) {
+                    withAnimation(Self.appleControlsSpringA) {
                         player.showLyrics.toggle()
                     }
                 }
@@ -735,8 +854,6 @@ struct NowPlayingSheetView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             .padding(.trailing, 32)
             .padding(.bottom, max(24, safeBottom + 18))
-            .opacity(hasSettledEntrance ? 1.0 : 0.0)
-            .animation(.spring(duration: 0.56, bounce: 0.05), value: hasSettledEntrance)
         }
         .frame(width: screenW, height: screenH)
     }
@@ -777,22 +894,6 @@ struct NowPlayingSheetView: View {
                 .accessibilityLabel("切换歌词翻译")
 
                 Spacer()
-
-                if !player.lyricSourceLabel.isEmpty {
-                    Text(player.lyricSourceLabel)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.78))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.13))
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                                )
-                        )
-                }
             }
             .padding(.horizontal, horizontalPad)
             .padding(.bottom, 22)
@@ -805,7 +906,7 @@ struct NowPlayingSheetView: View {
     @ViewBuilder
     private func trackOptionsMenuContent(track: TrackItem) -> some View {
         let scriptAction = player.chineseScriptToggleAction(for: track)
-        let activeSourcePref = player.lyricSourcePref(for: track)
+        let displayedSource = player.displayedLyricSource(for: track)
 
         Section {
             LocalLibraryAction(track: track)
@@ -827,16 +928,24 @@ struct NowPlayingSheetView: View {
 
         Section {
             Picker(
-                selection: Binding(
-                    get: { activeSourcePref },
-                    set: { player.setLyricSourcePref($0, for: track) }
+                selection: Binding<LyricSourcePref?>(
+                    get: { displayedSource },
+                    set: { newPref in
+                        if let newPref {
+                            player.setLyricSourcePref(newPref, for: track)
+                        }
+                    }
                 )
             ) {
-                ForEach(LyricSourcePref.allCases) { pref in
-                    Text(pref.label).tag(pref)
+                ForEach(LyricSourcePref.manualCases) { pref in
+                    Text(pref.label).tag(Optional(pref))
                 }
             } label: {
-                Label("本曲词源（\(activeSourcePref.shortLabel)）", systemImage: "text.quote")
+                if let displayedSource {
+                    Label("本曲词源（\(displayedSource.shortLabel)）", systemImage: "text.quote")
+                } else {
+                    Label("本曲词源", systemImage: "text.quote")
+                }
             }
             .pickerStyle(.menu)
 
@@ -1126,7 +1235,7 @@ struct NowPlayingSheetView: View {
                         isSolidPillActive: player.showLyrics
                     ) {
                         HapticsManager.shared.toggleSwitch()
-                        withAnimation(.spring(duration: 0.44, bounce: 0.04)) {
+                        withAnimation(Self.appleControlsSpringA) {
                             player.showLyrics.toggle()
                         }
                     }
@@ -1645,6 +1754,314 @@ private struct NowPlayingProgressScrubber: View {
                 player.endProgressScrubbing(commitSeconds: nil)
                 onInteractionEnded()
             }
+        }
+    }
+}
+
+/// 播放页可借调专辑封面视图：
+/// - 正常状态在播放页内直接呈现高清专辑图、持续圆角、1px 内高光描边与分层硬件投影；
+/// - 展开/收起转场期间将底层原生 UIView 坐标与图像同步借调给 `NowPlayingSheetAnimator`，
+///   第 0 帧同步隐藏、终帧同步恢复，彻底消除双封面重影与落地 1 帧白闪。
+private struct NowPlayingDonatableArtwork: View {
+    let trackId: String
+    let urlString: String
+    var preloadedImage: UIImage?
+    var bridgeBaseURL: String
+    var maxPixelSize: Int
+    var cornerRadius: CGFloat
+    var borderWidth: CGFloat
+    var shadowOpacity: Float
+    var shadowRadius: CGFloat
+    var shadowOffsetY: CGFloat
+    var visualStyle: ArtworkVisualStyle
+    var artworkBridge: NowPlayingArtworkBridge?
+
+    @State private var loadedArt: (url: String, image: UIImage)?
+
+    var body: some View {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchedLoaded = (loadedArt?.url == trimmed) ? loadedArt?.image : nil
+        let syncCached = (preloadedImage == nil && matchedLoaded == nil && !trimmed.isEmpty)
+            ? ArtworkCacheActor.shared.bestAvailableCachedImageSync(for: trimmed, targetPixelSize: maxPixelSize)?.image
+            : nil
+
+        DonatableArtworkRepresentable(
+            trackId: trackId,
+            image: preloadedImage ?? matchedLoaded ?? syncCached,
+            cornerRadius: cornerRadius,
+            borderWidth: borderWidth,
+            shadowOpacity: shadowOpacity,
+            shadowRadius: shadowRadius,
+            shadowOffsetY: shadowOffsetY,
+            visualStyle: visualStyle,
+            artworkBridge: artworkBridge
+        )
+        .task(id: "\(urlString)|\(bridgeBaseURL)|\(preloadedImage != nil)|\(maxPixelSize)") {
+            guard preloadedImage == nil else {
+                loadedArt = nil
+                return
+            }
+            let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                loadedArt = nil
+                return
+            }
+            if let syncHit = ArtworkCacheActor.shared.bestAvailableCachedImageSync(for: trimmed, targetPixelSize: maxPixelSize) {
+                loadedArt = (trimmed, syncHit.image)
+                if syncHit.meetsTarget {
+                    return
+                }
+            } else if loadedArt?.url != trimmed {
+                loadedArt = nil
+            }
+            if let cached = await ArtworkCacheActor.shared.cachedImage(for: trimmed, minPixelSize: maxPixelSize) {
+                guard !Task.isCancelled else { return }
+                loadedArt = (trimmed, cached)
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let result = await ArtworkCacheActor.shared.loadArtwork(
+                urlString: trimmed,
+                bridgeBaseURL: bridgeBaseURL,
+                includeDataUrl: false,
+                maxPixelSize: maxPixelSize,
+                includePalette: false
+            )
+            guard !Task.isCancelled else { return }
+            if let img = result.image {
+                loadedArt = (trimmed, img)
+            } else if loadedArt?.url != trimmed {
+                loadedArt = nil
+            }
+        }
+    }
+}
+
+private struct DonatableArtworkRepresentable: UIViewRepresentable {
+    let trackId: String
+    let image: UIImage?
+    let cornerRadius: CGFloat
+    let borderWidth: CGFloat
+    let shadowOpacity: Float
+    let shadowRadius: CGFloat
+    let shadowOffsetY: CGFloat
+    let visualStyle: ArtworkVisualStyle
+    let artworkBridge: NowPlayingArtworkBridge?
+
+    final class Coordinator {
+        weak var bridge: NowPlayingArtworkBridge?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> DonatableArtworkUIView {
+        let view = DonatableArtworkUIView()
+        context.coordinator.bridge = artworkBridge
+        view.apply(
+            image: image,
+            cornerRadius: cornerRadius,
+            borderWidth: borderWidth,
+            shadowOpacity: shadowOpacity,
+            shadowRadius: shadowRadius,
+            shadowOffsetY: shadowOffsetY,
+            animated: false
+        )
+        artworkBridge?.registerSheetArtwork(view: view, image: image, trackId: trackId, visualStyle: visualStyle)
+        return view
+    }
+
+    func updateUIView(_ uiView: DonatableArtworkUIView, context: Context) {
+        context.coordinator.bridge = artworkBridge
+        let animated = context.transaction.animation != nil && !context.transaction.disablesAnimations
+        uiView.apply(
+            image: image,
+            cornerRadius: cornerRadius,
+            borderWidth: borderWidth,
+            shadowOpacity: shadowOpacity,
+            shadowRadius: shadowRadius,
+            shadowOffsetY: shadowOffsetY,
+            animated: animated
+        )
+        artworkBridge?.registerSheetArtwork(view: uiView, image: image, trackId: trackId, visualStyle: visualStyle)
+    }
+
+    static func dismantleUIView(_ uiView: DonatableArtworkUIView, coordinator: Coordinator) {
+        coordinator.bridge?.unregisterSheetArtwork(view: uiView)
+    }
+}
+
+private final class DonatableArtworkUIView: UIView {
+    private let shadowView = UIView()
+    private let clipView = UIView()
+    private let imageView = UIImageView()
+    private let placeholderContainer = UIView()
+    private let placeholderGradient = CAGradientLayer()
+    private let placeholderIcon = UIImageView()
+
+    private var appliedCornerRadius: CGFloat = -1
+    private var appliedShadowOpacity: Float = -1
+    private var appliedShadowRadius: CGFloat = -1
+    private var appliedShadowOffsetY: CGFloat = -1
+    private var appliedBorderWidth: CGFloat = -1
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        clipsToBounds = false
+        isUserInteractionEnabled = false
+
+        shadowView.backgroundColor = UIColor.black.withAlphaComponent(0.24)
+        shadowView.layer.cornerCurve = .continuous
+        shadowView.layer.shadowColor = UIColor.black.cgColor
+        shadowView.isUserInteractionEnabled = false
+        addSubview(shadowView)
+
+        clipView.backgroundColor = .clear
+        clipView.clipsToBounds = true
+        clipView.layer.cornerCurve = .continuous
+        clipView.layer.borderColor = UIColor.white.withAlphaComponent(0.08).cgColor
+        clipView.isUserInteractionEnabled = false
+        addSubview(clipView)
+
+        placeholderContainer.backgroundColor = .clear
+        placeholderGradient.colors = [
+            UIColor.white.withAlphaComponent(0.18).cgColor,
+            UIColor.white.withAlphaComponent(0.08).cgColor,
+        ]
+        placeholderGradient.startPoint = CGPoint(x: 0, y: 0)
+        placeholderGradient.endPoint = CGPoint(x: 1, y: 1)
+        placeholderContainer.layer.addSublayer(placeholderGradient)
+
+        let cfg = UIImage.SymbolConfiguration(pointSize: 34, weight: .medium)
+        placeholderIcon.image = UIImage(systemName: "music.note", withConfiguration: cfg)
+        placeholderIcon.tintColor = UIColor.white.withAlphaComponent(0.55)
+        placeholderIcon.contentMode = .center
+        placeholderContainer.addSubview(placeholderIcon)
+        clipView.addSubview(placeholderContainer)
+
+        imageView.contentMode = .scaleAspectFill
+        imageView.clipsToBounds = true
+        imageView.isHidden = true
+        clipView.addSubview(imageView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        shadowView.frame = bounds
+        clipView.frame = bounds
+        imageView.frame = clipView.bounds
+        placeholderContainer.frame = clipView.bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        placeholderGradient.frame = placeholderContainer.bounds
+        CATransaction.commit()
+        placeholderIcon.frame = placeholderContainer.bounds
+        if bounds.width > 1, bounds.height > 1 {
+            shadowView.layer.shadowPath = UIBezierPath(
+                roundedRect: bounds,
+                cornerRadius: max(0, appliedCornerRadius)
+            ).cgPath
+        }
+    }
+
+    func apply(
+        image: UIImage?,
+        cornerRadius: CGFloat,
+        borderWidth: CGFloat,
+        shadowOpacity: Float,
+        shadowRadius: CGFloat,
+        shadowOffsetY: CGFloat,
+        animated: Bool
+    ) {
+        if imageView.image !== image {
+            imageView.image = image
+            imageView.isHidden = (image == nil)
+            placeholderContainer.isHidden = (image != nil)
+        }
+
+        let needsStyleUpdate =
+            abs(cornerRadius - appliedCornerRadius) > 0.05 ||
+            abs(borderWidth - appliedBorderWidth) > 0.02 ||
+            abs(shadowOpacity - appliedShadowOpacity) > 0.005 ||
+            abs(shadowRadius - appliedShadowRadius) > 0.05 ||
+            abs(shadowOffsetY - appliedShadowOffsetY) > 0.05
+
+        guard needsStyleUpdate else { return }
+
+        let applyValues = {
+            self.shadowView.layer.cornerRadius = cornerRadius
+            self.shadowView.layer.shadowOpacity = shadowOpacity
+            self.shadowView.layer.shadowRadius = shadowRadius
+            self.shadowView.layer.shadowOffset = CGSize(width: 0, height: shadowOffsetY)
+            self.clipView.layer.cornerRadius = cornerRadius
+            self.clipView.layer.borderWidth = borderWidth
+            if self.bounds.width > 1, self.bounds.height > 1 {
+                self.shadowView.layer.shadowPath = UIBezierPath(
+                    roundedRect: self.bounds,
+                    cornerRadius: max(0, cornerRadius)
+                ).cgPath
+            }
+        }
+
+        let hadInitial = appliedCornerRadius >= 0
+        appliedCornerRadius = cornerRadius
+        appliedBorderWidth = borderWidth
+        appliedShadowOpacity = shadowOpacity
+        appliedShadowRadius = shadowRadius
+        appliedShadowOffsetY = shadowOffsetY
+
+        if animated && hadInitial {
+            let spring = CASpringAnimation()
+            spring.mass = 1.0
+            spring.stiffness = 300.0
+            spring.damping = 40.0
+            spring.duration = spring.settlingDuration
+
+            let animateLayerProp: (CALayer, String, Any?, Any?) -> Void = { layer, keyPath, fromVal, toVal in
+                guard let anim = spring.copy() as? CASpringAnimation else { return }
+                anim.keyPath = keyPath
+                anim.fromValue = fromVal
+                anim.toValue = toVal
+                layer.add(anim, forKey: keyPath)
+            }
+
+            let oldCorner = clipView.layer.presentation()?.cornerRadius ?? clipView.layer.cornerRadius
+            let oldShadowOpacity = shadowView.layer.presentation()?.shadowOpacity ?? shadowView.layer.shadowOpacity
+            let oldShadowRadius = shadowView.layer.presentation()?.shadowRadius ?? shadowView.layer.shadowRadius
+            let oldShadowOffset = shadowView.layer.presentation()?.shadowOffset ?? shadowView.layer.shadowOffset
+            let oldShadowPath = shadowView.layer.presentation()?.shadowPath ?? shadowView.layer.shadowPath
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            applyValues()
+            CATransaction.commit()
+
+            animateLayerProp(clipView.layer, "cornerRadius", oldCorner, cornerRadius)
+            animateLayerProp(shadowView.layer, "cornerRadius", oldCorner, cornerRadius)
+            animateLayerProp(shadowView.layer, "shadowOpacity", oldShadowOpacity, shadowOpacity)
+            animateLayerProp(shadowView.layer, "shadowRadius", oldShadowRadius, shadowRadius)
+            animateLayerProp(
+                shadowView.layer,
+                "shadowOffset",
+                NSValue(cgSize: oldShadowOffset),
+                NSValue(cgSize: CGSize(width: 0, height: shadowOffsetY))
+            )
+            if let oldShadowPath, let newShadowPath = shadowView.layer.shadowPath {
+                animateLayerProp(shadowView.layer, "shadowPath", oldShadowPath, newShadowPath)
+            }
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            applyValues()
+            CATransaction.commit()
         }
     }
 }

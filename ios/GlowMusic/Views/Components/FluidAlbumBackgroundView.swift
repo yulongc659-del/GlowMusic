@@ -3,13 +3,15 @@ import UIKit
 
 /// WebGL2 兼容模式及兜底用动态专辑背景（优先使用真实专辑封面旋转模糊 + 原版线性黑幕，无封面时回退至 MeshGradient）
 struct FluidAlbumBackgroundView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let palette: AlbumPalette
     var artworkImage: UIImage? = nil
     let isAnimating: Bool
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !isAnimating)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate * 0.18
+            let speed = reduceMotion ? 0.018 : 0.18
+            let t = timeline.date.timeIntervalSinceReferenceDate * speed
             ZStack {
                 if let artworkImage {
                     GeometryReader { proxy in
@@ -20,8 +22,8 @@ struct FluidAlbumBackgroundView: View {
                                 .aspectRatio(contentMode: .fill)
                                 .frame(width: side, height: side)
                                 .rotationEffect(.radians(t * 0.35))
-                                .blur(radius: 68)
-                                .saturation(1.42)
+                                .saturation(1.35)
+                                .blur(radius: 76)
 
                             Image(uiImage: artworkImage)
                                 .resizable()
@@ -29,15 +31,16 @@ struct FluidAlbumBackgroundView: View {
                                 .frame(width: side * 0.72, height: side * 0.72)
                                 .rotationEffect(.radians(-t * 0.52 + 1.2))
                                 .offset(x: CGFloat(sin(t * 0.7) * 58), y: CGFloat(cos(t * 0.55) * 86))
-                                .blur(radius: 76)
-                                .saturation(1.55)
+                                .saturation(1.40)
+                                .blur(radius: 84)
                                 .opacity(0.62)
                         }
                         .frame(width: proxy.size.width, height: proxy.size.height)
                         .clipped()
                     }
-                    // 对齐原版 Apple Music 线性黑色幕布（~33%）
-                    Color.black.opacity(0.33)
+                    // 先压暗 50% 再叠 10% 奶白柔雾，复现克制烟熏丝绒感
+                    Color.black.opacity(0.50)
+                    Color.white.opacity(0.10)
                 } else {
                     let c = paddedColors
                     let points = animatedPoints(t: t)

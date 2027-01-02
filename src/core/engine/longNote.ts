@@ -64,15 +64,15 @@ export interface UnitDiagnostic {
 }
 
 const PUNCTUATION_SPLIT_REGEX = /[，。！？、；：,.!?;:·—…()（）[\]【】""''「」『』]/;
-const ENGLISH_WORD_START = /^[\p{Script=Latin}\p{Decimal_Number}'’-]/u;
-const ENGLISH_WORD_END = /[\p{Script=Latin}\p{Decimal_Number}'’-]$/u;
-const ENGLISH_WORD_JOINER = /^['’-]+$/u;
-const LONG_NOTE_BLOCKING_HYPHEN = /[-\u2010\u2011\u2013\uFF0D]/;
-const LONG_NOTE_BLOCKING_HYPHEN_ONLY = /^[-\u2010\u2011\u2013\uFF0D]+$/;
+const HYPHEN_CHAR_REGEX = /^[-\u2010\u2011\u2013\uFF0D]$/;
+const HYPHEN_ONLY_REGEX = /^[-\u2010\u2011\u2013\uFF0D]+$/;
+const ENGLISH_WORD_START = /^[\p{Script=Latin}\p{Decimal_Number}'’\u2010\u2011\u2013\uFF0D-]/u;
+const ENGLISH_WORD_END = /[\p{Script=Latin}\p{Decimal_Number}'’\u2010\u2011\u2013\uFF0D-]$/u;
+const ENGLISH_WORD_JOINER = /^['’\u2010\u2011\u2013\uFF0D-]+$/u;
 const SPACE_DELIMITED_OTHER_WORD_START =
-  /^[\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Georgian}\p{Script=Hebrew}\p{Script=Arabic}'’-]/u;
+  /^[\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Georgian}\p{Script=Hebrew}\p{Script=Arabic}'’\u2010\u2011\u2013\uFF0D-]/u;
 const SPACE_DELIMITED_OTHER_WORD_END =
-  /[\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Georgian}\p{Script=Hebrew}\p{Script=Arabic}'’-]\p{Mark}*$/u;
+  /[\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Georgian}\p{Script=Hebrew}\p{Script=Arabic}'’\u2010\u2011\u2013\uFF0D-]\p{Mark}*$/u;
 
 let zhSegmenter: Intl.Segmenter | null = null;
 function getZhSegmenter(): Intl.Segmenter | null {
@@ -94,17 +94,154 @@ function glyphLanguage(glyph: string): LangTag | undefined {
   return 'other';
 }
 
-function countLyricCharacters(syllables: readonly LyricSyllable[]): Record<LangTag, number> {
-  const text = syllables.map((syllable) => syllable.text).join('').normalize('NFC');
-  const characters = graphemeSegmenter
-    ? Array.from(graphemeSegmenter.segment(text), ({ segment }) => segment)
-    : Array.from(text);
-  const counts = { zh: 0, en: 0, other: 0 };
-  for (const character of characters) {
-    const lang = glyphLanguage(character);
-    if (lang) counts[lang]++;
+interface CharacterOccupancy {
+  lyric: Record<LangTag, number>;
+  hyphens: Record<LangTag, number>;
+}
+
+function isHyphenOnly(text: string): boolean {
+  return HYPHEN_ONLY_REGEX.test(text);
+}
+
+function segmentGraphemes(text: string): string[] {
+  const normalized = text.normalize('NFC');
+  return graphemeSegmenter
+    ? Array.from(graphemeSegmenter.segment(normalized), ({ segment }) => segment)
+    : Array.from(normalized);
+}
+
+function countCharactersAndHyphens(syllables: readonly LyricSyllable[]): CharacterOccupancy {
+  const lyric: Record<LangTag, number> = { zh: 0, en: 0, other: 0 };
+  const hyphens: Record<LangTag, number> = { zh: 0, en: 0, other: 0 };
+
+  for (let idx = 0; idx < syllables.length; idx++) {
+    const syl = syllables[idx];
+    const characters = segmentGraphemes(syl.text);
+    const normalized = characters.join('');
+    if (isHyphenOnly(normalized)) {
+      let targetLang: LangTag = syl.lang;
+      for (let p = idx - 1; p >= 0; p--) {
+        if (!isHyphenOnly(syllables[p].text.normalize('NFC'))) {
+          targetLang = syllables[p].lang;
+          break;
+        }
+      }
+      if (targetLang === syl.lang) {
+        let foundPrev = false;
+        for (let p = idx - 1; p >= 0; p--) {
+          if (!isHyphenOnly(syllables[p].text.normalize('NFC'))) {
+            foundPrev = true;
+            break;
+          }
+        }
+        if (!foundPrev) {
+          for (let n = idx + 1; n < syllables.length; n++) {
+            if (!isHyphenOnly(syllables[n].text.normalize('NFC'))) {
+              targetLang = syllables[n].lang;
+              break;
+            }
+          }
+        }
+      }
+      for (const ch of characters) {
+        if (HYPHEN_CHAR_REGEX.test(ch)) hyphens[targetLang]++;
+      }
+      continue;
+    }
+
+    let firstLangInSyl: LangTag | undefined;
+    let lastLangInSyl: LangTag | undefined;
+    let leadingHyphens = 0;
+    for (const character of characters) {
+      if (HYPHEN_CHAR_REGEX.test(character)) {
+        if (lastLangInSyl) {
+          hyphens[lastLangInSyl]++;
+        } else {
+          leadingHyphens++;
+        }
+      } else {
+        const lang = glyphLanguage(character);
+        if (lang) {
+          lyric[lang]++;
+          if (!firstLangInSyl) firstLangInSyl = lang;
+          lastLangInSyl = lang;
+        }
+      }
+    }
+    if (leadingHyphens > 0) {
+      hyphens[firstLangInSyl ?? syl.lang] += leadingHyphens;
+    }
   }
-  return counts;
+  return { lyric, hyphens };
+}
+
+function computeEffectiveTiming(
+  group: readonly EffectSyllable[],
+  lang: LangTag
+): { startTime: number; endTime: number; duration: number } {
+  const contentSpans = group.filter((s) => !isHyphenOnly(s.text.normalize('NFC')));
+  if (contentSpans.length === 0) {
+    const st = group[0]?.startTime ?? 0;
+    return { startTime: st, endTime: st, duration: 0 };
+  }
+  const hasStandaloneHyphen = contentSpans.length < group.length;
+  const startTime = contentSpans.reduce((minT, s) => Math.min(minT, s.startTime), contentSpans[0].startTime);
+  const endTime =
+    lang === 'en' || lang === 'other' || hasStandaloneHyphen
+      ? contentSpans.reduce((maxT, s) => Math.max(maxT, s.endTime), startTime)
+      : contentSpans[contentSpans.length - 1].endTime;
+
+  if (!hasStandaloneHyphen) {
+    return { startTime, endTime, duration: Math.max(0, endTime - startTime) };
+  }
+
+  const intervals = contentSpans
+    .map((s) => ({ start: s.startTime, end: Math.max(s.startTime, s.endTime) }))
+    .filter((iv) => iv.end > iv.start)
+    .sort((a, b) => a.start - b.start);
+  let mergedDuration = 0;
+  let curStart: number | undefined;
+  let curEnd = 0;
+  for (const iv of intervals) {
+    if (curStart !== undefined) {
+      if (iv.start <= curEnd) {
+        curEnd = Math.max(curEnd, iv.end);
+      } else {
+        mergedDuration += curEnd - curStart;
+        curStart = iv.start;
+        curEnd = iv.end;
+      }
+    } else {
+      curStart = iv.start;
+      curEnd = iv.end;
+    }
+  }
+  if (curStart !== undefined) {
+    mergedDuration += curEnd - curStart;
+  }
+  return { startTime, endTime, duration: Math.max(0, mergedDuration) };
+}
+
+function mergeHyphenLinkedGroups(rawGroups: EffectSyllable[][]): EffectSyllable[][] {
+  const merged: EffectSyllable[][] = [];
+  for (const grp of rawGroups) {
+    if (grp.length === 0) continue;
+    const prev = merged[merged.length - 1];
+    const prevLast = prev?.[prev.length - 1];
+    if (prev && prevLast && !prevLast.hasTrailingSpace) {
+      const prevChars = Array.from(prevLast.text);
+      const firstChars = Array.from(grp[0].text);
+      const prevEndsHyphen = prevChars.length > 0 && HYPHEN_CHAR_REGEX.test(prevChars[prevChars.length - 1]);
+      const curStartsHyphen = firstChars.length > 0 && HYPHEN_CHAR_REGEX.test(firstChars[0]);
+      const curIsHyphenOnly = grp.every((s) => isHyphenOnly(s.text));
+      if (prevEndsHyphen || curStartsHyphen || curIsHyphenOnly) {
+        prev.push(...grp);
+        continue;
+      }
+    }
+    merged.push(grp);
+  }
+  return merged;
 }
 
 // A timed span may contain both script changes and explicit spaces. Keep its original
@@ -181,12 +318,19 @@ function groupEffectSyllables(syls: EffectSyllable[], mode: ZhTriggerMode): Effe
   let i = 0;
   while (i < syls.length) {
     const cur = syls[i];
+    const leadingHyphen = isHyphenOnly(cur.text) && !cur.hasTrailingSpace && i + 1 < syls.length;
+    const anchor = leadingHyphen ? syls[i + 1] : cur;
 
-    if (cur.lang === 'en') {
-      const start = i++;
+    if (anchor.lang === 'en') {
+      const start = i;
+      i = leadingHyphen ? i + 2 : i + 1;
       while (i < syls.length && canJoinEnglishSpans(syls[i - 1], syls[i])) {
         const next = syls[i];
         const after = syls[i + 1];
+        if (isHyphenOnly(next.text)) {
+          i++;
+          continue;
+        }
         if (ENGLISH_WORD_JOINER.test(next.text)) {
           if (after?.lang !== 'en' || !canJoinEnglishSpans(next, after)) break;
         } else if (next.lang !== 'en') {
@@ -198,11 +342,16 @@ function groupEffectSyllables(syls: EffectSyllable[], mode: ZhTriggerMode): Effe
       continue;
     }
 
-    if (cur.lang === 'other' && containsSpaceDelimitedOther(cur.text)) {
-      const start = i++;
+    if (anchor.lang === 'other' && containsSpaceDelimitedOther(anchor.text)) {
+      const start = i;
+      i = leadingHyphen ? i + 2 : i + 1;
       while (i < syls.length && canJoinSpaceDelimitedOtherSpans(syls[i - 1], syls[i])) {
         const next = syls[i];
         const after = syls[i + 1];
+        if (isHyphenOnly(next.text)) {
+          i++;
+          continue;
+        }
         if (ENGLISH_WORD_JOINER.test(next.text)) {
           if (
             after?.lang !== 'other' ||
@@ -220,19 +369,31 @@ function groupEffectSyllables(syls: EffectSyllable[], mode: ZhTriggerMode): Effe
       continue;
     }
 
-    if (cur.lang !== 'zh' || mode === 'char') {
-      groups.push([cur]);
-      i++;
+    if (anchor.lang !== 'zh' || mode === 'char') {
+      if (anchor.lang === 'zh' && mode === 'char') {
+        const start = i;
+        i = leadingHyphen ? i + 2 : i + 1;
+        while (i < syls.length && !syls[i - 1].hasTrailingSpace && isHyphenOnly(syls[i].text)) {
+          i++;
+        }
+        groups.push(syls.slice(start, i));
+      } else {
+        groups.push([cur]);
+        i++;
+      }
       continue;
     }
 
     const runStart = i;
+    if (leadingHyphen) i++;
     while (i + 1 < syls.length) {
       const a = syls[i];
       const b = syls[i + 1];
-      if (b.lang !== 'zh') break;
+      const bIsAttachedHyphen = !a.hasTrailingSpace && isHyphenOnly(b.text);
+      const aIsAttachedHyphen = isHyphenOnly(a.text) && !a.hasTrailingSpace;
+      if (!bIsAttachedHyphen && b.lang !== 'zh') break;
       if (PUNCTUATION_SPLIT_REGEX.test(a.text) || PUNCTUATION_SPLIT_REGEX.test(b.text)) break;
-      if (b.startTime - a.endTime > 0.36) break;
+      if (!bIsAttachedHyphen && !aIsAttachedHyphen && b.startTime - a.endTime > 0.36) break;
       i++;
     }
     const cjkRun = syls.slice(runStart, i + 1);
@@ -251,6 +412,7 @@ function groupEffectSyllables(syls: EffectSyllable[], mode: ZhTriggerMode): Effe
           pos += s.text.length;
         }
 
+        const rawGroups: EffectSyllable[][] = [];
         let rangeIdx = 0;
         for (const seg of segmenter.segment(joined)) {
           const segEnd = seg.index + seg.segment.length;
@@ -259,12 +421,13 @@ function groupEffectSyllables(syls: EffectSyllable[], mode: ZhTriggerMode): Effe
             group.push(sylCharRanges[rangeIdx].syl);
             rangeIdx++;
           }
-          if (group.length > 0) groups.push(group);
+          if (group.length > 0) rawGroups.push(group);
         }
         while (rangeIdx < sylCharRanges.length) {
-          groups.push([sylCharRanges[rangeIdx].syl]);
+          rawGroups.push([sylCharRanges[rangeIdx].syl]);
           rangeIdx++;
         }
+        groups.push(...mergeHyphenLinkedGroups(rawGroups));
       } else {
         groups.push(cjkRun);
       }
@@ -346,30 +509,27 @@ export function resolveLineLongNoteUnits(
     if (!syllables[index].hasTrailingSpace && index < syllables.length - 1) continue;
 
     const phrase = syllables.slice(phraseStart, index + 1);
-    const phraseCharacters = countLyricCharacters(phrase);
+    const phraseCounts = countCharactersAndHyphens(phrase);
 
     const groups = groupEffectSyllables(phrase, config.zhTriggerMode);
     const groupTexts = groups.map((g) => g.map((s) => s.text).join(''));
 
     for (let groupIdx = 0; groupIdx < groups.length; groupIdx++) {
       const group = groups[groupIdx];
-      const { lang, startTime } = group[0];
-      const endTime = (lang === 'en' || lang === 'other')
-        ? group.reduce((end, span) => Math.max(end, span.endTime), startTime)
-        : group[group.length - 1].endTime;
-      const duration = Math.max(0, endTime - startTime);
+      const lang = group.find((s) => !isHyphenOnly(s.text))?.lang ?? group[0].lang;
+      const { startTime, endTime, duration } = computeEffectiveTiming(group, lang);
       const unitText = groupTexts[groupIdx];
-      const prevIsHyphen = groupIdx > 0 && LONG_NOTE_BLOCKING_HYPHEN_ONLY.test(groupTexts[groupIdx - 1]);
-      const nextIsHyphen = groupIdx + 1 < groupTexts.length && LONG_NOTE_BLOCKING_HYPHEN_ONLY.test(groupTexts[groupIdx + 1]);
-      const blockedByHyphen = LONG_NOTE_BLOCKING_HYPHEN.test(unitText) || prevIsHyphen || nextIsHyphen;
-
-      const lyricCharCount = countLyricCharacters(group)[lang];
+      const groupCounts = countCharactersAndHyphens(group);
+      const lyricCharCount = groupCounts.lyric[lang];
+      const groupOccupiedCount = lyricCharCount + groupCounts.hyphens[lang];
+      const phraseOccupiedCount = phraseCounts.lyric[lang] + phraseCounts.hyphens[lang];
+      const limit = LONG_NOTE_CHARACTER_LIMITS[lang];
       const blockedByPhraseLength =
         lang === 'zh' && config.zhTriggerMode === 'char'
-          ? lyricCharCount > LONG_NOTE_CHARACTER_LIMITS[lang]
-          : phraseCharacters[lang] > LONG_NOTE_CHARACTER_LIMITS[lang];
+          ? groupOccupiedCount > limit
+          : phraseOccupiedCount > limit;
       const requiredThreshold = computeUnitThreshold(lang, lyricCharCount, config);
-      const isLongNote = lyricCharCount > 0 && !blockedByPhraseLength && !blockedByHyphen && duration >= requiredThreshold - 0.005;
+      const isLongNote = lyricCharCount > 0 && !blockedByPhraseLength && duration >= requiredThreshold - 0.005;
       const emphasisFactor = isLongNote
         ? computeEmphasisFactor(lang, duration, requiredThreshold, config)
         : 0.0;

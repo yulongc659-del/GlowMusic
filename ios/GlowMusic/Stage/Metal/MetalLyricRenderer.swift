@@ -23,6 +23,10 @@ private struct MetalFluidUniforms {
     var audioBass: Float = 0
     var audioMid: Float = 0
     var audioHi: Float = 0
+    var whiteScrimAlpha: Float = 0.10
+    var warpMix: Float = 0.5
+    var isLandscape: Float = 0.0
+    var pad0: Float = 0.0
 }
 
 private struct MetalBackdropKawaseUniforms {
@@ -252,11 +256,21 @@ final class MetalLyricRenderer {
         }
     }
 
-    struct Interlude {
+    struct Interlude: Equatable {
         let previousLineIndex: Int
         let nextLineIndex: Int
+        let startTime: Double
+        let endTime: Double
         let showStart: Double
         let showEnd: Double
+    }
+
+    struct InterludeDotSample: Equatable {
+        let centerX: Double
+        let centerY: Double
+        let size: Double
+        let scale: Double
+        let alpha: Double
     }
 
     struct PlaybackLyricLayout {
@@ -275,10 +289,26 @@ final class MetalLyricRenderer {
     private static let minEdgeFadeSpan: Double = 0.0001
     private static let vocalFocusLeadSec: Double = 0.12
     private static let vocalFocusReleaseSec: Double = 0.22
-    private static let interludeOpenSec: Double = 0.46
-    private static let interludeCloseSec: Double = 0.48
-    private static let interludeExitLeadSec: Double = 0.34
+    /// 间奏三点严格触发门槛：前奏与曲中统一 > 7.0s
+    static let interludeThresholdSec: Double = 7.0
+    /// 人声前 1.8s 触发收尾预热脉冲（1.0s 蓄力膨至 1.2× → 0.3s 弹缩至 0.2× + 0.5s 淡出，在 endTime - 0.30s 淡尽）
+    static let interludeCueLeadSec: Double = 1.8
+    private static let interludeOpenSec: Double = 0.50
+    private static let interludeCloseSec: Double = 0.50
+    private static let interludeExitLeadSec: Double = 0.30
     private static let interludeFocusReleaseSec: Double = 0.55
+    /// 歌词层非对称进出转场参数：进场延迟 0.10s / 0.18s 淡入 + 0.30s 缓出位移，退场 0.0s 延迟 / 0.10s 极速清空
+    static let lyricsEnterDelaySec: Double = 0.10
+    static let lyricsEnterFadeDurationSec: Double = 0.18
+    static let lyricsEnterOffsetDurationSec: Double = 0.30
+    static let lyricsEnterInitialOffsetY: Double = 130.0
+    static let lyricsExitFadeDurationSec: Double = 0.10
+    static let lyricsExitTargetOffsetY: Double = 24.0
+    /// 背景模式（封面 ⇄ 歌词）与切歌 Crossfade 过渡时长
+    static let backdropCrossfadeDurationSec: Double = 0.80
+    static let backdropModeDurationSec: Double = 0.80
+    static let backdropWarpTimingSpeed: Double = 3.5
+    static let backdropWhiteScrimAlpha: Float = 0.10
     private static let mobileFluidInterval: Double = 1.0 / 30.0
     private static let beatActiveFluidInterval: Double = 1.0 / 60.0
     private static let bloomEmissiveScale: Double = 1.0
@@ -287,7 +317,7 @@ final class MetalLyricRenderer {
 
     private static let closingPunctuationSet = Set(",.;:!?%…，。；：！？、）】》」』”’")
     private static let englishWrapWordRegex = try? NSRegularExpression(
-        pattern: "[\\p{Script=Latin}\\p{Decimal_Number}][\\p{Script=Latin}\\p{Decimal_Number}\\p{Mark}]*(?:['’\\u2010\\u2011-][\\p{Script=Latin}\\p{Decimal_Number}][\\p{Script=Latin}\\p{Decimal_Number}\\p{Mark}]*)*",
+        pattern: "[\\p{Script=Latin}\\p{Decimal_Number}][\\p{Script=Latin}\\p{Decimal_Number}\\p{Mark}]*(?:['’\\u2010\\u2011\\u2013\\uFF0D-][\\p{Script=Latin}\\p{Decimal_Number}][\\p{Script=Latin}\\p{Decimal_Number}\\p{Mark}]*)*",
         options: []
     )
 
@@ -330,6 +360,9 @@ final class MetalLyricRenderer {
     private var lastFluidBass: Float = 0
     private var lastFluidMid: Float = 0
     private var lastFluidHi: Float = 0
+    private var lastFluidBlurRadius: Double = .nan
+    private var lastFluidLyricsMode: Float = -1.0
+    private var lastFluidLandscape: Bool = false
     /// 三频段色块律动活跃标记（供 StageHost 在封面模式下动态解锁 60fps 丝滑呼吸，静默/待机段落自动回落 30fps）
     private(set) var isBeatBackdropActive: Bool = false
 
@@ -365,15 +398,25 @@ final class MetalLyricRenderer {
         d.colorAttachments[0].storeAction = .store
         return d
     }()
-    private static let backdropKawaseDownOffsets: [Float] = [1.5, 2.0, 2.5, 3.0]
-    private static let backdropKawaseUpOffsets: [Float] = [2.5, 2.0, 1.5, 1.0]
+    private static let backdropKawaseDownOffsets: [Float] = [2.0, 2.6, 3.2, 3.8]
+    private static let backdropKawaseUpOffsets: [Float] = [3.2, 2.6, 2.0, 1.4]
 
     private weak var lastArtworkImage: UIImage?
 
-    // 背景时间推进与封面⇄歌词平滑淡入状态
+    // 背景时间推进、2×2 模糊半径平滑步进与封面⇄歌词非对称交错转场状态
     private var backdropTimeSec: Double = 0.0
+    private var currentBackdropBlurRadius: Double = 160.0
+    private var hasInitializedBackdropBlur: Bool = false
     private var lyricsLayerAlpha: Float = 0.0
+    private var lyricsLayerOffsetY: Double = 0.0
     private var targetLyricsLayerVisible: Bool = false
+    private var lyricsTransitionInitialized: Bool = false
+    private var lyricsTransitionElapsed: Double = 1.0
+    private var lyricsTransitionStartAlpha: Double = 0.0
+    private var lyricsTransitionStartOffsetY: Double = 0.0
+    private var backdropLyricsMode: Float = 0.0
+    private var backdropLyricsModeElapsed: Double = 1.0
+    private var backdropLyricsModeStart: Double = 0.0
 
     private var emissiveTarget: MTLTexture?
     private var glowBlurTempTarget: MTLTexture?
@@ -432,7 +475,7 @@ final class MetalLyricRenderer {
 
     private(set) var lines: [MetalLyricLine] = []
     private var laidOut: [LaidOutLine] = []
-    private var interludes: [Interlude] = []
+    private(set) var interludes: [Interlude] = []
     struct ActiveLineSelection: Equatable {
         let index: Int
         let transitionGapSec: Double
@@ -678,6 +721,14 @@ final class MetalLyricRenderer {
         if artworkTransitionMix < 0.998 { return true }
         let targetLyricA: Float = targetLyricsLayerVisible ? 1.0 : 0.0
         if abs(lyricsLayerAlpha - targetLyricA) > 0.004 { return true }
+        if abs(lyricsLayerOffsetY) > 0.25 { return true }
+        if lyricsTransitionInitialized {
+            let lyricTotalDur = targetLyricsLayerVisible
+                ? max(Self.lyricsEnterDelaySec + Self.lyricsEnterFadeDurationSec, Self.lyricsEnterOffsetDurationSec)
+                : Self.lyricsExitFadeDurationSec
+            if lyricsTransitionElapsed < lyricTotalDur { return true }
+            if backdropLyricsModeElapsed < Self.backdropModeDurationSec { return true }
+        }
         for i in 0..<6 {
             if simd_length_squared(targetColors[i] - currentColors[i]) > 1e-6 { return true }
         }
@@ -1392,11 +1443,15 @@ final class MetalLyricRenderer {
         final class Entry {
             let english: Bool
             let emphasisFactor: Double
+            let unitStartTime: Double?
+            let unitEndTime: Double?
             var glyphs: [(char: LaidOutChar, x: Double, rowY: Double)] = []
 
-            init(english: Bool, emphasisFactor: Double) {
+            init(english: Bool, emphasisFactor: Double, unitStartTime: Double? = nil, unitEndTime: Double? = nil) {
                 self.english = english
                 self.emphasisFactor = emphasisFactor
+                self.unitStartTime = unitStartTime
+                self.unitEndTime = unitEndTime
             }
         }
 
@@ -1404,8 +1459,8 @@ final class MetalLyricRenderer {
         var entries: [Entry] = []
         var manualEntry: Entry?
 
-        func addEntry(english: Bool, emphasisFactor: Double) -> Entry {
-            let entry = Entry(english: english, emphasisFactor: emphasisFactor)
+        func addEntry(english: Bool, emphasisFactor: Double, unitStartTime: Double? = nil, unitEndTime: Double? = nil) -> Entry {
+            let entry = Entry(english: english, emphasisFactor: emphasisFactor, unitStartTime: unitStartTime, unitEndTime: unitEndTime)
             entries.append(entry)
             return entry
         }
@@ -1424,7 +1479,12 @@ final class MetalLyricRenderer {
                     if let existing = automaticUnits[key] {
                         entry = existing
                     } else {
-                        entry = addEntry(english: effect.unit.lang == .en, emphasisFactor: effect.unit.emphasisFactor)
+                        entry = addEntry(
+                            english: effect.unit.lang == .en,
+                            emphasisFactor: effect.unit.emphasisFactor,
+                            unitStartTime: effect.unit.startTime,
+                            unitEndTime: effect.unit.endTime
+                        )
                         automaticUnits[key] = entry
                     }
                 } else if let marked, marked.contains(ch.indexInSyllable), !MetalUnicode.isWhitespaceOnly(ch.char) {
@@ -1447,12 +1507,12 @@ final class MetalLyricRenderer {
         }
 
         for entry in entries {
-            var start = Double.infinity
-            var end = -Double.infinity
+            var glyphStart = Double.infinity
+            var glyphEnd = -Double.infinity
             var rowBounds: [Double: (left: Double, right: Double)] = [:]
             for (ch, x, rowY) in entry.glyphs {
-                start = min(start, ch.startTime)
-                end = max(end, ch.endTime)
+                glyphStart = min(glyphStart, ch.startTime)
+                glyphEnd = max(glyphEnd, ch.endTime)
                 let right = x + ch.advance
                 if let bounds = rowBounds[rowY] {
                     rowBounds[rowY] = (min(bounds.left, x), max(bounds.right, right))
@@ -1461,6 +1521,8 @@ final class MetalLyricRenderer {
                 }
             }
 
+            let start = entry.unitStartTime ?? glyphStart
+            let end = entry.unitEndTime ?? glyphEnd
             let duration = end - start
             guard duration.isFinite && duration > 0 else { continue }
             let timing = MetalWordSpring.Timing(duration: duration, glyphCount: entry.glyphs.count)
@@ -1792,12 +1854,17 @@ final class MetalLyricRenderer {
             let vocalEndSec = sweepSpans.reduce(line.endTime) { max($0, $1.endTime) }
             let lineIndex = results.count
             let isIntro = (lineIndex == 0)
-            if vocalStartSec - latestVocalEndSec >= (isIntro ? 4.0 : 5.0) {
+            let gapBeforeLine = vocalStartSec - latestVocalEndSec
+            if gapBeforeLine > Self.interludeThresholdSec {
+                let startTime = isIntro ? 0.0 : (latestVocalEndSec + 0.1)
+                let endTime = vocalStartSec
                 newInterludes.append(Interlude(
                     previousLineIndex: lineIndex - 1,
                     nextLineIndex: lineIndex,
-                    showStart: isIntro ? 0.35 : (latestVocalEndSec + 0.65),
-                    showEnd: vocalStartSec - Self.interludeExitLeadSec
+                    startTime: startTime,
+                    endTime: endTime,
+                    showStart: startTime,
+                    showEnd: max(startTime + 0.5, endTime - Self.interludeExitLeadSec)
                 ))
             }
             latestVocalEndSec = max(latestVocalEndSec, vocalEndSec)
@@ -1951,7 +2018,7 @@ final class MetalLyricRenderer {
         cachedPlaybackLayout.lineYs = lineDocYs
         cachedPlaybackLayout.focus = nil
 
-        guard let interlude = interludes.first(where: { nowSec > $0.showStart && nowSec < $0.showEnd }) else {
+        guard let interlude = interludes.first(where: { nowSec >= $0.showStart && nowSec < $0.showEnd }) else {
             cachedPlaybackLayout.interlude = nil
             return cachedPlaybackLayout
         }
@@ -1962,7 +2029,7 @@ final class MetalLyricRenderer {
         let widescreen = stageLayout.widescreen
         let hasPrev = interlude.previousLineIndex >= 0
         let gapPx: Double = hasPrev
-            ? (widescreen ? 44.0 : 38.0) * smoothstep01(elapsed / Self.interludeOpenSec) * smoothstep01(remaining / Self.interludeCloseSec)
+            ? (widescreen ? 46.0 : 40.0) * smoothstep01(elapsed / Self.interludeOpenSec) * smoothstep01(remaining / Self.interludeCloseSec)
             : 0.0
 
         if gapPx > 0 {
@@ -2216,15 +2283,199 @@ final class MetalLyricRenderer {
         item.wasLineSelectedForLift = false
     }
 
-    // MARK: - 逐帧长音膨胀与防撞约束
+    // MARK: - 逐帧长音膨胀、精确三次贝塞尔与间奏三点状态机
 
     @inline(__always)
     private func clamp01(_ v: Double) -> Double { min(1.0, max(0.0, v)) }
 
     @inline(__always)
+    private static func clamp01Static(_ v: Double) -> Double { min(1.0, max(0.0, v)) }
+
+    @inline(__always)
     private func smoothstep01(_ v: Double) -> Double {
         let t = clamp01(v)
         return t * t * (3.0 - 2.0 * t)
+    }
+
+    /// 精确求解标准三次贝塞尔时间曲线 `cubic-bezier(x1, y1, x2, y2)`（等价 CAMediaTimingFunction），零内存分配
+    static func evalCubicBezier(x1: Double, y1: Double, x2: Double, y2: Double, t rawT: Double) -> Double {
+        let x = clamp01Static(rawT)
+        if x <= 0.0 { return 0.0 }
+        if x >= 1.0 { return 1.0 }
+
+        let cx = 3.0 * x1
+        let bx = 3.0 * (x2 - x1) - cx
+        let ax = 1.0 - cx - bx
+
+        let cy = 3.0 * y1
+        let by = 3.0 * (y2 - y1) - cy
+        let ay = 1.0 - cy - by
+
+        @inline(__always)
+        func sampleX(_ u: Double) -> Double { ((ax * u + bx) * u + cx) * u }
+        @inline(__always)
+        func sampleDerivativeX(_ u: Double) -> Double { (3.0 * ax * u + 2.0 * bx) * u + cx }
+        @inline(__always)
+        func sampleY(_ u: Double) -> Double { ((ay * u + by) * u + cy) * u }
+
+        var u = x
+        for _ in 0..<6 {
+            let err = sampleX(u) - x
+            if abs(err) < 1e-6 { break }
+            let d = sampleDerivativeX(u)
+            if abs(d) < 1e-6 { break }
+            u -= err / d
+        }
+        if u < 0.0 || u > 1.0 || abs(sampleX(u) - x) > 1e-4 {
+            var lo = 0.0
+            var hi = 1.0
+            u = x
+            for _ in 0..<12 {
+                let val = sampleX(u)
+                if abs(val - x) < 1e-6 { break }
+                if val < x { lo = u } else { hi = u }
+                u = (lo + hi) * 0.5
+            }
+        }
+        return clamp01Static(sampleY(u))
+    }
+
+    /// 计算 2×2 环境（横/竖屏 × 封面/歌词态）对应的目标背景饱和度倍率与目标模糊半径
+    static func backdropEnvironmentTargets(isLandscape: Bool, lyricsMode: Double) -> (satScale: Double, blurRadius: Double) {
+        let m = clamp01Static(lyricsMode)
+        if isLandscape {
+            let sat = (2.9 + (2.4 - 2.9) * m) / 2.4
+            let blur = 200.0 + (120.0 - 200.0) * m
+            return (sat, blur)
+        } else {
+            let sat = (2.4 + (2.0 - 2.4) * m) / 2.4
+            let blur = 160.0 + (85.0 - 160.0) * m
+            return (sat, blur)
+        }
+    }
+
+    /// 计算歌词层非对称进出转场的实时透明度与纵向位移：
+    /// - 进场：延迟 0.10s 后用 0.18s easeInOut 淡入，同时 0.30s cubic-bezier(0.33, 0, 0.20, 1) 从 +130pt 滑落归零；
+    /// - 退场：0.0s 延迟、0.10s easeInOut 极速清空，让回落的大封面画面完全干净。
+    static func sampleLyricsLayerTransition(
+        entering: Bool,
+        elapsed: Double,
+        startAlpha: Double,
+        startOffsetY: Double
+    ) -> (alpha: Double, offsetY: Double) {
+        let t = max(0.0, elapsed)
+        if entering {
+            let fadeU = clamp01Static((t - lyricsEnterDelaySec) / lyricsEnterFadeDurationSec)
+            let fadeEase = evalCubicBezier(x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0, t: fadeU)
+            let alpha = startAlpha + (1.0 - startAlpha) * fadeEase
+
+            let moveU = clamp01Static(t / lyricsEnterOffsetDurationSec)
+            let moveEase = evalCubicBezier(x1: 0.33, y1: 0.0, x2: 0.20, y2: 1.0, t: moveU)
+            let offsetY = startOffsetY * (1.0 - moveEase)
+            return (alpha, offsetY)
+        } else {
+            let exitU = clamp01Static(t / lyricsExitFadeDurationSec)
+            let exitEase = evalCubicBezier(x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0, t: exitU)
+            let alpha = startAlpha * (1.0 - exitEase)
+            let offsetY = startOffsetY + (lyricsExitTargetOffsetY - startOffsetY) * exitEase
+            return (alpha, offsetY)
+        }
+    }
+
+    /// 计算间奏三点在任意时刻的几何位置、缩放与透明度：
+    /// - 尺寸：iPhone 12pt 圆点 + 8pt 间距（iPad 等比 15pt + 10pt）；
+    /// - 错位锚点：左点 anchorPoint.x +1.3、右点 -1.3，使膨胀时整体外扩、收缩时向中心聚拢；
+    /// - 整数周期呼吸：在 [startTime, endTime - 1.8] 内按 floor(span * 0.25) 均分整数周期，0.9× ⇄ 1.2× 交替并在 endTime - 1.8 精准落回 0.9×；
+    /// - 逐点充能：开场留 1.0s 缓冲，随后三点依次在 (dotSlot - 0.1s) 内由 0.25 渐亮至 1.0；
+    /// - 收尾预热脉冲：endTime - 1.8 起 1.0s ease 膨至 1.2×，endTime - 0.8 起并发 0.3s 弹缩至 0.2× 与 0.5s 淡出。
+    static func sampleInterludeDots(
+        nowSec: Double,
+        interlude: Interlude,
+        startX: Double,
+        anchorY: Double,
+        widescreen: Bool,
+        layerAlpha: Double = 1.0
+    ) -> [InterludeDotSample] {
+        guard nowSec >= interlude.showStart && nowSec < interlude.showEnd else { return [] }
+
+        let dotLength: Double = widescreen ? 15.0 : 12.0
+        let dotMargin: Double = widescreen ? 10.0 : 8.0
+        let dotSpacing: Double = dotLength + dotMargin
+        let activeEnd = interlude.endTime - interludeCueLeadSec
+        let elapsed = max(0.0, nowSec - interlude.startTime)
+
+        let groupScale: Double
+        let exitAlpha: Double
+        if nowSec < activeEnd {
+            let breathSpan = max(0.5, activeEnd - interlude.startTime)
+            let breathCount = max(1.0, floor(breathSpan * 0.25))
+            let halfCycle = (breathSpan / breathCount) * 0.5
+            let totalHalfCycles = Int(breathCount) * 2
+            let rawHalfIdx = Int(floor(elapsed / halfCycle))
+            let halfIdx = min(totalHalfCycles - 1, max(0, rawHalfIdx))
+            let localT = elapsed - Double(halfIdx) * halfCycle
+            let moveDur = max(0.1, halfCycle - 0.4)
+            let u = clamp01Static((localT - 0.2) / moveDur)
+            let ease = evalCubicBezier(x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0, t: u)
+            if halfIdx % 2 == 0 {
+                groupScale = 0.9 + (1.2 - 0.9) * ease
+            } else {
+                groupScale = 1.2 + (0.9 - 1.2) * ease
+            }
+            exitAlpha = 1.0
+        } else {
+            let cueElapsed = nowSec - activeEnd
+            if cueElapsed < 1.0 {
+                let u = clamp01Static(cueElapsed / 1.0)
+                let ease = evalCubicBezier(x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0, t: u)
+                groupScale = 0.9 + (1.2 - 0.9) * ease
+                exitAlpha = 1.0
+            } else {
+                let shrinkU = clamp01Static((cueElapsed - 1.0) / 0.30)
+                let shrinkEase = evalCubicBezier(x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0, t: shrinkU)
+                groupScale = 1.2 + (0.2 - 1.2) * shrinkEase
+
+                let fadeU = clamp01Static((cueElapsed - 1.0) / 0.50)
+                let fadeEase = evalCubicBezier(x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0, t: fadeU)
+                exitAlpha = 1.0 - fadeEase
+            }
+        }
+        if exitAlpha <= 0.004 || groupScale <= 0.004 { return [] }
+
+        let chargeStart = interlude.startTime + 1.0
+        let dotSlot = max(0.2, (activeEnd - chargeStart) / 3.0)
+        let dotFadeDur = max(0.1, dotSlot - 0.1)
+
+        var samples: [InterludeDotSample] = []
+        samples.reserveCapacity(3)
+        for d in 0..<3 {
+            let enterT = clamp01Static((elapsed - Double(d) * 0.06) / 0.80)
+            let enterEase = evalCubicBezier(x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0, t: enterT)
+            if enterEase <= 0.004 { continue }
+
+            let dotScale = 0.2 + (groupScale - 0.2) * enterEase
+            let size = dotLength * max(0.0, dotScale)
+            if size <= 0.2 { continue }
+
+            let dotChargeStart = chargeStart + Double(d) * dotSlot
+            let chargeP = clamp01Static((nowSec - dotChargeStart) / dotFadeDur)
+            let lit = evalCubicBezier(x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0, t: chargeP)
+            let baseDotAlpha = 0.25 + 0.75 * lit
+            let alpha = baseDotAlpha * enterEase * exitAlpha * layerAlpha
+            if alpha <= 0.004 { continue }
+
+            let baseCenterX = startX + dotLength * 0.5 + Double(d) * dotSpacing
+            let anchorOffsetX: Double = (d == 0 ? 1.3 : (d == 2 ? -1.3 : 0.0)) * dotLength
+            let centerX = baseCenterX + anchorOffsetX * (1.0 - dotScale)
+            samples.append(InterludeDotSample(
+                centerX: centerX,
+                centerY: anchorY,
+                size: size,
+                scale: dotScale,
+                alpha: alpha
+            ))
+        }
+        return samples
     }
 
     private func pushInstance(
@@ -2373,100 +2624,38 @@ final class MetalLyricRenderer {
         nowSec: Double,
         interlude: Interlude,
         states: [MetalLineSpringState],
-        layerAlpha: Double = 1.0
+        layerAlpha: Double = 1.0,
+        layerOffsetY: Double = 0.0
     ) -> Int {
         guard let dot = atlas.dotMetric,
               interlude.nextLineIndex >= 0,
               interlude.nextLineIndex < states.count else { return count }
         let nextLine = states[interlude.nextLineIndex]
-        let elapsed = max(0.0, nowSec - interlude.showStart)
-        let remaining = max(0.0, interlude.showEnd - nowSec)
-        let span = max(0.01, interlude.showEnd - interlude.showStart)
-        let progress = clamp01(elapsed / span)
-
-        // 1. 退场编排：前 35% 克制蓄力微膨（1.00 -> 1.08），后 65% 利落收束至 0
-        let exitDuration = min(0.52, span * 0.30)
-        let exitScale: Double
-        let exitAlpha: Double
-        if remaining < exitDuration {
-            let u = clamp01(1.0 - remaining / max(1e-4, exitDuration))
-            if u < 0.35 {
-                let swellT = u / 0.35
-                exitScale = 1.0 + 0.08 * sin(swellT * .pi * 0.5)
-                exitAlpha = 1.0 - 0.12 * smoothstep01((u - 0.25) / 0.10)
-            } else {
-                let shrinkT = (u - 0.35) / 0.65
-                exitScale = 1.08 * (1.0 - smoothstep01(shrinkT))
-                exitAlpha = 1.0 - smoothstep01((u - 0.25) / 0.75)
-            }
-        } else {
-            exitScale = 1.0
-            exitAlpha = 1.0
-        }
-        if exitAlpha <= 0.004 || exitScale <= 0.004 { return count }
-
-        // 2. 入场轻弹：克制微过冲弹簧（0 -> 1.02 -> 1.0）
-        let enterSpring: Double
-        if elapsed <= 0 {
-            enterSpring = 0.0
-        } else if elapsed >= 0.78 {
-            enterSpring = 1.0
-        } else {
-            let decay = exp(-8.8 * elapsed)
-            enterSpring = max(0.0, 1.0 - decay * (cos(6.4 * elapsed) + 0.85 * sin(6.4 * elapsed)))
-        }
-        let enterAlpha = smoothstep01(elapsed / 0.32)
-        if enterAlpha <= 0.004 || enterSpring <= 0.004 { return count }
-
-        // 3. 克制舒缓的呼吸脉冲 + 纯垂直微悬浮（周期 ~4.25s，零左右位移）
-        let breathEnvelope = smoothstep01(elapsed / 0.55) * smoothstep01(remaining / 0.32)
-        let breathPhase = elapsed * 1.48
-        let groupBreathScale = 1.0 + 0.032 * sin(breathPhase) * breathEnvelope
-        let groupFloatY = -0.65 * sin(breathPhase - 0.55) * breathEnvelope
-        let layoutScale = enterSpring * exitScale
-        let visualScale = layoutScale * groupBreathScale
-
         let widescreen = stageLayout.widescreen
         let anchorY: Double
         if interlude.previousLineIndex >= 0 && interlude.previousLineIndex < states.count {
-            anchorY = (states[interlude.previousLineIndex].y + laidOut[interlude.previousLineIndex].height + nextLine.y) * 0.5
+            anchorY = (states[interlude.previousLineIndex].y + laidOut[interlude.previousLineIndex].height + nextLine.y) * 0.5 + layerOffsetY
         } else {
-            anchorY = nextLine.y - (widescreen ? 58.0 : 48.0)
+            anchorY = nextLine.y - (widescreen ? 58.0 : 48.0) + layerOffsetY
         }
 
-        let baseSize = widescreen ? 14.8 : 13.4
-        let dotSpacing = widescreen ? 25.4 : 22.8
         let startX = contentLeftPx + paddingX
-        let pivotX = startX + baseSize * 0.5
-
+        let samples = Self.sampleInterludeDots(
+            nowSec: nowSec,
+            interlude: interlude,
+            startX: startX,
+            anchorY: anchorY,
+            widescreen: widescreen,
+            layerAlpha: layerAlpha
+        )
         var c = count
-        for d in 0..<3 {
-            let dotEnter = smoothstep01((elapsed - Double(d) * 0.045) / 0.30)
-            if dotEnter <= 0.004 { continue }
-
-            // 4. 逐点三分段充能：未亮较小较暗 (0.78x, 0.24) -> 充能中柔和微膨 (1.055x) -> 点亮后饱满稳定 (1.00x, 0.95)
-            let localP = clamp01((progress - Double(d) / 3.0) * 3.0)
-            let lit = smoothstep01(localP)
-            let activeSwell = sin(localP * .pi)
-            let waveBreath = sin(breathPhase - Double(d) * 0.55) * breathEnvelope
-
-            let perDotScale = 0.78 + 0.22 * lit + 0.055 * activeSwell + 0.016 * waveBreath
-            let size = baseSize * max(0.0, visualScale * perDotScale)
-            if size <= 0.2 { continue }
-
-            let baseDotAlpha = min(1.0, 0.24 + 0.71 * lit + 0.03 * activeSwell + 0.018 * waveBreath)
-            let alpha = baseDotAlpha * dotEnter * enterAlpha * exitAlpha * layerAlpha
-            if alpha <= 0.004 { continue }
-
-            // 呼吸仅缩放尺寸与垂直悬浮，水平间距仅跟入场/退场，杜绝左右晃动
-            let centerX = pivotX + Double(d) * dotSpacing * layoutScale
-            let centerY = anchorY + groupFloatY + (1.0 - dotEnter) * 3.2
+        for sample in samples {
             c = pushInstance(
                 ptr: ptr, count: c,
-                x: centerX - size * 0.5, y: centerY - size * 0.5,
-                w: size, h: size,
+                x: sample.centerX - sample.size * 0.5, y: sample.centerY - sample.size * 0.5,
+                w: sample.size, h: sample.size,
                 u0: dot.inkU0, v0: dot.inkV0, u1: dot.inkU1, v1: dot.inkV1,
-                sweepEnabled: 0, baseAlpha: alpha, hiAlpha: alpha, dofLevel: 0,
+                sweepEnabled: 0, baseAlpha: sample.alpha, hiAlpha: sample.alpha, dofLevel: 0,
                 sweepDistLeft: 0, sweepDistRight: 0, feather: 0, flags: 0
             )
         }
@@ -2526,7 +2715,8 @@ final class MetalLyricRenderer {
         config: EngineConfigModel,
         scrollIndicatorAlpha: Double = 0,
         showLyricsLayer: Bool = true,
-        isPlayingBackdrop: Bool = true
+        isPlayingBackdrop: Bool = true,
+        isReduceMotion: Bool = false
     ) {
         let frameMetric = StagePerformance.begin("Frame CPU")
         defer { StagePerformance.end("Frame CPU", frameMetric) }
@@ -2561,24 +2751,80 @@ final class MetalLyricRenderer {
             StagePerformance.recordMemory(device: device)
         }
 
-        // 0. 推进封面模式⇄歌词模式平滑透明度、切歌封面 crossfade 与背景呼吸时间
+        // 0. 推进封面⇄歌词非对称交错转场、背景模式过渡（0.8s）、切歌封面 crossfade（0.8s）与背景呼吸时间
         let safeDt = min(0.05, max(0.001, dtSec))
-        targetLyricsLayerVisible = showLyricsLayer
-        let targetLyricA: Float = showLyricsLayer ? 1.0 : 0.0
-        let lyricFadeRate: Double = showLyricsLayer ? 12.5 : 14.0
-        let lyricStep = Float(1.0 - exp(-lyricFadeRate * safeDt))
-        lyricsLayerAlpha += (targetLyricA - lyricsLayerAlpha) * lyricStep
-        if abs(lyricsLayerAlpha - targetLyricA) < 0.002 {
-            lyricsLayerAlpha = targetLyricA
+        if !lyricsTransitionInitialized {
+            lyricsTransitionInitialized = true
+            targetLyricsLayerVisible = showLyricsLayer
+            lyricsLayerAlpha = showLyricsLayer ? 1.0 : 0.0
+            lyricsLayerOffsetY = 0.0
+            lyricsTransitionElapsed = 1.0
+            backdropLyricsMode = showLyricsLayer ? 1.0 : 0.0
+            backdropLyricsModeElapsed = Self.backdropModeDurationSec
+        } else {
+            if targetLyricsLayerVisible != showLyricsLayer {
+                targetLyricsLayerVisible = showLyricsLayer
+                lyricsTransitionStartAlpha = Double(lyricsLayerAlpha)
+                if showLyricsLayer && lyricsLayerAlpha <= 0.004 {
+                    lyricsTransitionStartOffsetY = Self.lyricsEnterInitialOffsetY
+                } else {
+                    lyricsTransitionStartOffsetY = lyricsLayerOffsetY
+                }
+                lyricsTransitionElapsed = 0.0
+                backdropLyricsModeStart = Double(backdropLyricsMode)
+                backdropLyricsModeElapsed = 0.0
+            }
+            lyricsTransitionElapsed += safeDt
+            let sampled = Self.sampleLyricsLayerTransition(
+                entering: targetLyricsLayerVisible,
+                elapsed: lyricsTransitionElapsed,
+                startAlpha: lyricsTransitionStartAlpha,
+                startOffsetY: lyricsTransitionStartOffsetY
+            )
+            lyricsLayerAlpha = Float(sampled.alpha)
+            lyricsLayerOffsetY = sampled.offsetY
+            if targetLyricsLayerVisible && lyricsTransitionElapsed >= max(Self.lyricsEnterDelaySec + Self.lyricsEnterFadeDurationSec, Self.lyricsEnterOffsetDurationSec) {
+                lyricsLayerAlpha = 1.0
+                lyricsLayerOffsetY = 0.0
+            } else if !targetLyricsLayerVisible && lyricsTransitionElapsed >= Self.lyricsExitFadeDurationSec {
+                lyricsLayerAlpha = 0.0
+                lyricsLayerOffsetY = 0.0
+            }
+
+            backdropLyricsModeElapsed = min(Self.backdropModeDurationSec, backdropLyricsModeElapsed + safeDt)
+            let modeU = backdropLyricsModeElapsed / Self.backdropModeDurationSec
+            let modeEase = Self.evalCubicBezier(x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0, t: modeU)
+            let modeTarget: Double = targetLyricsLayerVisible ? 1.0 : 0.0
+            backdropLyricsMode = Float(backdropLyricsModeStart + (modeTarget - backdropLyricsModeStart) * modeEase)
         }
 
         if artworkTransitionMix < 1.0 {
-            // 约 0.72s 平滑 crossfade（对齐原版切歌纹理混合质感）
-            artworkTransitionMix = min(1.0, artworkTransitionMix + Float(safeDt / 0.72))
+            // 0.80s 切歌 crossfade，配合 cubic-bezier(0.0, 0.0, 0.3, 1.0) 强缓出曲线
+            artworkTransitionMix = min(1.0, artworkTransitionMix + Float(safeDt / Self.backdropCrossfadeDurationSec))
             fluidDirty = true
         }
-        // 播放时 1.0× 丝绸流淌；暂停时 0.22× 极轻柔呼吸，不会生硬定格
-        backdropTimeSec += safeDt * (isPlayingBackdrop ? 1.0 : 0.22)
+        // 减弱动态效果自动降速 10×（dt/10），否则播放 1.0× 丝绸流淌、暂停 0.22× 轻柔呼吸
+        let backdropTimeRate: Double = isReduceMotion ? 0.10 : (isPlayingBackdrop ? 1.0 : 0.22)
+        backdropTimeSec += safeDt * backdropTimeRate
+
+        let isLandscapeViewport = cssWidth > cssHeight * 1.05
+        let envTargets = Self.backdropEnvironmentTargets(
+            isLandscape: isLandscapeViewport,
+            lyricsMode: Double(backdropLyricsMode)
+        )
+        if !hasInitializedBackdropBlur {
+            currentBackdropBlurRadius = envTargets.blurRadius
+            hasInitializedBackdropBlur = true
+        } else {
+            // 每 1/60s 帧平滑步进 ±1.0 逼近目标 blurRadius，横竖屏与封面/歌词切换零跳变
+            let maxBlurStep = 60.0 * safeDt
+            let blurDiff = envTargets.blurRadius - currentBackdropBlurRadius
+            if abs(blurDiff) <= maxBlurStep {
+                currentBackdropBlurRadius = envTargets.blurRadius
+            } else {
+                currentBackdropBlurRadius += (blurDiff > 0 ? maxBlurStep : -maxBlurStep)
+            }
+        }
 
         let drawLyrics = lyricsLayerAlpha > 0.002
         // 仅在需要绘制歌词层时才在前台活动帧烘焙字形景深模糊，封面模式零字形 GPU 开销
@@ -2630,17 +2876,19 @@ final class MetalLyricRenderer {
             let transOpacity = stageLayout.widescreen ? 0.50 : 0.52
 
             let playbackLayout = getPlaybackLayout(nowSec: nowSec)
+            let lyricShiftY = lyricsLayerOffsetY
             if let interlude = playbackLayout.interlude {
                 mainCount = appendInterludeDots(
                     ptr: mainPtr, count: mainCount, nowSec: nowSec,
-                    interlude: interlude, states: states, layerAlpha: layerAlphaScale
+                    interlude: interlude, states: states, layerAlpha: layerAlphaScale, layerOffsetY: lyricShiftY
                 )
             }
 
             for i in 0..<lineCount {
                 let item = laidOut[i]
                 let st = states[i]
-                let isOffscreen = (st.y + item.height < -90 || st.y > cssHeight + 100)
+                let lineTopY = st.y + lyricShiftY
+                let isOffscreen = (lineTopY + item.height < -90 || lineTopY > cssHeight + 100)
 
                 // 已唱字抬起后保持抬起位（-settledLiftPx），整行唱完失焦/进间奏时不再回落；仅在进度回退至起唱前或点击跳转时回落至 0pt
                 stepOrdinaryLiftUnits(for: item, nowSec: nowSec, dtSec: dtSec, isOffscreen: isOffscreen)
@@ -2648,7 +2896,7 @@ final class MetalLyricRenderer {
                 if isOffscreen { continue }
 
                 let linePivotX = item.isRightAligned ? backingX : leadX
-                let lineCenterY = st.y + item.height * 0.5
+                let lineCenterY = lineTopY + item.height * 0.5
                 let pressScale = st.pressScale
                 let pressFade = st.pressFade
                 let bgMarginX = min(16.0, max(6.0, padX - 12.0))
@@ -2705,7 +2953,7 @@ final class MetalLyricRenderer {
                 let hiAlpha = (baseAlpha + (1.0 * lineAlpha * layerAlphaScale - baseAlpha) * sweepWeight)
 
                 for s in item.syllables {
-                    let baseBaselineY = st.y + s.rowY
+                    let baseBaselineY = lineTopY + s.rowY
                     for ch in s.chars {
                         guard let g = atlas.metric(at: ch.glyphIndex) else { continue }
                         let charPenX = s.x + ch.offsetX
@@ -2786,7 +3034,7 @@ final class MetalLyricRenderer {
                     let transAlpha = transOpacity * lineAlpha * layerAlphaScale
                     for tc in item.transChars {
                         guard let g = atlas.metric(at: tc.glyphIndex) else { continue }
-                        let ty = st.y + tc.y
+                        let ty = lineTopY + tc.y
                         mainCount = emitGlyphQuad(
                             ptr: mainPtr, count: mainCount, g: g,
                             penX: tc.x, baselineY: ty,
@@ -2822,10 +3070,15 @@ final class MetalLyricRenderer {
             sectionEnergy: 1.0,
             isPlaying: isPlayingBackdrop
         )
-        let backdropUniforms = makeFluidUniforms(config: config, beatBands: beatBands)
+        let backdropUniforms = makeFluidUniforms(
+            config: config,
+            beatBands: beatBands,
+            envSatScale: envTargets.satScale,
+            isLandscape: isLandscapeViewport
+        )
 
         // =====================================================================
-        // PASS 0: 真实封面 4 层旋转（三频段任一活跃时升至 60Hz，静默/待机回落 30Hz）+ 4 级 Dual-Kawase 重度模糊缓存
+        // PASS 0: 真实封面 3 层父子嵌套公转旋转（三频段任一活跃时升至 60Hz，静默/待机回落 30Hz）+ 4 级 Dual-Kawase 重度模糊缓存
         // =====================================================================
         let beatMoved = beatBands.isLive
             && (abs(beatBands.bass - lastFluidBass) > 0.005
@@ -2841,14 +3094,21 @@ final class MetalLyricRenderer {
                 || elapsedPerfSec < lastFluidTime
                 || (elapsedPerfSec - lastFluidTime >= fluidInterval - 0.0001)
                 || abs(artworkTransitionMix - lastFluidMix) > 0.0005
+                || abs(backdropLyricsMode - lastFluidLyricsMode) > 0.001
+                || abs(currentBackdropBlurRadius - lastFluidBlurRadius) > 0.25
+                || isLandscapeViewport != lastFluidLandscape
                 || config.scrimStrength != lastFluidScrim
                 || config.bgSaturation != lastFluidSaturation
                 || config.bgDepthContrast != lastFluidContrast
             if needsFluidUpdate {
-                encodeFluidPass(cmd: cmd, target: fTarget, uniforms: backdropUniforms)
+                let blurOffsetScale = Float(0.72 + max(0.0, min(1.0, (currentBackdropBlurRadius - 85.0) / 115.0)) * 0.46)
+                encodeFluidPass(cmd: cmd, target: fTarget, uniforms: backdropUniforms, blurOffsetScale: blurOffsetScale)
                 fluidDirty = false
                 lastFluidTime = elapsedPerfSec
                 lastFluidMix = artworkTransitionMix
+                lastFluidLyricsMode = backdropLyricsMode
+                lastFluidBlurRadius = currentBackdropBlurRadius
+                lastFluidLandscape = isLandscapeViewport
                 lastFluidScrim = config.scrimStrength
                 lastFluidSaturation = config.bgSaturation
                 lastFluidContrast = config.bgDepthContrast
@@ -2956,10 +3216,19 @@ final class MetalLyricRenderer {
         StagePerformance.end("Frame Submit", submitMetric)
     }
 
-    private func makeFluidUniforms(config: EngineConfigModel, beatBands: AudioBeatAnalyzer.Bands) -> MetalFluidUniforms {
-        // 平滑 ease-out 切歌混合曲线
-        let t = max(0.0, min(1.0, artworkTransitionMix))
-        let smoothMix = t * t * (3.0 - 2.0 * t)
+    private func makeFluidUniforms(
+        config: EngineConfigModel,
+        beatBands: AudioBeatAnalyzer.Bands,
+        envSatScale: Double,
+        isLandscape: Bool
+    ) -> MetalFluidUniforms {
+        // 切歌 Crossfade 强缓出曲线 cubic-bezier(0.0, 0.0, 0.3, 1.0)
+        let t = max(0.0, min(1.0, Double(artworkTransitionMix)))
+        let crossfadeMix = Float(Self.evalCubicBezier(x1: 0.0, y1: 0.0, x2: 0.3, y2: 1.0, t: t))
+        // 形态扭曲节拍 warpMix = (sin(t / 3.5) + 1) * 0.5（完整周期 ≈ 22.0s）
+        let warpMix = Float((sin(backdropTimeSec / Self.backdropWarpTimingSpeed) + 1.0) * 0.5)
+        // 模糊前饱和度：按 2×2 环境精确传参（竖屏封面 2.4 / 竖屏歌词 2.0 / 横屏封面 2.9 / 横屏歌词 2.4）× 用户滑块
+        let effectiveSaturation = Float(config.bgSaturation * 2.4 * envSatScale)
         return MetalFluidUniforms(
             fb0: SIMD4<Float>(currentColors[0], 1.0),
             fb1: SIMD4<Float>(currentColors[1], 1.0),
@@ -2967,20 +3236,28 @@ final class MetalLyricRenderer {
             fb3: SIMD4<Float>(currentColors[3], 1.0),
             resolution: SIMD2<Float>(Float(fbWidth), Float(fbHeight)),
             time: Float(backdropTimeSec),
-            transitionMix: smoothMix,
+            transitionMix: crossfadeMix,
             scrimStrength: Float(config.scrimStrength),
-            bgSaturation: Float(config.bgSaturation),
+            bgSaturation: effectiveSaturation,
             bgContrast: Float(config.bgDepthContrast),
             hasArtwork: hasArtworkTexture ? 1.0 : 0.0,
-            lyricsMode: lyricsLayerAlpha,
+            lyricsMode: backdropLyricsMode,
             audioBass: beatBands.bass,
             audioMid: beatBands.mid,
-            audioHi: beatBands.hi
+            audioHi: beatBands.hi,
+            whiteScrimAlpha: Self.backdropWhiteScrimAlpha,
+            warpMix: warpMix,
+            isLandscape: isLandscape ? 1.0 : 0.0
         )
     }
 
-    private func encodeFluidPass(cmd: MTLCommandBuffer, target: MTLTexture, uniforms: MetalFluidUniforms) {
-        // 0a. 4 层真实封面旋转铺底渲染到 target (~168x336)
+    private func encodeFluidPass(
+        cmd: MTLCommandBuffer,
+        target: MTLTexture,
+        uniforms: MetalFluidUniforms,
+        blurOffsetScale: Float
+    ) {
+        // 0a. 3 层真实封面（含父子嵌套公转）渲染到 RGBA16Float target (~168x336)
         rotPassDesc.colorAttachments[0].texture = target
         if let enc = cmd.makeRenderCommandEncoder(descriptor: rotPassDesc) {
             enc.setRenderPipelineState(fluidPipeline)
@@ -2993,19 +3270,31 @@ final class MetalLyricRenderer {
             enc.endEncoding()
         }
 
-        // 0b. 4 级 Dual-Kawase 重度模糊金字塔（等效全屏 ~300pt 丝绸高斯模糊，彻底融化封面线条与文字）
+        // 0b. 4 级 Dual-Kawase 重度模糊金字塔（随 2×2 环境 blurRadius 平滑步进缩放）
         guard fluidBlurPyr.count == 4 else { return }
         let blurMetric = StagePerformance.begin("Backdrop Blur Encode")
         defer { StagePerformance.end("Backdrop Blur Encode", blurMetric) }
         var src: MTLTexture = target
         for level in 0..<4 {
             let dst = fluidBlurPyr[level]
-            encodeBackdropKawase(cmd: cmd, pipeline: kawaseDownPipeline, src: src, dst: dst, offset: Self.backdropKawaseDownOffsets[level])
+            encodeBackdropKawase(
+                cmd: cmd,
+                pipeline: kawaseDownPipeline,
+                src: src,
+                dst: dst,
+                offset: Self.backdropKawaseDownOffsets[level] * blurOffsetScale
+            )
             src = dst
         }
         for idx in (0..<4).reversed() {
             let dst: MTLTexture = (idx == 0) ? target : fluidBlurPyr[idx - 1]
-            encodeBackdropKawase(cmd: cmd, pipeline: kawaseUpPipeline, src: src, dst: dst, offset: Self.backdropKawaseUpOffsets[3 - idx])
+            encodeBackdropKawase(
+                cmd: cmd,
+                pipeline: kawaseUpPipeline,
+                src: src,
+                dst: dst,
+                offset: Self.backdropKawaseUpOffsets[3 - idx] * blurOffsetScale
+            )
             src = dst
         }
     }
