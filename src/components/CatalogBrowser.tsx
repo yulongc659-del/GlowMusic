@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Disc3,
   ExternalLink,
@@ -173,6 +175,48 @@ function fmtDur(sec: number): string {
   const r = s % 60;
   return `${m}:${String(r).padStart(2, '0')}`;
 }
+
+const HorizontalShelfRow: React.FC<{
+  className: string;
+  children: React.ReactNode;
+}> = ({ className, children }) => {
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const scrollShelf = (dir: -1 | 1) => {
+    const el = rowRef.current;
+    if (!el) return;
+    const step = Math.max(240, Math.round(el.clientWidth * 0.78));
+    if (typeof el.scrollBy === 'function') {
+      el.scrollBy({ left: dir * step, behavior: 'smooth' });
+    } else {
+      el.scrollLeft += dir * step;
+    }
+  };
+  return (
+    <div className="pl-shelf-scroll-wrap">
+      <button
+        type="button"
+        className="pl-shelf-nav-btn is-left"
+        onClick={() => scrollShelf(-1)}
+        aria-label="向左滚动货架"
+        title="向左浏览"
+      >
+        <ChevronLeft size={16} strokeWidth={2.4} />
+      </button>
+      <div ref={rowRef} className={className}>
+        {children}
+      </div>
+      <button
+        type="button"
+        className="pl-shelf-nav-btn is-right"
+        onClick={() => scrollShelf(1)}
+        aria-label="向右滚动货架"
+        title="向右浏览"
+      >
+        <ChevronRight size={16} strokeWidth={2.4} />
+      </button>
+    </div>
+  );
+};
 
 const TraitBadge: React.FC<{ trait: string }> = ({ trait }) => {
   const map: Record<string, { text: string; cls: string }> = {
@@ -533,9 +577,18 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
           </div>
           <div className="pl-track-main">
             <div className="pl-track-title-line">
-              <span className="pl-track-name" title={tr.title}>
-                {tr.title}
-              </span>
+              <button
+                type="button"
+                className="pl-track-play-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPlayCatalogTrack(tr, queue);
+                }}
+                aria-label={`播放 ${tr.title}${tr.artist ? ` - ${tr.artist}` : ''}`}
+                title={tr.title}
+              >
+                <span className="pl-track-name">{tr.title}</span>
+              </button>
             </div>
             <div className="pl-track-sub" title={`${tr.artist}${tr.album ? ` · ${tr.album}` : ''}`}>
               {layout === 'compact' && showSourceBadge && (
@@ -733,9 +786,18 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
           </div>
           <div className="pl-track-main">
             <div className="pl-track-title-line">
-              <span className="pl-track-name" title={item.title}>
-                {item.title}
-              </span>
+              <button
+                type="button"
+                className="pl-track-play-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPlayLibraryItem(item, list);
+                }}
+                aria-label={`播放 ${item.title}${item.artist ? ` - ${item.artist}` : ''}`}
+                title={item.title}
+              >
+                <span className="pl-track-name">{item.title}</span>
+              </button>
             </div>
             <div className="pl-track-sub">
               <span className="pl-trait-badge source">{sourceLabel}</span>
@@ -1010,9 +1072,9 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                     <h2>精选歌单</h2>
                     <span>网易云 · QQ · 酷狗</span>
                   </div>
-                  <div className="pl-card-row">
+                  <HorizontalShelfRow className="pl-card-row">
                     {curatedBrowsePlaylists.map((c) => renderCard(c, 'square'))}
-                  </div>
+                  </HorizontalShelfRow>
                 </section>
               )}
 
@@ -1305,9 +1367,9 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                     <h2>歌单</h2>
                     <span>{playlists.length} 个相关歌单 · 左右滑动浏览</span>
                   </div>
-                  <div className="pl-card-row">
+                  <HorizontalShelfRow className="pl-card-row">
                     {playlists.map((c) => renderCard(c, 'square'))}
-                  </div>
+                  </HorizontalShelfRow>
                 </section>
               )}
 
@@ -1317,9 +1379,9 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                     <h2>专辑</h2>
                     <span>{albums.length} 张专辑</span>
                   </div>
-                  <div className="pl-card-row">
+                  <HorizontalShelfRow className="pl-card-row">
                     {albums.map((c) => renderCard(c, 'square'))}
-                  </div>
+                  </HorizontalShelfRow>
                 </section>
               )}
 
@@ -1329,9 +1391,9 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                     <h2>艺人</h2>
                     <span>{artists.length} 位艺人</span>
                   </div>
-                  <div className="pl-card-row">
+                  <HorizontalShelfRow className="pl-card-row">
                     {artists.map((c) => renderCard(c, 'square'))}
-                  </div>
+                  </HorizontalShelfRow>
                 </section>
               )}
             </div>
@@ -2141,7 +2203,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
               <h2>最近播放</h2>
               <span>{recentTracks.length} 首记录</span>
             </div>
-            <div className="pl-card-row">
+            <HorizontalShelfRow className="pl-card-row">
               {recentTracks.slice(0, 12).map((item) => {
                 const art = getArtworkProxyUrl(item.artworkUrl);
                 return (
@@ -2172,7 +2234,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                   </button>
                 );
               })}
-            </div>
+            </HorizontalShelfRow>
           </section>
         )}
 
@@ -2223,11 +2285,11 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
                     {shelf.tracks.map((tr, idx) => renderTrackRow(tr, idx, shelf.tracks || []))}
                   </div>
                 ) : (
-                  <div className={shelf.layout === 'hero' ? 'pl-hero-row' : 'pl-card-row'}>
+                  <HorizontalShelfRow className={shelf.layout === 'hero' ? 'pl-hero-row' : 'pl-card-row'}>
                     {(shelf.items || []).map((item) =>
                       renderCard(item, shelf.layout === 'hero' ? 'hero' : 'square')
                     )}
-                  </div>
+                  </HorizontalShelfRow>
                 )}
               </section>
             ))}

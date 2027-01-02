@@ -8377,3 +8377,116 @@ html.electron-frameless .album-imm-container {
 .mg-apply-btn:active {
   transform: scale(0.985);
 }
+
+/* ================= Batch 4: Keyboard Focusable Track Triggers, Sidebar Settings & Shelf Nav ================= */
+.pl-track-play-btn {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pl-track-play-btn:focus-visible {
+  outline: 2px solid #fa2d48;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.imm-track-play-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.imm-track-play-btn:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.85);
+  outline-offset: 2px;
+  border-radius: 5px;
+}
+
+.pl-sidebar-footer {
+  margin-top: auto;
+  padding: 10px 10px 14px;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+}
+
+.pl-sidebar-settings-btn {
+  position: relative;
+}
+
+.pl-sidebar-settings-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #22c55e;
+  margin-left: auto;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.18);
+}
+
+.player-shell.sidebar-collapsed .pl-sidebar-settings-dot {
+  position: absolute;
+  top: 7px;
+  right: 9px;
+  margin-left: 0;
+}
+
+.pl-shelf-scroll-wrap {
+  position: relative;
+}
+
+.pl-shelf-nav-btn {
+  position: absolute;
+  top: 44%;
+  transform: translateY(-50%);
+  z-index: 6;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(255, 255, 255, 0.92);
+  color: #18181b;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease, transform 140ms ease, background 140ms ease;
+}
+
+.pl-shelf-scroll-wrap:hover .pl-shelf-nav-btn,
+.pl-shelf-nav-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.pl-shelf-nav-btn:hover {
+  background: #ffffff;
+  transform: translateY(-50%) scale(1.06);
+}
+
+.pl-shelf-nav-btn.is-left {
+  left: -10px;
+}
+
+.pl-shelf-nav-btn.is-right {
+  right: -10px;
+}

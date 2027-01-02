@@ -116,6 +116,8 @@ export interface CatalogCard {
 
 export interface CatalogTrack {
   id: string; // e.g. ne:12345 or qq:001abc or kugou:hash or am:999
+  /** Unique queue slot identifier so duplicate songs in the queue step/remove/reorder independently */
+  queueEntryId?: string;
   rawId: string;
   mediaMid?: string;
   qqSongId?: string;

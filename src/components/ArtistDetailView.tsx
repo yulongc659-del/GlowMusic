@@ -395,10 +395,18 @@ export const ArtistDetailView: React.FC<ArtistDetailViewProps> = ({
                           </span>
                         </div>
                         <div className="artist-song-meta">
-                          <div className="artist-song-title">
+                          <button
+                            type="button"
+                            className="imm-track-play-btn artist-song-title"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPlayTrack(tr, topSongs);
+                            }}
+                            aria-label={`播放 ${tr.title}`}
+                          >
                             {active && isPlaying ? '▶ ' : ''}
                             {tr.title}
-                          </div>
+                          </button>
                           <div className="artist-song-sub">{cleanTrackSubtitle(tr)}</div>
                         </div>
                         <div className="artist-song-actions" onClick={(e) => e.stopPropagation()}>

@@ -44,6 +44,10 @@ export const ManualGlowModal: React.FC<ManualGlowModalProps> = ({
   const [phraseError, setPhraseError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const modalSheetRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -55,16 +59,63 @@ export const ManualGlowModal: React.FC<ManualGlowModalProps> = ({
     }
   }, [open, trackKey]);
 
+  // Capture triggering element, focus modal input on open, trap Tab/Shift+Tab, and restore focus on close
   useEffect(() => {
     if (!open) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const focusInitial = () => {
+      const target = searchInputRef.current || closeBtnRef.current;
+      target?.focus?.();
+    };
+    const rafId = window.requestAnimationFrame(focusInitial);
+
+    const getFocusable = (): HTMLElement[] => {
+      const root = modalSheetRef.current;
+      if (!root) return [];
+      return Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.offsetParent !== null || el === document.activeElement || root.contains(el));
+    };
+
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = getFocusable();
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || active === first || !modalSheetRef.current?.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (!active || active === last || !modalSheetRef.current?.contains(active)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
       }
     };
     window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', onKey, true);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && typeof prev.focus === 'function' && prev.isConnected) {
+        prev.focus();
+      }
+    };
   }, [open, onClose]);
 
   const lineEntries = useMemo(
@@ -153,11 +204,12 @@ export const ManualGlowModal: React.FC<ManualGlowModalProps> = ({
       onPointerDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
     >
-      <div className="mg-modal-sheet" onClick={(e) => e.stopPropagation()}>
+      <div ref={modalSheetRef} className="mg-modal-sheet" onClick={(e) => e.stopPropagation()}>
         <header className="mg-modal-header">
           <div className="mg-modal-header-spacer" />
           <h2 className="mg-modal-title">手动长音特效</h2>
           <button
+            ref={closeBtnRef}
             type="button"
             className="mg-modal-close-btn"
             onClick={onClose}
@@ -228,6 +280,7 @@ export const ManualGlowModal: React.FC<ManualGlowModalProps> = ({
               <div className="mg-search-row">
                 <Search size={16} strokeWidth={2} className="mg-search-icon" />
                 <input
+                  ref={searchInputRef}
                   type="text"
                   className="mg-search-input"
                   placeholder="搜索本曲歌词..."

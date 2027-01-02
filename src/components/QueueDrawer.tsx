@@ -25,6 +25,7 @@ interface QueueDrawerProps {
   liveStatus: LiveSyncStatus;
   queue: CatalogTrack[];
   activeCatalogId: string;
+  activeQueueEntryId?: string;
   recentTracks: LibraryTrackItem[];
   shuffleEnabled: boolean;
   repeatMode: RepeatMode;
@@ -54,6 +55,7 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = React.memo(
     liveStatus,
     queue,
     activeCatalogId,
+    activeQueueEntryId = '',
     recentTracks,
     shuffleEnabled,
     repeatMode,
@@ -71,10 +73,13 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = React.memo(
 
     if (!open) return null;
 
-    const currentIdx = queue.findIndex((t) => t.id === activeCatalogId);
+    const currentIdx = activeQueueEntryId
+      ? queue.findIndex((t) => t.queueEntryId === activeQueueEntryId)
+      : -1;
+    const resolvedIdx = currentIdx >= 0 ? currentIdx : queue.findIndex((t) => t.id === activeCatalogId);
     const upNext =
-      currentIdx >= 0
-        ? [...queue.slice(currentIdx + 1), ...queue.slice(0, currentIdx)]
+      resolvedIdx >= 0
+        ? [...queue.slice(resolvedIdx + 1), ...queue.slice(0, resolvedIdx)]
         : queue;
 
     return (
@@ -174,7 +179,7 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = React.memo(
                     const isDragOver = dragOverIndex === i && dragIndex !== null && dragIndex !== i;
                     return (
                       <div
-                        key={`${tr.id}-${i}`}
+                        key={tr.queueEntryId || `${tr.id}-${i}`}
                         className={`queue-item-row ${isDragging ? 'is-dragging' : ''} ${isDragOver ? 'is-drag-over' : ''}`}
                         draggable={Boolean(onReorderQueue)}
                         onDragStart={(e) => {
@@ -239,7 +244,7 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = React.memo(
                           className="queue-item-del"
                           onClick={(e) => {
                             e.stopPropagation();
-                            onRemoveQueueTrack(tr.id);
+                            onRemoveQueueTrack(tr.queueEntryId || tr.id);
                           }}
                           title="从队列移除"
                           aria-label="移除"

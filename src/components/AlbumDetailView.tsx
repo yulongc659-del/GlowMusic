@@ -390,12 +390,20 @@ export const AlbumDetailView: React.FC<AlbumDetailViewProps> = ({
                         </div>
 
                         <div className="album-track-main">
-                          <div className="album-track-title">
+                          <button
+                            type="button"
+                            className="imm-track-play-btn album-track-title"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPlayTrack(tr, tracks);
+                            }}
+                            aria-label={`播放 ${tr.title}`}
+                          >
                             {tr.title}
                             {active && isPlaying && (
                               <span className="album-playing-pill">播放中</span>
                             )}
-                          </div>
+                          </button>
                           {tr.artist &&
                             tr.artist.toLowerCase() !== displayArtist.toLowerCase() && (
                               <div className="album-track-artist">{tr.artist}</div>

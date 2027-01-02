@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -11,6 +11,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Search,
+  Settings,
   SlidersHorizontal,
   Star,
 } from 'lucide-react';
@@ -93,6 +94,7 @@ interface PlayerShellProps {
   onChangeLyricOffset?: (offsetSec: number) => void;
   onRefetchLiveLyrics?: () => void;
   onManualGlowMark?: (mark: ManualGlowMark, enabled: boolean) => void;
+  onOpenManualGlowModal?: () => void;
   isTrackFavorited: (track: { id?: string; rawId?: string; title?: string; artist?: string; backend?: string }) => boolean;
   isTrackInLocalLibrary?: (track: { id?: string; title?: string; artist?: string; backend?: string }) => boolean;
   onChangeTab: (tab: ShellTab) => void;
@@ -198,6 +200,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   onChangeLyricOffset,
   onRefetchLiveLyrics,
   onManualGlowMark,
+  onOpenManualGlowModal,
   isTrackFavorited,
   isTrackInLocalLibrary,
   onChangeTab,
@@ -239,9 +242,56 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   onRefreshPlatformLibraries,
   onDropFiles,
 }) => {
-  const [collapsed, setCollapsed] = useState(false);
+  const SIDEBAR_PREF_KEY = 'glow_sidebar_collapsed_v1';
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 960 : false
+  );
+  const [wideCollapsed, setWideCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_PREF_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [compactExpanded, setCompactExpanded] = useState<boolean>(false);
   const [librarySectionOpen, setLibrarySectionOpen] = useState(true);
   const [platformsSectionOpen, setPlatformsSectionOpen] = useState(true);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => {
+      const compact = window.innerWidth <= 960;
+      setIsCompactViewport((prev) => {
+        if (prev !== compact) {
+          setCompactExpanded(false);
+        }
+        return compact;
+      });
+    };
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const collapsed = isCompactViewport ? !compactExpanded : wideCollapsed;
+
+  const handleToggleSidebar = () => {
+    if (isCompactViewport) {
+      setCompactExpanded((v) => !v);
+    } else {
+      setWideCollapsed((v) => {
+        const next = !v;
+        try {
+          window.localStorage.setItem(SIDEBAR_PREF_KEY, next ? '1' : '0');
+        } catch {}
+        return next;
+      });
+    }
+  };
+
+  const anyAccountLoggedIn = Boolean(
+    accounts.netease.loggedIn || accounts.qq.loggedIn || accounts.kugou?.loggedIn
+  );
 
   const isImmersiveProfileRoute =
     (tab === 'artist' && Boolean(artistTarget)) || (tab === 'album' && Boolean(albumTarget));
@@ -259,7 +309,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
           <button
             type="button"
             className="pl-collapse-btn"
-            onClick={() => setCollapsed((v) => !v)}
+            onClick={handleToggleSidebar}
             title={collapsed ? '展开侧边栏' : '收起侧边栏'}
             aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
           >
@@ -410,6 +460,26 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             )}
           </div>
         </nav>
+
+        <div className="pl-sidebar-footer">
+          <button
+            type="button"
+            className={`pl-nav-item pl-sidebar-settings-btn ${tab === 'settings' ? 'active' : ''}`}
+            onClick={() => onChangeTab('settings')}
+            title="设置与账号管理"
+            aria-label="设置"
+          >
+            <Settings size={18} className="pl-nav-icon" />
+            {!collapsed && <span>设置</span>}
+            {anyAccountLoggedIn && (
+              <span
+                className="pl-sidebar-settings-dot"
+                title="已登录音乐平台账号"
+                aria-hidden="true"
+              />
+            )}
+          </button>
+        </div>
       </aside>
 
       {/* Main Content Area + Floating Light Frosted Mini Player Capsule */}
@@ -490,6 +560,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             onSelectTrack={onSelectLocalTrack}
             onDropFiles={onDropFiles}
             onManualGlowMark={(m, en) => onManualGlowMark?.(m, en)}
+            onOpenManualGlowModal={onOpenManualGlowModal}
             onOpenLyricsPreview={onOpenLyricsView}
             onOpenSettings={() => onChangeTab('settings')}
           />

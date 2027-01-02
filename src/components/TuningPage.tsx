@@ -44,6 +44,7 @@ interface TuningPageProps {
   onSelectTrack: (trackId: string) => void;
   onDropFiles: (files: FileList) => void;
   onManualGlowMark: (mark: ManualGlowMark, enabled: boolean) => void;
+  onOpenManualGlowModal?: () => void;
   onOpenLyricsPreview: () => void;
   onOpenSettings: () => void;
 }
@@ -118,6 +119,7 @@ export const TuningPage: React.FC<TuningPageProps> = ({
   onSelectTrack,
   onDropFiles,
   onManualGlowMark,
+  onOpenManualGlowModal,
   onOpenLyricsPreview,
   onOpenSettings,
 }) => {
@@ -718,8 +720,23 @@ export const TuningPage: React.FC<TuningPageProps> = ({
           <div className="tp-section-title">手动长音特效标记</div>
           <div className="tp-card">
             <div className="tp-card-item">
-              <div className="tp-row-sub" style={{ marginBottom: 10 }}>
-                当前曲目键：{manualGlowTrackKey || '无'}（已标记 {manualGlowMarks.length} 条）
+              <div className="tp-toggle-row" style={{ marginBottom: 12 }}>
+                <div>
+                  <div className="tp-row-label">可视化逐行标记（推荐）</div>
+                  <div className="tp-row-sub">
+                    当前曲目：{manualGlowTrackKey || '无'}（已标记 {manualGlowMarks.length} 条）
+                  </div>
+                </div>
+                {onOpenManualGlowModal && (
+                  <button
+                    type="button"
+                    className="tp-filter-chip active"
+                    onClick={onOpenManualGlowModal}
+                  >
+                    <Sparkles size={14} />
+                    <span>打开逐行标记弹窗</span>
+                  </button>
+                )}
               </div>
               <div className="tp-manual-form">
                 <input

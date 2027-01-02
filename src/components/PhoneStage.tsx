@@ -35,6 +35,7 @@ export interface PhoneStageHandle {
   ) => void;
   togglePlay: () => boolean;
   seek: (sec: number) => void;
+  seekBy: (deltaSec: number) => void;
   restartFromZero: () => void;
 }
 
@@ -269,6 +270,9 @@ export const PhoneStage = React.memo(
         };
       }, [track, currentScriptMode, scriptConverterReady, convertedStageData.lines]);
 
+      const convertedLinesRef = useRef(convertedStageData.lines);
+      convertedLinesRef.current = convertedStageData.lines;
+
       const manualGlowGlyphsRef = useRef(convertedStageData.manualGlowGlyphs);
       manualGlowGlyphsRef.current = convertedStageData.manualGlowGlyphs;
 
@@ -393,6 +397,14 @@ export const PhoneStage = React.memo(
           seek(sec: number) {
             dispatchSeek(sec);
           },
+          seekBy(deltaSec: number) {
+            const clock = clockRef.current;
+            if (!clock) return;
+            const cur = clock.getRawTime();
+            const dur = Math.max(0.1, durationRef.current || 0);
+            const target = Math.max(0, Math.min(dur, cur + deltaSec));
+            dispatchSeek(target);
+          },
           restartFromZero() {
             const clock = clockRef.current;
             if (!clock) return;
@@ -472,9 +484,11 @@ export const PhoneStage = React.memo(
         );
         clockRef.current = clock;
 
-        if (glCanvasRef.current) {
+        const canvasEl = glCanvasRef.current;
+        const initGlEngine = () => {
+          if (!canvasEl) return;
           try {
-            glEngineRef.current = new LyricEngineGL(glCanvasRef.current);
+            glEngineRef.current = new LyricEngineGL(canvasEl);
             setStageRenderError(null);
           } catch (err) {
             glEngineRef.current = null;
@@ -482,7 +496,30 @@ export const PhoneStage = React.memo(
             console.warn('[PhoneStage] Failed to initialize LyricEngineGL:', msg);
             setStageRenderError(`歌词图形引擎初始化失败（${msg}），音乐播放与控件仍可正常使用`);
           }
-        }
+        };
+        initGlEngine();
+
+        const handleContextLost = (e: Event) => {
+          e.preventDefault();
+          try {
+            glEngineRef.current?.destroy();
+          } catch {}
+          glEngineRef.current = null;
+          setStageRenderError('图形上下文暂时中断（睡眠唤醒或驱动重置），正在自动恢复…');
+        };
+        const handleContextRestored = () => {
+          initGlEngine();
+          const restored = glEngineRef.current;
+          if (restored) {
+            syncEngineGeometry();
+            restored.setLines(convertedLinesRef.current, configRef.current);
+            if (trackRef.current.coverDataUrl) {
+              restored.setArtworkUrl(trackRef.current.coverDataUrl);
+            }
+          }
+        };
+        canvasEl?.addEventListener('webglcontextlost', handleContextLost);
+        canvasEl?.addEventListener('webglcontextrestored', handleContextRestored);
 
         const ro = new ResizeObserver(syncEngineGeometry);
         if (frameRef.current) ro.observe(frameRef.current);
@@ -609,6 +646,8 @@ export const PhoneStage = React.memo(
 
         return () => {
           window.cancelAnimationFrame(rafId);
+          canvasEl?.removeEventListener('webglcontextlost', handleContextLost);
+          canvasEl?.removeEventListener('webglcontextrestored', handleContextRestored);
           reduceMotionMq?.removeEventListener?.('change', onReduceMotionChange);
           ro.disconnect();
           if (idleTimerRef.current !== null) window.clearTimeout(idleTimerRef.current);

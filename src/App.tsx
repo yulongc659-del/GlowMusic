@@ -957,6 +957,7 @@ export const App: React.FC = () => {
   /* ==================== Play Catalog Track (NetEase / QQ / Apple Music Direct) ==================== */
 
   const playRequestSeqRef = useRef(0);
+  const queueEntrySeqRef = useRef(0);
   const searchRequestSeqRef = useRef(0);
   const searchAbortRef = useRef<AbortController | null>(null);
   const activeStreamBackendRef = useRef<string>('');
@@ -966,6 +967,24 @@ export const App: React.FC = () => {
   });
   const prefetchedNextKeyRef = useRef<string>('');
 
+  const ensureQueueEntry = useCallback((tr: CatalogTrack, forceNew = false): CatalogTrack => {
+    if (tr.queueEntryId && !forceNew) return tr;
+    queueEntrySeqRef.current += 1;
+    return { ...tr, queueEntryId: `qe-${queueEntrySeqRef.current}-${tr.id}` };
+  }, []);
+
+  const findActiveQueueIndex = useCallback(
+    (queue: CatalogTrack[], active: CatalogTrack | null): number => {
+      if (!active || queue.length === 0) return -1;
+      if (active.queueEntryId) {
+        const byEntry = queue.findIndex((t) => t.queueEntryId === active.queueEntryId);
+        if (byEntry >= 0) return byEntry;
+      }
+      return queue.findIndex((t) => t.id === active.id);
+    },
+    []
+  );
+
   const handlePlayCatalogTrack = useCallback(
     async (
       src: CatalogTrack,
@@ -973,8 +992,16 @@ export const App: React.FC = () => {
       opts?: { forceCrossSource?: boolean; excludeBackends?: string[] }
     ) => {
       const requestSeq = ++playRequestSeqRef.current;
+      let activeEntry = src;
       if (queue && queue.length > 0) {
-        setCatalogQueue(queue);
+        const stampedQueue = queue.map((item) => ensureQueueEntry(item));
+        const matchIdx = src.queueEntryId
+          ? stampedQueue.findIndex((t) => t.queueEntryId === src.queueEntryId)
+          : stampedQueue.findIndex((t) => t.id === src.id);
+        activeEntry = matchIdx >= 0 ? stampedQueue[matchIdx] : ensureQueueEntry(src);
+        setCatalogQueue(stampedQueue);
+      } else {
+        activeEntry = ensureQueueEntry(src);
       }
 
       const excludeBackends = opts?.excludeBackends || [];
@@ -1146,7 +1173,7 @@ export const App: React.FC = () => {
           ? { ...prev, enabled: false, lyricOffsetSec: 0 }
           : prev
       );
-      setActiveCatalogSource(src);
+      setActiveCatalogSource(activeEntry);
       setStreamQualityLabel(qualityLabel);
       setCatalogTrack({
         id: src.id,
@@ -1221,13 +1248,13 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (liveStatus.enabled || shuffleEnabled || repeatMode === 'one') return;
     if (!activeCatalogSource || catalogQueue.length <= 1) return;
-    const idx = catalogQueue.findIndex((t) => t.id === activeCatalogSource.id);
+    const idx = findActiveQueueIndex(catalogQueue, activeCatalogSource);
     if (idx < 0) return;
     const isLast = idx === catalogQueue.length - 1;
     if (isLast && repeatMode === 'off') return;
     const nextTrack = catalogQueue[(idx + 1) % catalogQueue.length];
-    if (!nextTrack || nextTrack.id === activeCatalogSource.id || nextTrack.backend === 'itunes') return;
-    const prefetchKey = `${nextTrack.backend}|${nextTrack.rawId}|${nextTrack.mediaMid || ''}`;
+    if (!nextTrack || nextTrack.backend === 'itunes') return;
+    const prefetchKey = `${nextTrack.queueEntryId || nextTrack.id}|${nextTrack.backend}|${nextTrack.rawId}|${nextTrack.mediaMid || ''}`;
     if (prefetchedNextKeyRef.current === prefetchKey) return;
 
     const timer = window.setTimeout(() => {
@@ -2081,20 +2108,18 @@ export const App: React.FC = () => {
   const handleAddAlbumToQueue = useCallback(
     (albumTracks: CatalogTrack[], albumTitle: string) => {
       if (!albumTracks || albumTracks.length === 0) return;
+      const stampedAdditions = albumTracks.map((t) => ensureQueueEntry(t, true));
       setCatalogQueue((prev) => {
-        const existingIds = new Set(prev.map((t) => t.id));
-        const additions = albumTracks.filter((t) => !existingIds.has(t.id));
-        if (additions.length === 0) return prev;
-        if (!activeCatalogSource) return [...prev, ...additions];
-        const curIdx = prev.findIndex((t) => t.id === activeCatalogSource.id);
-        if (curIdx < 0) return [...prev, ...additions];
+        if (!activeCatalogSource) return [...prev, ...stampedAdditions];
+        const curIdx = findActiveQueueIndex(prev, activeCatalogSource);
+        if (curIdx < 0) return [...prev, ...stampedAdditions];
         const copy = [...prev];
-        copy.splice(curIdx + 1, 0, ...additions);
+        copy.splice(curIdx + 1, 0, ...stampedAdditions);
         return copy;
       });
       showHintBriefly(`已将专辑《${albumTitle}》共 ${albumTracks.length} 首加入待播清单`);
     },
-    [activeCatalogSource, showHintBriefly]
+    [activeCatalogSource, ensureQueueEntry, findActiveQueueIndex, showHintBriefly]
   );
 
   const handleToggleShuffle = useCallback(() => {
@@ -2136,24 +2161,30 @@ export const App: React.FC = () => {
 
   const handlePlayNext = useCallback(
     (track: CatalogTrack) => {
+      const nextEntry = ensureQueueEntry(track, true);
       setCatalogQueue((prev) => {
-        const filtered = prev.filter((t) => t.id !== track.id);
         if (!activeCatalogSource) {
-          return [track, ...filtered];
+          return [nextEntry, ...prev];
         }
-        const curIdx = filtered.findIndex((t) => t.id === activeCatalogSource.id);
-        if (curIdx < 0) return [activeCatalogSource, track, ...filtered];
-        const copy = [...filtered];
-        copy.splice(curIdx + 1, 0, track);
+        const curIdx = findActiveQueueIndex(prev, activeCatalogSource);
+        if (curIdx < 0) return [ensureQueueEntry(activeCatalogSource), nextEntry, ...prev];
+        const copy = [...prev];
+        copy.splice(curIdx + 1, 0, nextEntry);
         return copy;
       });
       showHintBriefly(`已添加为下一首播放：${track.title}`);
     },
-    [activeCatalogSource, showHintBriefly]
+    [activeCatalogSource, ensureQueueEntry, findActiveQueueIndex, showHintBriefly]
   );
 
-  const handleRemoveQueueTrack = useCallback((trackId: string) => {
-    setCatalogQueue((prev) => prev.filter((t) => t.id !== trackId));
+  const handleRemoveQueueTrack = useCallback((entryIdOrTrackId: string) => {
+    setCatalogQueue((prev) => {
+      const hasEntryMatch = prev.some((t) => t.queueEntryId === entryIdOrTrackId);
+      if (hasEntryMatch) {
+        return prev.filter((t) => t.queueEntryId !== entryIdOrTrackId);
+      }
+      return prev.filter((t) => t.id !== entryIdOrTrackId);
+    });
   }, []);
 
   /** 待播清单拖拽重排：按 upNext 展示顺序移动，同时保持当前播放曲目不中断 */
@@ -2162,9 +2193,7 @@ export const App: React.FC = () => {
       if (fromUpNextIdx === toUpNextIdx) return;
       setCatalogQueue((prev) => {
         if (prev.length < 2) return prev;
-        const curIdx = activeCatalogSource
-          ? prev.findIndex((t) => t.id === activeCatalogSource.id)
-          : -1;
+        const curIdx = findActiveQueueIndex(prev, activeCatalogSource);
         const upNext =
           curIdx >= 0
             ? [...prev.slice(curIdx + 1), ...prev.slice(0, curIdx)]
@@ -2182,7 +2211,7 @@ export const App: React.FC = () => {
         return curIdx >= 0 ? [prev[curIdx], ...upNext] : upNext;
       });
     },
-    [activeCatalogSource]
+    [activeCatalogSource, findActiveQueueIndex]
   );
 
   const handleClearQueue = useCallback(() => {
@@ -2270,14 +2299,16 @@ export const App: React.FC = () => {
     }
     if (activeCatalogSource && catalogQueue.length > 1) {
       if (shuffleEnabled && shuffleHistoryRef.current.length > 0) {
-        const prevId = shuffleHistoryRef.current.pop();
-        const found = catalogQueue.find((t) => t.id === prevId);
+        const prevKey = shuffleHistoryRef.current.pop();
+        const found =
+          catalogQueue.find((t) => t.queueEntryId === prevKey) ||
+          catalogQueue.find((t) => t.id === prevKey);
         if (found) {
           void handlePlayCatalogTrack(found, catalogQueue);
           return;
         }
       }
-      const idx = catalogQueue.findIndex((t) => t.id === activeCatalogSource.id);
+      const idx = findActiveQueueIndex(catalogQueue, activeCatalogSource);
       if (idx >= 0) {
         const prevItem = catalogQueue[(idx - 1 + catalogQueue.length) % catalogQueue.length];
         void handlePlayCatalogTrack(prevItem, catalogQueue);
@@ -2292,6 +2323,7 @@ export const App: React.FC = () => {
     activeCatalogSource,
     activeTrackId,
     catalogQueue,
+    findActiveQueueIndex,
     handlePlayCatalogTrack,
     handleSelectTrack,
     liveStatus.enabled,
@@ -2316,10 +2348,11 @@ export const App: React.FC = () => {
           }
           return;
         }
-        const idx = catalogQueue.findIndex((t) => t.id === activeCatalogSource.id);
+        const idx = findActiveQueueIndex(catalogQueue, activeCatalogSource);
         if (shuffleEnabled) {
-          shuffleHistoryRef.current = [...shuffleHistoryRef.current.slice(-40), activeCatalogSource.id];
-          const candidates = catalogQueue.filter((t) => t.id !== activeCatalogSource.id);
+          const curSlotKey = activeCatalogSource.queueEntryId || activeCatalogSource.id;
+          shuffleHistoryRef.current = [...shuffleHistoryRef.current.slice(-40), curSlotKey];
+          const candidates = catalogQueue.filter((t, i) => i !== idx);
           const pick = candidates[Math.floor(Math.random() * candidates.length)] || catalogQueue[0];
           void handlePlayCatalogTrack(pick, catalogQueue);
           return;
@@ -2344,6 +2377,7 @@ export const App: React.FC = () => {
       activeCatalogSource,
       activeTrackId,
       catalogQueue,
+      findActiveQueueIndex,
       handlePlayCatalogTrack,
       handleSelectTrack,
       liveStatus.enabled,
@@ -2804,15 +2838,31 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ||
-          e.target instanceof HTMLSelectElement) return;
-      if (e.key.toLowerCase() === 'f') {
-        if (surfaceMode === 'dual') {
-          dismissNowPlayingSheet();
-        } else {
-          openNowPlayingSheet('dual');
-        }
-      } else if (e.key === 'Escape') {
+      // Ctrl+K / Cmd+K -> jump to Search and focus search input from anywhere
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (manualGlowModalOpen) setManualGlowModalOpen(false);
+        if (surfaceMode === 'dual') dismissNowPlayingSheet();
+        setShellTab('search');
+        window.requestAnimationFrame(() => {
+          const input = document.querySelector<HTMLInputElement>('.pl-top-search-pill input');
+          input?.focus();
+          input?.select();
+        });
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
         if (manualGlowModalOpen) {
           setManualGlowModalOpen(false);
         } else if (queueOpen) {
@@ -2822,6 +2872,44 @@ export const App: React.FC = () => {
         } else if (surfaceMode === 'player' && (shellTab === 'artist' || shellTab === 'album')) {
           handleBackFromProfile();
         }
+        return;
+      }
+
+      if (manualGlowModalOpen) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handlePrevTrack();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleNextTrack();
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'f') {
+          if (surfaceMode === 'dual') {
+            dismissNowPlayingSheet();
+          } else {
+            openNowPlayingSheet('dual');
+          }
+        } else if (lower === 'm') {
+          e.preventDefault();
+          handleToggleMute();
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          stageRef.current?.seekBy(-5);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          stageRef.current?.seekBy(5);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          handleChangeVolume(Math.min(1, Math.round((latestAudioVolRef.current.volume + 0.05) * 100) / 100));
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          handleChangeVolume(Math.max(0, Math.round((latestAudioVolRef.current.volume - 0.05) * 100) / 100));
+        } else if (e.key === ' ' && !(target instanceof HTMLButtonElement) && !(target instanceof HTMLAnchorElement)) {
+          e.preventDefault();
+          handleTogglePlayGlobal();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
@@ -2829,6 +2917,11 @@ export const App: React.FC = () => {
   }, [
     dismissNowPlayingSheet,
     handleBackFromProfile,
+    handleChangeVolume,
+    handleNextTrack,
+    handlePrevTrack,
+    handleToggleMute,
+    handleTogglePlayGlobal,
     manualGlowModalOpen,
     openNowPlayingSheet,
     queueOpen,
@@ -2904,6 +2997,7 @@ export const App: React.FC = () => {
             onChangeLyricOffset={handleChangeLyricOffset}
             onRefetchLiveLyrics={handleRefetchLiveLyrics}
             onManualGlowMark={handleManualGlowMark}
+            onOpenManualGlowModal={() => setManualGlowModalOpen(true)}
             isTrackFavorited={isTrackFavorited}
             isTrackInLocalLibrary={isTrackInLocalLibrary}
             onChangeTab={(nextTab) => {
@@ -3041,6 +3135,7 @@ export const App: React.FC = () => {
         liveStatus={liveStatus}
         queue={catalogQueue}
         activeCatalogId={activeCatalogSource?.id || ''}
+        activeQueueEntryId={activeCatalogSource?.queueEntryId || ''}
         recentTracks={recentTracks}
         shuffleEnabled={shuffleEnabled}
         repeatMode={repeatMode}
