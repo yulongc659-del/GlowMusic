@@ -1522,11 +1522,19 @@ export async function searchKugouCatalog(query, sess = getKugouSessionFromSettin
 
 /* ==================== Immersive Artist & Album Profiles (1:1 iOS v4.0.1) ==================== */
 
+async function searchKugouSongsBest(query, limit = 20) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const gwSongs = await searchKugouSongsGateway(q, getKugouSessionFromSettings(), limit);
+  if (gwSongs.length > 0) return gwSongs;
+  return searchKugouSongsPublic(q, limit);
+}
+
 export async function fetchKugouArtistProfile(id, nameHint = '') {
   let resolvedId = String(id || '').trim().replace(/^kg-artist:|^kugou:/i, '');
   const cleanName = String(nameHint || '').trim();
   if ((!resolvedId || resolvedId === '0') && cleanName) {
-    const songs = await searchKugouSongsPublic(cleanName, 12);
+    const songs = await searchKugouSongsBest(cleanName, 12);
     const normQ = normalizeMatchToken(cleanName);
     const hit =
       songs.find((s) => {
@@ -1598,7 +1606,7 @@ export async function fetchKugouArtistProfile(id, nameHint = '') {
   }
 
   if (topSongs.length === 0 && cleanName) {
-    topSongs = await searchKugouSongsPublic(cleanName, 30);
+    topSongs = await searchKugouSongsBest(cleanName, 30);
   }
   if (topSongs.length === 0 && albums.length === 0 && !biography) {
     throw new Error('加载酷狗艺人资料失败，请稍后重试');
@@ -1629,11 +1637,14 @@ export async function fetchKugouAlbumProfile(id, titleHint = '', artistHint = ''
   const cleanTitle = String(titleHint || '').trim();
   const cleanArtist = String(artistHint || '').trim();
   if (!resolvedId || resolvedId === '0') {
-    const q = `${cleanTitle} ${cleanArtist}`.trim();
-    if (q) {
-      const songs = await searchKugouSongsPublic(q, 12);
-      const normArtist = normalizeMatchToken(cleanArtist);
-      const normTitle = normalizeMatchToken(cleanTitle);
+    const queries = [
+      `${cleanTitle} ${cleanArtist}`.trim(),
+      cleanTitle,
+    ].filter((q, idx, arr) => Boolean(q) && arr.indexOf(q) === idx);
+    const normArtist = normalizeMatchToken(cleanArtist);
+    const normTitle = normalizeMatchToken(cleanTitle);
+    for (const q of queries) {
+      const songs = await searchKugouSongsBest(q, 12);
       const hit =
         songs.find((s) => {
           const aid = s.kugouAlbumId || s.albumId;
@@ -1644,7 +1655,10 @@ export async function fetchKugouAlbumProfile(id, titleHint = '', artistHint = ''
           const titleOk = !normTitle || !st || st.includes(normTitle) || normTitle.includes(st);
           return artistOk && titleOk;
         }) || songs.find((s) => (s.kugouAlbumId || s.albumId) && (s.kugouAlbumId || s.albumId) !== '0');
-      if (hit) resolvedId = String(hit.kugouAlbumId || hit.albumId);
+      if (hit) {
+        resolvedId = String(hit.kugouAlbumId || hit.albumId);
+        break;
+      }
     }
   }
   if (!resolvedId || resolvedId === '0') {

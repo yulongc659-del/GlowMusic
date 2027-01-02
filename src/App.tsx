@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Columns2, LayoutGrid, Minimize2, Radio, Smartphone, X } from 'lucide-react';
-import { ControlLab, DiagnosticReadout } from './components/ControlLab';
+import { DiagnosticReadout } from './components/ControlLab';
 import type { StageMode } from './components/GlassControls';
+import { ManualGlowModal } from './components/ManualGlowModal';
 import type { MiniPlayerPillHandle } from './components/MiniPlayerPill';
 import { PhoneStage, type PhoneStageHandle } from './components/PhoneStage';
 import { PlayerShell } from './components/PlayerShell';
@@ -66,7 +66,7 @@ import { attachTranslationLrc, createLocalTrack, parseLyricsAuto } from './core/
 import type { LyricLine, LyricTrack } from './core/lyrics/types';
 import type { RenderTelemetry } from './renderer/LyricEngineGL';
 
-type SurfaceMode = 'player' | 'dual' | 'phone' | 'lab';
+type SurfaceMode = 'player' | 'dual';
 
 class TelemetryBus {
   private latest: RenderTelemetry = {
@@ -93,23 +93,6 @@ class TelemetryBus {
     };
   };
 }
-
-const TelemetryPillView: React.FC<{ bus: TelemetryBus }> = React.memo(({ bus }) => {
-  const [t, setT] = useState<RenderTelemetry>(bus.get);
-  useEffect(() => bus.subscribe(() => setT(bus.get())), [bus]);
-
-  return (
-    <div className="telemetry-pill" title="实时 WebGL2 GPU 图集渲染与 Bloom 通道状态">
-      <span className={`telemetry-dot ${!t.bloomSkipped ? 'active' : ''}`} />
-      <span>{t.fps} FPS</span>
-      <span>·</span>
-      <span>
-        {t.bloomSkipped ? 'Bloom 休眠 (0 GPU)' : `Bloom 发光 (${t.activeBloomCount} 字)`}
-      </span>
-    </div>
-  );
-});
-TelemetryPillView.displayName = 'TelemetryPillView';
 
 const DiagnosticSlotView: React.FC<{ bus: TelemetryBus }> = React.memo(({ bus }) => {
   const [diags, setDiags] = useState(() => bus.get().diagnostics);
@@ -280,19 +263,19 @@ export const App: React.FC = () => {
   const [surfaceMode, setSurfaceMode] = useState<SurfaceMode>(() => {
     const params = new URLSearchParams(window.location.search);
     const mode = params.get('mode');
-    if (mode === 'dual' || mode === 'phone' || mode === 'lab' || mode === 'player') return mode;
-    if (params.get('live') === '1' && window.innerWidth >= 960) return 'dual';
-    return window.innerWidth >= 860 ? 'player' : 'phone';
+    if (mode === 'dual' || mode === 'player') return mode;
+    if (params.get('live') === '1') return 'dual';
+    return 'player';
   });
   const [sheetPhase, setSheetPhase] = useState<'closed' | 'opening' | 'open' | 'closing'>(() => {
     const params = new URLSearchParams(window.location.search);
     const mode = params.get('mode');
-    if (mode === 'dual' || mode === 'phone') return 'open';
-    if (mode === 'lab' || mode === 'player') return 'closed';
-    if (params.get('live') === '1' && window.innerWidth >= 960) return 'open';
-    return window.innerWidth >= 860 ? 'closed' : 'open';
+    if (mode === 'dual') return 'open';
+    if (mode === 'player') return 'closed';
+    if (params.get('live') === '1') return 'open';
+    return 'closed';
   });
-  const [labDrawerOpen, setLabDrawerOpen] = useState(false);
+  const [manualGlowModalOpen, setManualGlowModalOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
   const [showTranslation, setShowTranslation] = useState(true);
   const [dropHint, setDropHint] = useState<string | null>(null);
@@ -417,6 +400,31 @@ export const App: React.FC = () => {
       return { ...previous, [manualGlowTrackKey]: enabled ? [...remaining, mark] : remaining };
     });
   }, [manualGlowTrackKey]);
+  const handleImportManualGlowMarks = useCallback(
+    (imported: Partial<Record<string, ManualGlowMark[]>>): number => {
+      let addedCount = 0;
+      setManualGlowByTrack((previous) => {
+        const next = { ...previous };
+        for (const [k, entries] of Object.entries(imported)) {
+          if (!Array.isArray(entries) || entries.length === 0) continue;
+          const existing = next[k] ?? [];
+          const merged = new Map<string, ManualGlowMark>();
+          for (const item of existing) merged.set(`${item.lineKey}|${item.phrase}`, item);
+          for (const item of entries) {
+            const sig = `${item.lineKey}|${item.phrase}`;
+            if (!merged.has(sig)) {
+              merged.set(sig, item);
+              addedCount += 1;
+            }
+          }
+          next[k] = Array.from(merged.values());
+        }
+        return next;
+      });
+      return addedCount;
+    },
+    []
+  );
   useEffect(() => saveManualGlowMarks(manualGlowByTrack), [manualGlowByTrack]);
 
   const showHintBriefly = useCallback((msg: string) => {
@@ -2395,7 +2403,7 @@ export const App: React.FC = () => {
   }, []);
 
   const openNowPlayingSheet = useCallback(
-    (targetMode: 'dual' | 'phone') => {
+    (targetMode: 'dual' = 'dual') => {
       clearSheetTimer();
       const { tx, ty, scale } = getCollapsedPillStyle();
       setSurfaceMode(targetMode);
@@ -2454,14 +2462,14 @@ export const App: React.FC = () => {
   );
 
   const dismissNowPlayingSheet = useCallback(() => {
-    if (surfaceMode !== 'dual' && surfaceMode !== 'phone') {
+    if (surfaceMode !== 'dual') {
       setSurfaceMode('player');
       setSheetPhase('closed');
       return;
     }
     clearSheetTimer();
     const { tx, ty, scale } = getCollapsedPillStyle();
-    setLabDrawerOpen(false);
+    setManualGlowModalOpen(false);
     setSheetPhase('closing');
 
     const sheetEl = sheetShellRef.current;
@@ -2588,8 +2596,7 @@ export const App: React.FC = () => {
     const desktop = window.glowDesktop;
     if (!desktop?.isElectron) return;
     const isDarkSurface =
-      surfaceMode === 'lab' ||
-      ((surfaceMode === 'dual' || surfaceMode === 'phone') && sheetPhase !== 'closed') ||
+      (surfaceMode === 'dual' && sheetPhase !== 'closed') ||
       (surfaceMode === 'player' && (shellTab === 'artist' || shellTab === 'album'));
     void desktop.setTitlebarTheme?.(isDarkSurface ? 'dark' : 'light');
   }, [sheetPhase, shellTab, surfaceMode]);
@@ -2661,27 +2668,22 @@ export const App: React.FC = () => {
     showHintBriefly,
   ]);
 
-  const handleOpenTuningFromStage = useCallback(() => {
-    setShellTab('tuning');
-    dismissNowPlayingSheet();
-  }, [dismissNowPlayingSheet]);
-
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ||
           e.target instanceof HTMLSelectElement) return;
       if (e.key.toLowerCase() === 'f') {
-        if (surfaceMode === 'dual' || surfaceMode === 'phone') {
+        if (surfaceMode === 'dual') {
           dismissNowPlayingSheet();
         } else {
-          openNowPlayingSheet(window.innerWidth >= 960 ? 'dual' : 'phone');
+          openNowPlayingSheet('dual');
         }
       } else if (e.key === 'Escape') {
-        if (queueOpen) {
+        if (manualGlowModalOpen) {
+          setManualGlowModalOpen(false);
+        } else if (queueOpen) {
           setQueueOpen(false);
-        } else if (labDrawerOpen) {
-          setLabDrawerOpen(false);
-        } else if (surfaceMode === 'dual' || surfaceMode === 'phone') {
+        } else if (surfaceMode === 'dual') {
           dismissNowPlayingSheet();
         } else if (surfaceMode === 'player' && (shellTab === 'artist' || shellTab === 'album')) {
           handleBackFromProfile();
@@ -2693,7 +2695,7 @@ export const App: React.FC = () => {
   }, [
     dismissNowPlayingSheet,
     handleBackFromProfile,
-    labDrawerOpen,
+    manualGlowModalOpen,
     openNowPlayingSheet,
     queueOpen,
     shellTab,
@@ -2702,26 +2704,20 @@ export const App: React.FC = () => {
 
   const diagnosticNode = useMemo(() => <DiagnosticSlotView bus={telemetryBus} />, [telemetryBus]);
 
-  const effectiveStageMode: StageMode = surfaceMode === 'player' ? 'dual' : surfaceMode;
-  const isSheetActive =
-    (surfaceMode === 'dual' || surfaceMode === 'phone') && sheetPhase !== 'closed';
-  const isPlayerVisible = surfaceMode !== 'lab';
+  const effectiveStageMode: StageMode = 'dual';
+  const isSheetActive = surfaceMode === 'dual' && sheetPhase !== 'closed';
   const isStageParked = surfaceMode === 'player' && sheetPhase === 'closed';
-  const isImmersive = surfaceMode !== 'lab';
 
   return (
     <div className={`app-root-frame mode-${surfaceMode}`}>
       {window.glowDesktop?.isElectron && <div className="electron-drag-bar" aria-hidden="true" />}
       {/* Desktop Music Player Shell (Always mounted behind Now Playing sheet so swipe-down reveals it seamlessly!) */}
-      {isPlayerVisible && (
-        <div
-          ref={playerBackdropRef}
-          className={`player-backdrop-layer ${
-            sheetPhase === 'open' && (surfaceMode === 'dual' || surfaceMode === 'phone')
-              ? 'receded'
-              : ''
-          }`}
-        >
+      <div
+        ref={playerBackdropRef}
+        className={`player-backdrop-layer ${
+          sheetPhase === 'open' && surfaceMode === 'dual' ? 'receded' : ''
+        }`}
+      >
           <PlayerShell
             tab={shellTab}
             settings={appSettings}
@@ -2800,7 +2796,7 @@ export const App: React.FC = () => {
             onPlayLibraryItem={(it, list) => void handlePlayLibraryItem(it, list)}
             onSelectLocalTrack={(id) => {
               handleSelectTrack(id);
-              openNowPlayingSheet(window.innerWidth >= 900 ? 'dual' : 'phone');
+              openNowPlayingSheet('dual');
             }}
             onTogglePlay={handleTogglePlayGlobal}
             onPrevTrack={handlePrevTrack}
@@ -2812,19 +2808,8 @@ export const App: React.FC = () => {
             onToggleShuffle={handleToggleShuffle}
             onCycleRepeat={handleCycleRepeat}
             onToggleQueue={() => setQueueOpen((v) => !v)}
-            onOpenLyricsView={() =>
-              openNowPlayingSheet(window.innerWidth >= 900 ? 'dual' : 'phone')
-            }
-            onOpenStageMode={(m) => {
-              if (m === 'lab') {
-                clearSheetTimer();
-                setSheetPhase('closed');
-                setSurfaceMode('lab');
-              } else {
-                openNowPlayingSheet(m);
-              }
-            }}
-            onToggleLabDrawer={() => setLabDrawerOpen((v) => !v)}
+            onOpenLyricsView={() => openNowPlayingSheet('dual')}
+            onOpenStageMode={() => openNowPlayingSheet('dual')}
             onToggleLiveSync={handleToggleLiveSync}
             onToggleShowTranslation={handleToggleTranslation}
             onUpdateSettings={handleUpdateSettings}
@@ -2833,112 +2818,17 @@ export const App: React.FC = () => {
             onRefreshPlatformLibraries={handleRefreshPlatformLibraries}
             onDropFiles={handleDropFiles}
           />
-        </div>
-      )}
+      </div>
 
       {/* Always-mounted WebGL2 Lyric Stage Sheet & Continuous Audio Clock (0% GPU while closed) */}
       <div
         ref={sheetShellRef}
-        className={`studio-shell ${isImmersive ? 'immersive' : ''} mode-${effectiveStageMode} ${
+        className={`studio-shell immersive mode-dual ${
           isStageParked ? 'stage-parked' : ''
         } ${isSheetActive ? 'sheet-overlay-layer' : ''}`}
         aria-hidden={isStageParked}
       >
         <main className="stage-column">
-          {!isStageParked && surfaceMode !== 'dual' && (
-            <div className="stage-top-bar">
-              <button
-                type="button"
-                className="studio-pill-btn"
-                onClick={() => {
-                  if (surfaceMode === 'phone') dismissNowPlayingSheet();
-                  else {
-                    clearSheetTimer();
-                    setSheetPhase('closed');
-                    setSurfaceMode('player');
-                  }
-                }}
-                title="返回桌面播放器主界面 (Esc)"
-              >
-                <LayoutGrid size={13} />
-                <span>主界面</span>
-              </button>
-              {surfaceMode === 'lab' ? (
-                <>
-                  <button
-                    type="button"
-                    className="studio-pill-btn primary-mode-pill"
-                    onClick={() => {
-                      clearSheetTimer();
-                      setSheetPhase('open');
-                      setSurfaceMode('dual');
-                    }}
-                    title="切换为桌面横屏双栏沉浸播放器（快捷键 F）"
-                  >
-                    <Columns2 size={13} />
-                    <span>双栏沉浸</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="studio-pill-btn"
-                    onClick={() => {
-                      clearSheetTimer();
-                      setSheetPhase('open');
-                      setSurfaceMode('phone');
-                    }}
-                    title="切换为全屏竖屏预览"
-                  >
-                    <Smartphone size={13} />
-                    <span>全屏竖屏</span>
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="studio-pill-btn"
-                    onClick={() => {
-                      clearSheetTimer();
-                      setSheetPhase('closed');
-                      setSurfaceMode('lab');
-                    }}
-                    title="进入实验室调参视图"
-                  >
-                    <Minimize2 size={13} />
-                    <span>实验室</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="studio-pill-btn"
-                    onClick={() => setSurfaceMode('dual')}
-                    title="切换为桌面横屏双栏播放器"
-                  >
-                    <Columns2 size={13} />
-                    <span>横屏双栏</span>
-                  </button>
-                </>
-              )}
-
-              <button
-                type="button"
-                className={`studio-pill-btn ${liveStatus.enabled ? 'live-pill-active' : ''}`}
-                onClick={handleToggleLiveSync}
-                title="实时同步本机 Windows 官方 Apple Music 并自动匹配逐字歌词"
-              >
-                <Radio size={13} />
-                <span>
-                  {liveStatus.enabled
-                    ? liveStatus.hasSession
-                      ? `联动中 · ${liveStatus.appLabel}`
-                      : '联动中 · 等待播放'
-                    : 'Apple Music 联动'}
-                </span>
-              </button>
-
-              <TelemetryPillView bus={telemetryBus} />
-            </div>
-          )}
-
           <PhoneStage
             ref={stageRef}
             track={displayedTrack}
@@ -2968,7 +2858,7 @@ export const App: React.FC = () => {
             onToggleLocalLibrary={handleToggleCurrentLocalLibrary}
             onGoToArtist={handleGoToCurrentArtist}
             onGoToAlbum={handleGoToCurrentAlbum}
-            onOpenTuning={handleOpenTuningFromStage}
+            onOpenManualGlow={() => setManualGlowModalOpen(true)}
             onToggleShuffle={handleToggleShuffle}
             onCycleRepeat={handleCycleRepeat}
             onToggleQueue={() => setQueueOpen((v) => !v)}
@@ -2978,17 +2868,7 @@ export const App: React.FC = () => {
             onChangeLyricSourcePref={handleChangeLyricSourcePref}
             onChangeConfig={handleChangeConfig}
             onRefetchLiveLyrics={handleRefetchLiveLyrics}
-            onSwitchStageMode={(m) => {
-              if (m === 'lab') {
-                clearSheetTimer();
-                setSheetPhase('closed');
-                setSurfaceMode('lab');
-              } else {
-                setSurfaceMode(m);
-              }
-            }}
             onReturnToPlayer={dismissNowPlayingSheet}
-            onToggleLabDrawer={() => setLabDrawerOpen((v) => !v)}
             onSheetDragMove={handleSheetDragMove}
             onSheetDragEnd={handleSheetDragEnd}
             onExternalControl={handleExternalControl}
@@ -3001,34 +2881,20 @@ export const App: React.FC = () => {
             onTelemetry={telemetryBus.publish}
           />
         </main>
-
-        {surfaceMode === 'lab' && (
-          <ControlLab
-            config={config}
-            manualGlowTrackKey={manualGlowTrackKey}
-            manualGlowLines={manualGlowLines}
-            manualGlowMarks={manualGlowMarks}
-            onManualGlowMark={handleManualGlowMark}
-            tracks={tracks}
-            activeTrackId={liveStatus.enabled || catalogTrack ? '' : (activeLocalTrack?.id || '')}
-            liveStatus={liveStatus}
-            onToggleLiveSync={handleToggleLiveSync}
-            onChangeLyricOffset={handleChangeLyricOffset}
-            onRefetchLiveLyrics={handleRefetchLiveLyrics}
-            onChangeConfig={handleChangeConfig}
-            onResetConfig={handleResetConfig}
-            onSelectTrack={handleSelectTrack}
-            onDropFiles={handleDropFiles}
-            onEnterDualPane={() => {
-              clearSheetTimer();
-              setSheetPhase('open');
-              setSurfaceMode('dual');
-            }}
-            dropHint={dropHint}
-            diagnosticSlot={diagnosticNode}
-          />
-        )}
       </div>
+
+      {/* In-Stage iPad-Style Frosted Glass Manual Glow Editor Modal */}
+      <ManualGlowModal
+        open={manualGlowModalOpen}
+        trackTitle={displayedTrack.title}
+        trackKey={manualGlowTrackKey}
+        lines={manualGlowLines}
+        marks={manualGlowMarks}
+        allMarksByTrack={manualGlowByTrack}
+        onMark={handleManualGlowMark}
+        onImportMarks={handleImportManualGlowMarks}
+        onClose={() => setManualGlowModalOpen(false)}
+      />
 
       {/* Slide-over Up Next / Play Queue Drawer (accessible from Home Mini Pill & Fullscreen Stage) */}
       <QueueDrawer
@@ -3054,49 +2920,6 @@ export const App: React.FC = () => {
           void handlePlayLibraryItem(it, recentTracks);
         }}
       />
-
-      {/* Slide-over Control Lab Drawer (accessible from Desktop Player & Full-Screen Dual-Pane) */}
-      {labDrawerOpen && surfaceMode !== 'lab' && (
-        <div className="lab-drawer-backdrop" onClick={() => setLabDrawerOpen(false)}>
-          <div className="lab-drawer-panel" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className="lab-drawer-close"
-              onClick={() => setLabDrawerOpen(false)}
-              title="关闭调参抽屉 (Esc)"
-              aria-label="关闭调参抽屉"
-            >
-              <X size={16} />
-            </button>
-            <ControlLab
-              config={config}
-              manualGlowTrackKey={manualGlowTrackKey}
-              manualGlowLines={manualGlowLines}
-              manualGlowMarks={manualGlowMarks}
-              onManualGlowMark={handleManualGlowMark}
-              tracks={tracks}
-              activeTrackId={liveStatus.enabled || catalogTrack ? '' : (activeLocalTrack?.id || '')}
-              liveStatus={liveStatus}
-              onToggleLiveSync={handleToggleLiveSync}
-              onChangeLyricOffset={handleChangeLyricOffset}
-              onRefetchLiveLyrics={handleRefetchLiveLyrics}
-              onChangeConfig={handleChangeConfig}
-              onResetConfig={handleResetConfig}
-              onSelectTrack={(id) => {
-                handleSelectTrack(id);
-                openNowPlayingSheet(window.innerWidth >= 900 ? 'dual' : 'phone');
-              }}
-              onDropFiles={handleDropFiles}
-              onEnterDualPane={() => {
-                setLabDrawerOpen(false);
-                openNowPlayingSheet('dual');
-              }}
-              dropHint={dropHint}
-              diagnosticSlot={diagnosticNode}
-            />
-          </div>
-        </div>
-      )}
     </div>
   );
 };

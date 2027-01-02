@@ -66,7 +66,7 @@ interface PhoneStageProps {
   onToggleLocalLibrary?: () => void;
   onGoToArtist?: () => void;
   onGoToAlbum?: () => void;
-  onOpenTuning?: () => void;
+  onOpenManualGlow?: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleQueue: () => void;
@@ -76,9 +76,7 @@ interface PhoneStageProps {
   onChangeLyricSourcePref?: (pref: LyricSourcePref) => void;
   onChangeConfig: (patch: Partial<EngineConfig>) => void;
   onRefetchLiveLyrics: () => void;
-  onSwitchStageMode: (mode: StageMode) => void;
   onReturnToPlayer?: () => void;
-  onToggleLabDrawer?: () => void;
   onSheetDragMove?: (dy: number) => void;
   onSheetDragEnd?: (dy: number, velocityY: number) => void;
   onExternalControl?: (
@@ -102,50 +100,36 @@ interface DualStageMetrics {
 }
 
 function computeStageMetrics(
-  stageMode: StageMode,
+  _stageMode: StageMode,
   width: number,
   height: number,
   showTranslation: boolean
 ): DualStageMetrics {
-  if (stageMode === 'dual' && width >= 860) {
-    // Balanced Apple Music centered two-column composition across laptops, 1080p, 2K & ultrawide displays
-    const maxStageW = Math.min(1680, Math.max(1320, Math.round(height * 1.56)));
-    const stageW = Math.min(width, maxStageW);
-    const outerPad = Math.max(0, Math.round((width - stageW) * 0.5));
-    const leftColW = Math.round(stageW * 0.44);
-    const colGap = Math.round(Math.max(24, Math.min(68, stageW * 0.036)));
-    const rightMargin = Math.max(24, outerPad + Math.round(stageW * 0.025));
-    const contentLeftPx = outerPad + leftColW + colGap;
-    const contentWidthPx = Math.max(320, width - contentLeftPx - rightMargin);
-    const artPx = Math.round(Math.max(260, Math.min(leftColW - 56, height * 0.48, 520)));
-
-    return {
-      layout: {
-        contentLeftPx,
-        contentWidthPx,
-        edgeTopStart: 0.03,
-        edgeTopSolid: 0.14,
-        edgeBotSolid: 0.84,
-        edgeBotEnd: 0.96,
-        showTranslation,
-        widescreen: true,
-      },
-      outerPad,
-      leftColW,
-      artPx,
-    };
-  }
+  // Balanced Apple Music centered two-column composition across laptops, 1080p, 2K & ultrawide displays
+  const maxStageW = Math.min(1680, Math.max(1320, Math.round(height * 1.56)));
+  const stageW = Math.min(width, maxStageW);
+  const outerPad = Math.max(0, Math.round((width - stageW) * 0.5));
+  const leftColW = Math.round(Math.min(stageW * 0.44, Math.max(260, stageW * 0.42)));
+  const colGap = Math.round(Math.max(18, Math.min(68, stageW * 0.036)));
+  const rightMargin = Math.max(18, outerPad + Math.round(stageW * 0.025));
+  const contentLeftPx = outerPad + leftColW + colGap;
+  const contentWidthPx = Math.max(240, width - contentLeftPx - rightMargin);
+  const artPx = Math.round(Math.max(210, Math.min(leftColW - 48, height * 0.48, 520)));
 
   return {
     layout: {
-      contentLeftPx: 0,
-      contentWidthPx: width,
+      contentLeftPx,
+      contentWidthPx,
+      edgeTopStart: 0.03,
+      edgeTopSolid: 0.14,
+      edgeBotSolid: 0.84,
+      edgeBotEnd: 0.96,
       showTranslation,
-      widescreen: false,
+      widescreen: true,
     },
-    outerPad: 0,
-    leftColW: 0,
-    artPx: 320,
+    outerPad,
+    leftColW,
+    artPx,
   };
 }
 
@@ -180,7 +164,7 @@ export const PhoneStage = React.memo(
         onToggleLocalLibrary,
         onGoToArtist,
         onGoToAlbum,
-        onOpenTuning,
+        onOpenManualGlow,
         onToggleShuffle,
         onCycleRepeat,
         onToggleQueue,
@@ -190,9 +174,7 @@ export const PhoneStage = React.memo(
         onChangeLyricSourcePref,
         onChangeConfig,
         onRefetchLiveLyrics,
-        onSwitchStageMode,
         onReturnToPlayer,
-        onToggleLabDrawer,
         onSheetDragMove,
         onSheetDragEnd,
         onExternalControl,
@@ -229,10 +211,14 @@ export const PhoneStage = React.memo(
       const [scriptConverterReady, setScriptConverterReady] = useState<boolean>(() =>
         isChineseScriptLoaded()
       );
+      const [showLyricsLayer, setShowLyricsLayer] = useState<boolean>(true);
+      const showLyricsLayerRef = useRef<boolean>(true);
+      showLyricsLayerRef.current = showLyricsLayer;
       const [stageRenderError, setStageRenderError] = useState<string | null>(null);
 
+      // Lazily pre-load opencc-js when the Now Playing stage opens so Traditional/Simplified switching is instantaneous
       useEffect(() => {
-        if (currentScriptMode === 'original' || scriptConverterReady) return;
+        if (scriptConverterReady || (pausedVisual && currentScriptMode === 'original')) return;
         let active = true;
         ensureChineseScriptLoaded()
           .then(() => {
@@ -242,7 +228,7 @@ export const PhoneStage = React.memo(
         return () => {
           active = false;
         };
-      }, [currentScriptMode, scriptConverterReady]);
+      }, [currentScriptMode, pausedVisual, scriptConverterReady]);
 
       const handleCycleScriptMode = useCallback(() => {
         const next = nextChineseScriptMode(currentScriptMode);
@@ -583,6 +569,7 @@ export const PhoneStage = React.memo(
               config: cfg,
               manualGlowGlyphs: manualGlowGlyphsRef.current,
               audioBands,
+              showLyricsLayer: showLyricsLayerRef.current,
               isPlayingBackdrop: clock.isPlaying(),
               isReduceMotion,
             });
@@ -988,13 +975,11 @@ export const PhoneStage = React.memo(
         }
       }, [onNextTrack]);
 
-      const isBorderless = stageMode !== 'lab';
-
       return (
-        <div className={`phone-bezel-wrap ${isBorderless ? 'fullscreen-wrap' : ''}`}>
+        <div className="phone-bezel-wrap fullscreen-wrap">
           <div
             ref={frameRef}
-            className={`phone-frame ${isBorderless ? 'borderless' : ''} ${stageMode === 'dual' ? 'dual-pane' : ''}`}
+            className="phone-frame borderless dual-pane"
             onWheel={handleWheel}
             onPointerDown={handleStagePointerDown}
             onPointerMove={handleStagePointerMove}
@@ -1109,6 +1094,8 @@ export const PhoneStage = React.memo(
               bgDepthContrast={config.bgDepthContrast}
               stageMode={stageMode}
               showTranslation={showTranslation}
+              showLyricsLayer={showLyricsLayer}
+              onToggleLyricsLayer={() => setShowLyricsLayer((v) => !v)}
               chineseScriptMode={currentScriptMode}
               onCycleChineseScript={handleCycleScriptMode}
               liveStatus={liveStatus}
@@ -1133,7 +1120,7 @@ export const PhoneStage = React.memo(
               onToggleLocalLibrary={onToggleLocalLibrary}
               onGoToArtist={onGoToArtist}
               onGoToAlbum={onGoToAlbum}
-              onOpenTuning={onOpenTuning}
+              onOpenManualGlow={onOpenManualGlow}
               onToggleShuffle={onToggleShuffle}
               onCycleRepeat={onCycleRepeat}
               onToggleQueue={onToggleQueue}
@@ -1143,9 +1130,7 @@ export const PhoneStage = React.memo(
               onChangeLyricSourcePref={onChangeLyricSourcePref}
               onChangeConfig={onChangeConfig}
               onRefetchLiveLyrics={onRefetchLiveLyrics}
-              onSwitchStageMode={onSwitchStageMode}
               onReturnToPlayer={onReturnToPlayer}
-              onToggleLabDrawer={onToggleLabDrawer}
               onSheetDragMove={onSheetDragMove}
               onSheetDragEnd={onSheetDragEnd}
               onUserActivity={markUserActivity}

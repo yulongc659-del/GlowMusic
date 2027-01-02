@@ -363,7 +363,32 @@ export async function fetchUnifiedArtistProfile(
   if (b === 'qq') {
     profile = await fetchQqArtistProfile(id, cleanName, qqCookie);
   } else if (b === 'kugou') {
-    profile = await fetchKugouArtistProfile(id, cleanName);
+    try {
+      profile = await fetchKugouArtistProfile(id, cleanName);
+    } catch (err) {
+      if (cleanName) {
+        let recovered = null;
+        for (const fn of [
+          () => fetchQqArtistProfile('', cleanName, qqCookie, { requireReliableMatch: true }),
+          () => fetchNeteaseArtistProfile('', cleanName, neCookie),
+        ]) {
+          try {
+            const cand = await fn();
+            if (cand && (cand.topSongs?.length || cand.albums?.length)) {
+              recovered = cand;
+              break;
+            }
+          } catch {}
+        }
+        if (recovered) {
+          profile = recovered;
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
   } else if (b === 'itunes' || b === 'apple_music') {
     // 1:1 对齐 iOS v4.1 (ef72bc5)：Apple 公开 iTunes Lookup 缺少艺人真人头像、简介与真实热度排行，
     // 先按繁简/英文别名可靠对齐 QQ 音乐完整档案，未收录的小众艺人再平滑回退 Apple 原目录
@@ -443,7 +468,32 @@ export async function fetchUnifiedAlbumProfile(
   if (b === 'qq') {
     profile = await fetchQqAlbumProfile(id, cleanTitle, cleanArtist, qqCookie);
   } else if (b === 'kugou') {
-    profile = await fetchKugouAlbumProfile(id, cleanTitle, cleanArtist);
+    try {
+      profile = await fetchKugouAlbumProfile(id, cleanTitle, cleanArtist);
+    } catch (err) {
+      if (cleanTitle) {
+        let recovered = null;
+        for (const fn of [
+          () => fetchQqAlbumProfile('', cleanTitle, cleanArtist, qqCookie),
+          () => fetchNeteaseAlbumProfile('', cleanTitle, cleanArtist, neCookie),
+        ]) {
+          try {
+            const cand = await fn();
+            if (cand && cand.tracks?.length) {
+              recovered = cand;
+              break;
+            }
+          } catch {}
+        }
+        if (recovered) {
+          profile = recovered;
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
   } else if (b === 'itunes' || b === 'apple_music') {
     const simplifiedTitle = toSimplifiedChinese(cleanTitle) || cleanTitle;
     const simplifiedArtist = toSimplifiedChinese(cleanArtist) || cleanArtist;

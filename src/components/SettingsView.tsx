@@ -9,8 +9,6 @@ import {
   LogOut,
   QrCode,
   RefreshCw,
-  SlidersHorizontal,
-  Smartphone,
   Sparkles,
   Upload,
 } from 'lucide-react';
@@ -55,7 +53,7 @@ interface SettingsViewProps {
   onRefreshAccounts: () => Promise<void>;
   onRefreshLibrary: () => Promise<void>;
   onRefreshPlatformLibraries?: (platform?: SyncPlatform, force?: boolean) => Promise<void>;
-  onOpenStageMode: (mode: 'dual' | 'phone' | 'lab') => void;
+  onOpenStageMode: (mode: 'dual') => void;
 }
 
 const NE_QUALITIES: { id: NetEaseQuality; label: string }[] = [
@@ -509,15 +507,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="pl-header-actions">
           <button type="button" className="pl-ghost-pill" onClick={() => onOpenStageMode('dual')}>
             <Columns2 size={14} />
-            <span>双栏歌词</span>
-          </button>
-          <button type="button" className="pl-ghost-pill" onClick={() => onOpenStageMode('phone')}>
-            <Smartphone size={14} />
-            <span>竖屏预览</span>
-          </button>
-          <button type="button" className="pl-ghost-pill" onClick={() => onOpenStageMode('lab')}>
-            <SlidersHorizontal size={14} />
-            <span>独立实验室</span>
+            <span>打开播放页</span>
           </button>
         </div>
       </div>

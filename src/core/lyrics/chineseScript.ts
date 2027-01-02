@@ -10,34 +10,50 @@ let openccLoadPromise: Promise<typeof import('opencc-js')> | null = null;
 let toSimplifiedFn: ((text: string) => string) | null = null;
 let toTraditionalFn: ((text: string) => string) | null = null;
 
+function resolveOpenCcConverter(
+  mod: typeof import('opencc-js') | null
+): typeof import('opencc-js').Converter | null {
+  if (!mod) return null;
+  if (typeof mod.Converter === 'function') return mod.Converter;
+  const fallback = (mod as unknown as { default?: { Converter?: typeof import('opencc-js').Converter } }).default;
+  return typeof fallback?.Converter === 'function' ? fallback.Converter : null;
+}
+
 /** 按需动态加载 opencc-js 辞典（移出 Web 首屏包，节省 ~1.2MB 首屏体积） */
 export async function ensureChineseScriptLoaded(): Promise<void> {
-  if (openccModule) return;
+  if (resolveOpenCcConverter(openccModule)) return;
   if (!openccLoadPromise) {
-    openccLoadPromise = import('opencc-js').then((mod) => {
-      openccModule = mod;
-      return mod;
-    });
+    openccLoadPromise = import('opencc-js')
+      .then((mod) => {
+        openccModule = mod;
+        return mod;
+      })
+      .catch((err) => {
+        openccLoadPromise = null;
+        throw err;
+      });
   }
   await openccLoadPromise;
 }
 
 export function isChineseScriptLoaded(): boolean {
-  return openccModule !== null;
+  return resolveOpenCcConverter(openccModule) !== null;
 }
 
 function getToSimplified(): ((text: string) => string) | null {
-  if (!openccModule) return null;
+  const Converter = resolveOpenCcConverter(openccModule);
+  if (!Converter) return null;
   if (!toSimplifiedFn) {
-    toSimplifiedFn = openccModule.Converter({ from: 't', to: 'cn' });
+    toSimplifiedFn = Converter({ from: 't', to: 'cn' });
   }
   return toSimplifiedFn;
 }
 
 function getToTraditional(): ((text: string) => string) | null {
-  if (!openccModule) return null;
+  const Converter = resolveOpenCcConverter(openccModule);
+  if (!Converter) return null;
   if (!toTraditionalFn) {
-    toTraditionalFn = openccModule.Converter({ from: 'cn', to: 'tw' });
+    toTraditionalFn = Converter({ from: 'cn', to: 'tw' });
   }
   return toTraditionalFn;
 }
@@ -58,8 +74,8 @@ export function convertChineseScript(
 }
 
 export function nextChineseScriptMode(mode: ChineseScriptMode): ChineseScriptMode {
-  if (mode === 'original') return 'simplified';
-  if (mode === 'simplified') return 'traditional';
+  if (mode === 'original') return 'traditional';
+  if (mode === 'traditional') return 'simplified';
   return 'original';
 }
 
@@ -70,9 +86,9 @@ export function scriptModeShortLabel(mode: ChineseScriptMode): string {
 }
 
 export function scriptModeTooltip(mode: ChineseScriptMode): string {
-  if (mode === 'simplified') return '繁简转换：已转为简体中文（点击切换繁体）';
-  if (mode === 'traditional') return '繁简转换：已转为繁體中文（点击恢复原样）';
-  return '繁简转换：保持原样（点击转为简体）';
+  if (mode === 'traditional') return '繁简转换：已转为繁體中文（点击切换简体）';
+  if (mode === 'simplified') return '繁简转换：已转为简体中文（点击恢复原样）';
+  return '繁简转换：保持原样（点击转为繁體）';
 }
 
 export function loadTrackScriptModes(): Record<string, ChineseScriptMode> {

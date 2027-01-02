@@ -135,8 +135,7 @@ interface PlayerShellProps {
   onCycleRepeat: () => void;
   onToggleQueue: () => void;
   onOpenLyricsView: () => void;
-  onOpenStageMode: (mode: 'dual' | 'phone' | 'lab') => void;
-  onToggleLabDrawer: () => void;
+  onOpenStageMode: (mode: 'dual') => void;
   onToggleLiveSync: () => void;
   onToggleShowTranslation: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
@@ -230,7 +229,6 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   onToggleQueue,
   onOpenLyricsView,
   onOpenStageMode,
-  onToggleLabDrawer,
   onToggleLiveSync,
   onToggleShowTranslation,
   onUpdateSettings,
@@ -575,7 +573,6 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
           onToggleLabDrawer={() => {
             if (tab === 'tuning') onOpenLyricsView();
             else onChangeTab('tuning');
-            void onToggleLabDrawer;
           }}
         />
       </main>

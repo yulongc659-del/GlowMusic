@@ -10,6 +10,12 @@ import {
   type InterludeSegment,
 } from '../../src/renderer/backdropInterludeMath';
 import { inferMatchedLyricSource } from '../../src/core/liveSync';
+import {
+  convertChineseScript,
+  convertLyricsWithScript,
+  ensureChineseScriptLoaded,
+  nextChineseScriptMode,
+} from '../../src/core/lyrics/chineseScript';
 
 describe('v4.1.2 WebGL2 backdrop, interlude 3-dot, and lyric menu parity', () => {
   test('evalCubicBezier matches boundaries and ease-out acceleration', () => {
@@ -109,5 +115,39 @@ describe('v4.1.2 WebGL2 backdrop, interlude 3-dot, and lyric menu parity', () =>
     assert.equal(inferMatchedLyricSource('', '汽水音乐逐字'), 'soda');
     assert.equal(inferMatchedLyricSource('lrclib', 'LRCLIB'), 'lrclib');
     assert.equal(inferMatchedLyricSource('', '未知来源'), null);
+  });
+
+  test('Chinese script toggle cycles original -> traditional -> simplified and converts lyrics cleanly', async () => {
+    assert.equal(nextChineseScriptMode('original'), 'traditional');
+    assert.equal(nextChineseScriptMode('traditional'), 'simplified');
+    assert.equal(nextChineseScriptMode('simplified'), 'original');
+
+    await ensureChineseScriptLoaded();
+    assert.equal(
+      convertChineseScript('为什么这世界 越来越邋遢', 'traditional'),
+      '為什麼這世界 越來越邋遢'
+    );
+    assert.equal(
+      convertChineseScript('為什麼這世界 越來越邋遢', 'simplified'),
+      '为什么这世界 越来越邋遢'
+    );
+
+    const sampleLine = {
+      id: 'l0',
+      index: 0,
+      startTime: 0,
+      endTime: 3,
+      role: 'lead' as const,
+      syllables: [
+        { id: 's0', text: '为', startTime: 0, endTime: 0.5, lang: 'zh' as const, hasTrailingSpace: false },
+        { id: 's1', text: '什', startTime: 0.5, endTime: 1.0, lang: 'zh' as const, hasTrailingSpace: false },
+        { id: 's2', text: '么', startTime: 1.0, endTime: 1.5, lang: 'zh' as const, hasTrailingSpace: false },
+        { id: 's3', text: '这', startTime: 1.5, endTime: 2.0, lang: 'zh' as const, hasTrailingSpace: false },
+        { id: 's4', text: '世', startTime: 2.0, endTime: 2.5, lang: 'zh' as const, hasTrailingSpace: false },
+        { id: 's5', text: '界', startTime: 2.5, endTime: 3.0, lang: 'zh' as const, hasTrailingSpace: false },
+      ],
+    };
+    const { lines } = convertLyricsWithScript([sampleLine], 'traditional');
+    assert.equal(lines[0].syllables.map((s) => s.text).join(''), '為什麼這世界');
   });
 });
