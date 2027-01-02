@@ -359,11 +359,14 @@ export async function fetchAppSettings(): Promise<AppSettings> {
 }
 
 export async function updateAppSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
-  const data = await reqJson<{ ok?: boolean; settings?: AppSettings }>('/api/settings', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(patch),
-  });
+  const data = await reqJsonStrict<{ ok?: boolean; settings?: AppSettings; error?: string }>(
+    '/api/settings',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }
+  );
   return { ...DEFAULT_APP_SETTINGS, ...(data.settings || patch) };
 }
 

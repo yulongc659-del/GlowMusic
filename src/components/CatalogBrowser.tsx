@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -114,6 +114,7 @@ interface CatalogBrowserProps {
   onRefreshPlatformLibraries?: (platform?: SyncPlatform, force?: boolean) => Promise<void>;
   localTracks: LyricTrack[];
   favorites: LibraryTrackItem[];
+  starredKeys?: string[];
   recentTracks: LibraryTrackItem[];
   detail: CatalogDetail | null;
   loadingDetail: boolean;
@@ -185,6 +186,131 @@ const TraitBadge: React.FC<{ trait: string }> = ({ trait }) => {
   return <span className={`pl-trait-badge ${info.cls}`}>{info.text}</span>;
 };
 
+function normalizeStarMatchKey(title?: string, artist?: string): string {
+  const t = String(title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const a = String(artist || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return t ? `meta:${t}|${a}` : '';
+}
+
+function canonicalAggKey(item: {
+  id?: string;
+  rawId?: string;
+  backend?: string;
+  title?: string;
+  artist?: string;
+}): string {
+  const b = String(item.backend || '').trim().toLowerCase();
+  const raw = String(item.rawId || item.id || '')
+    .trim()
+    .replace(/^(?:ne|netease|qq|kugou|kg|itunes|smtc):/i, '');
+  if (raw) return b ? `${b}:${raw}` : raw;
+  return normalizeStarMatchKey(item.title, item.artist);
+}
+
+/**
+ * 聚合「喜爱歌曲 ★」数据源：
+ * - 本机星标（starredKeys 匹配的本机/最近播放曲目）
+ * - 已登录的网易云 / QQ / 酷狗平台我喜欢曲目
+ * 与「最近添加」（仅本地 + 资料库）明确区隔，并按规范键去重。
+ */
+export function buildStarredFavoritesList({
+  favorites,
+  recentTracks,
+  starredKeys,
+  platformLibraries,
+}: {
+  favorites: LibraryTrackItem[];
+  recentTracks: LibraryTrackItem[];
+  starredKeys: string[];
+  platformLibraries?: PlatformLibrariesMap;
+}): {
+  all: LibraryTrackItem[];
+  bySource: Record<'local' | 'netease' | 'qq' | 'kugou', LibraryTrackItem[]>;
+} {
+  const starSet = new Set(starredKeys.map((k) => String(k || '').trim()).filter(Boolean));
+  const matchesLocalStar = (item: LibraryTrackItem): boolean => {
+    if (starSet.size === 0) return false;
+    const b = String(item.backend || '').trim().toLowerCase();
+    const id = String(item.id || '').trim();
+    const rawId = String(item.rawId || '').trim();
+    const meta = normalizeStarMatchKey(item.title, item.artist);
+    const metaWithBackend = b && meta ? `meta:${b}:${meta.slice(5)}` : '';
+    const candidates = [
+      item.key,
+      id,
+      rawId,
+      b && id ? `${b}:${id}` : '',
+      b && rawId ? `${b}:${rawId}` : '',
+      meta,
+      metaWithBackend,
+    ].filter(Boolean) as string[];
+    return candidates.some((c) => starSet.has(c));
+  };
+
+  const localList: LibraryTrackItem[] = [];
+  const localSeen = new Set<string>();
+  for (const item of [...favorites, ...recentTracks]) {
+    if (!matchesLocalStar(item)) continue;
+    const ck = canonicalAggKey(item);
+    if (!ck || localSeen.has(ck)) continue;
+    localSeen.add(ck);
+    localList.push(item);
+  }
+
+  const mapPlatformTracks = (platform: SyncPlatform): LibraryTrackItem[] => {
+    const rawList = platformLibraries?.[platform]?.snapshot?.likedTracks || [];
+    const out: LibraryTrackItem[] = [];
+    const seen = new Set<string>();
+    for (const tr of rawList) {
+      const item: LibraryTrackItem = {
+        key: `${platform}:${tr.rawId || tr.id}`,
+        id: tr.id,
+        rawId: tr.rawId || tr.id,
+        mediaMid: tr.mediaMid,
+        qqSongId: tr.qqSongId,
+        kugouHqHash: tr.kugouHqHash,
+        kugouSqHash: tr.kugouSqHash,
+        kugouAlbumId: tr.kugouAlbumId,
+        kugouAlbumAudioId: tr.kugouAlbumAudioId,
+        backend: platform,
+        title: tr.title,
+        artist: tr.artist,
+        album: tr.album || '',
+        durationSec: tr.durationSec || 0,
+        artworkUrl: tr.artworkUrl || '',
+      };
+      const ck = canonicalAggKey(item);
+      if (!ck || seen.has(ck)) continue;
+      seen.add(ck);
+      out.push(item);
+    }
+    return out;
+  };
+
+  const neteaseList = mapPlatformTracks('netease');
+  const qqList = mapPlatformTracks('qq');
+  const kugouList = mapPlatformTracks('kugou');
+
+  const all: LibraryTrackItem[] = [];
+  const allSeen = new Set<string>();
+  for (const item of [...localList, ...neteaseList, ...qqList, ...kugouList]) {
+    const ck = canonicalAggKey(item);
+    if (!ck || allSeen.has(ck)) continue;
+    allSeen.add(ck);
+    all.push(item);
+  }
+
+  return {
+    all,
+    bySource: {
+      local: localList,
+      netease: neteaseList,
+      qq: qqList,
+      kugou: kugouList,
+    },
+  };
+}
+
 export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
   ({
     tab,
@@ -203,6 +329,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     onRefreshPlatformLibraries,
     localTracks,
     favorites,
+    starredKeys = [],
     recentTracks,
     detail,
     loadingDetail,
@@ -241,6 +368,18 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
     const [searchInput, setSearchInput] = useState(searchQuery);
     const [searchHistory, setSearchHistory] = useState<string[]>(() => loadSearchHistory());
     const [browseFilter, setBrowseFilter] = useState<'all' | 'netease' | 'qq' | 'kugou'>('all');
+    const [favSourceFilter, setFavSourceFilter] = useState<'all' | 'local' | 'netease' | 'qq' | 'kugou'>('all');
+
+    const aggregatedFavorites = useMemo(
+      () =>
+        buildStarredFavoritesList({
+          favorites,
+          recentTracks,
+          starredKeys,
+          platformLibraries,
+        }),
+      [favorites, recentTracks, starredKeys, platformLibraries]
+    );
 
     useEffect(() => {
       setSearchInput(searchQuery);
@@ -1370,40 +1509,78 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = React.memo(
       );
     }
 
-    /* ================= iPad Sidebar: 喜爱歌曲 (Favorites) ================= */
+    /* ================= iPad Sidebar: 喜爱歌曲 (Favorites ★ Aggregated) ================= */
     if (tab === 'favorites') {
+      const visibleFavList =
+        favSourceFilter === 'all'
+          ? aggregatedFavorites.all
+          : aggregatedFavorites.bySource[favSourceFilter];
+      const favFilterChips: {
+        id: 'all' | 'local' | 'netease' | 'qq' | 'kugou';
+        label: string;
+        count: number;
+      }[] = [
+        { id: 'all', label: '全部', count: aggregatedFavorites.all.length },
+        { id: 'local', label: '本机星标', count: aggregatedFavorites.bySource.local.length },
+        { id: 'netease', label: '网易云', count: aggregatedFavorites.bySource.netease.length },
+        { id: 'qq', label: 'QQ 音乐', count: aggregatedFavorites.bySource.qq.length },
+        { id: 'kugou', label: '酷狗', count: aggregatedFavorites.bySource.kugou.length },
+      ];
+
       return (
         <div className="pl-content-scroll">
           <div className="pl-page-header">
             <div>
               <h1 className="pl-page-title">喜爱歌曲</h1>
-              <div className="pl-page-sub">本机资料库收藏与星标喜爱曲目（各平台云端喜欢请见左侧「平台歌单」）</div>
+              <div className="pl-page-sub">
+                聚合本机 ★ 星标与已登录平台红心喜欢曲目（本地 ＋ 资料库请见「最近添加」）
+              </div>
             </div>
             <div className="pl-header-actions">
-              {favorites.length > 0 && (
+              {visibleFavList.length > 0 && (
                 <button
                   type="button"
                   className="pl-accent-btn"
-                  onClick={() => onPlayLibraryItem(favorites[0], favorites)}
+                  onClick={() => onPlayLibraryItem(visibleFavList[0], visibleFavList)}
                 >
                   <Play size={14} fill="currentColor" />
-                  <span>播放全部 ({favorites.length})</span>
+                  <span>播放全部 ({visibleFavList.length})</span>
                 </button>
               )}
               {renderSettingsGearBtn()}
             </div>
           </div>
 
+          <div className="pl-fav-filter-row" role="tablist" aria-label="喜爱歌曲来源筛选">
+            {favFilterChips.map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                role="tab"
+                aria-selected={favSourceFilter === chip.id}
+                className={`pl-fav-filter-chip ${favSourceFilter === chip.id ? 'active' : ''}`}
+                onClick={() => setFavSourceFilter(chip.id)}
+              >
+                <span>{chip.label}</span>
+                <span className="pl-fav-filter-count">{chip.count}</span>
+              </button>
+            ))}
+          </div>
+
           {playbackHint && <div className="pl-toast-bar">{playbackHint}</div>}
 
-          {favorites.length > 0 ? (
+          {visibleFavList.length > 0 ? (
             <div className="pl-track-grid">
-              {favorites.map((item, idx) => renderLibraryRow(item, idx, favorites))}
+              {visibleFavList.map((item, idx) => renderLibraryRow(item, idx, visibleFavList))}
             </div>
           ) : (
             <div className="pl-empty-state">
               <Star size={28} opacity={0.45} />
-              <div>还没有收藏曲目，点 ＋ 添加到资料库或点 ★ 同步到原平台</div>
+              <div>
+                {favSourceFilter === 'all'
+                  ? '还没有喜爱歌曲，点击歌曲右侧 ★ 标星或在设置中登录网易云 / QQ / 酷狗同步红心'
+                  : '该来源暂无喜爱歌曲'}
+              </div>
             </div>
           )}
         </div>

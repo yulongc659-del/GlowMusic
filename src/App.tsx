@@ -589,35 +589,40 @@ export const App: React.FC = () => {
 
   const handleUpdateSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
-      const next = await updateAppSettings(patch);
-      setAppSettings(next);
-      if (patch.lyricSourcePref) {
-        setLiveStatus((prev) => ({ ...prev, lyricSourcePref: next.lyricSourcePref }));
-      }
-      if (typeof patch.smtcLyricOffsetSec === 'number') {
-        setLiveStatus((prev) =>
-          prev.enabled ? { ...prev, lyricOffsetSec: next.smtcLyricOffsetSec || 0 } : prev
-        );
-      }
-      if (patch.activeBackend) {
-        if (patch.activeBackend === 'smtc') {
-          setCatalogTrack(null);
-          setActiveCatalogSource(null);
-          setStreamQualityLabel('');
-          setLiveStatus((prev) => ({
-            ...prev,
-            enabled: true,
-            lyricOffsetSec: next.smtcLyricOffsetSec || 0,
-          }));
-        } else {
-          setBrowsePlatform(patch.activeBackend);
-          lyricRequestSeqRef.current += 1;
-      setLocalLyricOffsetSec(0);
-          setLiveStatus((prev) => ({ ...prev, enabled: false, lyricOffsetSec: 0 }));
+      try {
+        const next = await updateAppSettings(patch);
+        setAppSettings(next);
+        if (patch.lyricSourcePref) {
+          setLiveStatus((prev) => ({ ...prev, lyricSourcePref: next.lyricSourcePref }));
         }
+        if (typeof patch.smtcLyricOffsetSec === 'number') {
+          setLiveStatus((prev) =>
+            prev.enabled ? { ...prev, lyricOffsetSec: next.smtcLyricOffsetSec || 0 } : prev
+          );
+        }
+        if (patch.activeBackend) {
+          if (patch.activeBackend === 'smtc') {
+            setCatalogTrack(null);
+            setActiveCatalogSource(null);
+            setStreamQualityLabel('');
+            setLiveStatus((prev) => ({
+              ...prev,
+              enabled: true,
+              lyricOffsetSec: next.smtcLyricOffsetSec || 0,
+            }));
+          } else {
+            setBrowsePlatform(patch.activeBackend);
+            lyricRequestSeqRef.current += 1;
+            setLocalLyricOffsetSec(0);
+            setLiveStatus((prev) => ({ ...prev, enabled: false, lyricOffsetSec: 0 }));
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '保存设置失败';
+        showHintBriefly(`保存设置失败：${msg}`);
       }
     },
-    []
+    [showHintBriefly]
   );
 
   /* ==================== Lyrics Loading (SMTC + Online Direct-ID Fast-Path) ==================== */
@@ -1659,11 +1664,10 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  /** 仅切换当前曲目词源（切歌自动恢复全局默认，绝不偷偷覆写全局设置） */
   const handleChangeLyricSourcePref = useCallback(
     (pref: LyricSourcePref) => {
       setLiveStatus((prev) => ({ ...prev, lyricSourcePref: pref }));
-      setAppSettings((prev) => ({ ...prev, lyricSourcePref: pref }));
-      void updateAppSettings({ lyricSourcePref: pref }).catch(() => {});
 
       if (liveStatus.enabled && lastLiveSnapRef.current) {
         void loadLyricsForLiveSnap(lastLiveSnapRef.current, true, pref);
@@ -1672,6 +1676,24 @@ export const App: React.FC = () => {
       }
     },
     [activeCatalogSource, liveStatus.enabled, loadLyricsForCatalogTrack, loadLyricsForLiveSnap]
+  );
+
+  /** 显式将指定词源保存为全局默认偏好（失败时诚实回滚并提示） */
+  const handleSetGlobalLyricSourcePref = useCallback(
+    async (pref: LyricSourcePref) => {
+      const prevPref = settingsRef.current.lyricSourcePref;
+      try {
+        const saved = await updateAppSettings({ lyricSourcePref: pref });
+        setAppSettings(saved);
+        setLiveStatus((prev) => ({ ...prev, lyricSourcePref: saved.lyricSourcePref }));
+        showHintBriefly('已保存为全局默认词源偏好');
+      } catch (err) {
+        setAppSettings((s) => ({ ...s, lyricSourcePref: prevPref }));
+        const msg = err instanceof Error ? err.message : '网络或桥接异常';
+        showHintBriefly(`保存全局词源失败：${msg}`);
+      }
+    },
+    [showHintBriefly]
   );
 
   const handleRefetchLiveLyrics = useCallback(() => {
@@ -2849,6 +2871,7 @@ export const App: React.FC = () => {
             refreshingPlatforms={refreshingPlatforms}
             localTracks={tracks}
             favorites={favorites}
+            starredKeys={starredKeys}
             recentTracks={recentTracks}
             detail={detail}
             loadingDetail={loadingDetail}
@@ -2978,6 +3001,8 @@ export const App: React.FC = () => {
             onToggleLiveSync={handleToggleLiveSync}
             onChangeLyricOffset={handleChangeLyricOffset}
             onChangeLyricSourcePref={handleChangeLyricSourcePref}
+            onSetGlobalLyricSourcePref={(p) => void handleSetGlobalLyricSourcePref(p)}
+            globalLyricSourcePref={appSettings.lyricSourcePref}
             onChangeConfig={handleChangeConfig}
             onRefetchLiveLyrics={handleRefetchLiveLyrics}
             onReturnToPlayer={dismissNowPlayingSheet}

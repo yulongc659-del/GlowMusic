@@ -48,6 +48,7 @@ interface SettingsViewProps {
   recentCount: number;
   platformLibraries?: PlatformLibrariesMap;
   refreshingPlatforms?: boolean;
+  playbackHint?: string;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onToggleShowTranslation: () => void;
   onRefreshAccounts: () => Promise<void>;
@@ -84,6 +85,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   recentCount,
   platformLibraries,
   refreshingPlatforms = false,
+  playbackHint = '',
   onUpdateSettings,
   onToggleShowTranslation,
   onRefreshAccounts,
@@ -512,6 +514,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </div>
 
+      {playbackHint && <div className="pl-toast-bar">{playbackHint}</div>}
+
       {/* 1. Content Region (Audio source switches automatically by clicked platform) */}
       <section className="st-card">
         <div className="st-row-between wrap">
@@ -550,7 +554,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <div className="st-field-label">默认歌词源偏好</div>
             <div className="st-field-sub">
-              自动最优按 TTML 精校 → QQ QRC → 酷狗 KRC → 网易云 YRC → 汽水 → LRCLIB 逐级择优，也可在歌词页右下角随时一键切源
+              自动最优按 TTML 精校 → QQ QRC → 酷狗 KRC → 网易云 YRC → 汽水 → LRCLIB 逐级择优，也可在播放页 ••• 菜单随时一键切源
             </div>
           </div>
           <div className="st-chip-group">

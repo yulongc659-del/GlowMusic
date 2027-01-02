@@ -93,6 +93,8 @@ interface GlassControlsProps {
   onToggleLiveSync: () => void;
   onChangeLyricOffset: (offsetSec: number) => void;
   onChangeLyricSourcePref?: (pref: LyricSourcePref) => void;
+  onSetGlobalLyricSourcePref?: (pref: LyricSourcePref) => void;
+  globalLyricSourcePref?: LyricSourcePref;
   onChangeConfig: (patch: Partial<EngineConfig>) => void;
   onRefetchLiveLyrics: () => void;
   onReturnToPlayer?: () => void;
@@ -168,6 +170,8 @@ export const GlassControls = React.memo(
         onCycleChineseScript,
         onChangeLyricOffset,
         onChangeLyricSourcePref,
+        onSetGlobalLyricSourcePref,
+        globalLyricSourcePref = 'auto',
         onRefetchLiveLyrics,
         onReturnToPlayer,
         onSheetDragMove,
@@ -440,6 +444,29 @@ export const GlassControls = React.memo(
         liveStatus.enabled && liveStatus.isAppleMusic
           ? 'Apple Music 无损'
           : '扬声器';
+      const isIdleEmptyTrack =
+        track.id === 'idle-empty' || !track.title?.trim() || track.title === '暂未播放曲目';
+      const qualityBadgeText =
+        liveStatus.enabled && liveStatus.isAppleMusic
+          ? '无损'
+          : (streamQualityLabel || '').trim();
+      const showLosslessIcon =
+        Boolean(liveStatus.enabled && liveStatus.isAppleMusic) ||
+        /无损|FLAC|Hi-Res|母带|臻品|SQ|HR/i.test(qualityBadgeText);
+      const isTrialBadge = /试听/.test(qualityBadgeText);
+      const showLyricRecoveryActions =
+        showLyricsLayer &&
+        !isIdleEmptyTrack &&
+        (liveStatus.lyricStatus === 'not_found' ||
+          liveStatus.lyricStatus === 'error' ||
+          liveStatus.lyricStatus === 'rate_limited');
+      const handleVolumeWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+        e.stopPropagation();
+        onUserActivity();
+        const delta = e.deltaY < 0 ? 0.04 : -0.04;
+        const next = Math.max(0, Math.min(1, Math.round((effectiveVol + delta) * 100) / 100));
+        onChangeVolume(next);
+      };
 
       return (
         <div
@@ -703,22 +730,42 @@ export const GlassControls = React.memo(
                               />
                             </button>
                             {sourceSubmenuOpen && (
-                              <div className="dual-menu-sources">
-                                {LYRIC_SOURCE_OPTIONS.map((opt) => (
+                              <div className="dual-menu-sources-wrap">
+                                <div className="dual-menu-sources">
+                                  {LYRIC_SOURCE_OPTIONS.map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      className={`dual-menu-src-chip ${
+                                        effectiveSelectedSource === opt.id ? 'active' : ''
+                                      }`}
+                                      onClick={() => {
+                                        onUserActivity();
+                                        onChangeLyricSourcePref(opt.id);
+                                      }}
+                                    >
+                                      {opt.shortLabel}
+                                    </button>
+                                  ))}
+                                </div>
+                                {onSetGlobalLyricSourcePref && (
                                   <button
-                                    key={opt.id}
                                     type="button"
-                                    className={`dual-menu-src-chip ${
-                                      effectiveSelectedSource === opt.id ? 'active' : ''
-                                    }`}
+                                    className="dual-menu-global-pref-btn"
+                                    disabled={liveStatus.lyricSourcePref === globalLyricSourcePref}
                                     onClick={() => {
                                       onUserActivity();
-                                      onChangeLyricSourcePref(opt.id);
+                                      onSetGlobalLyricSourcePref(liveStatus.lyricSourcePref);
                                     }}
                                   >
-                                    {opt.shortLabel}
+                                    {liveStatus.lyricSourcePref === globalLyricSourcePref
+                                      ? '当前已是全局默认词源'
+                                      : `将「${
+                                          LYRIC_SOURCE_OPTIONS.find((o) => o.id === liveStatus.lyricSourcePref)
+                                            ?.shortLabel || liveStatus.lyricSourcePref
+                                        }」设为全局默认`}
                                   </button>
-                                ))}
+                                )}
                               </div>
                             )}
                           </>
@@ -827,17 +874,21 @@ export const GlassControls = React.memo(
                   </div>
                   <div className="am-time-row">
                     <span ref={elapsedRef}>0:00</span>
-                    <span
-                      className="am-lossless-badge"
-                      title={liveStatus.enabled ? 'Apple Music 无损联动' : streamQualityLabel || '高解析音频'}
-                    >
-                      <LosslessIcon />
-                      <span>
-                        {liveStatus.enabled && liveStatus.isAppleMusic
-                          ? '无损'
-                          : streamQualityLabel || '无损'}
+                    {!isIdleEmptyTrack && qualityBadgeText ? (
+                      <span
+                        className={`am-lossless-badge ${isTrialBadge ? 'is-trial' : ''}`}
+                        title={
+                          liveStatus.enabled && liveStatus.isAppleMusic
+                            ? 'Apple Music 无损联动'
+                            : qualityBadgeText
+                        }
+                      >
+                        {showLosslessIcon && <LosslessIcon />}
+                        <span>{qualityBadgeText}</span>
                       </span>
-                    </span>
+                    ) : (
+                      <span className="am-lossless-spacer" aria-hidden="true" />
+                    )}
                     <span ref={remainingRef}>-{formatTime(duration)}</span>
                   </div>
                 </div>
@@ -920,7 +971,11 @@ export const GlassControls = React.memo(
                 </button>
               </div>
 
-              <div className="dual-volume-row" onClick={(e) => e.stopPropagation()}>
+              <div
+                className="dual-volume-row"
+                onClick={(e) => e.stopPropagation()}
+                onWheel={handleVolumeWheel}
+              >
                 <button
                   type="button"
                   className={`dual-vol-icon ${muted || effectiveVol <= 0.001 ? 'muted' : ''}`}
@@ -947,8 +1002,8 @@ export const GlassControls = React.memo(
                   aria-valuenow={Math.round(effectiveVol * 100)}
                   title={
                     liveStatus.enabled
-                      ? `Apple Music 音量 ${Math.round(effectiveVol * 100)}%（拖动调节）`
-                      : `播放器音量 ${Math.round(effectiveVol * 100)}%（拖动调节）`
+                      ? `Apple Music 音量 ${Math.round(effectiveVol * 100)}%（拖动或滚轮调节）`
+                      : `播放器音量 ${Math.round(effectiveVol * 100)}%（拖动或滚轮调节）`
                   }
                 >
                   <div className="dual-vol-track">
@@ -963,10 +1018,10 @@ export const GlassControls = React.memo(
                   className="dual-vol-icon"
                   onClick={() => {
                     onUserActivity();
-                    onChangeVolume(1);
+                    onChangeVolume(Math.min(1, Math.round((effectiveVol + 0.1) * 100) / 100));
                   }}
-                  title="最大音量 (100%)"
-                  aria-label="最大音量"
+                  title="增大音量 (+10%)"
+                  aria-label="增大音量"
                 >
                   <Volume2 size={15} />
                 </button>
@@ -979,6 +1034,52 @@ export const GlassControls = React.memo(
               </div>
             </div>
           </aside>
+
+          {/* Subtle Actionable Recovery Pills when Lyrics Failed / Not Found / Rate-Limited */}
+          {showLyricRecoveryActions && (
+            <div
+              className="dual-lyric-recovery-bar"
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              role="region"
+              aria-label="歌词匹配快捷操作"
+            >
+              <button
+                type="button"
+                className="dual-lyric-recovery-pill primary"
+                onClick={() => {
+                  onUserActivity();
+                  onRefetchLiveLyrics();
+                }}
+              >
+                <RefreshCw size={13} strokeWidth={2.1} />
+                <span>重试匹配</span>
+              </button>
+              {onChangeLyricSourcePref &&
+                (
+                  [
+                    { id: 'qq', label: 'QQ 词源' },
+                    { id: 'kugou', label: '酷狗词源' },
+                    { id: 'netease', label: '网易云词源' },
+                    { id: 'lrclib', label: 'LRCLIB' },
+                  ] as const
+                ).map((src) => (
+                  <button
+                    key={src.id}
+                    type="button"
+                    className={`dual-lyric-recovery-pill ${
+                      liveStatus.lyricSourcePref === src.id ? 'active' : ''
+                    }`}
+                    onClick={() => {
+                      onUserActivity();
+                      onChangeLyricSourcePref(src.id);
+                    }}
+                  >
+                    {src.label}
+                  </button>
+                ))}
+            </div>
+          )}
 
           {/* Bottom-Right Minimal iPad Utility Bar: Lyrics Layer Toggle + Queue (no source pill) */}
           <div

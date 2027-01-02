@@ -59,6 +59,7 @@ interface PlayerShellProps {
   refreshingPlatforms?: boolean;
   localTracks: LyricTrack[];
   favorites: LibraryTrackItem[];
+  starredKeys?: string[];
   recentTracks: LibraryTrackItem[];
   detail: CatalogDetail | null;
   loadingDetail: boolean;
@@ -164,6 +165,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
   refreshingPlatforms,
   localTracks,
   favorites,
+  starredKeys = [],
   recentTracks,
   detail,
   loadingDetail,
@@ -459,6 +461,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             recentCount={recentTracks.length}
             platformLibraries={platformLibraries}
             refreshingPlatforms={refreshingPlatforms}
+            playbackHint={playbackHint}
             onUpdateSettings={onUpdateSettings}
             onToggleShowTranslation={onToggleShowTranslation}
             onRefreshAccounts={onRefreshAccounts}
@@ -509,6 +512,7 @@ export const PlayerShell: React.FC<PlayerShellProps> = ({
             onRefreshPlatformLibraries={onRefreshPlatformLibraries}
             localTracks={localTracks}
             favorites={favorites}
+            starredKeys={starredKeys}
             recentTracks={recentTracks}
             detail={detail}
             loadingDetail={loadingDetail}

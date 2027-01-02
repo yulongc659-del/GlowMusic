@@ -80,10 +80,10 @@ void main() {
     c = clamp(c * lScale, 0.0, 1.0);
   }
 
-  // 5) Step D: Bright-cover readability guard (no intervention for luma < 0.50) + subtle bottom shade
+  // 5) Step D: Bright-cover readability guard (no intervention for luma < 0.32, protects pure-white/yellow covers) + subtle bottom shade
   float l3 = dot(c, kLumaW);
   float lMode = clamp(uLyricsMode, 0.0, 1.0);
-  float brightGuard = smoothstep(0.50, 0.92, l3) * mix(0.04, 0.14, lMode);
+  float brightGuard = smoothstep(0.32, 0.78, l3) * mix(0.08, 0.28, lMode);
   c *= (1.0 - brightGuard);
 
   float bottomShade = smoothstep(0.74, 1.0, topDownY) * 0.06;

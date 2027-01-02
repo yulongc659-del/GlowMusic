@@ -74,6 +74,8 @@ interface PhoneStageProps {
   onToggleLiveSync: () => void;
   onChangeLyricOffset: (offsetSec: number) => void;
   onChangeLyricSourcePref?: (pref: LyricSourcePref) => void;
+  onSetGlobalLyricSourcePref?: (pref: LyricSourcePref) => void;
+  globalLyricSourcePref?: LyricSourcePref;
   onChangeConfig: (patch: Partial<EngineConfig>) => void;
   onRefetchLiveLyrics: () => void;
   onReturnToPlayer?: () => void;
@@ -172,6 +174,8 @@ export const PhoneStage = React.memo(
         onToggleLiveSync,
         onChangeLyricOffset,
         onChangeLyricSourcePref,
+        onSetGlobalLyricSourcePref,
+        globalLyricSourcePref = 'auto',
         onChangeConfig,
         onRefetchLiveLyrics,
         onReturnToPlayer,
@@ -1128,6 +1132,8 @@ export const PhoneStage = React.memo(
               onToggleLiveSync={onToggleLiveSync}
               onChangeLyricOffset={onChangeLyricOffset}
               onChangeLyricSourcePref={onChangeLyricSourcePref}
+              onSetGlobalLyricSourcePref={onSetGlobalLyricSourcePref}
+              globalLyricSourcePref={globalLyricSourcePref}
               onChangeConfig={onChangeConfig}
               onRefetchLiveLyrics={onRefetchLiveLyrics}
               onReturnToPlayer={onReturnToPlayer}
