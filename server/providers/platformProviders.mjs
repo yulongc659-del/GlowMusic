@@ -58,7 +58,11 @@ export async function nodeRequestJSON(url, { responseType = 'json', timeoutMs = 
   const abort = () => controller.abort();
   if (options.signal?.aborted) controller.abort();
   else options.signal?.addEventListener('abort', abort, { once: true });
-  const timer = setTimeout(abort, timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
 
   const headers = {
     'User-Agent': DEFAULT_UA,
@@ -75,7 +79,23 @@ export async function nodeRequestJSON(url, { responseType = 'json', timeoutMs = 
       headers,
       signal: controller.signal,
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      const err = new Error(`HTTP ${response.status}`);
+      err.status = response.status;
+      const retryAfterRaw = response.headers?.get?.('retry-after');
+      if (retryAfterRaw) {
+        const sec = Number(retryAfterRaw);
+        if (Number.isFinite(sec) && sec > 0) {
+          err.retryAfterSec = Math.round(sec);
+        } else {
+          const parsedDate = Date.parse(retryAfterRaw);
+          if (Number.isFinite(parsedDate) && parsedDate > Date.now()) {
+            err.retryAfterSec = Math.max(1, Math.round((parsedDate - Date.now()) / 1000));
+          }
+        }
+      }
+      throw err;
+    }
     if (responseType === 'bytes') {
       return new Uint8Array(await response.arrayBuffer());
     }
@@ -88,6 +108,17 @@ export async function nodeRequestJSON(url, { responseType = 'json', timeoutMs = 
           token[0] !== '"' && /^-?\d+$/.test(token) && !Number.isSafeInteger(Number(token)) ? `"${token}"` : token
         )
     );
+  } catch (err) {
+    if (timedOut && !options.signal?.aborted) {
+      const timeoutErr = new Error(`Request timeout (${timeoutMs}ms)`);
+      timeoutErr.isTimeout = true;
+      timeoutErr.isNetwork = true;
+      throw timeoutErr;
+    }
+    if (err && typeof err === 'object' && !err.status && err.name !== 'AbortError') {
+      err.isNetwork = true;
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', abort);
@@ -292,6 +323,9 @@ async function searchQqSongs(requestJSON, keyword, signal) {
   checkAbort(signal);
   const q = text(keyword).trim();
   if (!q) return [];
+  let anySucceeded = false;
+  let lastErr = null;
+  let rateLimitErr = null;
   for (const endpoint of QQ_SEARCH_ENDPOINTS) {
     checkAbort(signal);
     const url = apiURL(endpoint.base, {
@@ -305,18 +339,60 @@ async function searchQqSongs(requestJSON, keyword, signal) {
     });
     try {
       const data = await requestJSON(url, { signal, headers: { Accept: 'application/json' } });
+      anySucceeded = true;
       const candidates = parseQqSearchCandidates(data);
       if (candidates.length > 0) return candidates;
     } catch (err) {
       if (signal?.aborted || err?.name === 'AbortError') throw err;
+      lastErr = err;
+      if (err?.status === 429 && !rateLimitErr) rateLimitErr = err;
     }
+  }
+  if (!anySucceeded && (rateLimitErr || lastErr)) {
+    throw rateLimitErr || lastErr;
   }
   return [];
 }
 
+async function resolveQqNumericSongId(requestJSON, mid, signal) {
+  const cleanMid = qqSongMid(mid);
+  if (!cleanMid) return '';
+  checkAbort(signal);
+  try {
+    const data = await requestJSON('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+      method: 'POST',
+      signal,
+      timeoutMs: 3200,
+      headers: {
+        'Content-Type': 'application/json; charset=UTF-8',
+        Referer: 'https://y.qq.com/',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        comm: { ct: 24, cv: 0 },
+        songinfo: {
+          method: 'get_song_detail_yqq',
+          module: 'music.pf_song_detail_svr',
+          param: { song_mid: cleanMid, song_type: 0 },
+        },
+      }),
+    });
+    const trackInfo = data?.songinfo?.data?.track_info || data?.songinfo?.data?.info;
+    return qqSongId(trackInfo?.id ?? trackInfo?.songid);
+  } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') throw err;
+    return '';
+  }
+}
+
 async function fetchQqLyrics(requestJSON, candidate, signal) {
   checkAbort(signal);
-  const richId = qqSongId(candidate.extra?.songId ?? candidate.songId);
+  let richId = qqSongId(candidate.extra?.songId ?? candidate.songId);
+  const mid = qqSongMid(candidate.id);
+  if (!richId && mid) {
+    richId = await resolveQqNumericSongId(requestJSON, mid, signal);
+  }
+  let richErr = null;
   if (richId) {
     try {
       const xml = await requestJSON(QQ_RICH, {
@@ -360,15 +436,19 @@ async function fetchQqLyrics(requestJSON, candidate, signal) {
           }
         }
       }
-    } catch {
+    } catch (err) {
       checkAbort(signal);
+      richErr = err;
     }
   }
 
-  const mid = qqSongMid(candidate.id);
-  if (!mid) return null;
+  const midForPlain = mid || qqSongMid(candidate.id);
+  if (!midForPlain) {
+    if (richErr) throw richErr;
+    return null;
+  }
   try {
-    const url = apiURL(QQ_PLAIN, { songmid: mid, format: 'json', nobase64: '1', trans: '1' });
+    const url = apiURL(QQ_PLAIN, { songmid: midForPlain, format: 'json', nobase64: '1', trans: '1' });
     const bytes = await requestJSON(url, { signal, responseType: 'bytes', headers: { Accept: 'application/json' } });
     const data = parseJsonBytes(bytes);
     const lineContent = decodeEntities(data?.lyric);
@@ -379,7 +459,14 @@ async function fetchQqLyrics(requestJSON, candidate, signal) {
       translation: cleanQqTranslation(decodeEntities(data?.trans)),
       language: 'zh',
     };
-  } catch {
+  } catch (err) {
+    checkAbort(signal);
+    if (err?.status === 429 || richErr?.status === 429) {
+      throw err?.status === 429 ? err : richErr;
+    }
+    if (err?.status >= 500 || err?.isNetwork || err?.isTimeout) {
+      throw err;
+    }
     return null;
   }
 }

@@ -324,6 +324,10 @@ function parseLrc(content, compact = false) {
   return applyOffset({ lines, tags });
 }
 
+const ALLOWED_WORD_PREFIX = /^[\s"'“”‘’「」『』《》〈〉(（[【—\-♪♫]*$/u;
+const DUET_PREFIX_ONLY = /^(?:男|女|合|合唱)\s*[:：]\s*$/;
+const DUET_LINE_PREFIX = /^(男|女|合|合唱)\s*[:：]\s*/;
+
 function parseWordFormat(content, format) {
   const lines = [];
   const tags = {};
@@ -336,34 +340,43 @@ function parseWordFormat(content, format) {
     }
     const match = /^\s*\[(\d+),(\d+)\](.*)$/.exec(raw);
     if (!match) continue;
-    const start = Number(match[1]);
-    const end = start + Number(match[2]);
+    const rawStart = Number(match[1]);
+    const end = rawStart + Number(match[2]);
     const body = match[3];
-    if (!timed(start) || !timed(end)) continue;
+    if (!timed(rawStart) || !timed(end)) continue;
     const pattern =
       format === 'krc'
         ? /(?:\[\d+,\d+\])?<([0-9]+),([0-9]+),[0-9]+>/g
         : /(?:\[\d+,\d+\])?\(([0-9]+),([0-9]+)(?:,[0-9]+)?\)/g;
     const tokens = [...body.matchAll(pattern)];
     const prefix = tokens.length ? body.slice(0, tokens[0].index) : body;
-    let valid = tokens.length > 0 && prefix.length === 0;
+    const prefixAllowed =
+      prefix.length === 0 || ALLOWED_WORD_PREFIX.test(prefix) || DUET_PREFIX_ONLY.test(prefix);
+    let valid = tokens.length > 0 && prefixAllowed;
+    let effectiveStart = rawStart;
     const words = tokens.map((token, index) => {
-      const wordStart = Number(token[1]) + (format === 'krc' ? start : 0);
+      const wordStart = Number(token[1]) + (format === 'krc' ? rawStart : 0);
       const wordEnd = wordStart + Number(token[2]);
-      if (!timed(wordStart) || !timed(wordEnd) || wordStart < start || (end > start && wordEnd > end + 2000)) {
+      // Allow up to 500ms early word start relative to line timestamp (common in KRC/QRC/YRC)
+      if (!timed(wordStart) || !timed(wordEnd) || wordStart < rawStart - 500 || (end > rawStart && wordEnd > end + 2000)) {
         valid = false;
+      } else if (wordStart < effectiveStart) {
+        effectiveStart = wordStart;
       }
+      const chunk = body.slice(token.index + token[0].length, tokens[index + 1]?.index ?? body.length);
       return {
-        text: body.slice(token.index + token[0].length, tokens[index + 1]?.index ?? body.length),
+        text: index === 0 && prefix.length > 0 && prefixAllowed ? prefix + chunk : chunk,
         start: wordStart,
         end: wordEnd,
       };
     });
-    const lineText = prefix + words.map((word) => word.text).join('');
+    const lineText = valid && words.length > 0
+      ? words.map((word) => word.text).join('')
+      : prefix + words.map((word) => word.text).join('');
     lines.push({
       text: lineText,
-      start,
-      end,
+      start: valid ? effectiveStart : rawStart,
+      end: Math.max(valid ? effectiveStart : rawStart, end),
       words: valid ? words : [],
       explicitWords: valid && words.some((word) => hasText(word.text) && word.end > word.start),
     });
@@ -636,15 +649,41 @@ function fmtSec(sec) {
   return Math.max(0, Number(sec) || 0).toFixed(3);
 }
 
+function stripLeadingCharsFromSyllabus(syllabus, charsToStrip) {
+  let remaining = charsToStrip;
+  const out = [];
+  for (const word of syllabus) {
+    const raw = String(word?.text || '');
+    if (remaining <= 0) {
+      out.push(word);
+      continue;
+    }
+    if (raw.length <= remaining) {
+      remaining -= raw.length;
+      continue;
+    }
+    out.push({ ...word, text: raw.slice(remaining) });
+    remaining = 0;
+  }
+  return out;
+}
+
 /**
  * Converts parsed structured lyrics (from QQ QRC / Kugou KRC / NetEase YRC / Soda)
  * into clean standard Apple TTML so the frontend engine renders every source identically
- * with full syllable timing + translations.
+ * with full syllable timing + translations + duet alignment (`v1`/`v2`).
  */
 export function structuredLyricsToTtml(parsed) {
   const lines = Array.isArray(parsed?.data) ? parsed.data : [];
   const isWord = lyricsPrecision(parsed) === 3;
   const rows = [];
+
+  // Detect whether the track contains explicit duet voice markers (男/女/合)
+  const roleMatches = lines.map((line) => DUET_LINE_PREFIX.exec(String(line?.text || '').trimStart()));
+  const hasFemaleMarker = roleMatches.some((m) => m?.[1] === '女');
+  const hasMaleOrChorusMarker = roleMatches.some((m) => m && m[1] !== '女');
+  const trackHasDuet = hasFemaleMarker && hasMaleOrChorusMarker;
+  let currentAgent = 'v1';
 
   lines.forEach((line, idx) => {
     const startSec = Number(line.startTime) || 0;
@@ -653,9 +692,28 @@ export function structuredLyricsToTtml(parsed) {
       ? `<span ttm:role="x-translation">${escapeXml(line.translation.text.trim())}</span>`
       : '';
 
-    if (isWord && Array.isArray(line.syllabus) && line.syllabus.length > 0) {
+    const rawLineText = String(line.text || '');
+    const leadWsLen = rawLineText.length - rawLineText.trimStart().length;
+    const roleMatch = roleMatches[idx];
+    let agent = 'v1';
+    let stripLen = 0;
+    if (roleMatch) {
+      agent = roleMatch[1] === '女' ? 'v2' : 'v1';
+      currentAgent = agent;
+      stripLen = leadWsLen + roleMatch[0].length;
+    } else if (trackHasDuet) {
+      agent = currentAgent;
+    }
+
+    const effectiveText = stripLen > 0 ? rawLineText.slice(stripLen) : rawLineText;
+    const effectiveSyllabus =
+      stripLen > 0 && Array.isArray(line.syllabus)
+        ? stripLeadingCharsFromSyllabus(line.syllabus, stripLen)
+        : line.syllabus;
+
+    if (isWord && Array.isArray(effectiveSyllabus) && effectiveSyllabus.length > 0) {
       const spans = [];
-      for (const word of line.syllabus) {
+      for (const word of effectiveSyllabus) {
         const raw = String(word.text || '');
         if (!raw) continue;
         // Preserve leading/trailing spaces cleanly between spans
@@ -672,14 +730,14 @@ export function structuredLyricsToTtml(parsed) {
       }
       if (spans.length > 0) {
         rows.push(
-          `      <p begin="${fmtSec(startSec)}" end="${fmtSec(endSec)}" itunes:key="L${idx + 1}" ttm:agent="v1">${spans.join('')}${transXml}</p>`
+          `      <p begin="${fmtSec(startSec)}" end="${fmtSec(endSec)}" itunes:key="L${idx + 1}" ttm:agent="${agent}">${spans.join('')}${transXml}</p>`
         );
         return;
       }
     }
 
     rows.push(
-      `      <p begin="${fmtSec(startSec)}" end="${fmtSec(endSec)}" itunes:key="L${idx + 1}" ttm:agent="v1">${escapeXml(line.text.trim())}${transXml}</p>`
+      `      <p begin="${fmtSec(startSec)}" end="${fmtSec(endSec)}" itunes:key="L${idx + 1}" ttm:agent="${agent}">${escapeXml(effectiveText.trim())}${transXml}</p>`
     );
   });
 

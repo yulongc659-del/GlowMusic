@@ -611,7 +611,8 @@ export const App: React.FC = () => {
           }));
         } else {
           setBrowsePlatform(patch.activeBackend);
-          setLocalLyricOffsetSec(0);
+          lyricRequestSeqRef.current += 1;
+      setLocalLyricOffsetSec(0);
           setLiveStatus((prev) => ({ ...prev, enabled: false, lyricOffsetSec: 0 }));
         }
       }
@@ -717,10 +718,36 @@ export const App: React.FC = () => {
         }
       }
 
+      const nextStatus = res.instrumental
+        ? 'instrumental'
+        : res.reason === 'RATE_LIMITED'
+          ? 'rate_limited'
+          : res.reason === 'TEMPORARILY_UNAVAILABLE' ||
+              res.reason === 'NETWORK_ERROR' ||
+              res.reason === 'HTTP_ERROR'
+            ? 'error'
+            : 'not_found';
+      const placeholderHead =
+        nextStatus === 'instrumental'
+          ? '纯音乐，请欣赏'
+          : nextStatus === 'rate_limited'
+            ? '词源请求频繁，请稍后重试'
+            : nextStatus === 'error'
+              ? '词源连接暂时不可用'
+              : '暂未找到歌词';
+      const placeholderSub =
+        nextStatus === 'instrumental'
+          ? '检测到该曲目为器乐 / 纯音乐'
+          : nextStatus === 'rate_limited'
+            ? '上游歌词接口触发限流，请稍候片刻或点击 ••• 切换其他词源'
+            : nextStatus === 'error'
+              ? '网络或上游歌词服务暂时异常，可点击下方按钮重试或换源'
+              : '可点击下方快捷按钮或 ••• 菜单切换词源，也可拖入 .ttml / .yrc / .lrc 覆盖';
+
       setLiveStatus((prev) => ({
         ...prev,
-        lyricStatus: res.instrumental ? 'instrumental' : 'not_found',
-        lyricSource: res.instrumental ? '纯音乐' : '',
+        lyricStatus: nextStatus,
+        lyricSource: nextStatus === 'instrumental' ? '纯音乐' : '',
         matchedLyricSource: null,
         syllableSynced: false,
       }));
@@ -728,12 +755,7 @@ export const App: React.FC = () => {
         prev && prev.id === trackId
           ? {
               ...prev,
-              lines: makePlaceholderLines(
-                res.instrumental ? '纯音乐，请欣赏' : title || '暂无匹配歌词',
-                res.instrumental
-                  ? '检测到该曲目为器乐 / 纯音乐'
-                  : '可点击右下角切源重试，或直接拖入 .ttml / .yrc / .lrc 覆盖'
-              ),
+              lines: makePlaceholderLines(placeholderHead, placeholderSub),
             }
           : prev
       );
@@ -830,10 +852,36 @@ export const App: React.FC = () => {
         }
       }
 
+      const nextStatus = res.instrumental
+        ? 'instrumental'
+        : res.reason === 'RATE_LIMITED'
+          ? 'rate_limited'
+          : res.reason === 'TEMPORARILY_UNAVAILABLE' ||
+              res.reason === 'NETWORK_ERROR' ||
+              res.reason === 'HTTP_ERROR'
+            ? 'error'
+            : 'not_found';
+      const placeholderHead =
+        nextStatus === 'instrumental'
+          ? '纯音乐，请欣赏'
+          : nextStatus === 'rate_limited'
+            ? '词源请求频繁，请稍后重试'
+            : nextStatus === 'error'
+              ? '词源连接暂时不可用'
+              : '暂未找到歌词';
+      const placeholderSub =
+        nextStatus === 'instrumental'
+          ? '该曲目为纯音乐，享受氛围流光'
+          : nextStatus === 'rate_limited'
+            ? '上游歌词接口触发限流，请稍候片刻或切换其他词源'
+            : nextStatus === 'error'
+              ? '网络或上游歌词服务暂时异常，可点击下方按钮重试或换源'
+              : '可点击下方快捷按钮或 ••• 菜单切换词源，也可拖入本地歌词文件';
+
       setLiveStatus((prev) => ({
         ...prev,
-        lyricStatus: res.instrumental ? 'instrumental' : 'not_found',
-        lyricSource: res.instrumental ? '纯音乐' : '',
+        lyricStatus: nextStatus,
+        lyricSource: nextStatus === 'instrumental' ? '纯音乐' : '',
         matchedLyricSource: null,
         syllableSynced: false,
       }));
@@ -841,12 +889,7 @@ export const App: React.FC = () => {
         prev && prev.id === src.id
           ? {
               ...prev,
-              lines: makePlaceholderLines(
-                res.instrumental ? '纯音乐，请欣赏' : src.title,
-                res.instrumental
-                  ? '该曲目为纯音乐，享受氛围流光'
-                  : '暂未匹配到逐字歌词，可在右下角切源或拖入本地歌词文件'
-              ),
+              lines: makePlaceholderLines(placeholderHead, placeholderSub),
             }
           : prev
       );
@@ -1090,6 +1133,7 @@ export const App: React.FC = () => {
         void sendSmtcControl('pause');
       }
 
+      lyricRequestSeqRef.current += 1;
       setLocalLyricOffsetSec(0);
       liveEnabledRef.current = false;
       setLiveStatus((prev) =>
@@ -2340,6 +2384,8 @@ export const App: React.FC = () => {
         const text = await foundLyric.text();
         const parsed = parseLyricsAuto(text, foundLyric.name);
         if (parsed.length > 0) {
+          // Invalidate any in-flight network lyric request so it can never overwrite user-dropped lyrics
+          lyricRequestSeqRef.current += 1;
           if (liveStatus.enabled && liveTrack) {
             setLiveTrack((prev) => (prev ? { ...prev, lines: parsed } : prev));
           } else if (catalogTrack) {
@@ -2349,6 +2395,7 @@ export const App: React.FC = () => {
             ...prev,
             lyricStatus: 'matched',
             lyricSource: `本地覆盖 · ${foundLyric.name}`,
+            matchedLyricSource: null,
             syllableSynced: true,
           }));
           setDropHint(`已覆盖当前歌词：${foundLyric.name}`);
@@ -2419,6 +2466,7 @@ export const App: React.FC = () => {
         void sendSmtcControl('pause');
       }
 
+      lyricRequestSeqRef.current += 1;
       setLocalLyricOffsetSec(0);
       liveEnabledRef.current = false;
       setLiveStatus((prev) =>

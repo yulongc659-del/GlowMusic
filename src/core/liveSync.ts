@@ -94,6 +94,7 @@ export interface AutoLyricsResponse {
   matchedTitle?: string;
   matchedArtist?: string;
   reason?: string;
+  retryAfterSec?: number;
 }
 
 export function inferMatchedLyricSource(
@@ -125,7 +126,7 @@ export interface LiveSyncStatus {
   hasSession: boolean;
   isAppleMusic: boolean;
   appLabel: string;
-  lyricStatus: 'idle' | 'loading' | 'matched' | 'not_found' | 'instrumental';
+  lyricStatus: 'idle' | 'loading' | 'matched' | 'not_found' | 'instrumental' | 'rate_limited' | 'error';
   lyricSource: string;
   lyricSourcePref: LyricSourcePref;
   /** 当前曲目实际命中的具体词源（自动匹配成功后更新，供播放页菜单自动勾选，1:1 iOS v4.1） */
@@ -243,9 +244,19 @@ export async function fetchAutoLyrics(params: {
   }
   try {
     const res = await fetch(`/api/lyrics?${qs.toString()}`);
-    if (!res.ok) return { found: false, reason: 'HTTP_ERROR' };
+    if (res.status === 429) {
+      const ra = Number(res.headers.get('retry-after') || 0);
+      return {
+        found: false,
+        reason: 'RATE_LIMITED',
+        ...(Number.isFinite(ra) && ra > 0 ? { retryAfterSec: Math.round(ra) } : {}),
+      };
+    }
+    if (!res.ok) {
+      return { found: false, reason: 'TEMPORARILY_UNAVAILABLE' };
+    }
     return (await res.json()) as AutoLyricsResponse;
   } catch {
-    return { found: false, reason: 'NETWORK_ERROR' };
+    return { found: false, reason: 'TEMPORARILY_UNAVAILABLE' };
   }
 }

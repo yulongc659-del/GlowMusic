@@ -62,6 +62,23 @@ export function containsJapaneseKana(text: string): boolean {
   return /[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF]/.test(text);
 }
 
+/**
+ * 判定整首歌是否以日语为主（含假名行占比 >= 15%）。
+ * 日语歌曲中的纯汉字歌词行（如「永遠」「約束」「世界」）也应整首跳过中文繁简转换，
+ * 避免日文新字体被误转为台湾繁体或大陆简体；中文翻译行仍正常转换。
+ */
+export function isPredominantlyJapaneseLyrics(lines: LyricLine[]): boolean {
+  let nonEmpty = 0;
+  let kanaLines = 0;
+  for (const line of lines) {
+    const text = line.syllables.map((s) => s.text).join('').trim();
+    if (!text) continue;
+    nonEmpty += 1;
+    if (containsJapaneseKana(text)) kanaLines += 1;
+  }
+  return nonEmpty > 0 && kanaLines / nonEmpty >= 0.15;
+}
+
 export function convertChineseScript(
   text: string,
   mode: ChineseScriptMode,
@@ -126,9 +143,11 @@ export function convertLyricsWithScript(
     ? new Map<LyricSyllable, NonNullable<ReturnType<ManualGlowGlyphs['get']>>>()
     : undefined;
 
+  const protectWholeSongOriginal = isPredominantlyJapaneseLyrics(lines);
+
   const convertedLines = lines.map((line) => {
     const fullText = line.syllables.map((s) => s.text).join('');
-    const skipOriginal = containsJapaneseKana(fullText);
+    const skipOriginal = protectWholeSongOriginal || containsJapaneseKana(fullText);
 
     let nextSyllables: LyricSyllable[] = line.syllables;
     if (!skipOriginal && fullText.length > 0) {
